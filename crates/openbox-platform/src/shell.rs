@@ -400,7 +400,7 @@ pub fn open_path(target: &str) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        return win_shell_open(clean);
+        win_shell_open(clean)
     }
     #[cfg(not(windows))]
     {
