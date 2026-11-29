@@ -392,7 +392,10 @@ pub fn make_event(
     if tombstone {
         ev.insert("tombstone".into(), Value::Bool(true));
     } else {
-        let mut cat = build_catalog(catalog.unwrap())?;
+        let raw_cat = catalog.ok_or_else(|| {
+            SyncError::Validation("Sync event requires catalog or tombstone.".to_owned())
+        })?;
+        let mut cat = build_catalog(raw_cat)?;
         if let Some(rest) = skey.strip_prefix("verified:")
             && !cat
                 .get("library_sync_id")
@@ -547,7 +550,10 @@ pub fn validate_event(event: &Value) -> Result<Value, SyncError> {
                 ));
             }
         }
-        build_catalog(obj.get("catalog").unwrap())?;
+        let raw_cat = obj.get("catalog").ok_or_else(|| {
+            SyncError::Validation("Sync event requires a catalog object.".to_owned())
+        })?;
+        build_catalog(raw_cat)?;
     }
     if canonical_json(event).len() > MAX_EVENT_BYTES {
         return Err(SyncError::Validation("Event is too large.".to_owned()));
@@ -1675,8 +1681,9 @@ fn merge_catalogs(
         }
         return (local.cloned(), vec![row]);
     }
-    let local_m = local.unwrap();
-    let remote_m = remote.unwrap();
+    let (Some(local_m), Some(remote_m)) = (local, remote) else {
+        return (local.cloned(), Vec::new());
+    };
     if let Some(amb) = base
         .get("__sync_ambiguous_bases__")
         .and_then(Value::as_array)

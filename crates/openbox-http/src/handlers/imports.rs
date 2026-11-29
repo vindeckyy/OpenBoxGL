@@ -17,7 +17,7 @@ use openbox_imports::{
     list_exclusions, merge_imported_games, read_storefront_status, remove_exclusion,
     storefront_catalog, storefront_scan_worker,
 };
-use openbox_platform::{open_path, platform_features};
+use openbox_platform::platform_features;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
@@ -128,48 +128,6 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
-        "/api/v2/steam/action" => {
-            let app_id = str_field(payload, "app_id");
-            let valid_id = app_id.chars().all(|c| c.is_ascii_digit())
-                && app_id
-                    .parse::<u64>()
-                    .is_ok_and(|n| n > 0 && n < 100_000_000);
-            if !valid_id {
-                return Some(api_error_response(
-                    &ApiError::bad_request("A numeric Steam app id is required."),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            let action = {
-                let a = str_field(payload, "action");
-                if a.is_empty() { "install" } else { a }
-            };
-            if !matches!(action, "install" | "repair") {
-                return Some(api_error_response(
-                    &ApiError::bad_request("Steam action must be install or repair."),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            let verb = if action == "repair" {
-                "validate"
-            } else {
-                "install"
-            };
-            if let Err(err) = open_path(&format!("steam://{verb}/{app_id}")) {
-                return Some(api_error_response(
-                    &ApiError::bad_request(format!("Steam did not open: {err}")),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            Some(json_response(
-                StatusCode::OK,
-                &json!({"app_id": app_id, "action": action}),
-                ctx.instance,
-            ))
-        }
         "/api/v2/storefront/scan" => {
             let known: Vec<String> = STOREFRONT_SOURCES.iter().map(|s| (*s).to_owned()).collect();
             let sources: Vec<String> = match payload.get("sources") {

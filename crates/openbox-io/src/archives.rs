@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use openbox_platform::{resolve_non_strict, user_symlink_component, which};
 use sha2::{Digest, Sha256};
@@ -96,7 +96,12 @@ pub fn safe_zip_extract<R: Read + Seek>(
             })
             .collect::<Vec<_>>()
             .join("/");
-        if !seen_names.insert(normalized) {
+        let dedup_key = if cfg!(any(windows, target_os = "macos")) {
+            normalized.to_lowercase()
+        } else {
+            normalized
+        };
+        if !seen_names.insert(dedup_key) {
             return Err(format!("Archive contains a duplicate entry: {raw_name}"));
         }
         let size = entry.size();
@@ -123,6 +128,7 @@ pub fn safe_zip_extract<R: Read + Seek>(
 
     fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1024 * 1024];
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let raw_name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -151,9 +157,21 @@ pub fn safe_zip_extract<R: Read + Seek>(
             if n == 0 {
                 break;
             }
-            written += n as u64;
+            written = written
+                .checked_add(n as u64)
+                .ok_or_else(|| "Archive member is too large.".to_owned())?;
             if written > limits.max_member_bytes {
+                drop(out);
+                let _ = fs::remove_file(&target);
                 return Err("Archive member is too large.".to_owned());
+            }
+            total_written = total_written
+                .checked_add(n as u64)
+                .ok_or_else(|| "Archive expands beyond the allowed size.".to_owned())?;
+            if total_written > limits.max_total_bytes {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err("Archive expands beyond the allowed size.".to_owned());
             }
             out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         }
@@ -350,10 +368,14 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
     {
         return Err("Archive cache destination is a symlink.".to_owned());
     }
+    let parent = destination.parent().unwrap_or(cache_root);
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let lock_path = destination.with_extension("lock");
+    let _extract_guard =
+        openbox_platform::file_lock(&lock_path, true, openbox_platform::DEFAULT_LOCK_TIMEOUT)
+            .map_err(|e| e.to_string())?;
     let complete = destination.join(".complete");
     if !complete.is_file() {
-        let parent = destination.parent().unwrap_or(cache_root);
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let staging_dir = Builder::new()
             .prefix(&format!(
                 ".{}.extracting-",
@@ -386,41 +408,27 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
                 .or_else(|| which("7zz"))
                 .ok_or_else(|| "7z or 7zz is required to extract this archive.".to_owned())?;
             // Validate 7z listing under 16 MiB cap & 60s timeout
-            let mut child = Command::new(&extractor)
-                .args(["l", "-slt"])
-                .arg(snap.path())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let mut out_bytes = Vec::new();
-            let mut stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "7z stdout unavailable".to_owned())?;
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                if Instant::now() > deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("7z listing timed out.".to_owned());
+            let mut l_cmd = Command::new(&extractor);
+            l_cmd.args(["l", "-slt"]).arg(snap.path());
+            let l_out = openbox_platform::run_command_timeout(
+                l_cmd,
+                Duration::from_secs(60),
+                MAX_ARCHIVE_LISTING_BYTES + 1,
+            )
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    "7z listing timed out.".to_owned()
+                } else {
+                    e.to_string()
                 }
-                let n = stdout.read(&mut chunk).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                out_bytes.extend_from_slice(&chunk[..n]);
-                if out_bytes.len() > MAX_ARCHIVE_LISTING_BYTES {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Archive listing is too large.".to_owned());
-                }
+            })?;
+            if l_out.stdout.len() > MAX_ARCHIVE_LISTING_BYTES {
+                return Err("Archive listing is too large.".to_owned());
             }
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if !status.success() {
+            if !l_out.status.success() {
                 return Err("7z could not inspect the archive.".to_owned());
             }
+            let out_bytes = l_out.stdout;
             let records = parse_7z_records(&String::from_utf8_lossy(&out_bytes));
             let mut members = 0usize;
             let mut total = 0u64;
@@ -433,15 +441,21 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
                     }
                 }
             }
-            let x_status = Command::new(&extractor)
+            let mut x_cmd = Command::new(&extractor);
+            x_cmd
                 .args(["x", "-y", "-snl-", "-snh-"])
                 .arg(format!("-o{}", staging.display()))
-                .arg(snap.path())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !x_status.success() {
+                .arg(snap.path());
+            let x_out =
+                openbox_platform::run_command_timeout(x_cmd, Duration::from_secs(300), 64 * 1024)
+                    .map_err(|e| {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        "7z extraction timed out.".to_owned()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            if !x_out.status.success() {
                 return Err("7z extraction failed.".to_owned());
             }
         }
@@ -451,7 +465,10 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
             let _ = fs::remove_dir_all(&destination);
         }
         let staging_kept = staging_dir.keep();
-        fs::rename(&staging_kept, &destination).map_err(|e| e.to_string())?;
+        if let Err(err) = fs::rename(&staging_kept, &destination) {
+            let _ = fs::remove_dir_all(&staging_kept);
+            return Err(err.to_string());
+        }
     }
     choose_game_file(&destination, member)
 }

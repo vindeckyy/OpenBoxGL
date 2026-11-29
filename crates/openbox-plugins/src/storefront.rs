@@ -382,7 +382,7 @@ fn storefront_rows(
     let manifest = plugin_manifest(plugins_dir, plugin_id)?;
     let capability = require_plugin_capability(&manifest, "storefront")?;
     require_network_grant(&manifest, plugins_dir)?;
-    let values = if settings.is_some() && !settings.unwrap().is_null() {
+    let values = if settings.is_some_and(|s| !s.is_null()) {
         clean_settings_override(settings)?
     } else {
         plugin_settings_values(plugins_dir, &manifest)

@@ -291,4 +291,319 @@ mod tests {
         assert_eq!(resp.headers()["retry-after"], "5");
         assert_eq!(body_json(resp).await["code"], json!("SSE_BUSY"));
     }
+
+    #[tokio::test]
+    async fn host_header_static_traversal_and_problem_instance_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("locales")).unwrap();
+        std::fs::write(dir.path().join("locales").join("en.json"), "{}").unwrap();
+        let (router, _app) = test_router(dir.path());
+
+        // Malformed Host headers must all get 403 BAD_HOST
+        for bad_host in [
+            "localhost:evil",
+            "[::1]evil",
+            "127.0.0.1:0",
+            "localhost:",
+            "[::1",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .header("Host", bad_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "Host {bad_host} must be rejected"
+            );
+            assert_eq!(body_json(resp).await["code"], json!("BAD_HOST"));
+        }
+
+        // Valid IPv6 bracketed loopback must succeed
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("Host", "[::1]:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Static / locales backslash or dotdot traversal must fail (403/404), never 200
+        for bad_path in [
+            "/static/..\\index.html",
+            "/locales/..\\library.json",
+            "/static/..",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_path)
+                        .header("Host", "127.0.0.1:8080")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::NOT_FOUND,
+                "path {bad_path} must be rejected, got {}",
+                resp.status()
+            );
+        }
+
+        // Query token must not leak in RFC 9457 `instance` on 403 error responses
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/jobs?token=supersecret&foo=bar")
+                    .header("Host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = body_json(resp).await;
+        let inst = body["instance"].as_str().unwrap_or("");
+        assert!(
+            !inst.contains("supersecret"),
+            "token leaked in RFC 9457 instance: {inst}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_file_range_malformed_weak_etag_and_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, _app) = test_router(dir.path());
+        std::fs::write(
+            dir.path().join("static").join("app.js"),
+            b"0123456789abcdef",
+        )
+        .unwrap();
+
+        // Malformed Range: bytes=- must fail with 400 RANGE_PARSE_ERROR
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/static/app.js")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Range", "bytes=-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(resp).await["code"], json!("RANGE_PARSE_ERROR"));
+
+        // Valid Range: bytes=2-5 streams 206 Partial Content
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/static/app.js")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Range", "bytes=2-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let etag = resp.headers()["etag"].to_str().unwrap().to_owned();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"2345");
+
+        // Weak ETag If-None-Match returns 304 Not Modified
+        let resp304 = router
+            .oneshot(
+                Request::builder()
+                    .uri("/static/app.js")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("If-None-Match", format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn zero_duplicate_handlers_across_all_417_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_router, app) = test_router(dir.path());
+        let contracts = dump_contracts_json();
+        let api = contracts.get("api_contracts").unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let empty_payload = serde_json::Map::new();
+        let mut duplicates = Vec::new();
+        for key in ["public", "host"] {
+            for entry in api[key].as_array().unwrap() {
+                let method = entry["method"].as_str().unwrap();
+                let path = entry["path"].as_str().unwrap();
+                if matches!(
+                    path,
+                    "/api/v2/events"
+                        | "/api/v2/netplay/lobby"
+                        | "/api/v2/emulators/defs/update"
+                        | "/api/v2/plugins/catalog"
+                        | "/api/v2/deals/refresh"
+                        | "/api/v2/deals/search"
+                        | "/api/v2/update"
+                        | "/api/v2/themes/open-folder"
+                        | "/api/v2/desktop/install"
+                ) {
+                    continue;
+                }
+                let ctx = handlers::shared::RequestCtx {
+                    app: std::sync::Arc::clone(&app),
+                    path,
+                    query: "",
+                    instance: path,
+                    request_id: "test-req",
+                    headers: &headers,
+                };
+                let matches = if method == "POST" {
+                    router::sync_handler_match_names(&ctx, Some(&empty_payload))
+                } else {
+                    router::sync_handler_match_names(&ctx, None)
+                };
+                if matches.len() > 1 {
+                    duplicates.push(format!("{method} {path}: {matches:?}"));
+                }
+            }
+        }
+        assert!(
+            duplicates.is_empty(),
+            "shadowed routes found: {duplicates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m5_http_parity_contracts_405_theme_asset_highscores_audit_and_strict_400() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        // 1. Non-GET/POST -> 405 METHOD_NOT_ALLOWED + Allow: GET, POST
+        let put_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v2/library")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(put_resp.headers()["allow"], "GET, POST");
+        assert_eq!(
+            body_json(put_resp).await["code"],
+            json!("METHOD_NOT_ALLOWED")
+        );
+
+        // 2. Missing theme-asset -> 404 HTTP_404
+        let asset_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/theme-asset?name=none&path=click.ogg")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(asset_resp).await["code"], json!("HTTP_404"));
+
+        // 3. /api/v2/highscores without game_id -> 404 GAME_NOT_FOUND (no home leak)
+        let hs_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/highscores")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hs_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(hs_resp).await["code"], json!("GAME_NOT_FOUND"));
+
+        // 4. /api/v2/launch/audit when unscanned -> {"scanned": false, "job": null}
+        let audit_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/launch/audit")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(audit_resp).await,
+            json!({"scanned": false, "job": null})
+        );
+
+        // 5. POST /api/v2/favorite with {} -> 400 BAD_REQUEST; unknown game_id -> 400 BAD_REQUEST (matches Python uncaught IndexError)
+        let fav_empty = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/favorite")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav_empty.status(), StatusCode::BAD_REQUEST);
+
+        let fav_unknown = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/favorite")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"game_id":"missing-id"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav_unknown.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(fav_unknown).await["code"], json!("BAD_REQUEST"));
+    }
 }

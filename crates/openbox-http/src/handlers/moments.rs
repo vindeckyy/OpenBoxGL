@@ -182,11 +182,9 @@ fn moment_public(app: &AppState, moment: &Value, game: &Value) -> Value {
         .get("capture_error")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        && let Some(obj) = payload.as_object_mut()
     {
-        payload
-            .as_object_mut()
-            .unwrap()
-            .insert("capture_error".into(), Value::String(err.to_owned()));
+        obj.insert("capture_error".into(), Value::String(err.to_owned()));
     }
     payload
 }
@@ -690,10 +688,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 "screenshot": screenshot,
                 "resume_state": resume.unwrap_or(Value::Null),
             });
-            if !capture_error.is_empty() {
-                item.as_object_mut()
-                    .unwrap()
-                    .insert("capture_error".into(), Value::String(capture_error));
+            if !capture_error.is_empty()
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("capture_error".into(), Value::String(capture_error));
             }
             let sid_c = stable_id.clone();
             let item_c = item.clone();
@@ -716,8 +714,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         if !shots.is_array() {
                             *shots = Value::Array(Vec::new());
                         }
-                        let sarr = shots.as_array_mut().unwrap();
-                        if !sarr.iter().any(|v| v.as_str() == Some(shot_c.as_str())) {
+                        if let Some(sarr) = shots.as_array_mut()
+                            && !sarr.iter().any(|v| v.as_str() == Some(shot_c.as_str()))
+                        {
                             sarr.push(Value::String(shot_c));
                         }
                     }
@@ -727,11 +726,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     if !moments.is_array() {
                         *moments = Value::Array(Vec::new());
                     }
-                    let marr = moments.as_array_mut().unwrap();
-                    marr.push(item_c.clone());
-                    if marr.len() > MAX_MOMENTS_PER_GAME {
-                        let drop_n = marr.len() - MAX_MOMENTS_PER_GAME;
-                        marr.drain(..drop_n);
+                    if let Some(marr) = moments.as_array_mut() {
+                        marr.push(item_c.clone());
+                        if marr.len() > MAX_MOMENTS_PER_GAME {
+                            let drop_n = marr.len() - MAX_MOMENTS_PER_GAME;
+                            marr.drain(..drop_n);
+                        }
                     }
                 }
                 Ok(item_c)

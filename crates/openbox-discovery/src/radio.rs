@@ -58,8 +58,8 @@ fn parse_utc(value: Option<&Value>) -> Option<Timestamp> {
     if let Ok(dt) = raw.replace(' ', "T").parse::<DateTime>() {
         return jiff::tz::TimeZone::UTC.to_timestamp(dt).ok();
     }
-    if raw.len() >= 10
-        && let Ok(d) = raw[..10].parse::<Date>()
+    if let Some(prefix) = raw.get(..10)
+        && let Ok(d) = prefix.parse::<Date>()
     {
         return jiff::tz::TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0)).ok();
     }

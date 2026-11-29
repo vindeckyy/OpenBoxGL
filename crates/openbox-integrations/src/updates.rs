@@ -14,7 +14,7 @@ use openbox_io::{
     DownloadOptions, atomic_write_bytes, atomic_write_text, download_file, fsync_directory,
     github_token_from_env, set_mode,
 };
-use openbox_metadata::http::{block_on_io, http_get_raw};
+use openbox_metadata::http::{HttpRequestOpts, block_on_io, http_get_raw};
 use openbox_platform::{IS_MACOS, IS_WINDOWS, expand_user, home_dir};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ fn github_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     if !tok.is_empty() {
         headers.push(("Authorization", format!("Bearer {tok}")));
     }
-    let resp = http_get_raw(url, &headers, max_bytes as u64, 30)
+    let resp = http_get_raw(url, &headers, HttpRequestOpts::new(30, max_bytes))
         .map_err(|e| format!("Could not reach GitHub releases: {e}"))?;
     if resp.status >= 400 {
         let detail: String = String::from_utf8_lossy(&resp.body)
@@ -432,7 +432,7 @@ pub fn install_desktop_entry(app_root: &Path) -> Result<String, String> {
         return Err("Desktop integration requires the OpenBox AppImage.".to_owned());
     }
     let raw_exec = appimage.to_string_lossy().into_owned();
-    if raw_exec.contains('\n') {
+    if raw_exec.contains('\n') || raw_exec.contains('\r') || raw_exec.contains('\0') {
         return Err("The AppImage path is not valid for a desktop entry.".to_owned());
     }
     let escaped = raw_exec

@@ -72,10 +72,9 @@ fn remember_plugin_source(root: &Path, plugin_id: &str, source: &str) {
     if !sources.is_object() {
         *sources = Value::Object(Map::new());
     }
-    sources
-        .as_object_mut()
-        .unwrap()
-        .insert(plugin_id.to_owned(), Value::Object(record));
+    if let Some(map) = sources.as_object_mut() {
+        map.insert(plugin_id.to_owned(), Value::Object(record));
+    }
     let _ = save_plugin_state(root, &state);
 }
 
@@ -191,7 +190,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             let relative = ctx.query_first("path").unwrap_or_default();
             let Some(folder) = theme_folder(&name, &ctx.app.data_dir, &ctx.app.root_dir) else {
                 return Some(api_error_response(
-                    &ApiError::not_found("Theme sound asset not found."),
+                    &ApiError::new(404, "HTTP_404", "Theme sound asset not found."),
                     ctx.request_id,
                     ctx.instance,
                 ));
@@ -203,28 +202,28 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .unwrap_or_default();
             if !THEME_AUDIO_EXTENSIONS.contains(&ext.as_str()) {
                 return Some(api_error_response(
-                    &ApiError::not_found("Theme sound asset not found."),
+                    &ApiError::new(404, "HTTP_404", "Theme sound asset not found."),
                     ctx.request_id,
                     ctx.instance,
                 ));
             }
             let Ok(asset) = contained_path(&folder, &[relative.as_str()]) else {
                 return Some(api_error_response(
-                    &ApiError::not_found("Theme sound asset not found."),
+                    &ApiError::new(404, "HTTP_404", "Theme sound asset not found."),
                     ctx.request_id,
                     ctx.instance,
                 ));
             };
             let Ok(meta) = fs::metadata(&asset) else {
                 return Some(api_error_response(
-                    &ApiError::not_found("Theme sound asset not found."),
+                    &ApiError::new(404, "HTTP_404", "Theme sound asset not found."),
                     ctx.request_id,
                     ctx.instance,
                 ));
             };
             if !meta.is_file() || meta.len() > THEME_ASSET_LIMIT {
                 return Some(api_error_response(
-                    &ApiError::not_found("Theme sound asset not found."),
+                    &ApiError::new(404, "HTTP_404", "Theme sound asset not found."),
                     ctx.request_id,
                     ctx.instance,
                 ));
@@ -1116,26 +1115,30 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let name_c = name.clone();
             let plat_c = platform.clone();
             if let Err(e) = ctx.app.transact_state(move |st| {
-                let settings = st
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("settings")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .unwrap();
-                if !plat_c.is_empty() {
-                    let mappings = settings
-                        .entry("theme_by_platform")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                        .unwrap();
-                    if name_c.is_empty() {
-                        mappings.remove(&plat_c);
-                    } else {
-                        mappings.insert(plat_c, Value::String(name_c));
+                if let Some(root) = st.as_object_mut() {
+                    let set_val = root.entry("settings").or_insert_with(|| json!({}));
+                    if !set_val.is_object() {
+                        *set_val = json!({});
                     }
-                } else {
-                    settings.insert("theme".into(), Value::String(name_c));
+                    if let Some(settings) = set_val.as_object_mut() {
+                        if !plat_c.is_empty() {
+                            let map_val = settings
+                                .entry("theme_by_platform")
+                                .or_insert_with(|| json!({}));
+                            if !map_val.is_object() {
+                                *map_val = json!({});
+                            }
+                            if let Some(mappings) = map_val.as_object_mut() {
+                                if name_c.is_empty() {
+                                    mappings.remove(&plat_c);
+                                } else {
+                                    mappings.insert(plat_c, Value::String(name_c));
+                                }
+                            }
+                        } else {
+                            settings.insert("theme".into(), Value::String(name_c));
+                        }
+                    }
                 }
                 Ok(())
             }) {

@@ -1195,6 +1195,15 @@ pub fn record_transaction_hook(before: &Value, after: &mut Value) {
             }
             if same_order_ids {
                 if changed_indices.is_empty() {
+                    if let Err(err) = crate::library_sync::ensure_device_id(after) {
+                        crate::library_sync::set_sync_error(
+                            after,
+                            &err.to_string(),
+                            "SYNC_METADATA_INVALID",
+                        );
+                    } else {
+                        maybe_compact_journal(after);
+                    }
                     return;
                 }
                 let db: Vec<Value> = changed_indices
@@ -1226,5 +1235,33 @@ pub fn record_transaction_hook(before: &Value, after: &mut Value) {
         crate::library_sync::set_sync_error(after, &err.to_string(), "SYNC_IDENTITY_AMBIGUOUS");
     } else {
         maybe_compact_journal(after);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_transaction_hook_initializes_library_sync_when_games_unchanged() {
+        let mut after = json!({
+            "games": [],
+            "settings": {},
+        });
+        let snap = capture_transaction_snapshot(&after).expect("journal enabled by default");
+        record_transaction_hook(&snap, &mut after);
+        let sync = after
+            .get(SYNC_METADATA_KEY)
+            .and_then(Value::as_object)
+            .expect("library_sync metadata must be initialized even with zero changed games");
+        assert!(
+            sync.get("device_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(sync.get("events"), Some(&json!({})));
+        assert_eq!(sync.get("heads"), Some(&json!({})));
+        assert_eq!(sync.get("outbox"), Some(&json!([])));
+        assert!(sync.contains_key(JOURNAL_COMPACT_CHECK_KEY));
     }
 }

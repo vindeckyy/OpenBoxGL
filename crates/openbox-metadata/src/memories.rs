@@ -704,13 +704,14 @@ pub fn collect_imports(
         bytes_used += size;
 
         if let Some(gid) = gid_opt {
-            attach
+            if let Some(arr) = attach
                 .entry(gid)
                 .or_insert_with(|| Value::Array(Vec::new()))
                 .as_array_mut()
-                .unwrap()
-                .push(entry);
-            added += 1;
+            {
+                arr.push(entry);
+                added += 1;
+            }
         } else {
             if pending_unassigned + unassigned.len() >= MAX_UNASSIGNED {
                 skipped += 1;
@@ -783,7 +784,9 @@ pub fn apply_import_plan(state: &mut Value, plan: &Value) -> Value {
             if !list.is_array() {
                 *list = Value::Array(Vec::new());
             }
-            let arr = list.as_array_mut().unwrap();
+            let Some(arr) = list.as_array_mut() else {
+                continue;
+            };
             let mut known: HashSet<String> = arr
                 .iter()
                 .filter_map(|i| {
@@ -816,28 +819,29 @@ pub fn apply_import_plan(state: &mut Value, plan: &Value) -> Value {
         if !bucket.is_array() {
             *bucket = Value::Array(Vec::new());
         }
-        let arr = bucket.as_array_mut().unwrap();
-        let mut known: HashSet<String> = arr
-            .iter()
-            .filter_map(|i| {
-                i.get("sha256")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
-            .collect();
-        for entry in un_entries {
-            if arr.len() >= MAX_UNASSIGNED {
-                break;
+        if let Some(arr) = bucket.as_array_mut() {
+            let mut known: HashSet<String> = arr
+                .iter()
+                .filter_map(|i| {
+                    i.get("sha256")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            for entry in un_entries {
+                if arr.len() >= MAX_UNASSIGNED {
+                    break;
+                }
+                let sha = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
+                if known.contains(sha) {
+                    continue;
+                }
+                arr.push(entry.clone());
+                known.insert(sha.to_owned());
+                unassigned_added += 1;
             }
-            let sha = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
-            if known.contains(sha) {
-                continue;
-            }
-            arr.push(entry.clone());
-            known.insert(sha.to_owned());
-            unassigned_added += 1;
         }
-        if arr.is_empty() {
+        if bucket.as_array().is_some_and(Vec::is_empty) {
             st.remove(UNASSIGNED_FIELD);
         }
     }

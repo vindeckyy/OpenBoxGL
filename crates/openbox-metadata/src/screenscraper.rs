@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha1::Sha1;
 
-use crate::http::{http_get_raw, py_round, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw, py_round, urlencode};
 
 pub const SS_ENDPOINT: &str = "https://www.screenscraper.fr/api2";
 pub const SS_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
@@ -181,7 +181,11 @@ pub fn ss_request(endpoint: &str, params: &BTreeMap<String, String>) -> Result<V
 
     for attempt in 0..MAX_RETRIES {
         throttle();
-        match http_get_raw(&url, &[("User-Agent", ua.clone())], 30, 8 * 1024 * 1024) {
+        match http_get_raw(
+            &url,
+            &[("User-Agent", ua.clone())],
+            HttpRequestOpts::new(30, 8 * 1024 * 1024),
+        ) {
             Ok(resp) => {
                 if resp.status >= 400 {
                     let snippet = String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])

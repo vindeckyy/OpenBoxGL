@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,7 +22,8 @@ use sha2::Sha256;
 
 use crate::emumovies::{download_emumovies_media, load_emumovies_credentials};
 use crate::http::{
-    download_bytes_sync, download_file_sync, ext_from_url, http_get_json, quote_path,
+    HttpRequestOpts, download_bytes_sync, download_file_sync, ext_from_url, http_get_json,
+    quote_path,
 };
 use crate::lbdb::apply_game_metadata;
 use crate::providers::{download_candidate_media, search_all};
@@ -858,7 +858,12 @@ pub fn start_media_queue_worker(app: Arc<AppState>) {
                 }
                 let processed = process_media_queue_once(&app, &queue_path, &w);
                 if processed == 0 {
-                    break;
+                    for _ in 0..5 {
+                        if w.cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
             w.running.store(false, Ordering::Release);
@@ -1030,8 +1035,7 @@ pub fn update_steam_metadata(game: &mut Map<String, Value>, data_dir: &Path) -> 
     let payload = http_get_json(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        15,
-        4 * 1024 * 1024,
+        HttpRequestOpts::new(15, 4 * 1024 * 1024),
     )?;
     let rec = payload.get(&app_id).and_then(Value::as_object);
     if !rec
@@ -1154,8 +1158,7 @@ pub fn download_steam_trailer(
     let payload = http_get_json(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        20,
-        4 * 1024 * 1024,
+        HttpRequestOpts::new(20, 4 * 1024 * 1024),
     )?;
     let rec = payload.get(&app_id).and_then(Value::as_object);
     if !rec
@@ -1208,8 +1211,7 @@ pub fn download_gog_media(game: &mut Map<String, Value>, media_root: &Path) -> R
     let payload = http_get_json(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        20,
-        4 * 1024 * 1024,
+        HttpRequestOpts::new(20, 4 * 1024 * 1024),
     )?;
     let products = payload
         .get("products")
@@ -1360,7 +1362,9 @@ pub fn capture_screenshot(dest_path: &Path, window_hint: &str) -> Result<String,
     }
     let mut last_err = None;
     for cmd in commands {
-        match Command::new(&cmd[0]).args(&cmd[1..]).output() {
+        let mut proc = std::process::Command::new(&cmd[0]);
+        proc.args(&cmd[1..]);
+        match openbox_platform::run_command_timeout(proc, Duration::from_secs(15), 256 * 1024) {
             Ok(out) if out.status.success() && dest_path.is_file() => return Ok(dest_s),
             Ok(out) => {
                 last_err = Some(String::from_utf8_lossy(&out.stderr).trim().to_owned());

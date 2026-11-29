@@ -61,7 +61,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, _payload: &Map<String, Value>) -> Optio
         })
         .collect();
     match ctx.app.transact_state(move |st| {
-        let games = st.get_mut("games").and_then(Value::as_array_mut).unwrap();
+        let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) else {
+            return Ok(Vec::new());
+        };
         let mut seen: HashSet<String> = games
             .iter()
             .filter_map(|g| {

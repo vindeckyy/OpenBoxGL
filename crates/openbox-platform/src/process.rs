@@ -154,6 +154,36 @@ pub fn process_start_token(pid: i32) -> Option<String> {
     }
 }
 
+pub fn process_command_argv(pid: i32) -> Vec<String> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return Vec::new();
+        };
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut slice = bytes.as_slice();
+        if slice.ends_with(&[0]) {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        slice
+            .split(|&b| b == 0)
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn process_command_line(pid: i32) -> String {
     if pid <= 0 {
         return String::new();
@@ -381,9 +411,10 @@ mod macos_impl {
 
     const PROC_PIDTBSDINFO: libc::c_int = 3;
     const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
-    const PROC_BSDINFO_SIZE: usize = 136;
-    const PROC_VNODEPATHINFO_SIZE: usize = 2352;
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    const _: () = assert!(std::mem::size_of::<libc::proc_bsdinfo>() == 136);
+    const _: () = assert!(std::mem::size_of::<libc::proc_vnodepathinfo>() == 2352);
 
     #[link(name = "proc")]
     unsafe extern "C" {
@@ -398,35 +429,21 @@ mod macos_impl {
         ) -> libc::c_int;
     }
 
-    fn bsd_info(pid: i32) -> Option<[u8; PROC_BSDINFO_SIZE]> {
-        let mut buf = [0u8; PROC_BSDINFO_SIZE];
-        let written = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDTBSDINFO,
-                0,
-                buf.as_mut_ptr().cast(),
-                PROC_BSDINFO_SIZE as libc::c_int,
-            )
-        };
-        if written as usize == PROC_BSDINFO_SIZE {
-            Some(buf)
-        } else {
-            None
-        }
+    fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let written =
+            unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+        if written == size { Some(info) } else { None }
     }
 
     pub fn parent_pid(pid: i32) -> i32 {
-        bsd_info(pid)
-            .map(|b| u32::from_le_bytes([b[16], b[17], b[18], b[19]]) as i32)
-            .unwrap_or(0)
+        bsd_info(pid).map(|b| b.pbi_ppid as i32).unwrap_or(0)
     }
 
     pub fn start_token(pid: i32) -> Option<String> {
         let b = bsd_info(pid)?;
-        let secs = u64::from_le_bytes(b[120..128].try_into().ok()?);
-        let usecs = u64::from_le_bytes(b[128..136].try_into().ok()?);
-        Some(format!("{secs}.{usecs:06}"))
+        Some(format!("{}.{:06}", b.pbi_start_tvsec, b.pbi_start_tvusec))
     }
 
     pub fn pid_path(pid: i32) -> String {
@@ -464,22 +481,21 @@ mod macos_impl {
     }
 
     pub fn process_cwd(pid: i32) -> String {
-        let mut buf = vec![0u8; PROC_VNODEPATHINFO_SIZE];
-        let written = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDVNODEPATHINFO,
-                0,
-                buf.as_mut_ptr().cast(),
-                PROC_VNODEPATHINFO_SIZE as libc::c_int,
-            )
-        };
-        if written as usize != PROC_VNODEPATHINFO_SIZE {
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let written =
+            unsafe { proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+        if written != size {
             return String::new();
         }
-        let slice = &buf[152..152 + 1024];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        let text = String::from_utf8_lossy(&slice[..end]).into_owned();
+        let bytes: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .iter()
+            .flat_map(|row| row.iter().map(|&c| c as u8))
+            .take_while(|&b| b != 0)
+            .collect();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if text.starts_with('/') && text.chars().all(|c| !c.is_control()) {
             text
         } else {
@@ -490,19 +506,25 @@ mod macos_impl {
 
 #[cfg(windows)]
 mod windows_impl {
+    use std::collections::HashSet;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, INVALID_HANDLE_VALUE,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
+        TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        GetProcessTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, SuspendThread,
+        THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
     };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub struct ProcRow {
         pub pid: u32,
@@ -515,7 +537,7 @@ mod windows_impl {
         let handle =
             unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            return false;
+            return unsafe { GetLastError() == ERROR_ACCESS_DENIED };
         }
         let alive = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
         unsafe { CloseHandle(handle) };
@@ -538,6 +560,7 @@ mod windows_impl {
     fn graceful_close(pid: u32) -> bool {
         let status = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
         matches!(status, Ok(s) if s.success())
     }
@@ -548,6 +571,7 @@ mod windows_impl {
         }
         let status = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
         if matches!(status, Ok(s) if s.success()) {
             return true;
@@ -556,8 +580,55 @@ mod windows_impl {
     }
 
     pub fn suspend_resume_tree(pid: u32, suspend: bool) -> bool {
-        let _ = (pid, suspend);
-        false
+        if pid == 0 {
+            return false;
+        }
+        let rows = process_table();
+        let mut target_pids = HashSet::new();
+        target_pids.insert(pid);
+        loop {
+            let before = target_pids.len();
+            for row in &rows {
+                if target_pids.contains(&row.parent) {
+                    target_pids.insert(row.pid);
+                }
+            }
+            if target_pids.len() == before {
+                break;
+            }
+        }
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut touched = 0usize;
+        if unsafe { Thread32First(snap, &mut entry) != 0 } {
+            loop {
+                if target_pids.contains(&entry.th32OwnerProcessID) {
+                    let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    if !th.is_null() {
+                        let prev = unsafe {
+                            if suspend {
+                                SuspendThread(th)
+                            } else {
+                                ResumeThread(th)
+                            }
+                        };
+                        if prev != u32::MAX {
+                            touched += 1;
+                        }
+                        unsafe { CloseHandle(th) };
+                    }
+                }
+                if unsafe { Thread32Next(snap, &mut entry) == 0 } {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        touched > 0
     }
 
     pub fn start_token(pid: u32) -> Option<String> {

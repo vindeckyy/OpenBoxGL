@@ -1,7 +1,7 @@
 //! Gameyfin self-hosted library client (`pkg/parity/parity_gameyfin.py`).
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -165,6 +165,7 @@ impl GameyfinClient {
         let norm = normalize_base_url(base_url)?;
         let base_for_redirect = norm.clone();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(60))
             .redirect(Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 10 {
@@ -291,7 +292,7 @@ impl GameyfinClient {
             Ok((headers, ct_resp, out))
         })?;
         self.record_cookies(&resp_headers);
-        if content_type_out.contains("json")
+        if content_type_out.to_ascii_lowercase().contains("json")
             || bytes.first().is_some_and(|b| *b == b'{' || *b == b'[')
         {
             let text = String::from_utf8_lossy(&bytes);
@@ -346,7 +347,7 @@ impl GameyfinClient {
             Some("application/json"),
         ) {
             Ok(val) => Ok(val),
-            Err(_) => {
+            Err(err) if err.contains("(401)") || err.contains("(403)") => {
                 self.logged_in = false;
                 self.login()?;
                 self.send_json_or_text(
@@ -356,6 +357,7 @@ impl GameyfinClient {
                     Some("application/json"),
                 )
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -459,53 +461,53 @@ impl GameyfinClient {
                         .into_owned()
                 })
                 .and_then(|s| {
-                    Path::new(&s)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
+                    let last = s
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('.')
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>();
+                    if last.is_empty() || last == "." || last == ".." {
+                        None
+                    } else {
+                        Some(last)
+                    }
                 })
-                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("gameyfin-{gid}.bin"));
             let target = dest.join(filename);
-            let tmp_path = dest.join(format!(".gameyfin-{gid}.tmp"));
+            let mut tmp_file = tempfile::Builder::new()
+                .prefix(&format!(".gameyfin-{gid}-"))
+                .suffix(".tmp")
+                .tempfile_in(&dest)
+                .map_err(|e| e.to_string())?;
 
-            let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
             let mut hasher = Sha256::new();
             let mut total = 0u64;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let data = chunk.map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    format!("Gameyfin download failed: {e}")
-                })?;
+                let data = chunk.map_err(|e| format!("Gameyfin download failed: {e}"))?;
                 total += data.len() as u64;
                 if total > MAX_DOWNLOAD_BYTES {
-                    let _ = fs::remove_file(&tmp_path);
                     return Err("The Gameyfin download is too large.".to_owned());
                 }
                 hasher.update(&data);
-                file.write_all(&data).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    e.to_string()
-                })?;
+                tmp_file.write_all(&data).map_err(|e| e.to_string())?;
             }
             if declared > 0 && declared != total {
-                let _ = fs::remove_file(&tmp_path);
                 return Err("Gameyfin download length did not match its Content-Length.".to_owned());
             }
-            let _ = file.sync_all();
-            drop(file);
+            let _ = tmp_file.as_file().sync_all();
             if !expected_sha.is_empty() {
                 let actual = hex::encode(hasher.finalize());
                 if !bool::from(actual.as_bytes().ct_eq(expected_sha.as_bytes())) {
-                    let _ = fs::remove_file(&tmp_path);
                     return Err("Gameyfin download checksum verification failed.".to_owned());
                 }
             }
-            let _ = set_mode(&tmp_path, 0o600);
-            fs::rename(&tmp_path, &target).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                e.to_string()
-            })?;
+            let _ = set_mode(tmp_file.path(), 0o600);
+            tmp_file.persist(&target).map_err(|e| e.error.to_string())?;
             let _ = set_mode(&target, 0o600);
             fsync_directory(&dest);
             Ok(target)

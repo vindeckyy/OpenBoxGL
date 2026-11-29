@@ -42,6 +42,103 @@ pub const CAPABILITY_HOOK_NAMES: &[&str] = &[
 ];
 
 pub const PRIVILEGED_HOOK_NAMES: &[&str] = CAPABILITY_HOOK_NAMES;
+pub const PLUGIN_SETTINGS_PREFIX: &str = "plugin:";
+
+pub fn plugin_section_key(plugin_id: &str, emulator_id: &str) -> String {
+    format!("{PLUGIN_SETTINGS_PREFIX}{plugin_id}:{emulator_id}")
+}
+
+pub fn plugin_emulator_sections(state: &Value, plugins_dir: &Path) -> Vec<Value> {
+    let entries = state.get("emulator_settings").and_then(Value::as_object);
+    let mut sections = Vec::new();
+    for manifest in list_plugins(plugins_dir) {
+        let valid = manifest
+            .get("valid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let enabled = manifest
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !valid || !enabled {
+            continue;
+        }
+        let pid = manifest.get("id").and_then(Value::as_str).unwrap_or("");
+        if pid.is_empty() {
+            continue;
+        }
+        let pname = manifest.get("name").and_then(Value::as_str).unwrap_or(pid);
+        let Some(decls) = manifest
+            .get("capabilities")
+            .and_then(|c| c.get("emulator_settings"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for decl in decls {
+            let emu_id = decl
+                .get("emulator_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if emu_id.is_empty() {
+                continue;
+            }
+            let key = plugin_section_key(pid, emu_id);
+            let stored = entries.and_then(|m| m.get(&key)).and_then(Value::as_object);
+            sections.push(json!({
+                "plugin_id": pid,
+                "plugin_name": pname,
+                "emulator_id": emu_id,
+                "key": key,
+                "label": decl.get("label").and_then(Value::as_str).unwrap_or(emu_id),
+                "schema": decl.get("schema").cloned().unwrap_or_else(|| json!({})),
+                "scopes": decl.get("scopes").cloned().unwrap_or_else(|| json!([])),
+                "managed": stored.and_then(|s| s.get("managed")).and_then(Value::as_bool).unwrap_or(false),
+                "global": stored.and_then(|s| s.get("global")).filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
+                "platforms": stored.and_then(|s| s.get("platforms")).filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
+            }));
+        }
+    }
+    sections
+}
+
+pub fn plugin_effective_values(section: &Value, platform: &str) -> Map<String, Value> {
+    let schema = section.get("schema");
+    let mut values =
+        validate_plugin_settings(schema, &Value::Object(Map::new())).unwrap_or_default();
+    if let Some(glob) = section.get("global").filter(|v| v.is_object())
+        && let Ok(cleaned) = validate_plugin_settings(schema, glob)
+    {
+        for (k, v) in cleaned {
+            values.insert(k, v);
+        }
+    }
+    if !platform.is_empty()
+        && let Some(raw_plat) = section
+            .get("platforms")
+            .and_then(|p| p.get(platform))
+            .and_then(Value::as_object)
+        && !raw_plat.is_empty()
+    {
+        let props = schema
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object);
+        let filtered: Map<String, Value> = raw_plat
+            .iter()
+            .filter(|(k, _)| props.is_some_and(|p| p.contains_key(*k)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Ok(cleaned) = validate_plugin_settings(schema, &Value::Object(filtered)) {
+            for (k, v) in cleaned {
+                if raw_plat.contains_key(&k) {
+                    values.insert(k, v);
+                }
+            }
+        }
+    }
+    values
+}
 
 pub const HOOKS: &[&str] = &[
     "before_launch",
@@ -179,11 +276,22 @@ pub fn needs_data_dir_mask(data_posix: &str) -> bool {
         .any(|prefix| data_posix == *prefix || data_posix.starts_with(&format!("{prefix}/")))
 }
 
+static SANDBOX_PROBE_CACHE: LazyLock<parking_lot::Mutex<Option<(PathBuf, bool)>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
 fn sandbox_available() -> bool {
     let Some(bwrap) = which("bwrap") else {
         return false;
     };
-    let Ok(mut child) = Command::new(bwrap)
+    {
+        let cache = SANDBOX_PROBE_CACHE.lock();
+        if let Some((ref cached_path, available)) = *cache
+            && *cached_path == bwrap
+        {
+            return available;
+        }
+    }
+    let Ok(mut child) = Command::new(&bwrap)
         .args([
             "--die-with-parent",
             "--new-session",
@@ -198,23 +306,26 @@ fn sandbox_available() -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
+        *SANDBOX_PROBE_CACHE.lock() = Some((bwrap, false));
         return false;
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    let ok = loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    break false;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return false,
+            Err(_) => break false,
         }
-    }
+    };
+    *SANDBOX_PROBE_CACHE.lock() = Some((bwrap, ok));
+    ok
 }
 
 pub fn sandbox_status() -> &'static str {
@@ -1544,7 +1655,9 @@ pub fn set_plugin_trust(
     if !trust.is_object() {
         *trust = Value::Object(Map::new());
     }
-    let map = trust.as_object_mut().unwrap();
+    let Some(map) = trust.as_object_mut() else {
+        return Err(PluginError::Io("Invalid plugin trust map.".into()));
+    };
     if trusted {
         let checksum =
             plugin_checksum(directory, &id).map_err(|e| PluginError::Io(e.to_string()))?;
@@ -1632,10 +1745,12 @@ pub fn set_plugin_permissions(
     if !perms.is_object() {
         *perms = Value::Object(Map::new());
     }
-    perms.as_object_mut().unwrap().insert(
-        id,
-        Value::Array(granted.iter().cloned().map(Value::String).collect()),
-    );
+    if let Some(pmap) = perms.as_object_mut() {
+        pmap.insert(
+            id,
+            Value::Array(granted.iter().cloned().map(Value::String).collect()),
+        );
+    }
     save_plugin_state(directory, &state)?;
     Ok(granted)
 }
@@ -1750,10 +1865,9 @@ pub fn set_plugin_settings(
     if !settings.is_object() {
         *settings = Value::Object(Map::new());
     }
-    settings
-        .as_object_mut()
-        .unwrap()
-        .insert(id, Value::Object(cleaned.clone()));
+    if let Some(smap) = settings.as_object_mut() {
+        smap.insert(id, Value::Object(cleaned.clone()));
+    }
     save_plugin_state(directory, &state)?;
     Ok(cleaned)
 }

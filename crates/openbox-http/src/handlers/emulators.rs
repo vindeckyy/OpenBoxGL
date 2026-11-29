@@ -9,16 +9,20 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use openbox_core::ApiError;
 use openbox_emulators::{
-    build_emulators_map, emulators as emu_ops, highscores, list_scan_configs, load_adapters,
-    load_definitions, load_registry, netplay, resolve_game_from_payload, save_scan_config,
-    scan_folder, settings as emu_settings,
+    build_emulators_map, emulators as emu_ops, list_scan_configs, load_adapters, load_definitions,
+    load_registry, save_scan_config, scan_folder, settings as emu_settings,
+};
+use openbox_imports::detect_dependencies;
+use openbox_plugins::host::{
+    plugin_effective_values, plugin_emulator_sections, plugin_section_key, read_manifest,
+    validate_plugin_settings,
 };
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
-pub async fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
+pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     match ctx.path {
         "/api/v2/emulators" => {
             let state = match ctx.app.load_state_view() {
@@ -89,7 +93,7 @@ pub async fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             let name = ctx.query_first("name").unwrap_or_default();
             Some(json_response(
                 StatusCode::OK,
-                &json!({"name": name, "required": [], "found": [], "missing": []}),
+                &detect_dependencies(&name, None),
                 ctx.instance,
             ))
         }
@@ -138,67 +142,49 @@ pub async fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 })
                 .unwrap_or_default();
             let mut entries = Vec::new();
-            for (emulator_id, schema) in schemas.as_object().unwrap() {
-                let app_id = emu_settings::app_id_for_canonical(emulator_id);
-                let native = emu_map
-                    .get(app_id)
-                    .and_then(|e| e.get("native"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let stored = state
-                    .get("emulator_settings")
-                    .and_then(|e| e.get(emulator_id))
-                    .and_then(Value::as_object);
-                let platforms = stored
-                    .and_then(|o| o.get("platforms"))
-                    .cloned()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                entries.push(json!({
-                    "emulator_id": emulator_id,
-                    "app_id": app_id,
-                    "label": schema["label"],
-                    "managed": emu_settings::is_managed(&state, emulator_id),
-                    "schema": schema,
-                    "global": emu_settings::effective_values(&state, emulator_id, ""),
-                    "platforms": platforms,
-                    "skip_update_check": skip_checks.contains(app_id),
-                    "version": emu_settings::version_probe(app_id, native),
-                }));
+            if let Some(schema_map) = schemas.as_object() {
+                for (emulator_id, schema) in schema_map {
+                    let app_id = emu_settings::app_id_for_canonical(emulator_id);
+                    let native = emu_map
+                        .get(app_id)
+                        .and_then(|e| e.get("native"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let stored = state
+                        .get("emulator_settings")
+                        .and_then(|e| e.get(emulator_id))
+                        .and_then(Value::as_object);
+                    let platforms = stored
+                        .and_then(|o| o.get("platforms"))
+                        .cloned()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    entries.push(json!({
+                        "emulator_id": emulator_id,
+                        "app_id": app_id,
+                        "label": schema["label"],
+                        "managed": emu_settings::is_managed(&state, emulator_id),
+                        "schema": schema,
+                        "global": emu_settings::effective_values(&state, emulator_id, ""),
+                        "platforms": platforms,
+                        "skip_update_check": skip_checks.contains(app_id),
+                        "version": emu_settings::version_probe(app_id, native),
+                    }));
+                }
             }
+            let plugins_dir = ctx.app.data_dir.join("plugins");
+            let plugins: Vec<Value> = plugin_emulator_sections(&state, &plugins_dir)
+                .into_iter()
+                .map(|section| {
+                    let eff = plugin_effective_values(&section, "");
+                    let mut obj = section.as_object().cloned().unwrap_or_default();
+                    obj.insert("effective_global".into(), Value::Object(eff));
+                    Value::Object(obj)
+                })
+                .collect();
             Some(json_response(
                 StatusCode::OK,
-                &json!({"emulators": entries, "plugins": []}),
-                ctx.instance,
-            ))
-        }
-        "/api/v2/netplay/lobby" => {
-            let res = netplay::lobby().await;
-            Some(json_response(StatusCode::OK, &res, ctx.instance))
-        }
-        "/api/v2/highscores" => Some(json_response(
-            StatusCode::OK,
-            &highscores::discover(None),
-            ctx.instance,
-        )),
-        "/api/v2/highscores/table" => {
-            let state = match ctx.app.load_state_view() {
-                Ok(s) => s,
-                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
-            };
-            let mut req_map = Map::new();
-            if let Some(gid) = ctx.query_first("game_id") {
-                req_map.insert("game_id".into(), Value::String(gid));
-            }
-            if let Some(id) = ctx.query_first("id") {
-                req_map.insert("id".into(), Value::String(id));
-            }
-            let game = resolve_game_from_payload(&state, &req_map)
-                .map(|(_, g)| g)
-                .unwrap_or_else(|_| json!({}));
-            Some(json_response(
-                StatusCode::OK,
-                &highscores::table_for_game(&game, None),
+                &json!({"emulators": entries, "plugins": plugins}),
                 ctx.instance,
             ))
         }
@@ -209,6 +195,158 @@ pub async fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
         "/api/v2/emulators/settings" => {
+            let plugin_id = str_field(payload, "plugin_id");
+            if !plugin_id.is_empty() {
+                let emulator_id = str_field(payload, "emulator_id");
+                let platform = str_field(payload, "platform");
+                if platform.len() > 80 {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Platform must be 80 characters or fewer."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                let plugins_dir = ctx.app.data_dir.join("plugins");
+                let manifest = match read_manifest(&plugins_dir.join(plugin_id)) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(e.to_string()),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                };
+                let decl = manifest
+                    .get("capabilities")
+                    .and_then(|c| c.get("emulator_settings"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|d| {
+                            d.get("emulator_id").and_then(Value::as_str) == Some(emulator_id)
+                        })
+                    })
+                    .cloned();
+                let Some(declaration) = decl else {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Plugin does not declare this emulator."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                };
+                let scopes: Vec<&str> = declaration
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if !platform.is_empty() && !scopes.contains(&"platform") {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(
+                            "This plugin does not support per-platform settings.",
+                        ),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if platform.is_empty() && !scopes.contains(&"global") {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("This plugin only supports per-platform settings."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                let values = payload
+                    .get("values")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .unwrap_or_else(|| json!({}));
+                if !values.is_object() {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("values must be an object."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                let clean = match validate_plugin_settings(declaration.get("schema"), &values) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(e.to_string()),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                };
+                let key = plugin_section_key(plugin_id, emulator_id);
+                let managed = payload.get("managed").and_then(Value::as_bool);
+                let reset = bool_field(payload, "reset");
+                let pid_owned = plugin_id.to_owned();
+                let emu_owned = emulator_id.to_owned();
+                let plat_owned = platform.to_owned();
+                let key_owned = key.clone();
+                return match ctx.app.transact_state(move |st| {
+                    let Some(root) = st.as_object_mut() else {
+                        return Ok(json!({}));
+                    };
+                    let es = root
+                        .entry("emulator_settings")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !es.is_object() {
+                        *es = Value::Object(Map::new());
+                    }
+                    let Some(es_map) = es.as_object_mut() else {
+                        return Ok(json!({}));
+                    };
+                    let entry_val = es_map
+                        .entry(&key_owned)
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !entry_val.is_object() {
+                        *entry_val = Value::Object(Map::new());
+                    }
+                    if let Some(entry) = entry_val.as_object_mut() {
+                        if let Some(m) = managed {
+                            entry.insert("managed".into(), Value::Bool(m));
+                        }
+                        if reset {
+                            if !plat_owned.is_empty() {
+                                if let Some(plats) =
+                                    entry.get_mut("platforms").and_then(Value::as_object_mut)
+                                {
+                                    plats.remove(&plat_owned);
+                                }
+                            } else {
+                                entry.remove("platforms");
+                                entry.remove("global");
+                            }
+                        } else if !plat_owned.is_empty() {
+                            let plats_val = entry
+                                .entry("platforms")
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if !plats_val.is_object() {
+                                *plats_val = Value::Object(Map::new());
+                            }
+                            if let Some(plats) = plats_val.as_object_mut() {
+                                plats.insert(plat_owned.clone(), Value::Object(clean));
+                            }
+                        } else {
+                            entry.insert("global".into(), Value::Object(clean));
+                        }
+                        Ok(json!({
+                            "plugin_id": pid_owned,
+                            "emulator_id": emu_owned,
+                            "key": key_owned,
+                            "managed": entry.get("managed").and_then(Value::as_bool).unwrap_or(false),
+                            "global": entry.get("global").cloned().unwrap_or_else(|| json!({})),
+                            "platforms": entry.get("platforms").cloned().unwrap_or_else(|| json!({})),
+                        }))
+                    } else {
+                        Ok(json!({}))
+                    }
+                }) {
+                    Ok((_, res)) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
+                    Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                };
+            }
             let emu_raw = str_field(payload, "emulator_id");
             let emulator_id = match emu_settings::canonical_emulator_id(emu_raw) {
                 Ok(c) => c,
@@ -262,41 +400,55 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                     }
                 }
-                let root = st.as_object_mut().unwrap();
-                let emu_settings_map = root
+                let Some(root) = st.as_object_mut() else {
+                    return Ok(json!({}));
+                };
+                let emu_val = root
                     .entry("emulator_settings")
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
-                let entry = emu_settings_map
-                    .entry(emulator_id)
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
-                if let Some(m) = managed {
-                    entry.insert("managed".into(), Value::Bool(m));
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !emu_val.is_object() {
+                    *emu_val = Value::Object(Map::new());
                 }
-                if reset {
-                    if !plat_owned.is_empty() {
-                        if let Some(plats) =
-                            entry.get_mut("platforms").and_then(Value::as_object_mut)
-                        {
-                            plats.remove(&plat_owned);
+                let Some(emu_settings_map) = emu_val.as_object_mut() else {
+                    return Ok(json!({}));
+                };
+                let entry_val = emu_settings_map
+                    .entry(emulator_id)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry_val.is_object() {
+                    *entry_val = Value::Object(Map::new());
+                }
+                let platforms_out = if let Some(entry) = entry_val.as_object_mut() {
+                    if let Some(m) = managed {
+                        entry.insert("managed".into(), Value::Bool(m));
+                    }
+                    if reset {
+                        if !plat_owned.is_empty() {
+                            if let Some(plats) =
+                                entry.get_mut("platforms").and_then(Value::as_object_mut)
+                            {
+                                plats.remove(&plat_owned);
+                            }
+                        } else {
+                            entry.remove("platforms");
+                        }
+                    } else if !plat_owned.is_empty() {
+                        let plats_val = entry
+                            .entry("platforms")
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if !plats_val.is_object() {
+                            *plats_val = Value::Object(Map::new());
+                        }
+                        if let Some(plats) = plats_val.as_object_mut() {
+                            plats.insert(plat_owned.clone(), Value::Object(clean));
                         }
                     } else {
-                        entry.remove("platforms");
+                        entry.insert("global".into(), Value::Object(clean));
                     }
-                } else if !plat_owned.is_empty() {
-                    let plats = entry
-                        .entry("platforms")
-                        .or_insert_with(|| Value::Object(Map::new()))
-                        .as_object_mut()
-                        .unwrap();
-                    plats.insert(plat_owned.clone(), Value::Object(clean));
+                    entry.get("platforms").cloned().unwrap_or_else(|| json!({}))
                 } else {
-                    entry.insert("global".into(), Value::Object(clean));
-                }
-                let platforms_out = entry.get("platforms").cloned().unwrap_or_else(|| json!({}));
+                    json!({})
+                };
                 Ok(json!({
                     "emulator_id": emulator_id,
                     "managed": emu_settings::is_managed(st, emulator_id),
@@ -509,7 +661,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let found = scanned.len();
             let to_add = scanned.clone();
             match ctx.app.transact_state(move |st| {
-                let games = st.get_mut("games").and_then(Value::as_array_mut).unwrap();
+                let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) else {
+                    return Ok(0);
+                };
                 let mut existing: HashSet<String> = games
                     .iter()
                     .filter_map(|g| g.get("path").and_then(Value::as_str).map(str::to_owned))

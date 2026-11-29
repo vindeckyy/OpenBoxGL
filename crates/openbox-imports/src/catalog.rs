@@ -768,8 +768,12 @@ pub fn bulk_update(
     changes: Option<&Value>,
 ) -> Result<usize, ApiError> {
     validate_bulk_changes(ids, changes)?;
-    let ch_obj = changes.and_then(Value::as_object).unwrap();
-    let id_arr = ids.and_then(Value::as_array).unwrap();
+    let ch_obj = changes
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::bad_request("changes must be an object."))?;
+    let id_arr = ids
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("ids must be an array."))?;
     let clean = clean_bulk_fields(ch_obj)?;
     let selected = resolve_bulk_indexes(games, id_arr)?;
     for idx in &selected {

@@ -235,7 +235,9 @@ impl<'a> Parser<'a> {
                 TYPE_RECORD => VdfValue::Record(self.object_children(depth + 1)?),
                 TYPE_INT32 => {
                     self.require(4)?;
-                    let bytes: [u8; 4] = self.data[self.pos..self.pos + 4].try_into().unwrap();
+                    let bytes: [u8; 4] = self.data[self.pos..self.pos + 4]
+                        .try_into()
+                        .map_err(|_| SteamBridgeError::Corrupt("Truncated VDF int32.".into()))?;
                     self.pos += 4;
                     VdfValue::Int32(u32::from_le_bytes(bytes))
                 }
@@ -243,7 +245,11 @@ impl<'a> Parser<'a> {
                     let (text, raw) = self.cstring("string")?;
                     VdfValue::String { text, raw }
                 }
-                _ => unreachable!(),
+                other => {
+                    return Err(SteamBridgeError::Corrupt(format!(
+                        "Unknown VDF record tag 0x{other:02x}."
+                    )));
+                }
             };
             children.push(VdfRecord {
                 key,

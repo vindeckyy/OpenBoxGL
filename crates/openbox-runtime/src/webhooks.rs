@@ -3,13 +3,15 @@
 
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use openbox_io::{PublicDnsResolver, is_public_ip};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 pub const MAX_URL_LENGTH: usize = 2048;
@@ -125,7 +127,7 @@ fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn validate_webhook(config: &Value, openbox_port: Option<u16>) -> Result<(), String> {
+fn validate_webhook_static(config: &Value) -> Result<(String, u16, bool), String> {
     let Some(obj) = config.as_object() else {
         return Err("Webhook configuration must be an object.".to_owned());
     };
@@ -173,19 +175,28 @@ pub fn validate_webhook(config: &Value, openbox_port: Option<u16>) -> Result<(),
         .host_str()
         .map(|h| h.trim_end_matches('.'))
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| "Webhook URL must include a hostname.".to_owned())?;
+        .ok_or_else(|| "Webhook URL must include a hostname.".to_owned())?
+        .to_owned();
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<IpAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| "Webhook URL could not be resolved.".to_owned())?
-        .map(|sa| sa.ip())
-        .collect();
+    let loopback = is_loopback_host(&host);
+    Ok((host, port, loopback))
+}
+
+fn check_resolved_webhook_addrs(
+    addrs: &[IpAddr],
+    port: u16,
+    loopback_host: bool,
+    openbox_port: Option<u16>,
+) -> Result<(), String> {
     if addrs.is_empty() {
         return Err("Webhook URL could not be resolved.".to_owned());
     }
-    if is_loopback_host(host) {
-        if addrs.iter().any(|ip| !ip.is_loopback()) {
+    if loopback_host || addrs.iter().all(|ip| ip.is_loopback()) {
+        if loopback_host && addrs.iter().any(|ip| !ip.is_loopback()) {
             return Err("Webhook loopback hostname resolved outside loopback.".to_owned());
+        }
+        if !loopback_host && addrs.iter().any(|ip| !is_public_ip(*ip)) {
+            return Err("Webhook URLs may only target public addresses.".to_owned());
         }
         if let Some(ob_port) = openbox_port
             && ob_port == port
@@ -196,6 +207,29 @@ pub fn validate_webhook(config: &Value, openbox_port: Option<u16>) -> Result<(),
         return Err("Webhook URLs may only target public addresses.".to_owned());
     }
     Ok(())
+}
+
+pub fn validate_webhook(config: &Value, openbox_port: Option<u16>) -> Result<(), String> {
+    let (host, port, loopback) = validate_webhook_static(config)?;
+    let addrs: Vec<IpAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| "Webhook URL could not be resolved.".to_owned())?
+        .map(|sa| sa.ip())
+        .collect();
+    check_resolved_webhook_addrs(&addrs, port, loopback, openbox_port)
+}
+
+pub async fn validate_webhook_async(
+    config: &Value,
+    openbox_port: Option<u16>,
+) -> Result<(), String> {
+    let (host, port, loopback) = validate_webhook_static(config)?;
+    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| "Webhook URL could not be resolved.".to_owned())?
+        .map(|sa| sa.ip())
+        .collect();
+    check_resolved_webhook_addrs(&addrs, port, loopback, openbox_port)
 }
 
 pub fn public_webhook_configs(state: &Value) -> Vec<Value> {
@@ -243,24 +277,68 @@ struct DeliveryItem {
     timestamp: String,
 }
 
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
 pub struct WebhookDispatcher {
-    tx: mpsc::Sender<DeliveryItem>,
+    tx: Mutex<Option<mpsc::Sender<DeliveryItem>>>,
+    in_flight: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
 }
 
 impl WebhookDispatcher {
     pub fn spawn(on_result: WebhookResultCallback) -> Self {
         let (tx, mut rx) = mpsc::channel::<DeliveryItem>(DEFAULT_MAX_PENDING);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::new(Notify::new());
+        let loop_flight = Arc::clone(&in_flight);
+        let loop_drained = Arc::clone(&drained);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 while let Some(item) = rx.recv().await {
+                    let guard = InFlightGuard {
+                        in_flight: Arc::clone(&loop_flight),
+                        drained: Arc::clone(&loop_drained),
+                    };
                     let cb = Arc::clone(&on_result);
                     tokio::spawn(async move {
+                        let _guard = guard;
                         deliver_item(item, cb).await;
                     });
                 }
             });
         }
-        Self { tx }
+        Self {
+            tx: Mutex::new(Some(tx)),
+            in_flight,
+            drained,
+        }
+    }
+
+    pub async fn shutdown(&self, timeout: Duration) {
+        {
+            self.tx.lock().take();
+        }
+        let deadline = Instant::now() + timeout;
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, self.drained.notified()).await;
+        }
     }
 
     pub fn enqueue(&self, configs: &[Value], envelope: &Value) -> bool {
@@ -336,7 +414,24 @@ impl WebhookDispatcher {
                 body: body.clone(),
                 timestamp: timestamp.clone(),
             };
-            if self.tx.try_send(item).is_err() {
+            let sent = {
+                let tx_guard = self.tx.lock();
+                if let Some(tx) = tx_guard.as_ref() {
+                    self.in_flight.fetch_add(1, Ordering::AcqRel);
+                    match tx.try_send(item) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                self.drained.notify_waiters();
+                            }
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            };
+            if !sent {
                 ok = false;
             }
         }
@@ -450,7 +545,7 @@ async fn deliver_item(item: DeliveryItem, on_result: WebhookResultCallback) {
 }
 
 pub async fn test_ping(config: &Value, openbox_port: Option<u16>) -> Value {
-    if let Err(err) = validate_webhook(config, openbox_port) {
+    if let Err(err) = validate_webhook_async(config, openbox_port).await {
         return json!({"ok": false, "status": null, "error": err});
     }
     let url = config

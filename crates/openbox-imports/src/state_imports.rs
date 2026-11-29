@@ -898,11 +898,11 @@ pub fn launcher_menu_items(games: &[Value]) -> Vec<Value> {
         json!({"id": "settings", "label": "Open Settings"}),
         json!({"id": "search", "label": "Search library"}),
     ];
-    for game in games.iter().take(40) {
+    for (idx, game) in games.iter().take(40).enumerate() {
         if let Some(name) = game.get("name").and_then(Value::as_str)
             && !name.is_empty()
         {
-            let id = game.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let id = game.get("id").and_then(Value::as_i64).unwrap_or(idx as i64);
             items.push(json!({
                 "id": format!("launch:{id}"),
                 "label": name,

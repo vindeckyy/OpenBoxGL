@@ -36,8 +36,8 @@ pub fn parse_local_date(value: &str) -> Option<Date> {
         }
         return None;
     }
-    if text.len() >= 10 {
-        return text[..10].parse::<Date>().ok();
+    if let Some(prefix) = text.get(..10) {
+        return prefix.parse::<Date>().ok();
     }
     None
 }

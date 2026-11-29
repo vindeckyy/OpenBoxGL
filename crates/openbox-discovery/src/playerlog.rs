@@ -647,8 +647,12 @@ fn compute_full_history_streak(
     for &(day, count) in all_counts {
         *by_day.entry(day).or_insert(0) += count;
     }
-    let start_day = *by_day.keys().next().unwrap();
-    let max_day = *by_day.keys().next_back().unwrap();
+    let (Some(start_day), Some(max_day)) = (
+        by_day.keys().next().copied(),
+        by_day.keys().next_back().copied(),
+    ) else {
+        return (0, HashMap::new());
+    };
     let end_day = max_day.max(today_val);
     let span = start_day.until(end_day).map(|s| s.get_days()).unwrap_or(0) + 1;
     let mut rows: Vec<Value> = Vec::with_capacity(span.max(0) as usize);
@@ -1152,7 +1156,12 @@ pub fn compute_milestones(
                     "playtime_game",
                     || format!("m:playtime_game:{gid}:{h}h"),
                     || format!("{h}h in {gname}"),
-                    || format!("{:.1} hours played", (hours * 10.0).round() / 10.0),
+                    || {
+                        format!(
+                            "{:.1} hours played",
+                            (hours * 10.0).round_ties_even() / 10.0
+                        )
+                    },
                     hours as i64,
                     h,
                     approx,
@@ -1163,7 +1172,7 @@ pub fn compute_milestones(
             }
         }
         if let Some(nt) = next_target {
-            let pct = ((hours / nt as f64 * 100.0).round() as i64).min(99);
+            let pct = ((hours / nt as f64 * 100.0).round_ties_even() as i64).min(99);
             upcoming_pool.push_lazy(
                 pct,
                 "playtime_game",
@@ -1174,7 +1183,7 @@ pub fn compute_milestones(
                         "kind": "playtime_game",
                         "title": format!("{nt}h in {gname}"),
                         "game_id": gid,
-                        "current": (hours * 10.0).round() / 10.0,
+                        "current": (hours * 10.0).round_ties_even() / 10.0,
                         "target": nt,
                         "progress_pct": pct,
                     })
@@ -1197,7 +1206,7 @@ pub fn compute_milestones(
                 || {
                     format!(
                         "{:.1} total hours across your collection",
-                        (total_hours * 10.0).round() / 10.0
+                        (total_hours * 10.0).round_ties_even() / 10.0
                     )
                 },
                 total_hours as i64,
@@ -1210,7 +1219,7 @@ pub fn compute_milestones(
         }
     }
     if let Some(nt) = next_total {
-        let pct = ((total_hours / nt as f64 * 100.0).round() as i64).min(99);
+        let pct = ((total_hours / nt as f64 * 100.0).round_ties_even() as i64).min(99);
         upcoming_pool.push_lazy(
             pct,
             "playtime_total",
@@ -1220,7 +1229,7 @@ pub fn compute_milestones(
                     "id": id,
                     "kind": "playtime_total",
                     "title": format!("{} Library Hours", fmt_commas(nt)),
-                    "current": (total_hours * 10.0).round() / 10.0,
+                    "current": (total_hours * 10.0).round_ties_even() / 10.0,
                     "target": nt,
                     "progress_pct": pct,
                 })
@@ -1299,7 +1308,7 @@ pub fn compute_milestones(
         }
     }
     if let Some(ns) = next_sessions {
-        let pct = ((total_sessions as f64 / ns as f64 * 100.0).round() as i64).min(99);
+        let pct = ((total_sessions as f64 / ns as f64 * 100.0).round_ties_even() as i64).min(99);
         upcoming_pool.push_lazy(
             pct,
             "sessions",
@@ -1423,7 +1432,7 @@ pub fn compute_milestones(
             }
         }
         if let Some(np) = next_pts {
-            let pct = ((total_ra_pts as f64 / np as f64 * 100.0).round() as i64).min(99);
+            let pct = ((total_ra_pts as f64 / np as f64 * 100.0).round_ties_even() as i64).min(99);
             upcoming_pool.push_lazy(
                 pct,
                 "ra_points",
@@ -1465,7 +1474,7 @@ pub fn compute_milestones(
         }
     }
     if let Some(ns) = next_streak {
-        let pct = ((longest_streak as f64 / ns as f64 * 100.0).round() as i64).min(99);
+        let pct = ((longest_streak as f64 / ns as f64 * 100.0).round_ties_even() as i64).min(99);
         upcoming_pool.push_lazy(
             pct,
             "streak",
@@ -1516,7 +1525,8 @@ pub fn compute_milestones(
                 .unwrap_or(0)
                 .max(0);
             let target_days = na * 365;
-            let pct = ((elapsed_days as f64 / target_days as f64 * 100.0).round() as i64).min(99);
+            let pct = ((elapsed_days as f64 / target_days as f64 * 100.0).round_ties_even() as i64)
+                .min(99);
             upcoming_pool.push_lazy(
                 pct,
                 "library_age",
@@ -1562,7 +1572,7 @@ pub fn compute_milestones(
         }
     }
     if let Some(nc) = next_coll {
-        let pct = ((collection_count as f64 / nc as f64 * 100.0).round() as i64).min(99);
+        let pct = ((collection_count as f64 / nc as f64 * 100.0).round_ties_even() as i64).min(99);
         upcoming_pool.push_lazy(
             pct,
             "collection",

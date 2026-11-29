@@ -238,6 +238,7 @@ struct Inner {
 pub struct JobManager {
     operations: Arc<OperationService>,
     semaphore: Arc<Semaphore>,
+    rt_handle: Mutex<Option<tokio::runtime::Handle>>,
     inner: Mutex<Inner>,
 }
 
@@ -246,6 +247,7 @@ impl JobManager {
         Arc::new(Self {
             operations,
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_WORKERS)),
+            rt_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             inner: Mutex::new(Inner {
                 jobs: HashMap::new(),
                 names_by_id: HashMap::new(),
@@ -454,8 +456,14 @@ impl JobManager {
                         sup.insert("state".into(), Value::String("cancelled".to_owned()));
                         sup.insert("finished_at".into(), Value::String(now_iso()));
                         guard.names_by_id.remove(old_id);
+                        guard.cancel_flags.remove(old_id);
+                        guard.inflight.remove(old_id);
                         let sup_val = Value::Object(sup);
                         guard.history.push(sup_val.clone());
+                        if guard.history.len() > HISTORY_LIMIT {
+                            let drop_n = guard.history.len() - HISTORY_LIMIT;
+                            guard.history.drain(..drop_n);
+                        }
                         superseded = Some(sup_val);
                     }
                 }
@@ -517,18 +525,38 @@ impl JobManager {
             manager: Arc::clone(self),
         };
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let maybe_handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt_handle.lock().clone());
+        if let Ok(cur) = tokio::runtime::Handle::try_current() {
+            *self.rt_handle.lock() = Some(cur);
+        }
+
+        let is_daemon = jname == "auto-import";
+        if let Some(handle) = maybe_handle {
             handle.spawn(async move {
-                let _permit = sem.acquire_owned().await;
+                // Continuous daemon jobs must not pin foreground worker permits.
+                let _permit = if is_daemon {
+                    None
+                } else {
+                    Some(sem.acquire_owned().await)
+                };
                 let started = Instant::now();
                 let should_run = {
                     let mut guard = mgr.inner.lock();
-                    let Some(cur) = guard.jobs.get_mut(&jname) else {
-                        return;
-                    };
-                    if cur.get("job_id").and_then(Value::as_str) != Some(jid.as_str()) {
+                    let matches_current = guard
+                        .jobs
+                        .get(&jname)
+                        .and_then(|cur| cur.get("job_id"))
+                        .and_then(Value::as_str)
+                        == Some(jid.as_str());
+                    if !matches_current {
+                        guard.names_by_id.remove(&jid);
+                        guard.cancel_flags.remove(&jid);
+                        guard.inflight.remove(&jid);
                         return;
                     }
+                    let cur = guard.jobs.get_mut(&jname).expect("checked");
                     if cancel_flag.load(Ordering::Acquire) {
                         cur.insert("state".into(), Value::String("cancelled".to_owned()));
                         cur.insert("finished_at".into(), Value::String(now_iso()));
@@ -553,70 +581,129 @@ impl JobManager {
                 let _ = mgr.operations.mark_running(&jid, "");
                 let run_res = tokio::task::spawn_blocking(move || worker(ctx)).await;
                 let elapsed = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-                let finished_val = {
-                    let mut guard = mgr.inner.lock();
-                    let out = if let Some(cur) = guard.jobs.get_mut(&jname)
-                        && cur.get("job_id").and_then(Value::as_str) == Some(jid.as_str())
-                    {
-                        match run_res {
-                            Ok(Ok(val)) => {
-                                if cancel_flag.load(Ordering::Acquire) {
-                                    cur.insert(
-                                        "state".into(),
-                                        Value::String("cancelled".to_owned()),
-                                    );
-                                } else {
-                                    for (k, v) in bounded_result(val) {
-                                        cur.insert(k, v);
-                                    }
-                                    cur.insert("state".into(), Value::String("done".to_owned()));
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                cur.insert(
-                                    "state".into(),
-                                    Value::String(
-                                        if cancel_flag.load(Ordering::Acquire) {
-                                            "cancelled"
-                                        } else {
-                                            "error"
-                                        }
-                                        .to_owned(),
-                                    ),
-                                );
-                                let truncated: String =
-                                    err.chars().take(MAX_ERROR_LENGTH).collect();
-                                cur.insert("error".into(), Value::String(truncated));
-                            }
-                            Err(join_err) => {
-                                cur.insert("state".into(), Value::String("error".to_owned()));
-                                cur.insert("error".into(), Value::String(join_err.to_string()));
-                            }
-                        }
-                        cur.insert("finished_at".into(), Value::String(now_iso()));
-                        cur.insert("duration_seconds".into(), Value::from(elapsed));
-                        let fin = Value::Object(cur.clone());
-                        guard.history.push(fin.clone());
-                        if guard.history.len() > HISTORY_LIMIT {
-                            let drop_n = guard.history.len() - HISTORY_LIMIT;
-                            guard.history.drain(..drop_n);
-                        }
-                        Some(fin)
-                    } else {
-                        None
-                    };
-                    guard.inflight.remove(&jid);
-                    guard.cancel_flags.remove(&jid);
-                    guard.names_by_id.remove(&jid);
-                    out
-                };
-                if let Some(fin) = finished_val {
-                    mgr.sync_finish(&fin);
-                }
+                mgr.complete_job(
+                    &jname,
+                    &jid,
+                    &cancel_flag,
+                    run_res.map_err(|e| e.to_string()),
+                    elapsed,
+                );
             });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name(format!("openbox-job-{clean_name}"))
+                .spawn(move || {
+                    let started = Instant::now();
+                    let should_run = {
+                        let mut guard = mgr.inner.lock();
+                        let matches_current = guard
+                            .jobs
+                            .get(&jname)
+                            .and_then(|cur| cur.get("job_id"))
+                            .and_then(Value::as_str)
+                            == Some(jid.as_str());
+                        if !matches_current {
+                            guard.names_by_id.remove(&jid);
+                            guard.cancel_flags.remove(&jid);
+                            guard.inflight.remove(&jid);
+                            return;
+                        }
+                        let cur = guard.jobs.get_mut(&jname).expect("checked");
+                        if cancel_flag.load(Ordering::Acquire) {
+                            cur.insert("state".into(), Value::String("cancelled".to_owned()));
+                            cur.insert("finished_at".into(), Value::String(now_iso()));
+                            let finished = Value::Object(cur.clone());
+                            guard.names_by_id.remove(&jid);
+                            guard.cancel_flags.remove(&jid);
+                            guard.inflight.remove(&jid);
+                            guard.history.push(finished.clone());
+                            drop(guard);
+                            mgr.sync_finish(&finished);
+                            false
+                        } else {
+                            cur.insert("state".into(), Value::String("running".to_owned()));
+                            cur.insert("started_at".into(), Value::String(now_iso()));
+                            cur.insert("attempt".into(), Value::from(1));
+                            true
+                        }
+                    };
+                    if !should_run {
+                        return;
+                    }
+                    let _ = mgr.operations.mark_running(&jid, "");
+                    let run_res = Ok(worker(ctx));
+                    let elapsed = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+                    mgr.complete_job(&jname, &jid, &cancel_flag, run_res, elapsed);
+                });
         }
 
         Ok(job_val)
+    }
+
+    fn complete_job(
+        &self,
+        jname: &str,
+        jid: &str,
+        cancel_flag: &AtomicBool,
+        run_res: Result<Result<Value, String>, String>,
+        elapsed: f64,
+    ) {
+        let finished_val = {
+            let mut guard = self.inner.lock();
+            let out = if let Some(cur) = guard.jobs.get_mut(jname)
+                && cur.get("job_id").and_then(Value::as_str) == Some(jid)
+            {
+                match run_res {
+                    Ok(Ok(val)) => {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            cur.insert("state".into(), Value::String("cancelled".to_owned()));
+                        } else {
+                            for (k, v) in bounded_result(val) {
+                                cur.insert(k, v);
+                            }
+                            cur.insert("state".into(), Value::String("done".to_owned()));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        cur.insert(
+                            "state".into(),
+                            Value::String(
+                                if cancel_flag.load(Ordering::Acquire) {
+                                    "cancelled"
+                                } else {
+                                    "error"
+                                }
+                                .to_owned(),
+                            ),
+                        );
+                        let truncated: String = err.chars().take(MAX_ERROR_LENGTH).collect();
+                        cur.insert("error".into(), Value::String(truncated));
+                    }
+                    Err(join_err) => {
+                        cur.insert("state".into(), Value::String("error".to_owned()));
+                        cur.insert("error".into(), Value::String(join_err));
+                    }
+                }
+                cur.insert("finished_at".into(), Value::String(now_iso()));
+                cur.insert("duration_seconds".into(), Value::from(elapsed));
+                let fin = Value::Object(cur.clone());
+                guard.history.push(fin.clone());
+                if guard.history.len() > HISTORY_LIMIT {
+                    let drop_n = guard.history.len() - HISTORY_LIMIT;
+                    guard.history.drain(..drop_n);
+                }
+                Some(fin)
+            } else {
+                None
+            };
+            guard.inflight.remove(jid);
+            guard.cancel_flags.remove(jid);
+            guard.names_by_id.remove(jid);
+            out
+        };
+        if let Some(fin) = finished_val {
+            self.sync_finish(&fin);
+        }
     }
 
     fn sync_finish(&self, job: &Value) {

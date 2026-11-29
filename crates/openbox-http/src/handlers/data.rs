@@ -10,12 +10,11 @@ use axum::http::header::{CONTENT_DISPOSITION, HeaderValue};
 use axum::response::Response;
 use openbox_core::ApiError;
 use openbox_emulators::highscores::table_for_game;
-use openbox_emulators::netplay::lobby as netplay_lobby;
 use openbox_integrations::gameyfin::{
     catalog_gameyfin, default_install_root, gameyfin_settings, install_gameyfin_game,
     test_gameyfin_connection, uninstall_gameyfin_game, validate_gameyfin_id,
 };
-use openbox_integrations::misc::{export_highscores, import_highscores};
+use openbox_integrations::misc::{export_highscores, import_highscores, read_local_highscores};
 use openbox_platform::{open_path, user_symlink_component};
 use openbox_sync::save_tools::{run_hoard, run_ludusavi, save_tool_status};
 use openbox_sync::saves::{
@@ -27,9 +26,11 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::handlers::projection::find_game_index_in_state;
+use crate::handlers::projection::{find_game_index_in_state, find_game_index_in_state_strict};
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
-use crate::middleware::{api_error_response, json_response, state_error_response};
+use crate::middleware::{
+    api_error_response, bad_request_response, json_response, state_error_response,
+};
 use crate::static_files::send_file;
 
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".ogv", ".ogg", ".mkv"];
@@ -60,6 +61,28 @@ fn game_from_query(state: &Value, ctx: &RequestCtx<'_>) -> Option<(usize, Value)
     let idx = find_game_index_in_state(state, &payload).ok()?;
     let g = state.get("games")?.as_array()?.get(idx)?.clone();
     Some((idx, g))
+}
+
+fn game_from_query_strict(state: &Value, ctx: &RequestCtx<'_>) -> Result<(usize, Value), ApiError> {
+    let mut payload = Map::new();
+    if let Some(gid) = ctx.query_first("game_id") {
+        payload.insert("game_id".into(), Value::String(gid));
+    }
+    if let Some(id_s) = ctx.query_first("id") {
+        if let Ok(n) = id_s.parse::<i64>() {
+            payload.insert("id".into(), json!(n));
+        } else {
+            payload.insert("id".into(), Value::String(id_s));
+        }
+    }
+    let idx = find_game_index_in_state_strict(state, &payload)?;
+    let g = state
+        .get("games")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(idx))
+        .cloned()
+        .ok_or_else(|| ApiError::bad_request("Game not found"))?;
+    Ok((idx, g))
 }
 
 fn game_from_payload(state: &Value, payload: &Map<String, Value>) -> Option<(usize, Value)> {
@@ -320,12 +343,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             }
-            let Some((_, game)) = game_from_query(&state, ctx) else {
-                return Some(api_error_response(
-                    &ApiError::game_not_found("Game not found"),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
+            let (_, game) = match game_from_query_strict(&state, ctx) {
+                Ok(pair) => pair,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
             let backup_name = ctx.query_first("backup").unwrap_or_default();
             let backup_name = backup_name.trim();
@@ -522,14 +542,23 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 ctx.instance,
             ))
         }
-        "/api/v2/netplay/lobby" => {
-            let res = match tokio::runtime::Handle::try_current() {
-                Ok(h) => tokio::task::block_in_place(|| h.block_on(netplay_lobby())),
-                Err(_) => {
-                    json!({"available": false, "error": "RetroArch netplay lobby is unreachable."})
-                }
+        "/api/v2/highscores" => {
+            let state = match ctx.app.load_state_view() {
+                Ok(s) => s,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            Some(json_response(StatusCode::OK, &res, ctx.instance))
+            let Some((_, game)) = game_from_query(&state, ctx) else {
+                return Some(api_error_response(
+                    &ApiError::game_not_found("Game not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            };
+            Some(json_response(
+                StatusCode::OK,
+                &json!({"scores": read_local_highscores(&game, None)}),
+                ctx.instance,
+            ))
         }
         "/api/v2/highscores/table" => {
             let state = match ctx.app.load_state_view() {
@@ -847,10 +876,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let path = expand_user_path(str_field(payload, "path"));
+            let raw_path = str_field(payload, "path");
+            let path = if raw_path.trim().is_empty() {
+                PathBuf::from(".")
+            } else {
+                expand_user_path(raw_path)
+            };
             if !path.exists() {
                 return Some(api_error_response(
-                    &ApiError::not_found("Save path does not exist."),
+                    &ApiError::bad_request("Save path does not exist."),
                     ctx.request_id,
                     ctx.instance,
                 ));
@@ -858,9 +892,14 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let path_str = path.to_string_lossy().into_owned();
             let payload_cloned = payload.clone();
             let path_for_mut = path_str.clone();
+            let mut lookup_err: Option<ApiError> = None;
             let res = ctx.app.transact_state(|st| {
-                let Ok(idx) = find_game_index_in_state(st, &payload_cloned) else {
-                    return Ok(false);
+                let idx = match find_game_index_in_state_strict(st, &payload_cloned) {
+                    Ok(i) => i,
+                    Err(err) => {
+                        lookup_err = Some(err);
+                        return Ok(false);
+                    }
                 };
                 if let Some(g) = st
                     .get_mut("games")
@@ -881,18 +920,19 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
                 Ok(true)
             });
-            match res {
-                Ok((_, true)) => Some(json_response(
+            match (res, lookup_err) {
+                (_, Some(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+                (Ok((_, true)), None) => Some(json_response(
                     StatusCode::OK,
                     &json!({"path": path_str}),
                     ctx.instance,
                 )),
-                Ok((_, false)) => Some(api_error_response(
-                    &ApiError::game_not_found("Game not found"),
+                (Ok((_, false)), None) => Some(api_error_response(
+                    &ApiError::bad_request("Game not found"),
                     ctx.request_id,
                     ctx.instance,
                 )),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                (Err(e), None) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             }
         }
         "/api/v2/saves/scan/apply" => {
@@ -1032,16 +1072,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             match run_ludusavi(action, &game_name, &path, true) {
                 Ok(res) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
-                Err((404, msg)) => Some(api_error_response(
-                    &ApiError::not_found(msg),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
-                Err((_, msg)) => Some(api_error_response(
-                    &ApiError::bad_request(msg),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err((_, msg)) => Some(bad_request_response(&msg, ctx.request_id, ctx.instance)),
             }
         }
         "/api/v2/save-tools/hoard" => {
@@ -1066,16 +1097,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             match run_hoard(action, &game_name) {
                 Ok(res) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
-                Err((404, msg)) => Some(api_error_response(
-                    &ApiError::not_found(msg),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
-                Err((_, msg)) => Some(api_error_response(
-                    &ApiError::bad_request(msg),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err((_, msg)) => Some(bad_request_response(&msg, ctx.request_id, ctx.instance)),
             }
         }
         "/api/v2/platform/documents" => {

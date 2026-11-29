@@ -549,8 +549,8 @@ pub fn year_from_record(record: &Value) -> Option<String> {
         .trim();
     if value.is_empty() {
         None
-    } else if value.len() >= 4 {
-        Some(value[..4].to_owned())
+    } else if value.chars().count() >= 4 {
+        Some(value.chars().take(4).collect())
     } else {
         Some(value.to_owned())
     }

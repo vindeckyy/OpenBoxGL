@@ -409,36 +409,37 @@ pub fn refresh_plugin_stats(
             );
         }
 
-        let entry = collection
+        if let Some(entry) = collection
             .entry(game_id)
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
-            .unwrap();
-        if let Some(pt) = playtime {
-            let cur = entry
-                .get("playtime_seconds")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            entry.insert("playtime_seconds".to_owned(), json!(cur.max(pt)));
-        }
-        if !last_played.is_empty() {
-            let existing_ts = entry
-                .get("last_played")
-                .and_then(Value::as_str)
-                .and_then(parse_timestamp);
-            let cand_ts = parse_timestamp(&last_played);
-            if existing_ts.is_none() || (cand_ts.is_some() && cand_ts > existing_ts) {
-                entry.insert("last_played".to_owned(), Value::String(last_played));
+        {
+            if let Some(pt) = playtime {
+                let cur = entry
+                    .get("playtime_seconds")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                entry.insert("playtime_seconds".to_owned(), json!(cur.max(pt)));
             }
-        }
-        if !sources.is_empty() {
-            let s_obj = entry
-                .entry("sources")
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .unwrap();
-            for (k, v) in sources {
-                s_obj.insert(k, v);
+            if !last_played.is_empty() {
+                let existing_ts = entry
+                    .get("last_played")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp);
+                let cand_ts = parse_timestamp(&last_played);
+                if existing_ts.is_none() || (cand_ts.is_some() && cand_ts > existing_ts) {
+                    entry.insert("last_played".to_owned(), Value::String(last_played));
+                }
+            }
+            if !sources.is_empty()
+                && let Some(s_obj) = entry
+                    .entry("sources")
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+            {
+                for (k, v) in sources {
+                    s_obj.insert(k, v);
+                }
             }
         }
     }
@@ -547,7 +548,7 @@ pub fn load_plugin_stats(data_dir: &Path) -> Map<String, Value> {
             let Some(eobj) = entry.as_object() else {
                 continue;
             };
-            let proj = merged
+            let Some(proj) = merged
                 .entry(game_id.clone())
                 .or_insert_with(|| {
                     json!({
@@ -557,7 +558,9 @@ pub fn load_plugin_stats(data_dir: &Path) -> Map<String, Value> {
                     })
                 })
                 .as_object_mut()
-                .unwrap();
+            else {
+                continue;
+            };
             if let Some(pt) = eobj.get("playtime_seconds").and_then(Value::as_i64)
                 && pt >= 0
             {
@@ -581,12 +584,12 @@ pub fn load_plugin_stats(data_dir: &Path) -> Map<String, Value> {
                     );
                 }
             }
-            if let Some(sources) = eobj.get("sources").and_then(Value::as_object) {
-                let target_sources = proj
+            if let Some(sources) = eobj.get("sources").and_then(Value::as_object)
+                && let Some(target_sources) = proj
                     .entry("sources")
                     .or_insert_with(|| Value::Object(Map::new()))
                     .as_object_mut()
-                    .unwrap();
+            {
                 for (k, v) in sources {
                     if !k.starts_with(&prefix) {
                         continue;

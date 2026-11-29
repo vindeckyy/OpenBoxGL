@@ -110,20 +110,24 @@ pub fn list_proton_versions(search_roots: Option<&[&str]>) -> Vec<Value> {
             }
         }
     }
-    if which("flatpak").is_some()
-        && let Ok(out) = Command::new("flatpak")
-            .args(["list", "--app", "--columns=application"])
-            .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let app = line.trim();
-            let lower = app.to_ascii_lowercase();
-            if lower.contains("wine") || lower.contains("proton") || lower.contains("faugus") {
-                versions.push(
-                    json!({"name": app, "path": format!("flatpak:{app}"), "source": "flatpak"}),
-                );
+    if which("flatpak").is_some() {
+        let mut cmd = Command::new("flatpak");
+        cmd.args(["list", "--app", "--columns=application"]);
+        if let Ok(out) = openbox_platform::run_command_timeout(
+            cmd,
+            std::time::Duration::from_secs(10),
+            512 * 1024,
+        ) && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let app = line.trim();
+                let lower = app.to_ascii_lowercase();
+                if lower.contains("wine") || lower.contains("proton") || lower.contains("faugus") {
+                    versions.push(
+                        json!({"name": app, "path": format!("flatpak:{app}"), "source": "flatpak"}),
+                    );
+                }
             }
         }
     }

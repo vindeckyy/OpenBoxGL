@@ -206,4 +206,46 @@ mod tests {
         assert_eq!(tc["total"], json!(12));
         assert!(tc["earned"].as_u64().unwrap() >= 2); // first_launch + night_owl
     }
+
+    #[test]
+    fn utf8_multibyte_dates_do_not_panic_discovery_parsers() {
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "name": "Test", "date_added": "2026–01–01", "last_played": "неизвестная дата"},
+            ],
+            "history": [
+                {"game_id": "g1", "started": "2026年01月01日", "seconds": 60},
+            ],
+        });
+        let sum = insights::summarize(&state, Some(Date::constant(2026, 1, 10)), 30);
+        assert_eq!(sum["totals"]["games"], json!(1));
+        let tc = trophies::trophy_case(&state);
+        assert_eq!(tc["total"], json!(12));
+    }
+
+    #[test]
+    fn milestones_use_python_half_to_even_rounding() {
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "name": "Quake", "playtime_seconds": 5400},
+                {"game_id": "g2", "name": "Chrono Trigger", "playtime_seconds": 18000},
+                {"game_id": "g3", "name": "Hollow Knight", "playtime_seconds": 7200}
+            ],
+            "history": [],
+        });
+        let ms = playerlog::compute_milestones(
+            &state,
+            None,
+            Some(Date::constant(2026, 11, 1)),
+            Some(100),
+        );
+        let total = ms["upcoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["kind"] == "playtime_total")
+            .expect("playtime_total upcoming item");
+        // 8.5h / 100h * 100 = 8.5 -> Python round(8.5) == 8 (half-to-even)
+        assert_eq!(total["progress_pct"], json!(8));
+    }
 }

@@ -209,4 +209,32 @@ mod tests {
         let _g1 = proc_lock.lock();
         let _g2 = state_lock.lock();
     }
+
+    #[test]
+    fn identity_empty_collections_and_windows_unc_normpath() {
+        let mut a = Map::new();
+        a.insert("name".into(), json!("Quake"));
+        a.insert("platform".into(), json!("PC"));
+        let mut b = a.clone();
+        b.insert("path".into(), json!([]));
+        b.insert("steam_app_id".into(), json!({}));
+        assert_eq!(stable_game_id(&a), stable_game_id(&b));
+
+        assert_eq!(
+            identity::windows_normcase_normpath(r"\\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            identity::windows_normcase_normpath(r"\\server\share\"),
+            r"\\server\share\"
+        );
+        assert_eq!(
+            identity::windows_normcase_normpath(r"\\server\share\dir\..\file"),
+            r"\\server\share\file"
+        );
+        assert_eq!(
+            identity::windows_normcase_normpath(r"\\?\C:\Games\Quake\..\Doom"),
+            r"\\?\c:\games\doom"
+        );
+    }
 }

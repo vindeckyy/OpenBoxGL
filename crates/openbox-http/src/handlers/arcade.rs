@@ -54,20 +54,24 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             let enabled = payload.get("enabled").and_then(Value::as_bool);
             match ctx.app.transact_state(move |st| {
-                let settings = st
-                    .as_object_mut()
-                    .unwrap()
+                let Some(root) = st.as_object_mut() else {
+                    return Ok(arcade::kiosk_status(st));
+                };
+                let settings_val = root
                     .entry("settings")
-                    .or_insert_with(|| Value::Object(Map::new()))
-                    .as_object_mut()
-                    .unwrap();
-                if let Some(h) = new_hash {
-                    settings.insert("museum_kiosk_pin_hash".into(), Value::String(h));
-                } else if clear {
-                    settings.remove("museum_kiosk_pin_hash");
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !settings_val.is_object() {
+                    *settings_val = Value::Object(Map::new());
                 }
-                if let Some(en) = enabled {
-                    settings.insert("museum_kiosk_enabled".into(), Value::Bool(en));
+                if let Some(settings) = settings_val.as_object_mut() {
+                    if let Some(h) = new_hash {
+                        settings.insert("museum_kiosk_pin_hash".into(), Value::String(h));
+                    } else if clear {
+                        settings.remove("museum_kiosk_pin_hash");
+                    }
+                    if let Some(en) = enabled {
+                        settings.insert("museum_kiosk_enabled".into(), Value::Bool(en));
+                    }
                 }
                 Ok(arcade::kiosk_status(st))
             }) {

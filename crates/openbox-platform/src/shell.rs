@@ -334,6 +334,56 @@ pub fn external_open_disabled() -> bool {
     })
 }
 
+#[cfg(windows)]
+fn win_shell_open(target: &str) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `verb` and `file` are valid null-terminated UTF-16 strings for the call duration.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err(io::Error::other(format!(
+            "ShellExecuteW failed with code {}",
+            rc as isize
+        )));
+    }
+    Ok(())
+}
+
+fn spawn_detached(cmd: Command) -> io::Result<()> {
+    spawn_detached_pid(cmd).map(|_| ())
+}
+
+/// Spawn a detached background child with stdio silenced, returning its OS PID while reaping it.
+pub fn spawn_detached_pid(mut cmd: Command) -> io::Result<u32> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    // Reap short-lived desktop opener children so long-running servers do not accumulate zombies.
+    let _ = std::thread::Builder::new()
+        .name("openbox-reap-open".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
 pub fn open_path(target: &str) -> io::Result<()> {
     if external_open_disabled() {
         return Err(io::Error::new(
@@ -341,24 +391,39 @@ pub fn open_path(target: &str) -> io::Result<()> {
             format!("External opening is disabled ({EXTERNAL_OPEN_DISABLED_ENV} is set)."),
         ));
     }
-    if IS_MACOS {
-        Command::new("/usr/bin/open").arg(target).spawn()?;
-        return Ok(());
+    let clean = target.trim();
+    if clean.is_empty() || clean.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid target path.",
+        ));
     }
-    if IS_WINDOWS {
-        Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .spawn()?;
-        return Ok(());
+    #[cfg(windows)]
+    {
+        return win_shell_open(clean);
     }
-    let opener = which("xdg-open").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "xdg-open is required to open files and folders.",
-        )
-    })?;
-    Command::new(opener).arg(target).spawn()?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let safe_arg = if clean.starts_with('-') {
+            format!("./{clean}")
+        } else {
+            clean.to_owned()
+        };
+        if IS_MACOS {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg(safe_arg);
+            return spawn_detached(cmd);
+        }
+        let opener = which("xdg-open").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "xdg-open is required to open files and folders.",
+            )
+        })?;
+        let mut cmd = Command::new(opener);
+        cmd.arg(safe_arg);
+        spawn_detached(cmd)
+    }
 }
 
 pub fn reveal_path(target: &Path) -> io::Result<()> {
@@ -371,19 +436,17 @@ pub fn reveal_path(target: &Path) -> io::Result<()> {
     }
     if IS_WINDOWS {
         if path.is_file() {
-            Command::new("explorer")
-                .args(["/select,", &path.to_string_lossy()])
-                .spawn()?;
+            let mut cmd = Command::new("explorer");
+            cmd.arg(format!("/select,{}", path.to_string_lossy()));
+            return spawn_detached(cmd);
         } else {
-            open_path(&path.to_string_lossy())?;
+            return open_path(&path.to_string_lossy());
         }
-        return Ok(());
     }
     if IS_MACOS && path.exists() {
-        Command::new("/usr/bin/open")
-            .args(["-R", &path.to_string_lossy()])
-            .spawn()?;
-        return Ok(());
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.args(["-R", &path.to_string_lossy()]);
+        return spawn_detached(cmd);
     }
     let dir = if path.is_dir() {
         path.as_path()
@@ -394,7 +457,15 @@ pub fn reveal_path(target: &Path) -> io::Result<()> {
 }
 
 pub fn open_url(url: &str) -> io::Result<()> {
-    open_path(url)
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Only http:// and https:// URLs may be opened.",
+        ));
+    }
+    open_path(trimmed)
 }
 
 pub fn browser_application_commands() -> Vec<String> {
@@ -476,29 +547,104 @@ pub fn resolve_browser_application() -> Option<String> {
     None
 }
 
-/// Probe `flatpak info <app_id>` with a 5-second timeout.
-pub fn flatpak_app_installed(app_id: &str) -> bool {
-    let Ok(mut child) = Command::new("flatpak")
-        .args(["info", app_id])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + Duration::from_secs(FLATPAK_PROBE_TIMEOUT_SECONDS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
+/// Spawn `cmd` with stdin closed and wait up to `timeout`, draining stdout/stderr on
+/// helper threads to avoid pipe deadlocks and capping captured output at `max_capture` bytes.
+pub fn run_command_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    max_capture: usize,
+) -> io::Result<std::process::Output> {
+    use std::io::Read;
+
+    fn read_capped<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < cap {
+                        let take = (cap - captured.len()).min(n);
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return false,
+        }
+        captured
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Isolate child into its own process group so timeouts terminate grandchildren cleanly.
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and called in the pre-exec child hook.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
         }
     }
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as i32;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let deadline = Instant::now() + timeout;
+
+    let out_h = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_capped(r, max_capture))
+            .unwrap_or_default()
+    });
+    let err_h = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_capped(r, max_capture))
+            .unwrap_or_default()
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    crate::process::terminate_process_tree(pid, true, Some(pid));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Command exceeded execution timeout.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                crate::process::terminate_process_tree(pid, true, Some(pid));
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(e);
+            }
+        }
+    }?;
+    let stdout = out_h.join().unwrap_or_default();
+    let stderr = err_h.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Probe `flatpak info <app_id>` with a 5-second timeout.
+pub fn flatpak_app_installed(app_id: &str) -> bool {
+    let mut cmd = Command::new("flatpak");
+    cmd.args(["info", app_id]);
+    run_command_timeout(
+        cmd,
+        Duration::from_secs(FLATPAK_PROBE_TIMEOUT_SECONDS),
+        64 * 1024,
+    )
+    .is_ok_and(|out| out.status.success())
 }

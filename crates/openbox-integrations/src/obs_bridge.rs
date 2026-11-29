@@ -331,9 +331,17 @@ async fn obs_request_async(
         .await
         .map_err(|_| ObsError::Unavailable("OBS WebSocket send failed.".to_owned()))?;
 
+    let resp_deadline = tokio::time::Instant::now() + dur;
     let mut events = Vec::new();
     let response_data = loop {
-        let msg = read_obs_json(&mut ws, dur).await?;
+        let remaining = resp_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = ws.close(None).await;
+            return Err(ObsError::Timeout(
+                "OBS WebSocket response timed out.".to_owned(),
+            ));
+        }
+        let msg = read_obs_json(&mut ws, remaining).await?;
         match msg.get("op").and_then(Value::as_u64) {
             Some(5) => {
                 events.push(msg);
@@ -382,8 +390,14 @@ async fn obs_request_async(
                 return Ok(found);
             }
         }
+        let replay_deadline = tokio::time::Instant::now() + dur;
         loop {
-            let msg = read_obs_json(&mut ws, dur).await?;
+            let remaining = replay_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = ws.close(None).await;
+                return Err(ObsError::Timeout("OBS replay event timed out.".to_owned()));
+            }
+            let msg = read_obs_json(&mut ws, remaining).await?;
             if let Some(found) = saved_replay_event(&msg) {
                 let _ = ws.close(None).await;
                 return Ok(found);

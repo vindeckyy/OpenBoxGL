@@ -191,10 +191,11 @@ pub fn adapter_for_launch(
 }
 
 fn flatpak_version(app_id: &str) -> Option<String> {
-    let out = Command::new("flatpak")
-        .args(["info", "--show-version", app_id])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("flatpak");
+    cmd.args(["info", "--show-version", app_id]);
+    let out =
+        openbox_platform::run_command_timeout(cmd, std::time::Duration::from_secs(5), 64 * 1024)
+            .ok()?;
     let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if ver.is_empty() { None } else { Some(ver) }
 }

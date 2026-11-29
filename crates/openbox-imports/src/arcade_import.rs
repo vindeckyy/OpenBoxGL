@@ -239,10 +239,14 @@ pub fn load_catalog(
             "Choose a DAT/XML file, or install MAME so OpenBox can run mame -listxml.",
         ));
     };
-    let out = Command::new(binary)
-        .arg("-listxml")
-        .output()
-        .map_err(|_| ApiError::bad_request("MAME could not produce its XML catalog."))?;
+    let mut cmd = Command::new(binary);
+    cmd.arg("-listxml");
+    let out = openbox_platform::run_command_timeout(
+        cmd,
+        std::time::Duration::from_secs(60),
+        256 * 1024 * 1024 + 1,
+    )
+    .map_err(|_| ApiError::bad_request("MAME could not produce its XML catalog."))?;
     if !out.status.success() {
         return Err(ApiError::bad_request(
             "MAME could not produce its XML catalog.",

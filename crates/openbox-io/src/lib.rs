@@ -120,4 +120,37 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
     }
+
+    #[test]
+    fn safe_zip_enforces_cumulative_total_bytes_and_cleans_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb_zip = dir.path().join("bomb.zip");
+        {
+            let f = std::fs::File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("a.bin", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&vec![b'A'; 600]).unwrap();
+            zw.start_file("b.bin", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&vec![b'B'; 600]).unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        let f = std::fs::File::open(&bomb_zip).unwrap();
+        let limits = ArchiveLimits {
+            max_members: 16,
+            max_member_bytes: 1000,
+            max_total_bytes: 900,
+        };
+        let err = safe_zip_extract(f, &dest, limits).unwrap_err();
+        assert!(
+            err.contains("allowed size") || err.contains("limit") || err.contains("large"),
+            "err={err}"
+        );
+        assert!(
+            !dest.join("b.bin").exists(),
+            "partial over-budget file must be removed"
+        );
+    }
 }

@@ -41,8 +41,8 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::projection::{
-    clean_extras, find_game_index, public_library_delta, public_library_page_bytes,
-    public_settings, public_state_cached, public_state_etag,
+    clean_extras, find_game_index, find_game_index_strict, public_library_delta,
+    public_library_page_bytes, public_settings, public_state_cached, public_state_etag,
 };
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{
@@ -419,10 +419,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .unwrap_or("")
                 .trim();
             if offset_str.is_none() && limit_str.is_none() && !etag.is_empty() && inm == etag {
-                let mut resp = Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .body(Body::empty())
-                    .unwrap();
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::NOT_MODIFIED;
                 let h = resp.headers_mut();
                 if let Ok(ev) = HeaderValue::from_str(&etag) {
                     h.insert(ETAG, ev);
@@ -473,10 +471,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     match public_library_page_bytes(&ctx.app, offset as usize, limit as usize) {
                         Ok(body_bytes) => {
                             let len = body_bytes.len();
-                            let mut resp = Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Body::from(body_bytes))
-                                .unwrap();
+                            let mut resp = Response::new(Body::from(body_bytes));
+                            *resp.status_mut() = StatusCode::OK;
                             let h = resp.headers_mut();
                             if let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
                                 h.insert(CONTENT_LENGTH, lv);
@@ -512,10 +508,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 (cached.raw_json.clone(), false)
             };
             let content_len = body_bytes.len();
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(body_bytes))
-                .unwrap();
+            let mut resp = Response::new(Body::from(body_bytes));
+            *resp.status_mut() = StatusCode::OK;
             let h = resp.headers_mut();
             if let Ok(lv) = HeaderValue::from_str(&content_len.to_string()) {
                 h.insert(CONTENT_LENGTH, lv);
@@ -910,10 +904,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let mut fav_res: Result<bool, ApiError> = Ok(false);
             let tx = ctx.app.transact_local_state(|state| {
                 let Some(Value::Array(games)) = state.get_mut("games") else {
-                    fav_res = Err(ApiError::game_not_found("Game not found."));
+                    fav_res = Err(ApiError::bad_request("Game not found"));
                     return Err(openbox_store::StateError::Corrupt("not found".into()));
                 };
-                match find_game_index(games, payload) {
+                match find_game_index_strict(games, payload) {
                     Ok(idx) => {
                         let next = !games[idx]
                             .get("favorite")
@@ -2458,10 +2452,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let mut gid_res: Result<String, ApiError> = Ok(String::new());
             let tx = ctx.app.transact_state(|state| {
                 let Some(Value::Array(games)) = state.get_mut("games") else {
-                    gid_res = Err(ApiError::game_not_found("Game not found."));
+                    gid_res = Err(ApiError::bad_request("Game not found"));
                     return Err(openbox_store::StateError::Corrupt("not found".into()));
                 };
-                match find_game_index(games, payload) {
+                match find_game_index_strict(games, payload) {
                     Ok(idx) => {
                         if let Some(m) = games[idx].as_object_mut() {
                             m.insert("progress".into(), Value::String(progress.clone()));
@@ -2545,10 +2539,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let tx = ctx.app.transact_state(|state| {
                 let idx = {
                     let Some(games) = state.get("games").and_then(Value::as_array) else {
-                        entry_res = Err(ApiError::game_not_found("Game not found."));
+                        entry_res = Err(ApiError::bad_request("Game not found"));
                         return Err(openbox_store::StateError::Corrupt("not found".into()));
                     };
-                    match find_game_index(games, payload) {
+                    match find_game_index_strict(games, payload) {
                         Ok(i) => i,
                         Err(err) => {
                             entry_res = Err(err);

@@ -747,10 +747,8 @@ pub fn project_live_itinerary(state: &Value, now: Option<Timestamp>) -> Value {
                 Some(jiff::tz::TimeZone::UTC.to_datetime(ts).date())
             } else if let Ok(dt) = s.replace(' ', "T").parse::<DateTime>() {
                 Some(dt.date())
-            } else if s.len() >= 10 {
-                s[..10].parse::<Date>().ok()
             } else {
-                None
+                s.get(..10).and_then(|p| p.parse::<Date>().ok())
             }
         })
         .unwrap_or(now_date);

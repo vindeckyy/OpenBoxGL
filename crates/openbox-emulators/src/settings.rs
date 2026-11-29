@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use openbox_io::atomic_write_text;
-use openbox_platform::resolve_native_executable;
+use openbox_platform::{resolve_native_executable, which};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
@@ -148,7 +148,11 @@ pub fn normalize_values(
     let Some(obj) = val.as_object() else {
         return Err("Emulator settings values must be an object.".to_owned());
     };
-    let fields = schema["fields"].as_object().unwrap();
+    let Some(fields) = schema.get("fields").and_then(Value::as_object) else {
+        return Err(format!(
+            "Emulator settings schema for {canonical} is invalid."
+        ));
+    };
     let label = schema["label"].as_str().unwrap_or(canonical);
     let mut cleaned = Map::new();
     for (name, v) in obj {
@@ -191,7 +195,13 @@ pub fn effective_values(state: &Value, emulator_id: &str, platform: &str) -> Map
         return Map::new();
     };
     let schemas = settings_schemas();
-    let fields = schemas[canonical]["fields"].as_object().unwrap();
+    let Some(fields) = schemas
+        .get(canonical)
+        .and_then(|s| s.get("fields"))
+        .and_then(Value::as_object)
+    else {
+        return Map::new();
+    };
     let mut values = Map::new();
     for (name, spec) in fields {
         values.insert(name.clone(), spec["default"].clone());
@@ -353,6 +363,51 @@ pub fn apply_to_command(
     }
 }
 
+fn first_non_empty_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn parse_remote_version(text: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("version:") {
+            return trimmed[8..].trim().chars().take(120).collect();
+        }
+    }
+    first_non_empty_line(text)
+}
+
+fn run_probe_capture(cmd: Command, timeout: Duration) -> (bool, String, String) {
+    match openbox_platform::run_command_timeout(cmd, timeout, 64 * 1024) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{stdout}{stderr}");
+            if out.status.success() {
+                (true, combined, String::new())
+            } else {
+                let err = first_non_empty_line(&stderr);
+                (
+                    false,
+                    combined,
+                    if err.is_empty() {
+                        "probe failed".to_owned()
+                    } else {
+                        err
+                    },
+                )
+            }
+        }
+        Err(err) => (false, String::new(), err.to_string()),
+    }
+}
+
 pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
     let key = format!("{app_id}:{native_exe}");
     {
@@ -363,20 +418,67 @@ pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
             return val.clone();
         }
     }
+    let timeout = Duration::from_secs(5);
+    let native_binary = if !native_exe.is_empty() {
+        resolve_native_executable(native_exe)
+    } else {
+        None
+    };
+    let flatpak = which("flatpak");
+
     let mut version = String::new();
-    if !native_exe.is_empty()
-        && let Some(resolved) = resolve_native_executable(native_exe)
-        && let Ok(out) = Command::new(resolved).arg("--version").output()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(first) = stdout.lines().next() {
-            version = first.trim().chars().take(80).collect();
+    let mut latest_version = String::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut flatpak_installed = false;
+
+    if let Some(ref bin) = native_binary {
+        let mut cmd = Command::new(bin);
+        cmd.arg("--version");
+        let (ok, text, err) = run_probe_capture(cmd, timeout);
+        if ok {
+            version = first_non_empty_line(&text);
+        } else if !err.is_empty() {
+            errors.push(err);
         }
     }
+
+    if let Some(ref fp) = flatpak
+        && !app_id.trim().is_empty()
+    {
+        let aid = app_id.trim();
+        if native_binary.is_none() {
+            let mut cmd = Command::new(fp);
+            cmd.args(["info", "--user", "--show-version", aid]);
+            let (ok, text, err) = run_probe_capture(cmd, timeout);
+            flatpak_installed = ok;
+            if ok {
+                version = first_non_empty_line(&text);
+            } else if !err.is_empty() {
+                errors.push(err);
+            }
+        }
+        let mut remote_cmd = Command::new(fp);
+        remote_cmd.args(["remote-info", "--user", "flathub", aid]);
+        let (ok, text, err) = run_probe_capture(remote_cmd, timeout * 2);
+        if ok {
+            latest_version = parse_remote_version(&text);
+        } else if !err.is_empty() {
+            errors.push(err);
+        }
+    }
+
+    let installed = native_binary.is_some() || flatpak_installed;
+    let update_available = !version.is_empty()
+        && !latest_version.is_empty()
+        && version.trim() != latest_version.trim();
     let val = json!({
+        "installed": installed,
+        "native": native_binary.is_some(),
+        "flatpak": flatpak_installed,
         "version": version,
-        "latest_version": "",
-        "update_available": false,
+        "latest_version": latest_version,
+        "update_available": update_available,
+        "error": errors.join("; "),
     });
     VERSION_CACHE
         .lock()

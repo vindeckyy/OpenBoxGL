@@ -283,11 +283,10 @@ pub fn build_reel_manifest(
         "title": title_for(game, year, title),
         "inputs": unique,
     });
-    if let Some(y) = year.filter(|s| !s.is_empty()) {
-        manifest
-            .as_object_mut()
-            .unwrap()
-            .insert("year".into(), Value::String(y.to_owned()));
+    if let Some(y) = year.filter(|s| !s.is_empty())
+        && let Some(obj) = manifest.as_object_mut()
+    {
+        obj.insert("year".into(), Value::String(y.to_owned()));
     }
     manifest
 }
@@ -558,10 +557,10 @@ pub fn render_reel(
         "manifest": manifest_file.to_string_lossy(),
         "inputs": inputs_count,
     });
-    if !render_error.is_empty() {
-        res.as_object_mut()
-            .unwrap()
-            .insert("error".into(), Value::String(render_error));
+    if !render_error.is_empty()
+        && let Some(obj) = res.as_object_mut()
+    {
+        obj.insert("error".into(), Value::String(render_error));
     }
     Ok(res)
 }

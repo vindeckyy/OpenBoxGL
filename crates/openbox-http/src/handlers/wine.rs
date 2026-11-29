@@ -2,6 +2,7 @@
 
 use axum::http::StatusCode;
 use axum::response::Response;
+use openbox_core::ApiError;
 use openbox_emulators::{resolve_game_from_payload, wine};
 use openbox_platform::platform_features;
 use serde_json::{Map, Value, json};
@@ -54,7 +55,13 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             }
             let (_, game) = match resolve_game_from_payload(&state, &req_map) {
                 Ok(pair) => pair,
-                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+                Err(_) => {
+                    return Some(api_error_response(
+                        &ApiError::game_not_found("Game not found"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
             };
             if !has_wine {
                 return Some(json_response(

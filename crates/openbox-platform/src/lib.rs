@@ -16,23 +16,25 @@ pub use features::{
 };
 pub use lock::{DEFAULT_LOCK_TIMEOUT, FileLockGuard, file_lock, try_file_lock};
 pub use paths::{
-    MAX_FILENAME_COMPONENT, UnsafeIdentifier, contained_path, default_data_dir,
-    display_name_for_file, ensure_macos_tool_path, env_file_roots, expand_user, file_is_private,
-    home_dir, is_group_or_world_writable, libretro_core_filename, libretro_system_core_dir,
-    macos_app_bundle_for, macos_app_executable, macos_screenshot_command, owned_by_current_user,
-    path_identity_fold, resolve_non_strict, resolved_data_dir, safe_filename_component,
-    safe_identifier, start_menu_programs_dir, user_symlink_component, windows_install_dir,
+    MAX_FILENAME_COMPONENT, UnsafeIdentifier, apply_macos_tool_path, contained_path,
+    default_data_dir, display_name_for_file, ensure_macos_tool_path, env_file_roots, expand_user,
+    file_is_private, home_dir, is_group_or_world_writable, libretro_core_filename,
+    libretro_system_core_dir, macos_app_bundle_for, macos_app_executable, macos_screenshot_command,
+    owned_by_current_user, path_identity_fold, resolve_non_strict, resolved_data_dir,
+    safe_filename_component, safe_identifier, start_menu_programs_dir, user_symlink_component,
+    windows_install_dir,
 };
 pub use process::{
-    child_pids, find_pids_by_name, find_pids_in_folder, process_alive, process_command_line,
-    process_cwd, process_group_id, process_name, process_start_token, resume_process_tree,
-    suspend_process_tree, terminate_process, terminate_process_tree,
+    child_pids, find_pids_by_name, find_pids_in_folder, process_alive, process_command_argv,
+    process_command_line, process_cwd, process_group_id, process_name, process_start_token,
+    resume_process_tree, suspend_process_tree, terminate_process, terminate_process_tree,
 };
 pub use shell::{
     EXTERNAL_OPEN_DISABLED_ENV, browser_application_commands, executable_paths,
     external_open_disabled, flatpak_app_installed, is_executable, join_command, open_path,
-    open_url, resolve_browser_application, resolve_native_executable, reveal_path, split_command,
-    split_posix_command, split_windows_command, which,
+    open_url, resolve_browser_application, resolve_native_executable, reveal_path,
+    run_command_timeout, spawn_detached_pid, split_command, split_posix_command,
+    split_windows_command, which,
 };
 pub use storefronts::{
     epic_manifest_paths, steam_candidate_roots, steam_install_roots, windows_registry_tree,
@@ -127,6 +129,25 @@ mod tests {
         assert!(process_start_token(pid).is_some());
         assert!(!process_command_line(pid).is_empty());
         assert!(!process_name(pid).is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(!process_command_argv(pid).is_empty());
         assert!(!terminate_process(1, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_timeout_kills_slow_process_and_bounds_capture() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let err = run_command_timeout(cmd, std::time::Duration::from_millis(80), 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let mut noisy = std::process::Command::new("sh");
+        noisy.args(["-c", "head -c 262144 /dev/zero | tr '\\0' 'A'"]);
+        let out = run_command_timeout(noisy, std::time::Duration::from_secs(5), 1024).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 1024);
     }
 }

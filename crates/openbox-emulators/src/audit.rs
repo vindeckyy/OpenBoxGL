@@ -185,25 +185,32 @@ pub fn store_audit(data_dir: &Path, report: &Value) -> Result<(), String> {
 
 pub fn public_summary(report: Option<&Value>, game_count: usize) -> Value {
     let Some(rep) = report else {
-        return json!({
-            "scanned": false,
-            "stale": false,
-            "computed_at": null,
-            "game_count": game_count,
-            "deep": false,
-            "totals": {"ready": 0, "warning": 0, "blocked": 0},
-            "groups": [],
-        });
+        return json!({"scanned": false});
     };
     let rep_count = rep.get("game_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let failed_count = rep
+        .get("failed")
+        .and_then(|f| f.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let groups: Vec<Value> = rep
         .get("groups")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .map(|g| {
-                    let mut m = g.as_object().cloned().unwrap_or_default();
-                    m.remove("games");
+                    let mut m = Map::new();
+                    for key in [
+                        "key",
+                        "code",
+                        "subject",
+                        "severity",
+                        "message",
+                        "count",
+                        "fix_action",
+                    ] {
+                        m.insert(key.to_owned(), g.get(key).cloned().unwrap_or(Value::Null));
+                    }
                     Value::Object(m)
                 })
                 .collect()
@@ -211,11 +218,12 @@ pub fn public_summary(report: Option<&Value>, game_count: usize) -> Value {
         .unwrap_or_default();
     json!({
         "scanned": true,
-        "stale": rep_count != game_count,
-        "computed_at": rep.get("computed_at").cloned().unwrap_or(Value::Null),
+        "computed_at": rep.get("computed_at").cloned().unwrap_or_else(|| json!("")),
         "game_count": rep_count,
+        "stale": rep_count != game_count,
         "deep": rep.get("deep").and_then(Value::as_bool).unwrap_or(false),
-        "totals": rep.get("totals").cloned().unwrap_or_else(|| json!({"ready": 0, "warning": 0, "blocked": 0})),
+        "totals": rep.get("totals").cloned().unwrap_or_else(|| json!({})),
+        "failed": failed_count,
         "groups": groups,
     })
 }

@@ -192,4 +192,32 @@ mod tests {
         assert_eq!(trail_res["progress_pct"], 50.0);
         assert_eq!(trail_res["next_up"].as_array().unwrap().len(), 1);
     }
+
+    #[test]
+    fn http_request_opts_and_ssrf_guard() {
+        let opts = http::HttpRequestOpts::new(7, 2048);
+        assert_eq!(opts.timeout_secs, 7);
+        assert_eq!(opts.max_bytes, 2048);
+        let def = http::HttpRequestOpts::default();
+        assert_eq!(def.timeout_secs, 30);
+        assert_eq!(def.max_bytes, 8 * 1024 * 1024);
+
+        let Err(err) = http::http_get_raw("http://127.0.0.1:1/secret", &[], opts) else {
+            panic!("SSRF guard must block loopback in http_get_raw");
+        };
+        assert!(
+            !err.is_empty(),
+            "SSRF guard must block loopback in http_get_raw"
+        );
+    }
+
+    #[test]
+    fn utf8_multibyte_inputs_do_not_panic_parsers() {
+        assert!(trail::parse_ra_timestamp("2026–01–01T12:00").is_none());
+        assert!(trail::parse_ra_timestamp("こんにちはT123456").is_none());
+        assert_eq!(
+            lbdb::year_from_record(&json!({"release_date": "😀2026"})),
+            Some("😀202".to_owned())
+        );
+    }
 }

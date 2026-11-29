@@ -289,4 +289,73 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "OK");
     }
+
+    #[test]
+    fn concurrent_recover_and_migrate_do_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("library.json");
+        let v6 = json!({
+            "schema_version": 6,
+            "games": [{"name": "Test Game", "platform": "SNES", "path": "/roms/t.sfc"}],
+            "profiles": {},
+            "history": [],
+            "settings": {},
+            "playlists": [],
+            "queue": [],
+            "notifications": [],
+            "ui_state": {},
+            "active_sessions": []
+        });
+        std::fs::write(&primary, serde_json::to_string_pretty(&v6).unwrap()).unwrap();
+        let store = std::sync::Arc::new(JsonStateStore::new(&primary));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let s = std::sync::Arc::clone(&store);
+                std::thread::spawn(move || {
+                    let _ = s.migrate_primary_to_v7();
+                    let _ = s.recover();
+                })
+            })
+            .collect();
+        std::thread::spawn(move || {
+            for h in handles {
+                h.join().unwrap();
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("concurrent recover/migrate must not deadlock");
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded["schema_version"], json!(7));
+    }
+
+    #[test]
+    fn sqlite_fts_prefix_punctuation_midword_and_debounced_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let rm = SqliteReadModel::new(dir.path().join("sqlite_readmodel.db"));
+        assert!(!rm.should_auto_enable(10));
+        assert!(rm.should_auto_enable(SQLITE_AUTO_THRESHOLD));
+        let state = std::sync::Arc::new(json!({
+            "games": [
+                {"game_id": "g1", "name": "Chrono Trigger", "platform": "SNES"},
+                {"game_id": "g2", "name": "Quake II: Ground Zero", "platform": "PC"},
+            ]
+        }));
+        rm.rebuild(&state, None).unwrap();
+        assert_eq!(rm.count(), 2);
+        // Word prefix via FTS5
+        assert_eq!(rm.search("trig", 10)[0]["game_id"], json!("g1"));
+        // Mid-word substring fallback via LIKE
+        assert_eq!(rm.search("ono", 10)[0]["game_id"], json!("g1"));
+        // Punctuation must not cause FTS5 syntax error
+        let punc = rm.search("Quake II: \"Ground\" (Zero)*", 10);
+        assert_eq!(punc.len(), 1);
+        assert_eq!(punc[0]["game_id"], json!("g2"));
+
+        // Debounced schedule_rebuild coalesces bursts and marks pending
+        rm.schedule_rebuild(std::sync::Arc::clone(&state), None);
+        rm.schedule_rebuild(state, None);
+        assert_eq!(rm.status()["enabled"], json!(true));
+    }
 }

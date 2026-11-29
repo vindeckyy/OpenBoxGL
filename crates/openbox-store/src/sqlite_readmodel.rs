@@ -4,6 +4,8 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
@@ -88,9 +90,19 @@ struct Inner {
     trusted: bool,
 }
 
+#[derive(Default)]
+struct RebuildQueue {
+    pending: Option<(Arc<Value>, Option<FileSignature>)>,
+    first_queued_at: Option<Instant>,
+    last_queued_at: Option<Instant>,
+    rebuilding: bool,
+    worker_started: bool,
+}
+
 pub struct SqliteReadModel {
     db_path: PathBuf,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    rebuild_queue: Arc<(StdMutex<RebuildQueue>, Condvar)>,
 }
 
 impl SqliteReadModel {
@@ -103,14 +115,15 @@ impl SqliteReadModel {
         let disabled_explicitly = matches!(raw.as_str(), "0" | "false" | "no" | "off");
         Self {
             db_path: db_path.into(),
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 conn: None,
                 signature: None,
                 generation: 0,
                 enabled,
                 disabled_explicitly,
                 trusted: true,
-            }),
+            })),
+            rebuild_queue: Arc::new((StdMutex::new(RebuildQueue::default()), Condvar::new())),
         }
     }
 
@@ -142,6 +155,91 @@ impl SqliteReadModel {
         self.inner.lock().signature = None;
     }
 
+    /// Queue a debounced rebuild on a single persistent background worker thread.
+    /// Avoids thread-spawn storms under rapid writes while bounding staleness by `REBUILD_MAX_WAIT_MS`.
+    pub fn schedule_rebuild(&self, state: Arc<Value>, sig: Option<FileSignature>) {
+        if !self.enabled() {
+            return;
+        }
+        self.invalidate();
+        let (lock, cvar) = &*self.rebuild_queue;
+        let mut q = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        if q.first_queued_at.is_none() {
+            q.first_queued_at = Some(now);
+        }
+        q.last_queued_at = Some(now);
+        q.pending = Some((state, sig));
+        if !q.worker_started {
+            q.worker_started = true;
+            let db_path = self.db_path.clone();
+            let inner = Arc::clone(&self.inner);
+            let queue = Arc::clone(&self.rebuild_queue);
+            let _ = std::thread::Builder::new()
+                .name("openbox-sqlite-rebuild".to_owned())
+                .spawn(move || {
+                    Self::rebuild_worker(db_path, inner, queue);
+                });
+        }
+        cvar.notify_all();
+    }
+
+    fn rebuild_worker(
+        db_path: PathBuf,
+        inner: Arc<Mutex<Inner>>,
+        queue: Arc<(StdMutex<RebuildQueue>, Condvar)>,
+    ) {
+        let (lock, cvar) = &*queue;
+        let debounce = Duration::from_millis(REBUILD_DEBOUNCE_MS);
+        let max_wait = Duration::from_millis(REBUILD_MAX_WAIT_MS);
+        loop {
+            let task = {
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                loop {
+                    let Some(first_at) = q.first_queued_at else {
+                        q = match cvar.wait(q) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        continue;
+                    };
+                    let last_at = q.last_queued_at.unwrap_or(first_at);
+                    let now = Instant::now();
+                    let debounce_elapsed = now.duration_since(last_at) >= debounce;
+                    let max_elapsed = now.duration_since(first_at) >= max_wait;
+                    if debounce_elapsed || max_elapsed {
+                        q.first_queued_at = None;
+                        q.last_queued_at = None;
+                        q.rebuilding = true;
+                        break q.pending.take();
+                    }
+                    let wait_dur = debounce
+                        .saturating_sub(now.duration_since(last_at))
+                        .min(max_wait.saturating_sub(now.duration_since(first_at)));
+                    let (guard, _) = match cvar.wait_timeout(q, wait_dur) {
+                        Ok(res) => res,
+                        Err(p) => p.into_inner(),
+                    };
+                    q = guard;
+                }
+            };
+            if let Some((st, sig)) = task {
+                let _ = Self::rebuild_inner(&db_path, &inner, &st, sig);
+            }
+            let mut q = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            q.rebuilding = false;
+        }
+    }
+
     fn discard_files(path: &Path) {
         for suffix in ["", "-wal", "-shm"] {
             let mut s = path.as_os_str().to_os_string();
@@ -155,7 +253,9 @@ impl SqliteReadModel {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+        )?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute_batch(FTS_SCHEMA);
         Ok(conn)
@@ -179,12 +279,21 @@ impl SqliteReadModel {
     }
 
     pub fn rebuild(&self, state: &Value, sig: Option<FileSignature>) -> rusqlite::Result<()> {
-        let mut guard = self.inner.lock();
+        Self::rebuild_inner(&self.db_path, &self.inner, state, sig)
+    }
+
+    fn rebuild_inner(
+        db_path: &Path,
+        inner: &Mutex<Inner>,
+        state: &Value,
+        sig: Option<FileSignature>,
+    ) -> rusqlite::Result<()> {
+        let mut guard = inner.lock();
         if !guard.enabled {
             return Ok(());
         }
         guard.generation += 1;
-        let conn = Self::ensure_conn(&mut guard, &self.db_path)?;
+        let conn = Self::ensure_conn(&mut guard, db_path)?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM games", [])?;
         if let Some(games) = state.get("games").and_then(Value::as_array) {
@@ -269,12 +378,30 @@ impl SqliteReadModel {
         Ok(())
     }
 
+    fn build_fts_query(raw: &str) -> Option<String> {
+        let mut terms = Vec::new();
+        for tok in raw.split_whitespace() {
+            let clean: String = tok
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !clean.is_empty() {
+                terms.push(format!("\"{clean}\"*"));
+            }
+        }
+        if terms.is_empty() {
+            None
+        } else {
+            Some(terms.join(" "))
+        }
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Vec<Value> {
-        let needle = query.to_lowercase();
-        if needle.is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return Vec::new();
         }
-        let capped = limit.clamp(1, 200);
+        let capped = limit.clamp(1, 200) as i64;
         let mut guard = self.inner.lock();
         if !guard.enabled {
             return Vec::new();
@@ -282,26 +409,45 @@ impl SqliteReadModel {
         let Ok(conn) = Self::ensure_conn(&mut guard, &self.db_path) else {
             return Vec::new();
         };
-        let Ok(mut stmt) =
-            conn.prepare_cached("SELECT raw_json FROM games ORDER BY library_order, rowid")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
+
         let mut out = Vec::new();
-        for raw in rows.flatten() {
-            if let Ok(game) = serde_json::from_str::<Value>(&raw) {
-                let name = game
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase();
-                if name.contains(&needle) {
+        if let Some(fts_query) = Self::build_fts_query(trimmed)
+            && let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT g.raw_json
+                 FROM games_fts f
+                 JOIN games g ON g.rowid = f.rowid
+                 WHERE games_fts MATCH ?1
+                 ORDER BY bm25(games_fts), g.library_order, g.rowid
+                 LIMIT ?2",
+            )
+            && let Ok(rows) = stmt.query_map(params![fts_query, capped], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(game) = serde_json::from_str::<Value>(&raw) {
                     out.push(game);
-                    if out.len() >= capped {
-                        break;
+                }
+            }
+        }
+
+        // Fall back to bounded SQL substring LIKE for mid-word or punctuation queries.
+        if out.is_empty() {
+            let escaped = trimmed
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT raw_json FROM games
+                 WHERE lower(name) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
+                 ORDER BY library_order, rowid
+                 LIMIT ?2",
+            ) && let Ok(rows) =
+                stmt.query_map(params![pattern, capped], |r| r.get::<_, String>(0))
+            {
+                for raw in rows.flatten() {
+                    if let Ok(game) = serde_json::from_str::<Value>(&raw) {
+                        out.push(game);
                     }
                 }
             }
@@ -325,12 +471,19 @@ impl SqliteReadModel {
     pub fn status(&self) -> Value {
         let games = self.count();
         let guard = self.inner.lock();
+        let (pending, rebuilding) = {
+            let (lock, _) = &*self.rebuild_queue;
+            match lock.lock() {
+                Ok(q) => (q.pending.is_some(), q.rebuilding),
+                Err(_) => (false, false),
+            }
+        };
         json!({
             "enabled": guard.enabled,
             "trusted": guard.trusted,
             "fresh": guard.signature.is_some(),
-            "pending": false,
-            "rebuilding": false,
+            "pending": pending,
+            "rebuilding": rebuilding,
             "games": games,
         })
     }

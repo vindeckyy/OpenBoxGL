@@ -212,10 +212,13 @@ pub fn parse_file(path: &Path, rom_name: &str) -> Value {
     let Some(bin) = tool else {
         return make(false, Vec::new(), "hi2txt is not installed.");
     };
-    let out = match Command::new(bin)
-        .args(["--format", "json", &rom, &expanded.to_string_lossy()])
-        .output()
-    {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--format", "json", &rom, &expanded.to_string_lossy()]);
+    let out = match openbox_platform::run_command_timeout(
+        cmd,
+        std::time::Duration::from_secs(15),
+        4 * 1024 * 1024,
+    ) {
         Ok(o) => o,
         Err(e) => return make(false, Vec::new(), &e.to_string()),
     };

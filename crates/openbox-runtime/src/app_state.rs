@@ -143,13 +143,14 @@ impl AppState {
             Ok(())
         })?;
         self.invalidate_caches();
-        if self.read_model.enabled() {
+        let game_count = state
+            .get("games")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if self.read_model.enabled() || self.read_model.should_auto_enable(game_count) {
             let sig = self.store.signature();
-            let rm = Arc::clone(&self.read_model);
-            let st_bg = Arc::clone(&state);
-            std::thread::spawn(move || {
-                let _ = rm.rebuild(&st_bg, sig);
-            });
+            self.read_model.schedule_rebuild(Arc::clone(&state), sig);
         }
         Ok((
             state,
@@ -166,13 +167,14 @@ impl AppState {
     {
         let (state, out) = self.store.update_with_result(mutator)?;
         self.invalidate_caches();
-        if self.read_model.enabled() {
+        let game_count = state
+            .get("games")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if self.read_model.enabled() || self.read_model.should_auto_enable(game_count) {
             let sig = self.store.signature();
-            let rm = Arc::clone(&self.read_model);
-            let st_bg = Arc::clone(&state);
-            std::thread::spawn(move || {
-                let _ = rm.rebuild(&st_bg, sig);
-            });
+            self.read_model.schedule_rebuild(Arc::clone(&state), sig);
         }
         Ok((state, out))
     }
@@ -206,7 +208,7 @@ impl AppState {
             let app = Arc::clone(self);
             WebhookDispatcher::spawn(Arc::new(
                 move |webhook_id, _ev_id, status, error, sent_at, terminal| {
-                    let _ = app.transact_state(|st| {
+                    let _ = app.transact_local_state(|st| {
                         if let Some(hooks) = st
                             .get_mut("settings")
                             .and_then(|s| s.get_mut("webhooks"))
@@ -252,8 +254,16 @@ impl AppState {
     }
 
     pub fn request_shutdown(&self) {
+        self.sse.shutdown();
         self.jobs.shutdown();
         self.shutdown_notify.notify_waiters();
+    }
+
+    pub async fn shutdown_webhooks(&self, timeout: std::time::Duration) {
+        let dispatcher = self.webhooks.lock().take();
+        if let Some(d) = dispatcher {
+            d.shutdown(timeout).await;
+        }
     }
 
     pub fn port(&self) -> u16 {

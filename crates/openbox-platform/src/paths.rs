@@ -447,6 +447,21 @@ pub fn ensure_macos_tool_path(current_path: &str) -> String {
     prefix.join(&sep.to_string())
 }
 
+/// Apply macOS Homebrew/MacPorts `PATH` entries to the current process once at startup.
+pub fn apply_macos_tool_path() {
+    if !IS_MACOS {
+        return;
+    }
+    let current = env::var("PATH").unwrap_or_default();
+    let updated = ensure_macos_tool_path(&current);
+    if updated != current {
+        // SAFETY: Invoked single-threaded during early CLI startup before worker threads spawn.
+        unsafe {
+            env::set_var("PATH", updated);
+        }
+    }
+}
+
 pub fn macos_app_bundle_for(path: &Path) -> Option<PathBuf> {
     let candidate = resolve_non_strict(&expand_user(path));
     for ancestor in candidate.ancestors().skip(1) {

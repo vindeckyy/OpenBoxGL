@@ -36,7 +36,8 @@ use serde_json::{Map, Value, json};
 
 use crate::handlers::metadata::metadata_db_path;
 use crate::handlers::projection::{
-    find_game_index_in_state as find_game_index, list_media_packs, public_settings, strings_for,
+    find_game_index_in_state as find_game_index, find_game_index_in_state_strict, list_media_packs,
+    public_settings, strings_for,
 };
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
@@ -483,11 +484,22 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[])
             } else {
-                let game = match game_from_query(ctx, &state) {
-                    Ok(g) => g,
+                let mut lookup = Map::new();
+                if let Some(gid) = ctx.query_first("game_id").filter(|s| !s.is_empty()) {
+                    lookup.insert("game_id".into(), Value::String(gid));
+                }
+                if let Some(id_val) = ctx.query_first("id").filter(|s| !s.is_empty()) {
+                    lookup.insert("id".into(), Value::String(id_val));
+                }
+                let idx = match find_game_index_in_state_strict(&state, &lookup) {
+                    Ok(i) => i,
                     Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
                 };
-                game.get(MEMORIES_FIELD)
+                let game = state
+                    .get("games")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(idx));
+                game.and_then(|g| g.get(MEMORIES_FIELD))
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or(&[])
@@ -680,7 +692,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let idx = match find_game_index(&state, payload) {
+            let idx = match find_game_index_in_state_strict(&state, payload) {
                 Ok(i) => i,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
             };
@@ -730,7 +742,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let idx = match find_game_index(&state, payload) {
+            let idx = match find_game_index_in_state_strict(&state, payload) {
                 Ok(i) => i,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
             };
@@ -869,8 +881,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         if !arr.is_array() {
                             *arr = Value::Array(Vec::new());
                         }
-                        let list = arr.as_array_mut().unwrap();
-                        if !list.iter().any(|v| v.as_str() == Some(&path)) {
+                        if let Some(list) = arr.as_array_mut()
+                            && !list.iter().any(|v| v.as_str() == Some(&path))
+                        {
                             list.push(Value::String(path.clone()));
                         }
                     } else {
@@ -962,7 +975,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let idx = match find_game_index(&state, payload) {
+            let idx = match find_game_index_in_state_strict(&state, payload) {
                 Ok(i) => i,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
             };
@@ -1009,8 +1022,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     if !arr.is_array() {
                         *arr = Value::Array(Vec::new());
                     }
-                    let list = arr.as_array_mut().unwrap();
-                    if !list.iter().any(|v| v.as_str() == Some(&path)) {
+                    if let Some(list) = arr.as_array_mut()
+                        && !list.iter().any(|v| v.as_str() == Some(&path))
+                    {
                         list.push(Value::String(path.clone()));
                     }
                 }

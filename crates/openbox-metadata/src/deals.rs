@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::http::{http_get_raw, quote_plus, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw, quote_plus, urlencode};
 
 pub const ALLOWED_HOST: &str = "store.steampowered.com";
 pub const MAX_WATCHLIST: usize = 200;
@@ -97,8 +97,7 @@ fn steam_get(url: &str) -> Result<Value, ApiError> {
             ("User-Agent", format!("OpenBox/{APP_VERSION}")),
             ("Accept", "application/json".to_owned()),
         ],
-        15,
-        MAX_RESPONSE_BYTES,
+        HttpRequestOpts::new(15, MAX_RESPONSE_BYTES),
     )
     .map_err(ApiError::bad_request)?;
     if resp.status >= 400 {
@@ -119,7 +118,9 @@ fn ensure_deals_block(state: &mut Value) -> &mut Map<String, Value> {
     if !entry.is_object() {
         *entry = json!({"watchlist": [], "prices": {}, "last_poll_at": ""});
     }
-    let d = entry.as_object_mut().unwrap();
+    let d = entry
+        .as_object_mut()
+        .expect("deals object initialized immediately above");
     if !d.get("watchlist").is_some_and(Value::is_array) {
         d.insert("watchlist".into(), Value::Array(Vec::new()));
     }
@@ -489,22 +490,25 @@ pub fn watch_game(state: &mut Value, payload: &Map<String, Value>) -> Result<Val
         "last_notified_at": "",
         "fetch_error": "",
     });
-    deals["watchlist"]
-        .as_array_mut()
-        .unwrap()
-        .push(record.clone());
-    deals["prices"]
-        .as_object_mut()
-        .unwrap()
-        .entry(item_id)
-        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = deals.get_mut("watchlist").and_then(Value::as_array_mut) {
+        arr.push(record.clone());
+    }
+    if let Some(prices) = deals.get_mut("prices").and_then(Value::as_object_mut) {
+        prices
+            .entry(item_id)
+            .or_insert_with(|| Value::Array(Vec::new()));
+    }
     Ok(record)
 }
 
 pub fn unwatch_game(state: &mut Value, item_id: &str) -> Result<Value, ApiError> {
     let did = item_id.trim();
     let deals = ensure_deals_block(state);
-    let wl = deals["watchlist"].as_array_mut().unwrap();
+    let Some(wl) = deals.get_mut("watchlist").and_then(Value::as_array_mut) else {
+        return Err(ApiError::deals_not_found(format!(
+            "Deal watchlist item not found: {did}"
+        )));
+    };
     let before = wl.len();
     wl.retain(|row| row.get("id").and_then(Value::as_str) != Some(did));
     if wl.len() == before {
@@ -512,7 +516,9 @@ pub fn unwatch_game(state: &mut Value, item_id: &str) -> Result<Value, ApiError>
             "Deal watchlist item not found: {did}"
         )));
     }
-    deals["prices"].as_object_mut().unwrap().remove(did);
+    if let Some(prices) = deals.get_mut("prices").and_then(Value::as_object_mut) {
+        prices.remove(did);
+    }
     Ok(json!({"deleted": true, "id": did}))
 }
 
@@ -525,14 +531,18 @@ fn append_price_point(
     source: &str,
     now_iso: &str,
 ) {
-    let prices = deals["prices"].as_object_mut().unwrap();
+    let Some(prices) = deals.get_mut("prices").and_then(Value::as_object_mut) else {
+        return;
+    };
     let hist = prices
         .entry(item_id.to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
     if !hist.is_array() {
         *hist = Value::Array(Vec::new());
     }
-    let arr = hist.as_array_mut().unwrap();
+    let Some(arr) = hist.as_array_mut() else {
+        return;
+    };
     let cur: String = currency
         .trim()
         .to_ascii_uppercase()
@@ -563,11 +573,13 @@ pub fn record_manual_entry(
         .trim()
         .to_owned();
     let deals = ensure_deals_block(state);
-    let idx = deals["watchlist"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|row| row.get("id").and_then(Value::as_str) == Some(did.as_str()))
+    let idx = deals
+        .get("watchlist")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .position(|row| row.get("id").and_then(Value::as_str) == Some(did.as_str()))
+        })
         .ok_or_else(|| {
             ApiError::deals_not_found(format!("Deal watchlist item not found: {did}"))
         })?;
@@ -668,11 +680,13 @@ pub fn apply_poll_observation(
 
     {
         let deals = ensure_deals_block(state);
-        let Some(idx) = deals["watchlist"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|r| r.get("id").and_then(Value::as_str) == Some(item_id))
+        let Some(idx) = deals
+            .get("watchlist")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .position(|r| r.get("id").and_then(Value::as_str) == Some(item_id))
+            })
         else {
             return json!({"updated": false, "notified": false});
         };
@@ -1044,11 +1058,14 @@ where
                 let did_c = did.clone();
                 let _ = commit_fn(Box::new(move |current| {
                     let deals = ensure_deals_block(current);
-                    if let Some(row) = deals["watchlist"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|r| r.get("id").and_then(Value::as_str) == Some(did_c.as_str()))
+                    if let Some(row) = deals
+                        .get_mut("watchlist")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|arr| {
+                            arr.iter_mut().find(|r| {
+                                r.get("id").and_then(Value::as_str) == Some(did_c.as_str())
+                            })
+                        })
                     {
                         row["fetch_error"] = Value::String(msg);
                     }

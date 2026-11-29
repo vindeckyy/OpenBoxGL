@@ -169,4 +169,63 @@ mod tests {
         let op = app.operations.get(&jid).unwrap();
         assert_eq!(op["state"], json!("done"));
     }
+
+    #[tokio::test]
+    async fn sse_hub_shutdown_closes_subscribers_and_webhooks_shutdown_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        let mut sub = app.sse.subscribe().unwrap();
+        assert_eq!(app.sse.subscriber_count(), 1);
+        app.request_shutdown();
+        // Dropping senders inside request_shutdown/sse.shutdown immediately closes the stream
+        assert!(sub.rx.recv().await.is_none());
+        app.shutdown_webhooks(std::time::Duration::from_millis(50))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn job_manager_replace_does_not_leak_and_auto_import_does_not_starve() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = std::sync::Arc::new(openbox_store::OperationService::new(dir.path()));
+        let jm = JobManager::new(ops);
+        // Continuous daemon job holds no semaphore permit
+        jm.submit("auto-import", false, None, None, |ctx| {
+            while !ctx.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(json!({}))
+        })
+        .unwrap();
+        // Replace 150 times (> DEFAULT_MAX_JOBS = 128) must never hit queue-full leak
+        for i in 0..150 {
+            jm.submit("rapid-replace", true, None, None, move |_| {
+                Ok(json!({"iter": i}))
+            })
+            .expect("replace must not leak inflight slots");
+        }
+        jm.shutdown();
+    }
+
+    #[test]
+    fn sse_hub_keeps_full_subscriber_and_sanitizes_ra_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = std::sync::Arc::new(SseHub::new());
+        let sub = hub.subscribe().unwrap();
+        for i in 0..(SSE_QUEUE_SIZE + 10) {
+            hub.broadcast_event("test\nkind", &json!({"n": i, "line": "a\nb"}));
+        }
+        assert_eq!(
+            hub.subscriber_count(),
+            1,
+            "slow subscriber with full queue must remain connected"
+        );
+        drop(sub);
+        assert_eq!(hub.subscriber_count(), 0);
+        // Traversal game_id must be rejected cleanly
+        assert_eq!(sse::ra_cache_snapshot(dir.path(), "../escape"), json!({}));
+    }
 }

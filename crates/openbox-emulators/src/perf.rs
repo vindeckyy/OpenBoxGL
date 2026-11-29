@@ -47,10 +47,11 @@ fn run_ryzenadj(tdp_w: f64) -> Result<(), String> {
         return Err("ryzenadj not installed".to_owned());
     };
     let mw = (tdp_w * 1000.0).round() as i64;
-    let out = Command::new(bin)
-        .arg(format!("-stapm-limit={mw}"))
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(bin);
+    cmd.arg(format!("-stapm-limit={mw}"));
+    let out =
+        openbox_platform::run_command_timeout(cmd, std::time::Duration::from_secs(10), 64 * 1024)
+            .map_err(|e| e.to_string())?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(if stderr.trim().is_empty() {

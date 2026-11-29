@@ -27,9 +27,18 @@ pub fn emulator_status(adapters: &[Adapter]) -> Vec<Value> {
         })
         .collect();
     let flatpak = which("flatpak");
+    let mut emu_order: Vec<String> = Vec::new();
+    for a in adapters {
+        if !emu_order.contains(&a.emulator_id) {
+            emu_order.push(a.emulator_id.clone());
+        }
+    }
     let mut out = Vec::with_capacity(emulators.len());
 
-    for (app_id, emu) in &emulators {
+    for app_id in &emu_order {
+        let Some(emu) = emulators.get(app_id) else {
+            continue;
+        };
         let native_name = emu.get("native").and_then(Value::as_str).unwrap_or("");
         let native = if !native_name.is_empty() {
             resolve_native_executable(native_name)
@@ -60,10 +69,16 @@ pub fn emulator_status(adapters: &[Adapter]) -> Vec<Value> {
         };
 
         let mut profiles_out = Map::new();
-        let mut platforms = Vec::new();
+        let mut platforms: Vec<Value> = Vec::new();
+        for a in adapters {
+            if a.emulator_id == *app_id
+                && !platforms.iter().any(|p| p.as_str() == Some(&a.platform))
+            {
+                platforms.push(Value::String(a.platform.clone()));
+            }
+        }
         if let Some(profs) = emu.get("profiles").and_then(Value::as_object) {
             for (plat, arg_val) in profs {
-                platforms.push(Value::String(plat.clone()));
                 if !prefix.is_empty() {
                     let arg_str = arg_val.as_str().unwrap_or("");
                     let mut full = prefix.clone();
@@ -94,7 +109,7 @@ pub fn recommendations_for_platform(adapters: &[Adapter], platform: &str) -> Vec
         return Vec::new();
     };
     list.iter()
-        .map(|(app_id, name)| json!({"app_id": app_id, "name": name}))
+        .map(|(app_id, name)| json!({"app_id": app_id, "name": name, "platform": platform}))
         .collect()
 }
 
@@ -139,10 +154,14 @@ pub fn install_emulator(adapters: &[Adapter], app_id: &str) -> Result<Map<String
     let Some(fp) = which("flatpak") else {
         return Err("Flatpak is required for automatic emulator installation.".to_owned());
     };
-    let remotes = Command::new(&fp)
-        .args(["remotes", "--user"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut rem_cmd = Command::new(&fp);
+    rem_cmd.args(["remotes", "--user"]);
+    let remotes = openbox_platform::run_command_timeout(
+        rem_cmd,
+        std::time::Duration::from_secs(15),
+        256 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
     let rem_txt = format!(
         "{}{}",
         String::from_utf8_lossy(&remotes.stdout),
@@ -150,32 +169,40 @@ pub fn install_emulator(adapters: &[Adapter], app_id: &str) -> Result<Map<String
     )
     .to_ascii_lowercase();
     if !rem_txt.contains("flathub") {
-        let add = Command::new(&fp)
-            .args([
-                "remote-add",
-                "--user",
-                "--if-not-exists",
-                "flathub",
-                "https://flathub.org/repo/flathub.flatpakrepo",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut add_cmd = Command::new(&fp);
+        add_cmd.args([
+            "remote-add",
+            "--user",
+            "--if-not-exists",
+            "flathub",
+            "https://flathub.org/repo/flathub.flatpakrepo",
+        ]);
+        let add = openbox_platform::run_command_timeout(
+            add_cmd,
+            std::time::Duration::from_secs(60),
+            256 * 1024,
+        )
+        .map_err(|e| e.to_string())?;
         if !add.status.success() {
             let detail = String::from_utf8_lossy(&add.stderr).trim().to_owned();
             return Err(format!("Could not add the Flathub remote. {detail}"));
         }
     }
-    let inst = Command::new(&fp)
-        .args([
-            "install",
-            "--user",
-            "--noninteractive",
-            "-y",
-            "flathub",
-            app_id,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut inst_cmd = Command::new(&fp);
+    inst_cmd.args([
+        "install",
+        "--user",
+        "--noninteractive",
+        "-y",
+        "flathub",
+        app_id,
+    ]);
+    let inst = openbox_platform::run_command_timeout(
+        inst_cmd,
+        std::time::Duration::from_secs(600),
+        1024 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
     if !inst.status.success() {
         let name = emu.get("name").and_then(Value::as_str).unwrap_or(app_id);
         let detail = String::from_utf8_lossy(&inst.stderr).trim().to_owned();
@@ -207,10 +234,14 @@ pub fn update_emulator(adapters: &[Adapter], app_id: &str) -> Result<Value, Stri
     let Some(fp) = which("flatpak") else {
         return Err("Flatpak is required for emulator updates.".to_owned());
     };
-    let out = Command::new(&fp)
-        .args(["update", "--user", "--noninteractive", "-y", app_id])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut upd_cmd = Command::new(&fp);
+    upd_cmd.args(["update", "--user", "--noninteractive", "-y", app_id]);
+    let out = openbox_platform::run_command_timeout(
+        upd_cmd,
+        std::time::Duration::from_secs(600),
+        1024 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(format!("Flatpak update failed: {detail}"));

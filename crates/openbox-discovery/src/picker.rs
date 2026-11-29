@@ -175,8 +175,8 @@ fn parse_utc_secs(v: Option<&Value>) -> Option<i64> {
     {
         return Some(ts.as_second());
     }
-    if raw.len() >= 10
-        && let Ok(d) = raw[..10].parse::<Date>()
+    if let Some(prefix) = raw.get(..10)
+        && let Ok(d) = prefix.parse::<Date>()
         && let Ok(ts) = jiff::tz::TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0))
     {
         return Some(ts.as_second());

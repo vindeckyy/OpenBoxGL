@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use openbox_io::{
@@ -16,6 +17,39 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
+
+/// Typed options for bounded HTTP requests so `timeout_secs` and `max_bytes` cannot be swapped.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpRequestOpts {
+    pub timeout_secs: u64,
+    pub max_bytes: usize,
+}
+
+impl HttpRequestOpts {
+    pub const fn new(timeout_secs: u64, max_bytes: usize) -> Self {
+        Self {
+            timeout_secs,
+            max_bytes,
+        }
+    }
+}
+
+impl Default for HttpRequestOpts {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 30,
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Shared SSRF-hardened pooled `reqwest::Client` (reuses TLS root store & TCP connections).
+static POOLED_PUBLIC_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| build_public_http_client(30).map_err(|e| e.to_string()));
+
+fn public_client() -> Result<reqwest::Client, String> {
+    POOLED_PUBLIC_CLIENT.clone()
+}
 
 /// Dedicated background Tokio runtime for sync worker/domain code so calling from either
 /// an async Axum task (`spawn_blocking`) or a plain `std::thread` never panics.
@@ -85,8 +119,7 @@ pub struct HttpResponse {
 pub fn http_get_raw(
     url: &str,
     headers: &[(&str, String)],
-    timeout_secs: u64,
-    max_bytes: usize,
+    opts: HttpRequestOpts,
 ) -> Result<HttpResponse, String> {
     let url_s = url.to_owned();
     let hdrs: Vec<(String, String)> = headers
@@ -95,8 +128,10 @@ pub fn http_get_raw(
         .collect();
     block_on_io(async move {
         let checked = assert_public_url(&url_s).map_err(|e| e.to_string())?;
-        let client = build_public_http_client(timeout_secs).map_err(|e| e.to_string())?;
-        let mut req = client.get(checked);
+        let client = public_client()?;
+        let mut req = client
+            .get(checked)
+            .timeout(Duration::from_secs(opts.timeout_secs.max(1)));
         for (k, v) in &hdrs {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -119,11 +154,16 @@ pub fn http_get_raw(
             .unwrap_or("")
             .trim()
             .to_owned();
+        if let Some(len) = resp.content_length()
+            && u64::try_from(opts.max_bytes).is_ok_and(|max| len > max)
+        {
+            return Err("Response exceeded maximum allowed size.".to_owned());
+        }
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| e.to_string())?;
-            if buf.len().saturating_add(bytes.len()) > max_bytes {
+            if buf.len().saturating_add(bytes.len()) > opts.max_bytes {
                 return Err("Response exceeded maximum allowed size.".to_owned());
             }
             buf.extend_from_slice(&bytes);
@@ -141,8 +181,7 @@ pub fn http_post_raw(
     url: &str,
     body: Vec<u8>,
     headers: &[(&str, String)],
-    timeout_secs: u64,
-    max_bytes: usize,
+    opts: HttpRequestOpts,
 ) -> Result<HttpResponse, String> {
     let url_s = url.to_owned();
     let hdrs: Vec<(String, String)> = headers
@@ -151,8 +190,11 @@ pub fn http_post_raw(
         .collect();
     block_on_io(async move {
         let checked = assert_public_url(&url_s).map_err(|e| e.to_string())?;
-        let client = build_public_http_client(timeout_secs).map_err(|e| e.to_string())?;
-        let mut req = client.post(checked).body(body);
+        let client = public_client()?;
+        let mut req = client
+            .post(checked)
+            .timeout(Duration::from_secs(opts.timeout_secs.max(1)))
+            .body(body);
         for (k, v) in &hdrs {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -175,11 +217,16 @@ pub fn http_post_raw(
             .unwrap_or("")
             .trim()
             .to_owned();
+        if let Some(len) = resp.content_length()
+            && u64::try_from(opts.max_bytes).is_ok_and(|max| len > max)
+        {
+            return Err("Response exceeded maximum allowed size.".to_owned());
+        }
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| e.to_string())?;
-            if buf.len().saturating_add(bytes.len()) > max_bytes {
+            if buf.len().saturating_add(bytes.len()) > opts.max_bytes {
                 return Err("Response exceeded maximum allowed size.".to_owned());
             }
             buf.extend_from_slice(&bytes);
@@ -196,10 +243,9 @@ pub fn http_post_raw(
 pub fn http_get_json(
     url: &str,
     headers: &[(&str, String)],
-    timeout_secs: u64,
-    max_bytes: usize,
+    opts: HttpRequestOpts,
 ) -> Result<Value, String> {
-    let resp = http_get_raw(url, headers, timeout_secs, max_bytes)?;
+    let resp = http_get_raw(url, headers, opts)?;
     if resp.status >= 400 {
         return Err(format!("HTTP {}", resp.status));
     }

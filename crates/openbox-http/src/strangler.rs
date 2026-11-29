@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::header::{CONTENT_LENGTH, HeaderName, HeaderValue};
@@ -39,7 +39,7 @@ impl StranglerProxy {
         let mut child = Command::new(py)
             .args(["-B", &web_app.to_string_lossy(), "--no-browser"])
             .env("OPENBOX_DATA_DIR", data_dir)
-            .env("OPENBOX_NO_EXTERNAL_OPEN", "1")
+            .env(openbox_platform::EXTERNAL_OPEN_DISABLED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -49,30 +49,41 @@ impl StranglerProxy {
             .stdout
             .take()
             .ok_or_else(|| "Could not capture strangler stdout".to_owned())?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let base_url = loop {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                return Err("Timed out waiting for strangler Python backend URL".to_owned());
-            }
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    let _ = child.kill();
-                    return Err("Strangler Python backend exited before printing URL".to_owned());
-                }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("http://127.0.0.1:") {
-                        break trimmed.trim_end_matches('/').to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("openbox-strangler-boot".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("http://127.0.0.1:") {
+                                let _ = tx.send(Some(trimmed.trim_end_matches('/').to_owned()));
+                                break;
+                            }
+                        }
                     }
                 }
-                Err(err) => {
-                    let _ = child.kill();
-                    return Err(format!("Failed reading strangler stdout: {err}"));
-                }
+            })
+            .map_err(|e| format!("Failed spawning strangler reader: {e}"))?;
+        let base_url = match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Strangler Python backend exited before printing URL".to_owned());
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Timed out waiting for strangler Python backend URL".to_owned());
             }
         };
         let py_token = std::fs::read_to_string(data_dir.join("server.token"))
@@ -145,7 +156,7 @@ impl StranglerProxy {
                         HeaderName::from_bytes(k.as_str().as_bytes()),
                         HeaderValue::from_bytes(v.as_bytes()),
                     ) {
-                        resp.headers_mut().insert(hn, hv);
+                        resp.headers_mut().append(hn, hv);
                     }
                 }
                 if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {

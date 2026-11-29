@@ -3,13 +3,97 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use openbox_metadata::http::{http_get_raw, http_post_raw, quote_path};
+use futures_util::StreamExt;
+use openbox_metadata::http::{HttpRequestOpts, HttpResponse, block_on_io, quote_path};
 use openbox_platform::{open_url, which};
+use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 pub const SCHEME: &str = "openbox";
+
+static LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .user_agent("OpenBox/1")
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+fn loopback_request(
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<Vec<u8>>,
+    opts: HttpRequestOpts,
+) -> Result<HttpResponse, String> {
+    let parsed = Url::parse(url).map_err(|_| "Invalid local server URL.".to_owned())?;
+    if parsed.scheme() != "http" {
+        return Err("Local server URL must use http://.".to_owned());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("Local IPC may only target loopback.".to_owned());
+    }
+    let client = LOOPBACK_CLIENT.clone()?;
+    let hdrs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    block_on_io(async move {
+        let mut req = client
+            .request(method, parsed)
+            .timeout(Duration::from_secs(opts.timeout_secs.max(1)));
+        for (k, v) in &hdrs {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| e.to_string())?;
+            if buf.len().saturating_add(bytes.len()) > opts.max_bytes {
+                return Err("Response exceeded maximum allowed size.".to_owned());
+            }
+            buf.extend_from_slice(&bytes);
+        }
+        Ok(HttpResponse {
+            status,
+            content_type,
+            retry_after,
+            body: buf,
+        })
+    })
+}
 
 pub fn parse_uri(uri: &str) -> Map<String, Value> {
     let mut text = uri.trim().to_owned();
@@ -126,15 +210,21 @@ pub fn read_token_file(data_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn server_responds(host: &str, port: u16, token: &str) -> bool {
+pub(crate) fn server_responds(host: &str, port: u16, token: &str) -> bool {
     if port == 0 || token.is_empty() {
         return false;
     }
     let url = format!("http://{host}:{port}/api/v2/version");
     let headers = [("X-OpenBox-Token", token.to_owned())];
-    http_get_raw(&url, &headers, 64 * 1024, 2)
-        .map(|r| r.status == 200)
-        .unwrap_or(false)
+    loopback_request(
+        reqwest::Method::GET,
+        &url,
+        &headers,
+        None,
+        HttpRequestOpts::new(2, 64 * 1024),
+    )
+    .map(|r| r.status == 200)
+    .unwrap_or(false)
 }
 
 fn start_server_and_wait(data_dir: &Path, host: &str) -> (u16, String) {
@@ -146,6 +236,7 @@ fn start_server_and_wait(data_dir: &Path, host: &str) -> (u16, String) {
     for name in ["server.port", "server.token"] {
         let p = data_dir.join(name);
         if let Ok(m) = fs::symlink_metadata(&p)
+            && !m.file_type().is_symlink()
             && m.is_file()
         {
             let _ = fs::remove_file(&p);
@@ -154,13 +245,13 @@ fn start_server_and_wait(data_dir: &Path, host: &str) -> (u16, String) {
     let Ok(exe) = std::env::current_exe() else {
         return (0, String::new());
     };
-    let spawn_ok = Command::new(exe)
-        .arg("--no-browser")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--no-browser")
+        .env("OPENBOX_DATA_DIR", data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok();
+        .stderr(Stdio::null());
+    let spawn_ok = cmd.spawn().is_ok();
     if !spawn_ok {
         return (0, String::new());
     }
@@ -195,7 +286,10 @@ pub fn dispatch_uri(uri: &str, data_dir: &Path, open_browser: bool) -> Option<i3
         return Some(0);
     }
     let needs_token = matches!(action, "launch" | "resume");
-    if port == 0 || (needs_token && token.is_empty()) {
+    if port == 0
+        || (needs_token && token.is_empty())
+        || (!token.is_empty() && !server_responds(host, port, &token))
+    {
         let (p, t) = start_server_and_wait(data_dir, host);
         port = p;
         token = t;
@@ -232,12 +326,12 @@ pub fn dispatch_uri(uri: &str, data_dir: &Path, open_browser: bool) -> Option<i3
                 ("Content-Type", "application/json".to_owned()),
             ];
             let payload = serde_json::to_vec(&body).unwrap_or_default();
-            match http_post_raw(
+            match loopback_request(
+                reqwest::Method::POST,
                 &format!("{base}{route}"),
-                payload,
                 &headers,
-                4 * 1024 * 1024,
-                30,
+                Some(payload),
+                HttpRequestOpts::new(30, 4 * 1024 * 1024),
             ) {
                 Ok(r) if r.status < 400 => Some(0),
                 Ok(r) => {
@@ -353,13 +447,13 @@ pub fn launcher_menu_items(games: &[Value]) -> Vec<Value> {
         json!({"id": "settings", "label": "Open Settings"}),
         json!({"id": "search", "label": "Search library"}),
     ];
-    for game in games.iter().take(40) {
+    for (idx, game) in games.iter().take(40).enumerate() {
         if let Some(name) = game
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            let id = game.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let id = game.get("id").and_then(Value::as_i64).unwrap_or(idx as i64);
             items.push(json!({"id": format!("launch:{id}"), "label": name}));
         }
     }

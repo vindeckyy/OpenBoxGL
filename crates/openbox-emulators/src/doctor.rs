@@ -65,9 +65,10 @@ fn flatpak_fs_allowed(app_id: &str, rom_path: &Path) -> bool {
     let Some(fp) = which("flatpak") else {
         return true;
     };
-    let Ok(out) = Command::new(fp)
-        .args(["info", "--show-permissions", app_id])
-        .output()
+    let mut cmd = Command::new(fp);
+    cmd.args(["info", "--show-permissions", app_id]);
+    let Ok(out) =
+        openbox_platform::run_command_timeout(cmd, std::time::Duration::from_secs(5), 256 * 1024)
     else {
         return false;
     };
@@ -450,7 +451,11 @@ pub fn preflight_single(
             .ok_or_else(|| ApiError::game_not_found("Game not found"))?;
         (found, Value::String(gid.to_owned()), Value::Null)
     } else {
-        let cand = candidate.unwrap();
+        let Some(cand) = candidate else {
+            return Err(ApiError::bad_request(
+                "A game_id or candidate object is required.",
+            ));
+        };
         let path = cand.get("path").and_then(Value::as_str).unwrap_or("");
         let cid = cand
             .get("candidate_id")

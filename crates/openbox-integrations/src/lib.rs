@@ -135,4 +135,81 @@ mod tests {
         let bg = themes::write_native_background("neon", tmp.path(), tmp.path());
         assert_eq!(bg, "#112233");
     }
+
+    #[test]
+    fn deeplinks_launcher_menu_uses_index_fallback_and_loopback_responds() {
+        let games = vec![
+            json!({"name": "Chrono Trigger"}),
+            json!({"name": "Super Metroid"}),
+            json!({"id": 42, "name": "Explicit ID"}),
+        ];
+        let items = deeplinks::launcher_menu_items(&games);
+        assert_eq!(items[3]["id"], "launch:0");
+        assert_eq!(items[4]["id"], "launch:1");
+        assert_eq!(items[5]["id"], "launch:42");
+
+        // Verify loopback health probe against a real local listener
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                );
+            }
+        });
+        assert!(deeplinks::server_responds("127.0.0.1", port, "tok-123"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn gameyfin_handles_disposition_traversal_case_insensitive_ct_and_401_retry() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_srv = std::sync::Arc::clone(&calls);
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let n_call = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if req.starts_with("POST /login") {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: JSESSIONID=abc\r\nContent-Length: 2\r\n\r\n{}"
+                        .to_owned()
+                } else if req.starts_with("POST /connect/GameEndpoint/getAll") && n_call == 1 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 3\r\n\r\nerr".to_owned()
+                } else if req.starts_with("POST /connect/GameEndpoint/getAll") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: Application/JSON\r\nContent-Length: 2\r\n\r\n[]".to_owned()
+                } else if req.starts_with("POST /connect/BadEndpoint/fail") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nbad!".to_owned()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"..\\..\\.hidden\\rom.zip\"\r\nContent-Length: 4\r\n\r\nDATA".to_owned()
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut client =
+            gameyfin::GameyfinClient::new(&format!("http://127.0.0.1:{port}"), "u", "p").unwrap();
+        // First connect triggers login -> 401 -> re-login -> 200 Application/JSON
+        let list = client.list_games().unwrap();
+        assert!(list.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 500 error does NOT retry login (only 1 call added, total 5)
+        assert!(client.connect("BadEndpoint", "fail", None).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let _ = srv.join();
+
+        let _ = fs::create_dir_all(tmp.path());
+    }
 }

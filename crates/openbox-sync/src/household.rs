@@ -161,7 +161,9 @@ fn check_timestamp(val: Option<&Value>, label: &str) -> Result<String, SyncError
             "Household {label} timestamp is invalid."
         )));
     }
-    Ok(val.unwrap().as_str().unwrap().to_owned())
+    val.and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| SyncError::Validation(format!("Household {label} timestamp is invalid.")))
 }
 
 fn parse_dt_opt(raw: &str) -> Option<Timestamp> {
@@ -447,7 +449,10 @@ fn validate_payload(kind: &str, payload: &Value, sync_key: &str) -> Result<Value
             }
             let period_str = obj.get("period").and_then(Value::as_str).unwrap_or("");
             normalise_share_period(period_str)?;
-            validate_stats(obj.get("stats").unwrap())?;
+            let stats_val = obj.get("stats").ok_or_else(|| {
+                SyncError::Validation("Household share payload requires stats.".to_owned())
+            })?;
+            validate_stats(stats_val)?;
             let ws = match obj.get("window_start") {
                 Some(v) => Some(check_period_bound(Some(v), "share window start")?),
                 None => None,
@@ -555,7 +560,10 @@ pub fn make_record(
     if tombstone {
         rec.insert("tombstone".into(), Value::Bool(true));
     } else {
-        let p = validate_payload(&kind_clean, payload.unwrap(), &skey)?;
+        let raw_payload = payload.ok_or_else(|| {
+            SyncError::Validation("Household record needs payload or tombstone.".to_owned())
+        })?;
+        let p = validate_payload(&kind_clean, raw_payload, &skey)?;
         rec.insert("payload".into(), p);
     }
     let eid = compute_record_id(&rec);
@@ -688,8 +696,8 @@ pub fn validate_record(record: &Value) -> Result<Value, SyncError> {
             "Household record needs exactly one payload or tombstone.".to_owned(),
         ));
     }
-    if has_payload {
-        validate_payload(&kind, checked.get("payload").unwrap(), &skey)?;
+    if let Some(payload_val) = checked.get("payload") {
+        validate_payload(&kind, payload_val, &skey)?;
     }
     let val = Value::Object(checked);
     if canonical_json(&val).len() > MAX_RECORD_BYTES {
@@ -1040,8 +1048,9 @@ pub fn collect_stats(
         .unwrap_or(&[]);
     let (norm, start_opt, end) = stats_window(period, now_raw)?;
 
-    if norm != "all_time" {
-        let start = start_opt.unwrap();
+    if norm != "all_time"
+        && let Some(start) = start_opt
+    {
         let mut game_rows: HashMap<String, &Value> = HashMap::new();
         let mut game_ids: HashSet<String> = HashSet::new();
         let mut completion_ids: HashSet<String> = HashSet::new();
@@ -2126,7 +2135,9 @@ pub fn challenge_progress(
             "winner": Value::Null,
         }));
     }
-    let ch_p = ch_payload.unwrap();
+    let Some(ch_p) = ch_payload else {
+        return Ok(Value::Null);
+    };
     let converged = converge_records(records, &[])?;
     let mut latest: BTreeMap<String, (Value, Value)> = BTreeMap::new();
     for rec in converged {

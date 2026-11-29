@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::http::{download_file_sync, http_get_raw, urlencode};
+use crate::http::{HttpRequestOpts, download_file_sync, http_get_raw, urlencode};
 
 pub const EMUMOVIES_ENDPOINT: &str = "https://api.emumovies.com/v1/media";
 const MAX_RETRIES: usize = 2;
@@ -224,8 +224,7 @@ pub fn search(game: &Value, kind: &str, username: &str, password: &str) -> Resul
                 ("Authorization", auth.clone()),
                 ("User-Agent", "OpenBox/1".to_owned()),
             ],
-            30,
-            64 * 1024,
+            HttpRequestOpts::new(30, 64 * 1024),
         ) {
             Ok(resp) => {
                 if (400..500).contains(&resp.status) {

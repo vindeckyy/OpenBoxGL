@@ -90,14 +90,61 @@ pub fn posix_normpath(path: &str) -> String {
 /// Exact port of Python's `ntpath.normpath` + `ntpath.normcase`.
 pub fn windows_normcase_normpath(path: &str) -> String {
     let mut s = path.replace('/', "\\");
-    let prefix = if s.starts_with("\\\\") {
+    let mut trailing_unc_root = false;
+    let prefix = if let Some(rest) = s
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| s.strip_prefix("\\\\?\\unc\\"))
+    {
+        let mut parts = rest.splitn(3, '\\');
+        let host = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        trailing_unc_root = tail.is_empty() && rest.ends_with('\\');
+        let head = if share.is_empty() {
+            format!("\\\\?\\UNC\\{host}")
+        } else {
+            format!("\\\\?\\UNC\\{host}\\{share}\\")
+        };
+        s = tail.to_owned();
+        head
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            let drive = &rest[..2];
+            if rest.as_bytes().get(2) == Some(&b'\\') {
+                let head = format!("\\\\?\\{drive}\\");
+                s = rest[3..].to_owned();
+                head
+            } else {
+                let head = format!("\\\\?\\{drive}");
+                s = rest[2..].to_owned();
+                head
+            }
+        } else {
+            let mut parts = rest.splitn(2, '\\');
+            let vol = parts.next().unwrap_or("");
+            let tail = parts.next().unwrap_or("");
+            trailing_unc_root = tail.is_empty() && rest.ends_with('\\');
+            let head = if tail.is_empty() && !trailing_unc_root {
+                format!("\\\\?\\{vol}")
+            } else {
+                format!("\\\\?\\{vol}\\")
+            };
+            s = tail.to_owned();
+            head
+        }
+    } else if s.starts_with("\\\\") {
         // UNC path \\server\share
         let rest = &s[2..];
         let mut parts = rest.splitn(3, '\\');
         let host = parts.next().unwrap_or("");
         let share = parts.next().unwrap_or("");
         let tail = parts.next().unwrap_or("");
-        let head = format!("\\\\{host}\\{share}\\");
+        trailing_unc_root = tail.is_empty() && rest.ends_with('\\');
+        let head = if share.is_empty() {
+            format!("\\\\{host}")
+        } else {
+            format!("\\\\{host}\\{share}\\")
+        };
         s = tail.to_owned();
         head
     } else if s.len() >= 2 && s.as_bytes()[1] == b':' {
@@ -134,11 +181,25 @@ pub fn windows_normcase_normpath(path: &str) -> String {
             comps.push(comp);
         }
     }
-    let joined = format!("{prefix}{}", comps.join("\\"));
-    let final_path = if joined.is_empty() {
-        ".".to_owned()
+    let final_path = if comps.is_empty()
+        && prefix.starts_with("\\\\")
+        && prefix.ends_with('\\')
+        && !trailing_unc_root
+    {
+        // Strip auto-added trailing '\' for bare \\server\share unless original ended with '\'
+        let trimmed = prefix.trim_end_matches('\\');
+        if trimmed.matches('\\').count() >= 3 {
+            trimmed.to_owned()
+        } else {
+            prefix
+        }
     } else {
-        joined
+        let joined = format!("{prefix}{}", comps.join("\\"));
+        if joined.is_empty() {
+            ".".to_owned()
+        } else {
+            joined
+        }
     };
     final_path.to_lowercase()
 }
@@ -228,6 +289,8 @@ fn value_as_trimmed_string(val: Option<&Value>) -> String {
                 n.to_string()
             }
         }
+        Some(Value::Array(a)) if a.is_empty() => String::new(),
+        Some(Value::Object(m)) if m.is_empty() => String::new(),
         Some(other) => other.to_string().trim().to_owned(),
     }
 }

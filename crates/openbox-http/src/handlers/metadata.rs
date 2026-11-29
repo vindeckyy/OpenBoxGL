@@ -37,7 +37,9 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::handlers::projection::find_game_index_in_state as find_game_index;
+use crate::handlers::projection::{
+    find_game_index_in_state as find_game_index, find_game_index_in_state_strict,
+};
 use crate::handlers::shared::{RequestCtx, bool_field, parse_limit, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
@@ -363,7 +365,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let idx = match find_game_index(&state, payload) {
+            let idx = match find_game_index_in_state_strict(&state, payload) {
                 Ok(i) => i,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
             };
@@ -1054,30 +1056,34 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     not_found = true;
                     return Err(openbox_store::StateError::Corrupt("not found".into()));
                 }
-                let root = st.as_object_mut().unwrap();
+                let Some(root) = st.as_object_mut() else {
+                    return Ok(());
+                };
                 let ov = root
                     .entry("achievement_overrides".to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if !ov.is_object() {
                     *ov = Value::Object(Map::new());
                 }
-                let pg = ov
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(game_id.clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !pg.is_object() {
-                    *pg = Value::Object(Map::new());
+                if let Some(ov_map) = ov.as_object_mut() {
+                    let pg = ov_map
+                        .entry(game_id.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !pg.is_object() {
+                        *pg = Value::Object(Map::new());
+                    }
+                    if let Some(pg_map) = pg.as_object_mut() {
+                        pg_map.insert(
+                            source.clone(),
+                            json!({
+                                "earned": earned,
+                                "total": total,
+                                "mastered": mastered,
+                                "manual": true,
+                            }),
+                        );
+                    }
                 }
-                pg.as_object_mut().unwrap().insert(
-                    source.clone(),
-                    json!({
-                        "earned": earned,
-                        "total": total,
-                        "mastered": mastered,
-                        "manual": true,
-                    }),
-                );
                 Ok(())
             });
             if not_found {
@@ -1999,9 +2005,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             }
             if let Err(e) = ctx.app.transact_state(|st| {
-                let settings = st
-                    .as_object_mut()
-                    .unwrap()
+                let Some(root) = st.as_object_mut() else {
+                    return Ok(());
+                };
+                let settings = root
                     .entry("settings".to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(sm) = settings.as_object_mut() {

@@ -291,4 +291,11 @@ mod tests {
         assert!(csv_path.is_file());
         assert_eq!(export::list_exports(dir.path()).len(), 1);
     }
+
+    #[test]
+    fn cloud_sync_favorite_defaults_to_bool_false() {
+        let mut local_game = json!({"game_id": "g1", "name": "Test"});
+        let (merged, _) = cloud_sync::merge_game_stats(&mut local_game, &serde_json::Map::new());
+        assert_eq!(merged["favorite"], json!(false));
+    }
 }

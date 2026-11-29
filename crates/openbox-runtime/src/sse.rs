@@ -92,10 +92,18 @@ impl SseHub {
         self.subscribers.lock().len()
     }
 
+    /// Close all active SSE streams immediately (used during graceful server shutdown).
+    pub fn shutdown(&self) {
+        self.subscribers.lock().clear();
+    }
+
     pub fn broadcast_event(&self, kind: &str, payload: &Value) {
         let Ok(mut data) = serde_json::to_string(payload) else {
             return;
         };
+        if data.contains('\r') || data.contains('\n') {
+            data = data.replace(['\r', '\n'], " ");
+        }
         if data.len() > SSE_MAX_EVENT_BYTES {
             data = format!(r#"{{"truncated":true,"bytes":{}}}"#, data.len());
         }
@@ -112,7 +120,8 @@ impl SseHub {
         {
             let guard = self.subscribers.lock();
             for (&id, tx) in guard.iter() {
-                if tx.try_send(msg.clone()).is_err() {
+                // Only evict genuinely closed receivers; slow clients drop the single burst message.
+                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(msg.clone()) {
                     dead.push(id);
                 }
             }
@@ -206,7 +215,7 @@ impl SseHub {
 
 pub fn ra_cache_snapshot(data_dir: &Path, game_id: &str) -> Value {
     let gid = game_id.trim();
-    if gid.is_empty() {
+    if gid.is_empty() || openbox_platform::safe_identifier(gid, "game_id").is_err() {
         return json!({});
     }
     let path = data_dir

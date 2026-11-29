@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::json_store::{
-    JsonStateStore, StateError, commit_migrated_state, normalize_state, prune_trash,
-    raw_schema_version, schema_too_old_detail, snapshot_before_migration,
+    JsonStateStore, StateError, StoreCache, commit_migrated_state_locked, normalize_state,
+    prune_trash, raw_schema_version, schema_too_old_detail, snapshot_before_migration_locked,
 };
 use crate::media_manifest;
 use crate::portable_paths;
@@ -174,6 +174,7 @@ pub fn finish_interrupted_migration(data_dir: &Path, primary: &Path) -> Option<V
 
 pub(crate) fn migrate_unlocked_inner(
     store: &JsonStateStore,
+    cache: &mut StoreCache,
 ) -> Result<(Option<Value>, Option<Value>), StateError> {
     let primary = &store.path;
     let data_dir = store.data_dir();
@@ -231,9 +232,9 @@ pub(crate) fn migrate_unlocked_inner(
             "backup_sha256": backup_sha,
         }),
     )?;
-    let snap = snapshot_before_migration(store);
+    let snap = snapshot_before_migration_locked(store, cache);
     let counts = counts_for(&state);
-    commit_migrated_state(store, &mut state)?;
+    commit_migrated_state_locked(store, cache, &mut state)?;
     let report = build_report(ReportParams {
         started_at: &started_at,
         state: &state,

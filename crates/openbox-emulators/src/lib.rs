@@ -33,8 +33,8 @@ pub use defs::{
 };
 pub use launch_engine::{
     cmd_fingerprint, control_game_session, reap_sessions_for_shutdown,
-    reconcile_sessions_on_startup, resolve_game_from_payload, start_game,
-    start_game_with_extra_args,
+    reconcile_sessions_on_startup, resolve_game_from_payload, spawn_reattached_session_watcher,
+    start_game, start_game_with_extra_args,
 };
 
 #[cfg(test)]
@@ -219,5 +219,20 @@ mod tests {
         assert!(app.registry.is_empty());
         let after = app.load_state().unwrap();
         assert_eq!(after["history"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dll_core_validation_yaml_inline_map_and_audit_unscanned() {
+        assert!(valid_core_name("snes9x_libretro.dll"));
+        assert!(valid_core_name("mame2003_plus_libretro.so"));
+        assert!(!valid_core_name("../evil_libretro.dll"));
+
+        let parsed =
+            parse_yaml_def("adapter_id: test\nmeta: {title: \"Foo, Bar: Baz\", flag: true}\n")
+                .unwrap();
+        assert_eq!(parsed["meta"]["title"], json!("Foo, Bar: Baz"));
+        assert_eq!(parsed["meta"]["flag"], json!(true));
+
+        assert_eq!(audit::public_summary(None, 42), json!({"scanned": false}));
     }
 }

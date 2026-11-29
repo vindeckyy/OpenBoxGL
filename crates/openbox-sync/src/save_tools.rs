@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
-use openbox_platform::is_executable;
+use openbox_platform::{is_executable, run_command_timeout};
 use serde_json::{Value, json};
 
 use crate::saves::expand_user_path;
@@ -63,8 +64,7 @@ pub fn run_ludusavi(
     if !game_name.trim().is_empty() && matches!(action, "backup" | "restore" | "find") {
         cmd.arg("--").arg(game_name);
     }
-    let out = cmd
-        .output()
+    let out = run_command_timeout(cmd, Duration::from_secs(120), 8 * 1024 * 1024)
         .map_err(|e| (500, format!("ludusavi failed: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -112,8 +112,7 @@ pub fn run_hoard(action: &str, game_name: &str) -> Result<Value, (u16, String)> 
     } else {
         cmd.arg(action);
     }
-    let out = cmd
-        .output()
+    let out = run_command_timeout(cmd, Duration::from_secs(120), 8 * 1024 * 1024)
         .map_err(|e| (500, format!("hoard failed: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();

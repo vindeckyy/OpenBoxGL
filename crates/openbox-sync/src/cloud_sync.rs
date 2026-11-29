@@ -204,7 +204,7 @@ fn pick_last_played(local_val: &str, remote_val: &str) -> String {
     }
 }
 
-fn merge_game_stats(game: &mut Value, saved: &Map<String, Value>) -> (Value, bool) {
+pub fn merge_game_stats(game: &mut Value, saved: &Map<String, Value>) -> (Value, bool) {
     let Some(obj) = game.as_object_mut() else {
         return (json!({}), false);
     };
@@ -252,6 +252,8 @@ fn merge_game_stats(game: &mut Value, saved: &Map<String, Value>) -> (Value, boo
     for field in STAT_FIELDS {
         let default = if matches!(*field, "play_count" | "playtime_seconds" | "rating") {
             json!(0)
+        } else if *field == "favorite" {
+            Value::Bool(false)
         } else {
             Value::String(String::new())
         };

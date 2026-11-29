@@ -8,17 +8,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest as _, Md5};
 use openbox_io::{atomic_write_text, retroachievements_from_env};
-use openbox_platform::{home_dir, which};
+use openbox_platform::{home_dir, run_command_timeout, which};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use zip::ZipArchive;
 
-use crate::http::{http_get_raw, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw, urlencode};
 
 pub const MAX_ROM_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -92,8 +92,7 @@ pub fn api_get(
     let resp = http_get_raw(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        20,
-        8 * 1024 * 1024,
+        HttpRequestOpts::new(20, 8 * 1024 * 1024),
     )?;
     if resp.status == 401 || resp.status == 403 {
         return Err("RetroAchievements rejected those credentials.".to_owned());
@@ -206,10 +205,9 @@ pub fn archive_rom_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Ok(buf);
     }
     if ext == ".7z" {
-        let out = Command::new("7z")
-            .args(["e", "-so"])
-            .arg(path)
-            .output()
+        let mut cmd = Command::new("7z");
+        cmd.args(["e", "-so"]).arg(path);
+        let out = run_command_timeout(cmd, Duration::from_secs(60), MAX_ROM_BYTES as usize + 1)
             .map_err(|_| "Install py7zr or 7z to hash ROMs inside .7z archives.".to_owned())?;
         if !out.status.success() || out.stdout.is_empty() {
             return Err("Install py7zr or 7z to hash ROMs inside .7z archives.".to_owned());
@@ -264,9 +262,9 @@ fn run_hash_tool(argv: &[&str]) -> Result<String, String> {
             argv[0]
         ));
     }
-    let out = Command::new(argv[0])
-        .args(&argv[1..])
-        .output()
+    let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..]);
+    let out = run_command_timeout(cmd, Duration::from_secs(60), 2 * 1024 * 1024)
         .map_err(|_| format!("{} could not hash this game.", argv[0]))?;
     if !out.status.success() {
         let err_s = String::from_utf8_lossy(&out.stderr);

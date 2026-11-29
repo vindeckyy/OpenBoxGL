@@ -114,8 +114,8 @@ fn parse_day(value: Option<&Value>) -> Option<Date> {
         return Some(dt.date());
     }
     let text = value.and_then(Value::as_str)?.trim();
-    if text.len() >= 10 {
-        return text[..10].parse::<Date>().ok();
+    if let Some(prefix) = text.get(..10) {
+        return prefix.parse::<Date>().ok();
     }
     None
 }
@@ -152,13 +152,19 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
         ("longest_streak", 0),
     ]);
 
+    fn bump_stat(stats: &mut HashMap<&'static str, i64>, key: &'static str, delta: i64) {
+        if let Some(slot) = stats.get_mut(key) {
+            *slot += delta;
+        }
+    }
+
     let mut history_ids: HashSet<String> = HashSet::new();
     let mut played_days: BTreeSet<Date> = BTreeSet::new();
     for entry in history {
         if !entry.is_object() {
             continue;
         }
-        *stats.get_mut("sessions").unwrap() += 1;
+        bump_stat(&mut stats, "sessions", 1);
         if let Some(gid) = entry
             .get("game_id")
             .and_then(Value::as_str)
@@ -168,14 +174,15 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
             history_ids.insert(gid.to_owned());
         }
         let secs = int_nonneg(entry.get("seconds"));
-        let max_s = stats.get_mut("max_session_seconds").unwrap();
-        if secs > *max_s {
+        if let Some(max_s) = stats.get_mut("max_session_seconds")
+            && secs > *max_s
+        {
             *max_s = secs;
         }
         if let Some(started) = parse_started(entry.get("started")) {
             played_days.insert(started.date());
             if started.hour() <= NIGHT_OWL_LAST_HOUR {
-                *stats.get_mut("night_sessions").unwrap() += 1;
+                bump_stat(&mut stats, "night_sessions", 1);
             }
         } else if let Some(day) = parse_day(entry.get("started")) {
             played_days.insert(day);
@@ -190,11 +197,12 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
         if !game.is_object() {
             continue;
         }
-        *stats.get_mut("games").unwrap() += 1;
+        bump_stat(&mut stats, "games", 1);
         let playtime = int_nonneg(game.get("playtime_seconds"));
-        *stats.get_mut("total_playtime").unwrap() += playtime;
-        let max_g = stats.get_mut("max_game_playtime").unwrap();
-        if playtime > *max_g {
+        bump_stat(&mut stats, "total_playtime", playtime);
+        if let Some(max_g) = stats.get_mut("max_game_playtime")
+            && playtime > *max_g
+        {
             *max_g = playtime;
         }
         if game
@@ -202,7 +210,7 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            *stats.get_mut("cover_games").unwrap() += 1;
+            bump_stat(&mut stats, "cover_games", 1);
         }
         let prog = game
             .get("progress")
@@ -210,7 +218,7 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
             .unwrap_or("")
             .to_lowercase();
         if FINISHED_MARKERS.iter().any(|m| prog.contains(m)) {
-            *stats.get_mut("finished_games").unwrap() += 1;
+            bump_stat(&mut stats, "finished_games", 1);
         }
         let gid = game
             .get("game_id")
@@ -231,7 +239,7 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
         if year >= MIN_VALID_YEAR {
             decades.insert(year / 10);
             if year < OLD_SCHOOL_YEAR_LIMIT {
-                *stats.get_mut("pre_limit_played").unwrap() += 1;
+                bump_stat(&mut stats, "pre_limit_played", 1);
             }
         }
         let plat = game

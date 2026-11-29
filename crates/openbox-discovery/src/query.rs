@@ -1989,8 +1989,8 @@ fn parse_naive_dt(v: Option<&Value>) -> Option<DateTime> {
     if let Ok(dt) = normalized.parse::<DateTime>() {
         return Some(dt);
     }
-    if trimmed.len() >= 10
-        && let Ok(d) = trimmed[..10].parse::<Date>()
+    if let Some(prefix) = trimmed.get(..10)
+        && let Ok(d) = prefix.parse::<Date>()
     {
         return Some(d.at(0, 0, 0, 0));
     }

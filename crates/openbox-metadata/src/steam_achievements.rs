@@ -10,7 +10,7 @@ use openbox_io::atomic_write_text;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-use crate::http::{http_get_raw, py_round, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw, py_round, urlencode};
 
 pub const STEAM_API_ROOT: &str = "https://api.steampowered.com";
 pub const STEAM_CACHE_TTL_SECS: u64 = 24 * 3600;
@@ -149,8 +149,7 @@ fn request_json(url: &str) -> Result<Value, String> {
         match http_get_raw(
             url,
             &[("User-Agent", "OpenBox/steam-achievements".to_owned())],
-            10,
-            MAX_RESPONSE_BYTES,
+            HttpRequestOpts::new(10, MAX_RESPONSE_BYTES),
         ) {
             Ok(resp) => {
                 if matches!(resp.status, 429 | 500 | 502 | 503 | 504)

@@ -86,10 +86,13 @@ pub fn apply_grant(
     }
     let (app, path) = validate_grant(adapters, app_id, folder)?;
     let cmd = grant_command(&app, &path, undo);
-    let output = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .output()
-        .map_err(|e| ApiError::bad_request(format!("flatpak did not finish the change: {e}")))?;
+    let mut proc = Command::new(&cmd[0]);
+    proc.args(&cmd[1..]);
+    let output =
+        openbox_platform::run_command_timeout(proc, std::time::Duration::from_secs(15), 256 * 1024)
+            .map_err(|e| {
+                ApiError::bad_request(format!("flatpak did not finish the change: {e}"))
+            })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);

@@ -314,11 +314,10 @@ fn find_latest_recording_in(dir: &Path, since_secs: Option<f64>) -> Option<Strin
 }
 
 fn pgrep_running(name: &str) -> bool {
-    Command::new("pgrep")
-        .args(["-x", name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("pgrep");
+    cmd.args(["-x", name]);
+    openbox_platform::run_command_timeout(cmd, Duration::from_secs(5), 16 * 1024)
+        .is_ok_and(|o| o.status.success())
 }
 
 pub fn obs_recording_status(home: Option<&Path>) -> Value {

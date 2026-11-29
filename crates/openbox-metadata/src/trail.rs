@@ -38,7 +38,7 @@ pub fn parse_ra_timestamp(raw: &str) -> Option<Timestamp> {
     if text.is_empty() {
         return None;
     }
-    if text.len() == 19 {
+    if text.is_ascii() && text.len() == 19 {
         let sep = text.as_bytes()[10];
         if sep == b' ' || sep == b'T' {
             let iso = format!("{}T{}", &text[..10], &text[11..]);

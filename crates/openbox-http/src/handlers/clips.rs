@@ -17,7 +17,7 @@ use openbox_runtime::AppState;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::handlers::projection::find_game_index_in_state;
+use crate::handlers::projection::{find_game_index_in_state, find_game_index_in_state_strict};
 use crate::handlers::shared::{RequestCtx, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
@@ -227,28 +227,26 @@ fn game_from_query(state: &Value, ctx: &RequestCtx<'_>) -> Result<Value, ApiErro
         if let Ok(n) = id.parse::<i64>() {
             payload.insert("id".into(), json!(n));
         } else {
-            payload.insert("game_id".into(), Value::String(id));
+            payload.insert("id".into(), Value::String(id));
         }
     }
-    let idx = find_game_index_in_state(state, &payload)
-        .map_err(|_| ApiError::new(400, "GAME_NOT_FOUND", "Game not found."))?;
+    let idx = find_game_index_in_state_strict(state, &payload)?;
     state
         .get("games")
         .and_then(Value::as_array)
         .and_then(|a| a.get(idx))
         .cloned()
-        .ok_or_else(|| ApiError::new(400, "GAME_NOT_FOUND", "Game not found."))
+        .ok_or_else(|| ApiError::bad_request("Game not found"))
 }
 
 fn game_from_payload(state: &Value, payload: &Map<String, Value>) -> Result<Value, ApiError> {
-    let idx = find_game_index_in_state(state, payload)
-        .map_err(|_| ApiError::new(400, "GAME_NOT_FOUND", "Game not found."))?;
+    let idx = find_game_index_in_state_strict(state, payload)?;
     state
         .get("games")
         .and_then(Value::as_array)
         .and_then(|a| a.get(idx))
         .cloned()
-        .ok_or_else(|| ApiError::new(400, "GAME_NOT_FOUND", "Game not found."))
+        .ok_or_else(|| ApiError::bad_request("Game not found"))
 }
 
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
@@ -328,7 +326,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(p) => p,
                 Err(err) => {
                     return Some(api_error_response(
-                        &ApiError::not_found(err),
+                        &ApiError::bad_request(err),
                         ctx.request_id,
                         ctx.instance,
                     ));
@@ -469,11 +467,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     if !clips.is_array() {
                         *clips = Value::Array(Vec::new());
                     }
-                    let arr = clips.as_array_mut().unwrap();
-                    arr.push(clip_c);
-                    if arr.len() > MAX_CLIPS_PER_GAME {
-                        let drop_n = arr.len() - MAX_CLIPS_PER_GAME;
-                        arr.drain(..drop_n);
+                    if let Some(arr) = clips.as_array_mut() {
+                        arr.push(clip_c);
+                        if arr.len() > MAX_CLIPS_PER_GAME {
+                            let drop_n = arr.len() - MAX_CLIPS_PER_GAME;
+                            arr.drain(..drop_n);
+                        }
                     }
                     if !fallback {
                         g.insert("video_recording".into(), Value::String(path_c));

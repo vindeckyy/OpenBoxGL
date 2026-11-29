@@ -48,12 +48,13 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    grouped
+                    if let Some(arr) = grouped
                         .entry(root)
                         .or_insert_with(|| Value::Array(Vec::new()))
                         .as_array_mut()
-                        .unwrap()
-                        .push(job);
+                    {
+                        arr.push(job);
+                    }
                 }
                 obj.insert("grouped_by_root".into(), Value::Object(grouped));
             }

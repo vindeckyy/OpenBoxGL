@@ -19,8 +19,8 @@ fn stamp(value: &str) -> (i64, String) {
     {
         return (ts.as_second(), value.to_owned());
     }
-    if trimmed.len() >= 10
-        && let Ok(d) = trimmed[..10].parse::<Date>()
+    if let Some(prefix) = trimmed.get(..10)
+        && let Ok(d) = prefix.parse::<Date>()
         && let Ok(ts) = jiff::tz::TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0))
     {
         return (ts.as_second(), value.to_owned());

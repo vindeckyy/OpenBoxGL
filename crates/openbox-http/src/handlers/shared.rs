@@ -9,6 +9,28 @@ use openbox_core::ApiError;
 use openbox_runtime::AppState;
 use serde_json::{Map, Value};
 
+pub struct OwnedRequestCtx {
+    pub app: Arc<AppState>,
+    pub path: String,
+    pub query: String,
+    pub instance: String,
+    pub request_id: String,
+    pub headers: HeaderMap,
+}
+
+impl OwnedRequestCtx {
+    pub fn as_ctx(&self) -> RequestCtx<'_> {
+        RequestCtx {
+            app: Arc::clone(&self.app),
+            path: &self.path,
+            query: &self.query,
+            instance: &self.instance,
+            request_id: &self.request_id,
+            headers: &self.headers,
+        }
+    }
+}
+
 pub struct RequestCtx<'a> {
     pub app: Arc<AppState>,
     pub path: &'a str,

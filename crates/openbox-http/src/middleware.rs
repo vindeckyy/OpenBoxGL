@@ -44,7 +44,13 @@ pub fn is_static_asset_path(path: &str) -> bool {
     let Some(name) = path.strip_prefix("/static/") else {
         return false;
     };
-    if name.contains('/') || name.is_empty() {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
         return false;
     }
     name.ends_with(".js") || name.ends_with(".svg") || name == "app.css" || name == "logo.png"
@@ -73,24 +79,36 @@ pub fn is_loopback_host(headers: &HeaderMap) -> bool {
     if host.is_empty() {
         return false;
     }
-    let hostname = if host.starts_with('[') {
-        match host.find(']') {
-            Some(end) => &host[1..end],
-            None => host.trim_matches(|c| c == '[' || c == ']'),
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return false;
+            }
         }
-    } else if host.matches(':').count() == 1 {
-        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
-    } else if host.contains("::") && host.matches(':').count() > 1 {
-        host
-    } else if let Some((left, right)) = host.rsplit_once(':')
-        && !right.is_empty()
-        && right.chars().all(|c| c.is_ascii_digit())
-    {
-        left.trim_matches(|c| c == '[' || c == ']')
+        inside
+    } else if host == "::1" {
+        "::1"
+    } else if let Some((left, port_str)) = host.split_once(':') {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return false;
+        }
+        left
     } else {
-        host.trim_matches(|c| c == '[' || c == ']')
+        host
     };
-    let lower = hostname.trim().to_ascii_lowercase();
+    let lower = hostname.to_ascii_lowercase();
     LOOPBACK_HOSTS.contains(&lower.as_str())
 }
 
@@ -347,6 +365,7 @@ impl AuthRateLimiter {
         expected: &str,
         provided: &str,
         client_ip: IpAddr,
+        request_id: &str,
         instance: &str,
     ) -> Option<Response> {
         let eq = provided.len() == expected.len()
@@ -364,6 +383,7 @@ impl AuthRateLimiter {
                     "error": "Too many authentication failures. Try again later.",
                     "code": "RATE_LIMITED",
                     "retry_after": secs,
+                    "request_id": request_id,
                 }),
                 instance,
                 &[(RETRY_AFTER.as_str(), s.as_str())],
@@ -380,6 +400,12 @@ impl AuthRateLimiter {
     fn record_failure(&self, ip: IpAddr) -> Option<u64> {
         let now = Instant::now();
         let mut guard = self.failures.lock();
+        if guard.len() >= 256 {
+            guard.retain(|_, attempts| {
+                attempts.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+                !attempts.is_empty()
+            });
+        }
         let attempts = guard.entry(ip).or_default();
         attempts.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
         attempts.push(now);

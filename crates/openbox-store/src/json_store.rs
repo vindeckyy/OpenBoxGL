@@ -732,7 +732,7 @@ fn resolve_portable_paths(state: &mut Value) {
 }
 
 #[derive(Debug, Default)]
-struct StoreCache {
+pub(crate) struct StoreCache {
     state: Option<Arc<Value>>,
     signature: Option<FileSignature>,
     committed_digest: Option<[u8; 16]>,
@@ -990,6 +990,9 @@ impl JsonStateStore {
             .tempfile_in(parent)?;
         let bak_temp_path = bak_tmp.into_temp_path();
         fs::copy(&temp_path, &bak_temp_path)?;
+        if let Ok(bak_f) = File::open(&bak_temp_path) {
+            let _ = bak_f.sync_all();
+        }
         set_mode(&bak_temp_path, 0o600)?;
         bak_temp_path
             .persist(&self.backup_path)
@@ -1114,19 +1117,27 @@ impl JsonStateStore {
             .collect()
     }
 
-    /// Zero-copy read-only snapshot (`Arc::clone`). Never mutates disk unless normalization is needed.
-    pub fn load_readonly(&self) -> Result<Arc<Value>, StateError> {
+    fn load_readonly_locked(
+        &self,
+    ) -> Result<
+        (
+            Arc<Value>,
+            openbox_core::locking::OrderedMutexGuard<'_, StoreCache, 20>,
+        ),
+        StateError,
+    > {
         let mut cache = self.thread_lock.lock();
         let sig = self.signature();
         if let Some(ref cached) = cache.state
             && sig == cache.signature
         {
-            return Ok(Arc::clone(cached));
+            return Ok((Arc::clone(cached), cache));
         }
         let _flock = file_lock(&self.lock_path, true, DEFAULT_LOCK_TIMEOUT)?;
         let (state, changed) = self.load_unlocked()?;
-        if changed {
-            return self.write_unlocked(&mut cache, state, None);
+        if changed && !is_library_frozen() {
+            let arc = self.write_unlocked(&mut cache, state, None)?;
+            return Ok((arc, cache));
         }
         let digest = state_digest(&state);
         let arc = Arc::new(state);
@@ -1134,6 +1145,12 @@ impl JsonStateStore {
         cache.signature = self.signature();
         cache.committed_digest = Some(digest);
         cache.reindex();
+        Ok((arc, cache))
+    }
+
+    /// Zero-copy read-only snapshot (`Arc::clone`). Never mutates disk unless normalization is needed.
+    pub fn load_readonly(&self) -> Result<Arc<Value>, StateError> {
+        let (arc, _cache) = self.load_readonly_locked()?;
         Ok(arc)
     }
 
@@ -1144,16 +1161,14 @@ impl JsonStateStore {
     /// O(1) lookup of a game's array index by `game_id`.
     pub fn get_game_index_by_id(&self, game_id: &str) -> Result<Option<usize>, StateError> {
         let needle = game_id.trim();
-        let _arc = self.load_readonly()?;
-        let cache = self.thread_lock.lock();
+        let (_arc, cache) = self.load_readonly_locked()?;
         Ok(cache.games_by_id.get(needle).copied())
     }
 
     /// O(1) lookup of a game by `game_id`.
     pub fn get_game_by_id(&self, game_id: &str) -> Result<Option<Value>, StateError> {
         let needle = game_id.trim();
-        let arc = self.load_readonly()?;
-        let cache = self.thread_lock.lock();
+        let (arc, cache) = self.load_readonly_locked()?;
         let Some(&idx) = cache.games_by_id.get(needle) else {
             return Ok(None);
         };
@@ -1167,8 +1182,7 @@ impl JsonStateStore {
     /// O(1) lookup of all games for a platform.
     pub fn get_games_by_platform(&self, platform: &str) -> Result<Vec<Value>, StateError> {
         let needle = platform.trim();
-        let arc = self.load_readonly()?;
-        let cache = self.thread_lock.lock();
+        let (arc, cache) = self.load_readonly_locked()?;
         let Some(indices) = cache.games_by_platform.get(needle) else {
             return Ok(Vec::new());
         };
@@ -1264,8 +1278,8 @@ impl JsonStateStore {
         if version == 6 {
             let bytes = fs::read(&self.backup_path)?;
             openbox_io::atomic_write_bytes(&self.path, &bytes, 0o600)?;
-            drop(cache);
-            let (maybe_state, _report) = crate::library_v7::migrate_unlocked_inner(self)?;
+            let (maybe_state, _report) =
+                crate::library_v7::migrate_unlocked_inner(self, &mut cache)?;
             return maybe_state.ok_or_else(|| {
                 StateError::Corrupt(format!(
                     "The last-known-good state is also unusable: {}",
@@ -1313,10 +1327,9 @@ impl JsonStateStore {
     }
 
     pub fn migrate_primary_to_v7(&self) -> Result<(Option<Value>, Option<Value>), StateError> {
-        let _cache = self.thread_lock.lock();
+        let mut cache = self.thread_lock.lock();
         let _flock = file_lock(&self.lock_path, true, DEFAULT_LOCK_TIMEOUT)?;
-        drop(_cache);
-        crate::library_v7::migrate_unlocked_inner(self)
+        crate::library_v7::migrate_unlocked_inner(self, &mut cache)
     }
 }
 
@@ -1325,22 +1338,24 @@ pub fn secure_text_write(path: &Path, value: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Helper used by `library_v7::migrate_unlocked_inner` to write a migrated state while refreshing store cache.
-pub(crate) fn commit_migrated_state(
+/// Helper used by `library_v7::migrate_unlocked_inner` to write a migrated state while already holding `thread_lock` and `_flock`.
+pub(crate) fn commit_migrated_state_locked(
     store: &JsonStateStore,
+    cache: &mut StoreCache,
     state: &mut Value,
 ) -> Result<(), StateError> {
-    let mut cache = store.thread_lock.lock();
     let owned = std::mem::replace(state, Value::Null);
-    let arc = store.write_unlocked(&mut cache, owned, None)?;
+    let arc = store.write_unlocked(cache, owned, None)?;
     *state = (*arc).clone();
     Ok(())
 }
 
-/// Ensure a data directory's legacy file is not lost when migrating from schema 6.
-pub(crate) fn snapshot_before_migration(store: &JsonStateStore) -> Option<String> {
-    let mut cache = store.thread_lock.lock();
-    store.rotate_snapshots_locked(&mut cache, true);
+/// Ensure a data directory's legacy file is not lost when migrating from schema 6 (caller holds `thread_lock` and `_flock`).
+pub(crate) fn snapshot_before_migration_locked(
+    store: &JsonStateStore,
+    cache: &mut StoreCache,
+) -> Option<String> {
+    store.rotate_snapshots_locked(cache, true);
     store
         .snapshots()
         .first()

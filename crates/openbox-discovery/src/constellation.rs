@@ -197,10 +197,8 @@ fn parse_date_ordinal(value: Option<&Value>) -> Option<i64> {
         jiff::tz::TimeZone::UTC.to_datetime(ts).date()
     } else if let Ok(dt) = raw.replace(' ', "T").parse::<DateTime>() {
         dt.date()
-    } else if raw.len() >= 10 {
-        raw[..10].parse::<Date>().ok()?
     } else {
-        return None;
+        raw.get(..10)?.parse::<Date>().ok()?
     };
     let ts = jiff::tz::TimeZone::UTC
         .to_timestamp(d.at(0, 0, 0, 0))

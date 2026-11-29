@@ -2,7 +2,7 @@
 //! Mirrors `Handler.send_file`, `_api_get_index`, `_api_get_static`, `_api_get_locale`, `_api_get_favicon`.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -13,9 +13,28 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
+use bytes::Bytes;
+use futures_util::stream::try_unfold;
 use openbox_core::ApiError;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::middleware::{api_error_response, apply_security_headers, bytes_response};
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn etag_matches(header_val: &str, expected: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/")
+            .or_else(|| t.strip_prefix("w/"))
+            .unwrap_or(t)
+    }
+    let target = strip_weak(expected);
+    header_val.split(',').any(|item| {
+        let trimmed = item.trim();
+        trimmed == "*" || strip_weak(trimmed) == target
+    })
+}
 
 fn format_http_date(secs: i64) -> String {
     jiff::Timestamp::from_second(secs)
@@ -74,7 +93,7 @@ pub fn send_file(
         .get(IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !inm.is_empty() && inm.split(',').any(|item| item.trim() == etag) {
+    if !inm.is_empty() && etag_matches(inm, &etag) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         apply_security_headers(resp.headers_mut(), &content_type, cache_control, frameable);
@@ -150,6 +169,12 @@ pub fn send_file(
                 );
             };
             start = size.saturating_sub(suffix);
+        } else {
+            return api_error_response(
+                &ApiError::range_parse("Invalid byte range."),
+                request_id,
+                instance,
+            );
         }
         if size == 0 || start >= size || end < start {
             let mut resp = Response::new(Body::empty());
@@ -167,25 +192,54 @@ pub fn send_file(
     }
 
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let mut buf = vec![0u8; length as usize];
-    if length > 0 {
-        let Ok(mut file) = File::open(path) else {
+    let body = if length == 0 {
+        Body::empty()
+    } else {
+        let Ok(file) = File::open(path) else {
             return api_error_response(
                 &ApiError::route_not_found("Not found"),
                 request_id,
                 instance,
             );
         };
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-            return api_error_response(
-                &ApiError::route_not_found("Not found"),
-                request_id,
-                instance,
-            );
-        }
-    }
+        // Stream lazily in 64 KiB chunks so large videos/ROMs/manuals never buffer in RAM.
+        let state = (Some(file), None::<tokio::fs::File>, start, length);
+        let stream = try_unfold(
+            state,
+            |(mut std_opt, mut async_opt, seek_pos, remaining)| async move {
+                if remaining == 0 {
+                    return Ok::<Option<(Bytes, _)>, std::io::Error>(None);
+                }
+                let mut f = match async_opt.take() {
+                    Some(af) => af,
+                    None => {
+                        let std_file = std_opt
+                            .take()
+                            .ok_or_else(|| std::io::Error::other("missing file handle"))?;
+                        let mut af = tokio::fs::File::from_std(std_file);
+                        if seek_pos > 0 {
+                            af.seek(SeekFrom::Start(seek_pos)).await?;
+                        }
+                        af
+                    }
+                };
+                let to_read = (remaining as usize).min(STREAM_CHUNK_BYTES);
+                let mut chunk = vec![0u8; to_read];
+                let n = f.read(&mut chunk).await?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                chunk.truncate(n);
+                Ok(Some((
+                    Bytes::from(chunk),
+                    (None, Some(f), 0, remaining - (n as u64)),
+                )))
+            },
+        );
+        Body::from_stream(stream)
+    };
 
-    let mut resp = Response::new(Body::from(buf));
+    let mut resp = Response::new(body);
     *resp.status_mut() = status;
     apply_security_headers(resp.headers_mut(), &content_type, cache_control, frameable);
     resp.headers_mut()
@@ -262,7 +316,32 @@ pub fn serve_public_route(
         }
         p if p.starts_with("/locales/") => {
             let name = p.strip_prefix("/locales/")?;
-            if name.contains('/') || !name.ends_with(".json") {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+                || name == "."
+                || name == ".."
+                || !name.ends_with(".json")
+            {
+                return Some(api_error_response(
+                    &ApiError::route_not_found("Not found"),
+                    request_id,
+                    instance,
+                ));
+            }
+            let base = root_dir.join("locales");
+            let target = base.join(name);
+            let (Ok(canon_base), Ok(canon_target)) =
+                (std::fs::canonicalize(&base), std::fs::canonicalize(&target))
+            else {
+                return Some(api_error_response(
+                    &ApiError::route_not_found("Not found"),
+                    request_id,
+                    instance,
+                ));
+            };
+            if !canon_target.starts_with(&canon_base) {
                 return Some(api_error_response(
                     &ApiError::route_not_found("Not found"),
                     request_id,
@@ -271,7 +350,7 @@ pub fn serve_public_route(
             }
             Some(send_file(
                 req_headers,
-                &root_dir.join("locales").join(name),
+                &canon_target,
                 Some("application/json; charset=utf-8"),
                 None,
                 false,
@@ -281,7 +360,13 @@ pub fn serve_public_route(
         }
         p if p.starts_with("/static/") => {
             let name = p.strip_prefix("/static/")?;
-            if name.contains('/') || name.is_empty() {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+                || name == "."
+                || name == ".."
+            {
                 return Some(api_error_response(
                     &ApiError::route_not_found("Not found"),
                     request_id,
@@ -312,9 +397,27 @@ pub fn serve_public_route(
                     instance,
                 ));
             };
+            let base = root_dir.join("static");
+            let target = base.join(name);
+            let (Ok(canon_base), Ok(canon_target)) =
+                (std::fs::canonicalize(&base), std::fs::canonicalize(&target))
+            else {
+                return Some(api_error_response(
+                    &ApiError::route_not_found("Not found"),
+                    request_id,
+                    instance,
+                ));
+            };
+            if !canon_target.starts_with(&canon_base) {
+                return Some(api_error_response(
+                    &ApiError::route_not_found("Not found"),
+                    request_id,
+                    instance,
+                ));
+            }
             Some(send_file(
                 req_headers,
-                &root_dir.join("static").join(name),
+                &canon_target,
                 Some(ct),
                 Some("no-cache"),
                 false,

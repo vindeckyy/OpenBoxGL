@@ -648,14 +648,18 @@ fn validate_backup_entries(package: &mut ZipArchive<File>) -> Result<Vec<(String
 }
 
 fn load_backup_manifest(package: &mut ZipArchive<File>) -> Result<Value, ApiError> {
-    let mut entry = match package.by_name("manifest.json") {
+    let entry = match package.by_name("manifest.json") {
         Ok(e) => e,
         Err(_) => return Ok(json!({})),
     };
     let mut buf = Vec::new();
     entry
+        .take(1024 * 1024 + 1)
         .read_to_end(&mut buf)
         .map_err(|_| ApiError::bad_request("Backup manifest is invalid."))?;
+    if buf.len() > 1024 * 1024 {
+        return Err(ApiError::bad_request("Backup manifest is too large."));
+    }
     let val: Value = serde_json::from_slice(&buf)
         .map_err(|_| ApiError::bad_request("Backup manifest is invalid."))?;
     if !val.is_object() {
@@ -698,13 +702,17 @@ fn verify_manifest_files(
             ));
         };
         let sha = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
-        let sz = entry.get("size").and_then(Value::as_u64);
-        if !SHA256_RE.is_match(sha) || sz.is_none() {
+        let Some(sz) = entry.get("size").and_then(Value::as_u64) else {
+            return Err(ApiError::bad_request(format!(
+                "Backup manifest has no valid hash for {name}."
+            )));
+        };
+        if !SHA256_RE.is_match(sha) {
             return Err(ApiError::bad_request(format!(
                 "Backup manifest has no valid hash for {name}."
             )));
         }
-        entries.insert(name.to_owned(), (sz.unwrap(), sha.to_owned()));
+        entries.insert(name.to_owned(), (sz, sha.to_owned()));
     }
     let size_map: HashMap<&str, u64> = infos.iter().map(|(n, s)| (n.as_str(), *s)).collect();
     let members: HashSet<String> = infos
@@ -730,6 +738,7 @@ fn verify_manifest_files(
         )));
     }
     let mut verified = HashSet::new();
+    let mut total_verified: u64 = 0;
     for (name, (expected_sz, expected_sha)) in &entries {
         if size_map.get(name.as_str()).copied() != Some(*expected_sz) {
             return Err(ApiError::bad_request(format!(
@@ -741,6 +750,7 @@ fn verify_manifest_files(
             .map_err(|_| ApiError::bad_request("Backup archive is invalid."))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
+        let mut read_bytes: u64 = 0;
         loop {
             let n = entry
                 .read(&mut buf)
@@ -748,9 +758,21 @@ fn verify_manifest_files(
             if n == 0 {
                 break;
             }
+            read_bytes = read_bytes.saturating_add(n as u64);
+            total_verified = total_verified.saturating_add(n as u64);
+            if read_bytes > MAX_BACKUP_MEMBER_BYTES || read_bytes > *expected_sz {
+                return Err(ApiError::bad_request(format!(
+                    "Backup file {name} failed its size check; nothing was restored."
+                )));
+            }
+            if total_verified > MAX_BACKUP_TOTAL_BYTES {
+                return Err(ApiError::bad_request(
+                    "Backup expands beyond the allowed size.",
+                ));
+            }
             hasher.update(&buf[..n]);
         }
-        if hex::encode(hasher.finalize()) != *expected_sha {
+        if read_bytes != *expected_sz || hex::encode(hasher.finalize()) != *expected_sha {
             return Err(ApiError::bad_request(format!(
                 "Backup file {name} failed its SHA-256 check; nothing was restored."
             )));
@@ -863,13 +885,17 @@ pub fn restore_backup(
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         }
-        let mut entry = package
+        let entry = package
             .by_name("library.json")
             .map_err(|_| ApiError::bad_request("Backup library is invalid."))?;
         let mut raw = Vec::new();
         entry
+            .take(MAX_BACKUP_MEMBER_BYTES + 1)
             .read_to_end(&mut raw)
             .map_err(|_| ApiError::bad_request("Backup library is invalid."))?;
+        if raw.len() as u64 > MAX_BACKUP_MEMBER_BYTES {
+            return Err(ApiError::bad_request("Backup member is too large."));
+        }
         let archived: Value = serde_json::from_slice(&raw)
             .map_err(|_| ApiError::bad_request("Backup library is invalid."))?;
         let Some(archived_obj) = archived.as_object() else {
@@ -889,13 +915,17 @@ pub fn restore_backup(
 
     let mut archived_settings: Option<Map<String, Value>> = None;
     if restore_items.iter().any(|x| x == "settings") && member_names.contains("settings.json") {
-        let mut entry = package
+        let entry = package
             .by_name("settings.json")
             .map_err(|_| ApiError::bad_request("Backup settings are invalid."))?;
         let mut raw = Vec::new();
         entry
+            .take(MAX_BACKUP_MEMBER_BYTES + 1)
             .read_to_end(&mut raw)
             .map_err(|_| ApiError::bad_request("Backup settings are invalid."))?;
+        if raw.len() as u64 > MAX_BACKUP_MEMBER_BYTES {
+            return Err(ApiError::bad_request("Backup member is too large."));
+        }
         let parsed: Value = serde_json::from_slice(&raw)
             .map_err(|_| ApiError::bad_request("Backup settings are invalid."))?;
         let Some(obj) = parsed.as_object() else {
@@ -1024,13 +1054,17 @@ pub fn restore_backup(
                 return Err(ApiError::bad_request("Backup contains an unsafe path."));
             }
             if key == "plugins" && relative == "plugins-state.json" {
-                let mut entry = package
+                let entry = package
                     .by_name(&member)
                     .map_err(|_| ApiError::bad_request("Backup plugin state is invalid."))?;
                 let mut raw = Vec::new();
                 entry
+                    .take(MAX_BACKUP_MEMBER_BYTES + 1)
                     .read_to_end(&mut raw)
                     .map_err(|_| ApiError::bad_request("Backup plugin state is invalid."))?;
+                if raw.len() as u64 > MAX_BACKUP_MEMBER_BYTES {
+                    return Err(ApiError::bad_request("Backup member is too large."));
+                }
                 let mut payload: Value = serde_json::from_slice(&raw)
                     .map_err(|_| ApiError::bad_request("Backup plugin state is invalid."))?;
                 if !payload.is_object() {
@@ -1148,7 +1182,12 @@ pub fn diff_manifests(
         let parsed = package
             .by_name("library.json")
             .ok()
-            .and_then(|mut e| e.read_to_end(&mut raw).ok())
+            .and_then(|e| {
+                e.take(MAX_BACKUP_MEMBER_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .ok()
+            })
+            .filter(|_| raw.len() as u64 <= MAX_BACKUP_MEMBER_BYTES)
             .and_then(|_| serde_json::from_slice::<Value>(&raw).ok())
             .unwrap_or(Value::Null);
         library_index(&parsed)

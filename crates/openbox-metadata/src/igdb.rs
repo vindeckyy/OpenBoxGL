@@ -7,7 +7,7 @@ use openbox_io::ensure_env_loaded;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-use crate::http::{http_post_raw, py_round, urlencode};
+use crate::http::{HttpRequestOpts, http_post_raw, py_round, urlencode};
 
 pub const IGDB_ENDPOINT: &str = "https://api.igdb.com/v4";
 
@@ -73,8 +73,7 @@ pub fn access_token() -> Result<(String, String), String> {
             "Content-Type",
             "application/x-www-form-urlencoded".to_owned(),
         )],
-        30,
-        2 * 1024 * 1024,
+        HttpRequestOpts::new(30, 2 * 1024 * 1024),
     )?;
     if resp.status >= 400 {
         return Err(format!("IGDB token request failed (HTTP {}).", resp.status));
@@ -111,8 +110,7 @@ pub fn igdb_request(path: &str, query: &str) -> Result<Value, String> {
             ("Authorization", format!("Bearer {token}")),
             ("Accept", "application/json".to_owned()),
         ],
-        30,
-        8 * 1024 * 1024,
+        HttpRequestOpts::new(30, 8 * 1024 * 1024),
     )?;
     if resp.status >= 400 {
         return Err(format!("IGDB request failed (HTTP {}).", resp.status));

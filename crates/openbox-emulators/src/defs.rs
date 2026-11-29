@@ -24,8 +24,9 @@ pub const RETROARCH_CORE_TOKEN: &str = "{retroarch_core}";
 pub const RETROARCH_FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
 pub const AMBIGUOUS_DISC_EXTENSIONS: &[&str] = &[".bin", ".cue", ".iso"];
 
-static CORE_FILE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*_libretro\.(?:so|dylib)$").unwrap());
+static CORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*_libretro\.(?:so|dylib|dll)$").unwrap()
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StateConfig {
@@ -76,14 +77,21 @@ fn core_choice(raw: Option<&str>) -> String {
 fn strip_yaml_comment(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in line.chars() {
         if let Some(q) = quote {
             out.push(ch);
-            if ch == q {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
                 quote = None;
             }
+            escaped = false;
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
+            escaped = false;
             out.push(ch);
         } else if ch == '#' {
             break;
@@ -96,13 +104,56 @@ fn strip_yaml_comment(line: &str) -> String {
 
 fn unquote_yaml(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_owned();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
     }
     trimmed.to_owned()
+}
+
+fn split_unquoted_once(s: &str, delim: char) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            escaped = false;
+        } else if ch == delim {
+            return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+        }
+    }
+    None
 }
 
 fn parse_inline_list(raw: &str) -> Option<Vec<Value>> {
@@ -117,14 +168,21 @@ fn parse_inline_list(raw: &str) -> Option<Vec<Value>> {
     let mut items = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in inner.chars() {
         if let Some(q) = quote {
             cur.push(ch);
-            if ch == q {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
                 quote = None;
             }
+            escaped = false;
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
+            escaped = false;
             cur.push(ch);
         } else if ch == ',' {
             let s = unquote_yaml(&cur);
@@ -153,9 +211,40 @@ fn parse_inline_map(raw: &str) -> Option<Map<String, Value>> {
     if inner.is_empty() {
         return Some(out);
     }
-    for part in inner.split(',') {
-        if let Some((k, v)) = part.split_once(':') {
-            out.insert(k.trim().to_owned(), parse_yaml_scalar(v));
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            escaped = false;
+            cur.push(ch);
+        } else if ch == ',' {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    for part in parts {
+        if let Some((k, v)) = split_unquoted_once(&part, ':') {
+            let key = unquote_yaml(k.trim());
+            if !key.is_empty() {
+                out.insert(key, parse_yaml_scalar(v));
+            }
         }
     }
     Some(out)
@@ -207,11 +296,11 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
         if indent == 0 {
             current_subkey = None;
             if let Some(k) = trimmed.strip_suffix(':') {
-                let key = k.trim().to_owned();
+                let key = unquote_yaml(k.trim());
                 data.insert(key.clone(), Value::Null);
                 current_key = Some(key);
-            } else if let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim().to_owned();
+            } else if let Some((k, v)) = split_unquoted_once(trimmed, ':') {
+                let key = unquote_yaml(k.trim());
                 data.insert(key, parse_yaml_scalar(v));
                 current_key = None;
             }
@@ -239,8 +328,8 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
                     }
                 }
             }
-        } else if let Some((sk, sv)) = trimmed.split_once(':') {
-            let subkey = sk.trim().to_owned();
+        } else if let Some((sk, sv)) = split_unquoted_once(trimmed, ':') {
+            let subkey = unquote_yaml(sk.trim());
             if !data.get(top).is_some_and(Value::is_object) {
                 data.insert(top.clone(), Value::Object(Map::new()));
             }

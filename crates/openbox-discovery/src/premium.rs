@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use openbox_io::{DownloadOptions, download_file};
-use openbox_metadata::http::{block_on_io, http_get_raw, quote_path};
+use openbox_metadata::http::{HttpRequestOpts, block_on_io, http_get_raw, quote_path};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -411,8 +411,7 @@ pub fn download_steam_trailer(game: &mut Value, media_root: &Path) -> Result<Str
     let resp = http_get_raw(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        20,
-        4 * 1024 * 1024,
+        HttpRequestOpts::new(20, 4 * 1024 * 1024),
     )?;
     if resp.status >= 400 {
         return Err("Steam did not return app details.".to_owned());
@@ -485,8 +484,7 @@ pub fn download_gog_media(game: &mut Value, media_root: &Path) -> Result<Value, 
     let resp = http_get_raw(
         &url,
         &[("User-Agent", "OpenBox/1".to_owned())],
-        20,
-        4 * 1024 * 1024,
+        HttpRequestOpts::new(20, 4 * 1024 * 1024),
     )?;
     if resp.status >= 400 {
         return Err("GOG metadata lookup returned no product.".to_owned());

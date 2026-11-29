@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha1::{Digest as _, Sha1};
 
-use crate::http::{http_get_raw, quote_path, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw, quote_path, urlencode};
 use crate::screenscraper::clean_media_url as ss_clean_media_url;
 
 pub const SGDB_ENDPOINT: &str = "https://www.steamgriddb.com/api/v2";
@@ -139,8 +139,7 @@ pub fn sgdb_request(path: &str, params: Option<&[(&str, String)]>) -> Result<Val
         match http_get_raw(
             &url,
             &[("Authorization", auth.clone()), ("User-Agent", ua.clone())],
-            30,
-            8 * 1024 * 1024,
+            HttpRequestOpts::new(30, 8 * 1024 * 1024),
         ) {
             Ok(resp) => {
                 if resp.status == 401 || resp.status == 403 {

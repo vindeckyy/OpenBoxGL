@@ -1627,6 +1627,7 @@ pub fn restore_saves(
         slot_opt,
     )?;
 
+    let mut total_restored: u64 = 0;
     for (info, destination, base) in &destinations {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| SaveError::Io(e.to_string()))?;
@@ -1645,13 +1646,17 @@ pub fn restore_saves(
         let entry = pkg
             .by_name(&info.filename)
             .map_err(|e| SaveError::Invalid(e.to_string()))?;
-        atomic_copy_stream(
-            entry,
-            destination,
-            0o600,
-            Some(MAX_SAVE_ARCHIVE_MEMBER_BYTES as usize),
-        )
-        .map_err(|e| SaveError::Io(e.to_string()))?;
+        let remaining = MAX_SAVE_ARCHIVE_TOTAL_BYTES.saturating_sub(total_restored);
+        let max_this = MAX_SAVE_ARCHIVE_MEMBER_BYTES.min(remaining);
+        atomic_copy_stream(entry, destination, 0o600, Some(max_this as usize))
+            .map_err(|e| SaveError::Io(e.to_string()))?;
+        let actual_len = fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
+        total_restored = total_restored.saturating_add(actual_len);
+        if total_restored > MAX_SAVE_ARCHIVE_TOTAL_BYTES {
+            return Err(SaveError::Invalid(
+                "Save backup expands beyond the allowed size.".to_owned(),
+            ));
+        }
     }
     Ok(json!({
         "archive": arch_name,

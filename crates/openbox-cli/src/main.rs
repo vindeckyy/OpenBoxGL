@@ -2,20 +2,120 @@
 
 mod library_cmd;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use openbox_emulators::gamescope::{
+    OPENBOX_STEAM_GAME_ID, bigbox_launch_url, is_gamescope_guest, mark_process_windows, open_ui,
+};
+use openbox_http::handlers::launch::AUDIT_JOB_NAME;
+use openbox_http::handlers::library_health::{SCAN_JOB_NAME, run_health_scan_for};
 use openbox_http::{StranglerProxy, bind_loopback, dump_contracts_json, serve};
 use openbox_integrations::deeplinks::{dispatch_uri, run_keyboard_launcher};
 use openbox_integrations::themes::{ensure_stock_themes, write_native_background};
 use openbox_integrations::tray_recent::{RECENT_LIMIT, write_recent_games};
 use openbox_io::{append_diagnostic_line, bootstrap_env};
+use openbox_metadata::deals::{deals_due, refresh_deals_pass};
 use openbox_metadata::http::quote_path;
-use openbox_platform::{IS_LINUX, resolved_data_dir};
+use openbox_metadata::media::{cancel_media_queue_worker, start_media_queue_worker};
+use openbox_platform::{IS_LINUX, apply_macos_tool_path, resolved_data_dir};
 use openbox_plugins::host::emit_plugin_event;
 use openbox_runtime::AppState;
-use openbox_sync::backup::{create_backup, restore_backup};
+use openbox_runtime::commands::run_configured_commands;
+use openbox_sync::backup::{
+    AUTO_BACKUP_ITEMS, AUTO_BACKUP_KEEP, auto_backup_due, create_backup, restore_backup,
+};
+use openbox_sync::library_health::{normalize_rescan_setting, rescan_due};
+use openbox_sync::save_vault::{auto_vault_due, run_auto_vault_pass};
+use serde_json::json;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
+
+struct MsgVisitor(String);
+
+impl Visit for MsgVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        } else {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_owned();
+        } else {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+}
+
+struct OpenBoxLogLayer {
+    data_dir: PathBuf,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OpenBoxLogLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = MsgVisitor(String::new());
+        event.record(&mut visitor);
+        if visitor.0.is_empty() {
+            return;
+        }
+        let level = event.metadata().level().as_str();
+        let target = event.metadata().target();
+        let line = if target == "openbox_server" {
+            visitor.0
+        } else {
+            format!("[{target}] {}", visitor.0)
+        };
+        append_diagnostic_line(&self.data_dir, level, &line);
+    }
+}
+
+fn init_logging(data_dir: &Path) {
+    let default_level = if std::env::var("OPENBOX_DEBUG").is_ok_and(|v| !v.trim().is_empty()) {
+        "debug"
+    } else {
+        "info"
+    };
+    let file_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let file_layer = tracing_subscriber::Layer::with_filter(
+        OpenBoxLogLayer {
+            data_dir: data_dir.to_path_buf(),
+        },
+        file_filter,
+    );
+    let stderr_opt = std::env::var("RUST_LOG").ok().and_then(|v| {
+        if v.trim().is_empty() {
+            None
+        } else {
+            EnvFilter::try_from_default_env().ok().map(|f| {
+                tracing_subscriber::Layer::with_filter(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .with_target(true),
+                    f,
+                )
+            })
+        }
+    });
+    let _ = tracing_subscriber::registry()
+        .with(file_layer)
+        .with(stderr_opt)
+        .try_init();
+}
 
 fn resolve_root_dir() -> PathBuf {
     if let Ok(env_root) = std::env::var("OPENBOX_ROOT")
@@ -69,7 +169,14 @@ fn main() {
     let _ = std::fs::create_dir_all(&data_dir);
     ensure_stock_themes(&data_dir.join("themes"), &root_dir);
     bootstrap_env(Some(&data_dir));
-    append_diagnostic_line(&data_dir, "INFO", "OpenBox Rust server starting");
+    apply_macos_tool_path();
+    init_logging(&data_dir);
+    tracing::info!("OpenBox Rust server starting");
+    if std::env::var("OPENBOX_ENABLE_V1_API").is_ok_and(|v| !v.trim().is_empty()) {
+        tracing::warn!(
+            "OPENBOX_ENABLE_V1_API is deprecated and retired in 3.0 (ADR 0091/0099); v1 routes are disabled."
+        );
+    }
 
     for rel in [
         "plugins/data",
@@ -149,7 +256,7 @@ fn main() {
             Ok(())
         };
 
-        if let Err(err) = app.transact_local_state(bootstrap) {
+        if let Err(err) = app.transact_state(bootstrap) {
             match &err {
                 openbox_store::StateError::FutureVersion(_)
                 | openbox_store::StateError::SchemaTooOld(_) => {
@@ -159,11 +266,25 @@ fn main() {
                     app.startup_errors
                         .lock()
                         .push(format!("Library data could not be read: {err}"));
-                    if app.store.recover().is_ok() {
-                        let _ = app.transact_local_state(bootstrap);
-                        app.startup_errors.lock().push(
-                            "Library data was restored from the last-known-good backup.".to_owned(),
-                        );
+                    match app.store.recover() {
+                        Err(rec_err) => {
+                            app.startup_errors
+                                .lock()
+                                .push(format!("Recovery failed: {rec_err}"));
+                        }
+                        Ok(_) => match app.transact_state(bootstrap) {
+                            Ok(_) => {
+                                app.startup_errors.lock().push(
+                                    "Library data was restored from the last-known-good backup."
+                                        .to_owned(),
+                                );
+                            }
+                            Err(init_err) => {
+                                app.startup_errors.lock().push(format!(
+                                    "Recovered library data could not be initialized: {init_err}"
+                                ));
+                            }
+                        },
                     }
                 }
             }
@@ -191,46 +312,50 @@ fn main() {
                 st["active_sessions"] = serde_json::Value::Array(combined);
                 Ok(())
             });
-            let mut reg = app.registry.lock();
-            for sess in reattached {
+            for sess in &reattached {
                 if let Some(lid) = sess.get("launch_id").and_then(serde_json::Value::as_str) {
-                    reg.running.insert(lid.to_owned(), sess);
+                    app.registry
+                        .lock()
+                        .running
+                        .insert(lid.to_owned(), sess.clone());
+                    openbox_emulators::spawn_reattached_session_watcher(&app, sess);
                 }
             }
         }
 
-        // Background maintenance scheduler (unlock due time capsules, refresh tray recent)
+        // Start durable media download queue worker
+        start_media_queue_worker(Arc::clone(&app));
+
+        // Run configured startup automation commands off the async executor
+        if let Ok(state) = app.load_state_view() {
+            let st_cmd = Arc::clone(&state);
+            drop(tokio::task::spawn_blocking(move || {
+                run_configured_commands(&st_cmd, "startup_commands");
+            }));
+        }
+
+        // Startup maintenance check (on_startup health scan, due capsules/vault/deals/backup)
+        let init_sched_app = Arc::clone(&app);
+        drop(tokio::task::spawn_blocking(move || {
+            run_maintenance_tick(&init_sched_app, true);
+        }));
+
+        // Background hourly maintenance scheduler (wakes immediately on shutdown)
         let sched_app = Arc::clone(&app);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(3600));
-            ticker.tick().await; // skip immediate tick; startup just refreshed tray recent
+            ticker.tick().await; // skip immediate tick; startup pass above already ran
             loop {
-                ticker.tick().await;
-                let app_ref = Arc::clone(&sched_app);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(state) = app_ref.load_state_view() {
-                        let _ = write_recent_games(&app_ref.data_dir, &state, RECENT_LIMIT);
-                        let has_locked = state
-                            .get("time_capsules")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|c| {
-                                    c.get("opened_at")
-                                        .and_then(serde_json::Value::as_str)
-                                        .is_none_or(str::is_empty)
-                                })
-                            });
-                        if has_locked {
-                            let _ = app_ref.transact_state(|st| {
-                                let _ = openbox_discovery::playerlog::unlock_due_capsules(
-                                    st, None, None,
-                                );
-                                Ok(())
-                            });
-                        }
+                tokio::select! {
+                    _ = sched_app.shutdown_notify.notified() => break,
+                    _ = ticker.tick() => {
+                        let app_ref = Arc::clone(&sched_app);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            run_maintenance_tick(&app_ref, false);
+                        })
+                        .await;
                     }
-                })
-                .await;
+                }
             }
         });
 
@@ -311,6 +436,57 @@ fn main() {
         let _ = std::io::stdout().flush();
         tracing::info!("OpenBox web UI URL: {safe_url}");
 
+        let force_game_mode = argv.iter().any(|a| a == "--game-mode");
+        let guest = is_gamescope_guest(force_game_mode);
+        let native_window = if argv.iter().any(|a| a == "--app-window") {
+            true
+        } else if argv.iter().any(|a| a == "--no-app-window") {
+            false
+        } else {
+            !guest
+        };
+        let (win_w, win_h) = parse_ui_dimensions(&argv);
+        if !argv.iter().any(|a| a == "--no-browser") {
+            let launch_url = bigbox_launch_url(
+                &format!("http://127.0.0.1:{}/?token={}", running.port, app.token),
+                &argv,
+            );
+            let opened = open_ui(
+                &launch_url,
+                guest,
+                force_game_mode,
+                native_window,
+                win_w,
+                win_h,
+            );
+            if opened.get("mode").and_then(serde_json::Value::as_str) == Some("kiosk")
+                && guest
+                && let Some(browser_pid) = opened
+                    .get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|p| p as u32)
+            {
+                let browser_name = opened
+                    .get("browser")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| Path::new(s).file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let class_hint = if browser_name.to_ascii_lowercase().contains("chrome") {
+                    "google-chrome".to_owned()
+                } else {
+                    browser_name
+                };
+                let _ = std::thread::Builder::new()
+                    .name("openbox-mark-windows".to_owned())
+                    .spawn(move || {
+                        let cls = (!class_hint.is_empty()).then_some(class_hint.as_str());
+                        let _ = mark_process_windows(browser_pid, OPENBOX_STEAM_GAME_ID, cls);
+                    });
+            }
+        }
+
         // Install SIGINT / SIGTERM graceful shutdown listener
         let shutdown_app = Arc::clone(&app);
         tokio::spawn(async move {
@@ -319,7 +495,14 @@ fn main() {
         });
 
         let serve_res = serve(running).await;
+
+        // Graceful shutdown sequence matching web_app.py
+        let running_ids: Vec<String> = app.registry.lock().running.keys().cloned().collect();
+        for lid in running_ids {
+            let _ = openbox_emulators::control_game_session(&app, &lid, "stop");
+        }
         openbox_emulators::reap_sessions_for_shutdown(&app);
+        let _ = cancel_media_queue_worker();
         emit_plugin_event(
             &app.data_dir.join("plugins"),
             "app_shutdown",
@@ -327,11 +510,194 @@ fn main() {
             None,
             Some(&app.root_dir),
         );
+        app.shutdown_webhooks(Duration::from_secs(2)).await;
+        app.jobs.cancel("auto-import");
+        app.jobs.shutdown();
+        let _ = std::fs::remove_file(app.data_dir.join("server.token"));
+        let _ = std::fs::remove_file(app.data_dir.join("server.port"));
+        if let Ok(state) = app.load_state_view() {
+            run_configured_commands(&state, "shutdown_commands");
+        }
         if let Err(err) = serve_res {
             tracing::error!("{err}");
             std::process::exit(1);
         }
     });
+}
+
+fn parse_ui_dimensions(argv: &[String]) -> (Option<u32>, Option<u32>) {
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    for (i, arg) in argv.iter().enumerate() {
+        if (arg == "--fullscreen-width" || arg == "--width")
+            && let Some(val) = argv.get(i + 1).and_then(|s| s.parse::<u32>().ok())
+        {
+            width = Some(val);
+        } else if (arg == "--fullscreen-height" || arg == "--height")
+            && let Some(val) = argv.get(i + 1).and_then(|s| s.parse::<u32>().ok())
+        {
+            height = Some(val);
+        } else if let Some(rest) = arg.strip_prefix("--resolution=").or_else(|| {
+            if arg == "--resolution" {
+                argv.get(i + 1).map(String::as_str)
+            } else {
+                None
+            }
+        }) && let Some((w_str, h_str)) = rest.to_ascii_lowercase().split_once('x')
+            && let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>())
+        {
+            width = Some(w);
+            height = Some(h);
+        }
+    }
+    (width, height)
+}
+
+fn queue_scheduled_scans(app: &Arc<AppState>) {
+    let app_scan = Arc::clone(app);
+    let _ = app
+        .jobs
+        .submit(SCAN_JOB_NAME, true, Some("health.scan"), None, move |_| {
+            run_health_scan_for(&app_scan)
+        });
+    let audit_state = app
+        .jobs
+        .snapshot(AUDIT_JOB_NAME)
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if audit_state != "queued" && audit_state != "running" {
+        let app_audit = Arc::clone(app);
+        let _ = app
+            .jobs
+            .submit(AUDIT_JOB_NAME, true, Some("setup.scan"), None, move |_| {
+                let st = app_audit.load_state().map_err(|e| e.to_string())?;
+                let games = st
+                    .get("games")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let profiles = st
+                    .get("profiles")
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let adapters = openbox_emulators::load_adapters(
+                    &app_audit.root_dir,
+                    Some(&app_audit.data_dir),
+                );
+                let rep = openbox_emulators::audit::audit_library(
+                    &games,
+                    &profiles,
+                    &adapters,
+                    &app_audit.data_dir,
+                    false,
+                );
+                openbox_emulators::audit::store_audit(&app_audit.data_dir, &rep)?;
+                Ok(json!({"game_count": rep["game_count"], "totals": rep["totals"]}))
+            });
+    }
+}
+
+fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
+    let Ok(state) = app.load_state_view() else {
+        return;
+    };
+    let _ = write_recent_games(&app.data_dir, &state, RECENT_LIMIT);
+    let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
+
+    let has_locked = state
+        .get("time_capsules")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.get("opened_at")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+        });
+    if has_locked {
+        let _ = app.transact_state(|st| {
+            let _ = openbox_discovery::playerlog::unlock_due_capsules(st, None, None);
+            Ok(())
+        });
+    }
+
+    if !on_startup && auto_backup_due(&settings) {
+        let items: Vec<String> = AUTO_BACKUP_ITEMS.iter().map(|s| (*s).to_owned()).collect();
+        if let Ok(archive) = create_backup(
+            &app.data_dir,
+            &state,
+            Some(&items),
+            AUTO_BACKUP_KEEP,
+            false,
+            2,
+        ) {
+            let now_iso = jiff::Timestamp::now().to_string();
+            let _ = app.transact_local_state(move |st| {
+                if let Some(root) = st.as_object_mut() {
+                    let s = root
+                        .entry("settings".to_owned())
+                        .or_insert_with(|| json!({}));
+                    if let Some(sm) = s.as_object_mut() {
+                        sm.insert("last_auto_backup".into(), json!(now_iso));
+                    }
+                }
+                Ok(())
+            });
+            let name = archive
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            app.publish_webhook_event(
+                "backup.created",
+                &json!({"archive_name": name, "items": items}),
+            );
+        }
+    }
+
+    if !on_startup && auto_vault_due(&app.data_dir, &settings) {
+        let vault_app = Arc::clone(app);
+        let _ = app
+            .jobs
+            .submit("save-vault-auto", false, None, None, move |jctx| {
+                let st = vault_app.load_state_view().map_err(|e| e.to_string())?;
+                Ok(run_auto_vault_pass(
+                    &vault_app.data_dir,
+                    &st,
+                    Some(jctx.cancel_flag()),
+                ))
+            });
+    }
+
+    if deals_due(&state, &settings) {
+        let deals_app = Arc::clone(app);
+        let _ = refresh_deals_pass(&app.data_dir, &state, &settings, None, move |updater| {
+            deals_app
+                .transact_state(|st| Ok(updater(st)))
+                .map(|(_, val)| val)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    if app.registry.lock().running.is_empty() {
+        let rescan_mode = normalize_rescan_setting(
+            settings
+                .get("health_rescan")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("weekly"),
+        );
+        let should_queue = if on_startup {
+            rescan_mode == "on_startup"
+        } else {
+            rescan_due(&settings)
+        };
+        if should_queue {
+            queue_scheduled_scans(app);
+        }
+    }
 }
 
 fn handle_cli_flags(argv: &[String], data_dir: &Path, root_dir: &Path) -> Option<i32> {
@@ -340,11 +706,17 @@ fn handle_cli_flags(argv: &[String], data_dir: &Path, root_dir: &Path) -> Option
         println!("Options:");
         println!("  -h, --help                 Show this help message and exit");
         println!("  --no-browser               Start server without opening a browser window");
+        println!("  --app-window               Open UI in a chrome-less app window");
+        println!("  --no-app-window            Open UI in a regular browser tab");
+        println!("  --bigbox                   Open straight into Big Box fullscreen mode");
         println!("  --game-mode                Force Steam Game Mode / Gamescope guest mode");
+        println!("  --width, --fullscreen-width <px>   UI window width");
+        println!("  --height, --fullscreen-height <px> UI window height");
+        println!("  --resolution <WxH>         UI window resolution (e.g. 1280x800)");
         println!("  --play <id>                Launch a game by stable id or numeric id");
         println!("  --uri <uri>                Dispatch an openbox:// deep link URI");
         println!("  --launcher                 Run the keyboard quick launcher (rofi/wofi)");
-        println!("  --backup [--items <list>]  Create a backup archive");
+        println!("  --backup [--items <list>] [--keep <n>]  Create a backup archive");
         println!("  --restore-backup <file>    Restore data from a backup archive");
         println!(
             "  --dump-contracts           Emit the canonical API/settings/catalog contract JSON"
@@ -390,6 +762,12 @@ fn handle_cli_flags(argv: &[String], data_dir: &Path, root_dir: &Path) -> Option
                     .collect()
             })
             .unwrap_or_else(|| vec!["library".to_owned(), "settings".to_owned()]);
+        let keep = argv
+            .iter()
+            .position(|a| a == "--keep")
+            .and_then(|pos| argv.get(pos + 1))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         let app = AppState::new(Some(data_dir.to_path_buf()), root_dir.to_path_buf(), None);
         let state = match app.load_state() {
             Ok(s) => s,
@@ -398,7 +776,7 @@ fn handle_cli_flags(argv: &[String], data_dir: &Path, root_dir: &Path) -> Option
                 return Some(1);
             }
         };
-        return match create_backup(data_dir, &state, Some(&items), 0, false, 2) {
+        return match create_backup(data_dir, &state, Some(&items), keep, false, 2) {
             Ok(archive) => {
                 println!("{}", archive.display());
                 Some(0)
@@ -454,5 +832,31 @@ async fn wait_for_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ui_dimensions_supports_width_height_and_resolution_flags() {
+        assert_eq!(
+            parse_ui_dimensions(&["--resolution=1920x1080".to_owned()]),
+            (Some(1920), Some(1080))
+        );
+        assert_eq!(
+            parse_ui_dimensions(&[
+                "--width".to_owned(),
+                "1280".to_owned(),
+                "--height".to_owned(),
+                "800".to_owned(),
+            ]),
+            (Some(1280), Some(800))
+        );
+        assert_eq!(
+            parse_ui_dimensions(&["--resolution".to_owned(), "2560X1440".to_owned()]),
+            (Some(2560), Some(1440))
+        );
     }
 }

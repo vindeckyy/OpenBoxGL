@@ -3,10 +3,13 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use openbox_runtime::AppState;
 use openbox_store::secure_text_write;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::router::{HttpState, build_router};
 use crate::strangler::StranglerProxy;
@@ -70,6 +73,8 @@ pub async fn serve(server: RunningServer) -> Result<(), String> {
     let router = build_router(server.http_state);
     let shutdown = Arc::clone(&app.shutdown_notify);
     let listener = server.listener;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let conn_drained = Arc::new(Notify::new());
 
     loop {
         tokio::select! {
@@ -85,7 +90,19 @@ pub async fn serve(server: RunningServer) -> Result<(), String> {
                 let _ = stream.set_nodelay(true);
                 let svc_router = router.clone();
                 let conn_shutdown = Arc::clone(&shutdown);
+                let conns = Arc::clone(&active_conns);
+                let drained = Arc::clone(&conn_drained);
+                conns.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(tokio::task::coop::unconstrained(async move {
+                    struct ConnGuard(Arc<AtomicUsize>, Arc<Notify>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                self.1.notify_waiters();
+                            }
+                        }
+                    }
+                    let _guard = ConnGuard(conns, drained);
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let service = hyper::service::service_fn(
                         move |req: hyper::Request<hyper::body::Incoming>| {
@@ -111,12 +128,24 @@ pub async fn serve(server: RunningServer) -> Result<(), String> {
                         }
                         _ = conn_shutdown.notified() => {
                             conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
+                            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
                         }
                     }
                 }));
             }
         }
+    }
+
+    app.sse.shutdown();
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while active_conns.load(Ordering::Acquire) > 0 {
+        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(remaining, conn_drained.notified()).await;
     }
 
     if let Some(proxy) = strangler {

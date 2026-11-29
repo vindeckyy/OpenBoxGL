@@ -1320,6 +1320,45 @@ pub fn find_game_index(games: &[Value], payload: &Map<String, Value>) -> Result<
     Err(ApiError::game_not_found("Game not found."))
 }
 
+pub fn find_game_index_strict(
+    games: &[Value],
+    payload: &Map<String, Value>,
+) -> Result<usize, ApiError> {
+    if payload
+        .get("game_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return find_game_index(games, payload)
+            .map_err(|_| ApiError::bad_request("Game not found"));
+    }
+    if let Some(id_val) = payload.get("id") {
+        let idx = id_val
+            .as_u64()
+            .map(|n| n as usize)
+            .or_else(|| id_val.as_str().and_then(|s| s.trim().parse().ok()));
+        if let Some(i) = idx
+            && i < games.len()
+        {
+            return Ok(i);
+        }
+    }
+    Err(ApiError::bad_request("Game not found"))
+}
+
+pub fn find_game_index_in_state_strict(
+    state: &Value,
+    payload: &Map<String, Value>,
+) -> Result<usize, ApiError> {
+    let games = state
+        .get("games")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    find_game_index_strict(games, payload)
+}
+
 pub fn games_by_id_map(games: &[Value]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for (i, g) in games.iter().enumerate() {

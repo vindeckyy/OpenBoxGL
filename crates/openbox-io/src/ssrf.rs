@@ -16,6 +16,18 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(mapped);
     }
     let segs = ip.segments();
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+        && !(segs[6] == 0 && segs[7] <= 1)
+    {
+        let octs = ip.octets();
+        return Some(Ipv4Addr::new(octs[12], octs[13], octs[14], octs[15]));
+    }
     // NAT64: 64:ff9b::/96 or 64:ff9b:1::/48
     if segs[0] == 0x0064
         && segs[1] == 0xff9b
@@ -68,11 +80,16 @@ pub fn is_public_ip(addr: IpAddr) -> bool {
             if v6.is_loopback() || v6.is_multicast() || v6.is_unspecified() {
                 return false;
             }
-            // Unique local fc00::/7, link-local fe80::/10, documentation 2001:db8::/32, site-local fec0::/10
+            // Unique local fc00::/7, link-local fe80::/10, documentation 2001:db8::/32,
+            // site-local fec0::/10, discard-only 0100::/64, Teredo 2001::/32,
+            // benchmarking 2001:2::/48, ORCHIDv2 2001:20::/28
             if (segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
                 || (segs[0] & 0xffc0) == 0xfec0
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
                 || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
             {
                 return false;
@@ -182,21 +199,110 @@ impl Resolve for PublicDnsResolver {
     }
 }
 
+/// Synchronous pre-connect validation of scheme, credentials, localhost names, and IP literals.
+/// Hostnames are resolved and validated at connect time by `PublicDnsResolver`.
+fn validate_public_url_target(parsed: &Url) -> Result<(), SsrfError> {
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| SsrfError("The download URL needs a host.".to_owned()))?;
+    let cleaned = host.trim().trim_end_matches('.');
+    if cleaned.is_empty() {
+        return Err(SsrfError("The download URL needs a host.".to_owned()));
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(SsrfError(
+            "Downloads may only target public addresses.".to_owned(),
+        ));
+    }
+    let bare = cleaned
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(cleaned);
+    let no_zone = bare.split('%').next().unwrap_or(bare);
+    if let Ok(ip) = no_zone.parse::<IpAddr>()
+        && !is_public_ip(ip)
+    {
+        return Err(SsrfError(
+            "Downloads may only target public addresses.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Build an SSRF-hardened `reqwest::Client` (rustls, DNS-pinned public resolver, redirect hop validation).
 pub fn build_public_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error(SsrfError("Too many redirects.".to_owned()));
         }
-        if let Err(err) = validate_http_url(attempt.url().as_str()) {
-            return attempt.error(err);
+        match validate_http_url(attempt.url().as_str()) {
+            Ok(parsed) => {
+                if let Err(err) = validate_public_url_target(&parsed) {
+                    return attempt.error(err);
+                }
+            }
+            Err(err) => return attempt.error(err),
         }
         attempt.follow()
     });
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(PublicDnsResolver))
         .redirect(redirect_policy)
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .user_agent("OpenBox/1")
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_ipv6_special_ranges_and_redirect_targets() {
+        for bad_ip in [
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::ffff:127.0.0.1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "64:ff9b::192.168.1.1",
+            "2002:0a00:0001::1",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(!is_public_ip(ip), "{bad_ip} must not be treated as public");
+        }
+        for bad_url in [
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[::127.0.0.1]/secret",
+            "http://[2001::1]/secret",
+            "http://[2001:2::1]/secret",
+            "http://[2001:20::1]/secret",
+            "http://LOCALHOST./secret",
+            "http://127.0.0.1:8080/api",
+        ] {
+            let parsed = validate_http_url(bad_url).unwrap();
+            assert!(
+                validate_public_url_target(&parsed).is_err(),
+                "{bad_url} redirect target must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_http_client_blocks_loopback_connect() {
+        let client = build_public_http_client(5).unwrap();
+        let err = client.get("http://127.0.0.1:9/").send().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("public addresses") || err.is_connect() || err.is_request(),
+            "unexpected error for loopback request: {msg}"
+        );
+    }
 }

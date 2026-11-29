@@ -251,8 +251,8 @@ fn clean_exclude(exclude: &Value) -> Result<Map<String, Value>, String> {
         if !cleaned.is_empty() {
             if was_list {
                 clean.insert(field.clone(), Value::Array(cleaned));
-            } else {
-                clean.insert(field.clone(), cleaned.into_iter().next().unwrap());
+            } else if let Some(first) = cleaned.into_iter().next() {
+                clean.insert(field.clone(), first);
             }
         }
     }

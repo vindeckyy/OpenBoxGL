@@ -30,8 +30,10 @@ fn empty_result(error: &str) -> Value {
         "game_ids": {},
         "truncated": false,
     });
-    if !error.is_empty() {
-        payload.as_object_mut().unwrap().insert(
+    if !error.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
             "error".to_owned(),
             Value::String(error.chars().take(500).collect()),
         );
@@ -174,7 +176,9 @@ pub fn merge_plugin_discovery(
     if !payload.is_object() {
         *payload = json!({});
     }
-    let root_obj = payload.as_object_mut().unwrap();
+    let Some(root_obj) = payload.as_object_mut() else {
+        return;
+    };
     if !root_obj
         .get("discovery_names")
         .is_some_and(Value::is_object)

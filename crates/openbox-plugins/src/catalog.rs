@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbox_io::{DownloadOptions, download_file};
-use openbox_metadata::http::{block_on_io, http_get_raw};
+use openbox_metadata::http::{HttpRequestOpts, block_on_io, http_get_raw};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -143,8 +143,11 @@ pub fn load_local_catalog(app_root: Option<&Path>) -> Vec<Value> {
 
 pub fn fetch_plugin_catalog(app_root: Option<&Path>) -> Vec<Value> {
     let headers = [("User-Agent", "OpenBox/1".to_owned())];
-    if let Ok(resp) = http_get_raw(REMOTE_CATALOG, &headers, 4 * 1024 * 1024, 20)
-        && resp.status == 200
+    if let Ok(resp) = http_get_raw(
+        REMOTE_CATALOG,
+        &headers,
+        HttpRequestOpts::new(20, 4 * 1024 * 1024),
+    ) && resp.status == 200
     {
         let digest = hex::encode(Sha256::digest(&resp.body));
         if digest == REMOTE_CATALOG_SHA256

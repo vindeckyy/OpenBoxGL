@@ -2,18 +2,21 @@
 //! persisted `active_sessions` lifecycle, crash-restart reconciliation, and shutdown reaping.
 //! Mirrors `pkg/state/launch.py`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use openbox_core::{ApiError, SESSION_ABANDONED, SESSION_ACTIVE, SESSION_STOPPING};
 use openbox_platform::{
-    process_alive, process_command_line, process_group_id, process_start_token,
-    resume_process_tree, suspend_process_tree, terminate_process_tree,
+    process_alive, process_command_argv, process_group_id, process_start_token,
+    resume_process_tree, suspend_process_tree, terminate_process_tree, user_symlink_component,
 };
-use openbox_runtime::{AppState, SessionEventParams};
+use openbox_runtime::{AppState, SessionEventParams, sse::ra_cache_snapshot};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -21,6 +24,174 @@ use crate::defs::{load_adapters, resolve_launch};
 use crate::gamescope::wrap_launch_command;
 use crate::perf::{apply_perf_profile, effective_profile_name, restore_perf_profile};
 use crate::tracking::close_store_client;
+
+#[derive(Default)]
+struct PauseTracker {
+    paused_at: Option<Instant>,
+    accumulated: Duration,
+}
+
+static PAUSE_TRACKERS: LazyLock<Mutex<HashMap<String, PauseTracker>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pause_tracker_set_paused(launch_id: &str, paused: bool) {
+    let mut guard = PAUSE_TRACKERS.lock();
+    let entry = guard.entry(launch_id.to_owned()).or_default();
+    if paused {
+        entry.paused_at.get_or_insert_with(Instant::now);
+    } else if let Some(since) = entry.paused_at.take() {
+        entry.accumulated += since.elapsed();
+    }
+}
+
+fn pause_tracker_take_duration(launch_id: &str) -> Duration {
+    let Some(mut tracker) = PAUSE_TRACKERS.lock().remove(launch_id) else {
+        return Duration::ZERO;
+    };
+    if let Some(since) = tracker.paused_at.take() {
+        tracker.accumulated += since.elapsed();
+    }
+    tracker.accumulated
+}
+
+fn game_screenshots_set(game: &Value) -> HashSet<String> {
+    game.get("screenshots")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ra_int(snapshot: Option<&Value>, key: &str) -> i64 {
+    snapshot
+        .and_then(|s| s.get(key))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|u| u as i64))
+                .or_else(|| v.as_str().and_then(|st| st.trim().parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+fn build_ra_recap_block(game: &Value, baseline: Option<&Value>, current: &Value) -> Value {
+    let tracked = game
+        .get("ra_game_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let available = current.as_object().is_some_and(|o| !o.is_empty());
+    let earned = ra_int(Some(current), "earned");
+    let earned_hardcore = ra_int(Some(current), "earned_hardcore");
+    let progress_pct = if available {
+        current
+            .get("progress_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let (earned_delta, earned_hardcore_delta) = match baseline {
+        None => (0, 0),
+        Some(base) => (
+            (earned - ra_int(Some(base), "earned")).max(0),
+            (earned_hardcore - ra_int(Some(base), "earned_hardcore")).max(0),
+        ),
+    };
+    json!({
+        "tracked": tracked,
+        "available": available,
+        "baseline": baseline.is_some(),
+        "earned": earned,
+        "earned_hardcore": earned_hardcore,
+        "total": ra_int(Some(current), "total"),
+        "progress_pct": progress_pct,
+        "mastered": available && current.get("mastered").and_then(Value::as_bool).unwrap_or(false),
+        "earned_delta": earned_delta,
+        "earned_hardcore_delta": earned_hardcore_delta,
+    })
+}
+
+fn resume_state_key_for_game(game: &Value) -> String {
+    let stable = game
+        .get("game_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !stable.is_empty() {
+        let mut safe: String = stable
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if matches!(safe.as_str(), "" | "." | "..") {
+            safe = "game".to_owned();
+        }
+        if safe != stable || safe.len() > 80 {
+            let digest = &hex::encode(Sha1::digest(stable.as_bytes()))[..12];
+            let prefix_max = 80 - digest.len() - 1;
+            let prefix: String = safe.chars().take(prefix_max).collect();
+            return format!("{prefix}-{digest}");
+        }
+        return safe;
+    }
+    let name = game.get("name").and_then(Value::as_str).unwrap_or("");
+    let path = game.get("path").and_then(Value::as_str).unwrap_or("");
+    hex::encode(Sha1::digest(format!("{name}|{path}").as_bytes()))[..16].to_owned()
+}
+
+fn resume_state_available_fast(data_dir: &Path, state: &Value, game: &Value) -> bool {
+    let enabled = state
+        .get("settings")
+        .and_then(|s| s.get("quick_resume_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !enabled {
+        return false;
+    }
+    let shelf = game.get("shelf").and_then(Value::as_bool).unwrap_or(false);
+    let manual = game
+        .get("manual_entry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gpath = game
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if shelf || manual || gpath.is_empty() || !Path::new(gpath).exists() {
+        return false;
+    }
+    let dir = data_dir
+        .join("resume_states")
+        .join(resume_state_key_for_game(game));
+    let meta_path = dir.join("state.json");
+    if user_symlink_component(&meta_path).is_some() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(file_rel) = meta.get("file").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(target) = openbox_platform::contained_path(&dir, &[file_rel]) else {
+        return false;
+    };
+    user_symlink_component(&target).is_none() && target.is_file()
+}
 
 pub fn cmd_fingerprint(args: &[String]) -> String {
     let joined = args.join("\0");
@@ -114,9 +285,13 @@ pub fn start_game_with_extra_args(
         .unwrap_or("")
         .to_owned();
 
-    // Prevent concurrent duplicate launches of the exact same game
+    let launch_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let shots_before = game_screenshots_set(&game);
+
+    // Atomically reserve a "starting" sentinel before resolving/spawning so concurrent
+    // double-launches cannot race past the check.
     {
-        let reg = app.registry.lock();
+        let mut reg = app.registry.lock();
         if reg
             .running
             .values()
@@ -124,7 +299,24 @@ pub fn start_game_with_extra_args(
         {
             return Err(ApiError::conflict("This game is already running."));
         }
+        reg.running.insert(
+            launch_id.clone(),
+            json!({
+                "launch_id": launch_id,
+                "id": index,
+                "game_id": gid,
+                "stable_game_id": gid,
+                "game": game_name,
+                "platform": platform,
+                "status": "starting",
+            }),
+        );
     }
+
+    let cleanup_sentinel = |launch_id: &str| {
+        app.registry.lock().running.remove(launch_id);
+        PAUSE_TRACKERS.lock().remove(launch_id);
+    };
 
     let profiles = state
         .get("profiles")
@@ -133,13 +325,19 @@ pub fn start_game_with_extra_args(
         .unwrap_or_default();
     let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
-    let mut plan = resolve_launch(&game, &profiles, &adapters, &app.data_dir, Some(&state))
-        .map_err(ApiError::bad_request)?;
+    let mut plan = match resolve_launch(&game, &profiles, &adapters, &app.data_dir, Some(&state)) {
+        Ok(p) => p,
+        Err(e) => {
+            cleanup_sentinel(&launch_id);
+            return Err(ApiError::bad_request(e));
+        }
+    };
     if !extra_args.is_empty() {
         plan.args.extend(extra_args.iter().cloned());
     }
     let final_args = wrap_launch_command(&plan.args, &game, &settings);
     if final_args.is_empty() {
+        cleanup_sentinel(&launch_id);
         return Err(ApiError::bad_request("Empty launch command."));
     }
 
@@ -161,15 +359,23 @@ pub fn start_game_with_extra_args(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ApiError::bad_request(format!("Could not launch {game_name}: {e}")))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if perf_applied {
+                let _ = restore_perf_profile(&profile_name, &state);
+            }
+            cleanup_sentinel(&launch_id);
+            return Err(ApiError::bad_request(format!(
+                "Could not launch {game_name}: {e}"
+            )));
+        }
+    };
 
     let pid = child.id() as i32;
     let pgid = process_group_id(pid);
     let start_tok = process_start_token(pid).unwrap_or_default();
     let fp = cmd_fingerprint(&final_args);
-    let launch_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let started_iso = jiff::Timestamp::now().to_string();
 
     let session_info = json!({
@@ -192,6 +398,58 @@ pub fn start_game_with_extra_args(
     {
         let mut reg = app.registry.lock();
         reg.running.insert(launch_id.clone(), session_info.clone());
+    }
+
+    // Spawn supervisor thread BEFORE announcing started or incrementing play count so thread
+    // creation failure never strands a zombie child or phantom session.
+    let app_sup = Arc::clone(app);
+    let lid_sup = launch_id.clone();
+    let gid_sup = gid.clone();
+    let name_sup = game_name.clone();
+    let plat_sup = platform.clone();
+    let started_sup = started_iso.clone();
+    let shots_sup = shots_before;
+    let prof_sup = if perf_applied {
+        Some(profile_name.clone())
+    } else {
+        None
+    };
+    let started_instant = Instant::now();
+    if let Err(err) = std::thread::Builder::new()
+        .name(format!("openbox-session-{lid_sup}"))
+        .spawn(move || {
+            let exit_code = match child.wait() {
+                Ok(status) => status.code().unwrap_or(0),
+                Err(_) => -1,
+            };
+            let paused_dur = pause_tracker_take_duration(&lid_sup);
+            let seconds = started_instant
+                .elapsed()
+                .saturating_sub(paused_dur)
+                .as_secs() as i64;
+            finish_session(
+                &app_sup,
+                &lid_sup,
+                &gid_sup,
+                &name_sup,
+                &plat_sup,
+                &started_sup,
+                exit_code,
+                seconds,
+                false,
+                prof_sup.as_deref(),
+                &shots_sup,
+            );
+        })
+    {
+        let _ = terminate_process_tree(pid, true, Some(pgid));
+        if perf_applied {
+            let _ = restore_perf_profile(&profile_name, &state);
+        }
+        cleanup_sentinel(&launch_id);
+        return Err(ApiError::bad_request(format!(
+            "Could not spawn session supervisor for {game_name}: {err}"
+        )));
     }
 
     let sess_persist = session_info.clone();
@@ -247,41 +505,6 @@ pub fn start_game_with_extra_args(
         }),
     );
 
-    // Spawn supervisor thread that waits for child exit and finalizes session bookkeeping
-    let app_sup = Arc::clone(app);
-    let lid_sup = launch_id.clone();
-    let gid_sup = gid.clone();
-    let name_sup = game_name.clone();
-    let plat_sup = platform.clone();
-    let started_sup = started_iso.clone();
-    let started_instant = Instant::now();
-    std::thread::Builder::new()
-        .name(format!("openbox-session-{lid_sup}"))
-        .spawn(move || {
-            let exit_code = match child.wait() {
-                Ok(status) => status.code().unwrap_or(0),
-                Err(_) => -1,
-            };
-            let seconds = started_instant.elapsed().as_secs() as i64;
-            finish_session(
-                &app_sup,
-                &lid_sup,
-                &gid_sup,
-                &name_sup,
-                &plat_sup,
-                &started_sup,
-                exit_code,
-                seconds,
-                false,
-                if perf_applied {
-                    Some(profile_name.as_str())
-                } else {
-                    None
-                },
-            );
-        })
-        .ok();
-
     Ok(json!({
         "launch_id": launch_id,
         "pid": pid,
@@ -304,7 +527,9 @@ fn finish_session(
     seconds: i64,
     timed_out: bool,
     perf_profile: Option<&str>,
+    shots_before: &HashSet<String>,
 ) {
+    let _ = pause_tracker_take_duration(launch_id);
     {
         let mut reg = app.registry.lock();
         reg.running.remove(launch_id);
@@ -361,6 +586,7 @@ fn finish_session(
         Ok(())
     });
 
+    let baseline = app.sse.pop_ra_baseline(launch_id);
     if let Ok((state, _)) = commit_res {
         if let Some(prof) = perf_profile {
             let _ = restore_perf_profile(prof, &state);
@@ -375,6 +601,12 @@ fn finish_session(
         {
             let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
             close_store_client(game, &settings);
+            let shots_after = game_screenshots_set(game);
+            let screenshots_taken = shots_after.difference(shots_before).count();
+            let ra_current = ra_cache_snapshot(&app.data_dir, game_id);
+            let ra_block = build_ra_recap_block(game, baseline.as_ref(), &ra_current);
+            let resume_avail = resume_state_available_fast(&app.data_dir, &state, game);
+            let static_dir = app.root_dir.join("static");
             let recap = json!({
                 "launch_id": launch_id,
                 "game_id": game_id,
@@ -387,10 +619,13 @@ fn finish_session(
                 "partial": exit_code != 0,
                 "game_missing": false,
                 "progress": game.get("progress").and_then(Value::as_str).unwrap_or(""),
-                "screenshots_taken": 0,
-                "ra": {"tracked": false, "available": false, "baseline": false, "earned": 0, "earned_hardcore": 0, "total": 0, "progress_pct": 0.0, "mastered": false, "earned_delta": 0, "earned_hardcore_delta": 0},
-                "resume_state_available": false,
-                "capture": {"moment": true, "clip": true},
+                "screenshots_taken": screenshots_taken,
+                "ra": ra_block,
+                "resume_state_available": resume_avail,
+                "capture": {
+                    "moment": static_dir.join("moments.js").is_file(),
+                    "clip": static_dir.join("clips.js").is_file(),
+                },
             });
             app.sse.store_session_recap(recap.clone());
             app.sse.broadcast_event("session.recap", &recap);
@@ -447,6 +682,7 @@ pub fn control_game_session(
             if !suspend_process_tree(pid, pgid) {
                 return Err(ApiError::bad_request("Could not pause this game session."));
             }
+            pause_tracker_set_paused(launch_id, true);
             if let Some(entry) = app.registry.lock().running.get_mut(launch_id) {
                 entry["paused"] = Value::Bool(true);
             }
@@ -468,6 +704,7 @@ pub fn control_game_session(
             if !resume_process_tree(pid, pgid) {
                 return Err(ApiError::bad_request("Could not resume this game session."));
             }
+            pause_tracker_set_paused(launch_id, false);
             if let Some(entry) = app.registry.lock().running.get_mut(launch_id) {
                 entry["paused"] = Value::Bool(false);
             }
@@ -534,11 +771,8 @@ pub fn reconcile_sessions_on_startup(state: &Value) -> (Vec<Value>, Vec<Value>) 
                 .map(|actual| actual == expected_start)
                 .unwrap_or(false);
         let same_cmd = !alive || expected_fp.is_empty() || {
-            let cmd = process_command_line(pid);
-            cmd.is_empty() || {
-                let parts: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
-                cmd_fingerprint(&parts) == expected_fp
-            }
+            let parts = process_command_argv(pid);
+            parts.is_empty() || cmd_fingerprint(&parts) == expected_fp
         };
         if alive && same_start && same_cmd {
             reattached.push(sess.clone());
@@ -549,6 +783,77 @@ pub fn reconcile_sessions_on_startup(state: &Value) -> (Vec<Value>, Vec<Value>) 
         }
     }
     (reattached, abandoned)
+}
+
+/// Spawn a supervisor thread for a reattached active session persisted across a server restart.
+pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
+    let pid = sess.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let lid = sess
+        .get("launch_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if pid <= 0 || lid.is_empty() {
+        return;
+    }
+    let gid = sess
+        .get("game_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let gname = sess
+        .get("game")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let plat = sess
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let started_at = sess
+        .get("started")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let started_secs = started_at
+        .parse::<jiff::Timestamp>()
+        .map(|ts| ts.as_second())
+        .unwrap_or_else(|_| jiff::Timestamp::now().as_second());
+
+    let app_sup = Arc::clone(app);
+    let _ = std::thread::Builder::new()
+        .name(format!("openbox-session-{lid}"))
+        .spawn(move || {
+            while process_alive(pid) {
+                let still_running = app_sup.registry.lock().running.contains_key(&lid);
+                if !still_running {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            if !app_sup.registry.lock().running.contains_key(&lid) {
+                return;
+            }
+            let empty_shots = HashSet::new();
+            let paused_dur = pause_tracker_take_duration(&lid);
+            let seconds =
+                (jiff::Timestamp::now().as_second() - started_secs - paused_dur.as_secs() as i64)
+                    .max(0);
+            finish_session(
+                &app_sup,
+                &lid,
+                &gid,
+                &gname,
+                &plat,
+                &started_at,
+                0,
+                seconds,
+                false,
+                None,
+                &empty_shots,
+            );
+        });
 }
 
 /// Graceful shutdown session cleanup matching `web_app.py::reap_sessions_for_shutdown`.

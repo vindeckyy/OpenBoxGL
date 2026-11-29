@@ -325,12 +325,13 @@ fn search_launchbox(database_path: &Path, game: &Value, limit: usize) -> Vec<Val
                     let fname = img.get("filename").and_then(Value::as_str).unwrap_or("");
                     if !fname.is_empty() {
                         let url = format!("{IMAGE_URL}{fname}");
-                        media
+                        if let Some(arr) = media
                             .entry(kind.to_owned())
                             .or_insert_with(|| Value::Array(Vec::new()))
                             .as_array_mut()
-                            .unwrap()
-                            .push(Value::String(url));
+                        {
+                            arr.push(Value::String(url));
+                        }
                     }
                 }
             }
