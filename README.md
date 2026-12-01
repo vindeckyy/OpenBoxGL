@@ -17,11 +17,11 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.92+-DEA584?logo=rust&logoColor=white&style=for-the-badge" alt="Rust 1.92+"></a>
-  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0-0052CC?style=for-the-badge" alt="Release v3.0.0"></a>
+  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-0052CC?style=for-the-badge" alt="Release v3.1.0"></a>
   <a href="https://github.com/vindeckyy/OpenBoxGL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vindeckyy/OpenBoxGL/ci.yml?style=for-the-badge&label=CI" alt="CI"></a>
   <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Linux, Windows, and macOS"></a>
   <br>
-  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><strong>Latest stable: v3.0.0</strong></a>
+  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><strong>Latest stable: v3.1.0</strong></a>
 </p>
 
 <p align="center">
@@ -96,7 +96,7 @@ Library data is stored locally at `~/.local/share/openbox-game-launcher/library.
 
 ## What's New in OpenBox 3.0 ("The Rust-y Box")
 
-> **Zero-friction upgrade from OpenBox 2.0 / 2.1:** Install 3.0 over your existing copy and open it. Your `library.json` (schema 7), covers, saves, settings, themes, and playlists load untouched with **zero migration and zero re-scraping**, and OpenBox 2.1 can still open a 3.0 library. Coming from 1.x? See [docs/upgrade-3.0.md](docs/upgrade-3.0.md) and the full [3.0.0 Release Notes](docs/RELEASE_NOTES.md).
+> **Zero-friction upgrade from OpenBox 2.0 / 2.1:** Install 3.x over your existing copy and open it. Your `library.json` (schema 7), covers, saves, settings, themes, and playlists load untouched with **zero migration and zero re-scraping**, and OpenBox 2.1 can still open a 3.x library. Coming from 1.x? See [docs/upgrade-3.0.md](docs/upgrade-3.0.md), the [3.0.0 Release Notes](docs/archive/release-notes-3.0.0.md), and the latest [3.1.0 Release Notes](docs/RELEASE_NOTES.md).
 
 ### Native Rust Backend & 50,000-Game Scale
 
@@ -372,9 +372,9 @@ For review-first workflows, use the UI rather than editing files by hand:
 
 ## Installation
 
-All v3.0.0 release packages bundle the native Rust `openbox-server` binary directly with **zero embedded Python runtime**:
+All v3.1.0 release packages bundle the native Rust `openbox-server` binary directly with **zero embedded Python runtime**:
 
-| Method | Platform & Size (v3.0.0) | Best for | Notes |
+| Method | Platform & Size (v3.0.0 baseline) | Best for | Notes |
 | --- | --- | --- | --- |
 | AppImage (installer) | Linux `x86_64` (**9.7 MiB**) / `aarch64` (**9.0 MiB**) | Linux desktop, Steam Deck, handhelds, immutable systems | Verifies key pin, SHA-256, and Ed25519 signature; glibc 2.35 floor, zsync delta updates; installs to `~/.local/bin` |
 | AppImage (manual) | Linux `x86_64` (**9.7 MiB**) / `aarch64` (**9.0 MiB**) | Offline or custom path | `chmod +x` and run; zero install step, zero Python required |
@@ -389,7 +389,7 @@ All v3.0.0 release packages bundle the native Rust `openbox-server` binary direc
 Download the installer from a specific signed release, inspect it, then run it. The installer detects `uname -m` (override with `OPENBOX_ARCH=x86_64` or `OPENBOX_ARCH=aarch64`), selects the matching AppImage, and verifies the release public-key pin, SHA-256 checksum, and Ed25519 signature before installing to `~/.local/bin`:
 
 ```bash
-VERSION=3.0.0
+VERSION=3.1.0
 curl --proto '=https' --tlsv1.2 --fail --location \
   --output install.sh \
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v${VERSION}/install.sh"
@@ -424,7 +424,7 @@ Desktop integrators such as Gear Lever work with the AppImage. If an older pre-0
 
 ### Linux — Flatpak
 
-Install the prebuilt v3.0.0 Flatpak bundle directly (GNOME 51 runtime, bundles native Rust `openbox-server` and `native_host`):
+Install the prebuilt v3.1.0 Flatpak bundle directly (GNOME 51 runtime, bundles native Rust `openbox-server` and `native_host`):
 
 ```bash
 flatpak install --user OpenBox-x86_64.flatpak
@@ -449,7 +449,7 @@ Windows 10/11 releases ship signed portable zips for both **x86_64** (`OpenBox-x
 **Full verified install (Start Menu + `openbox://` links + user `PATH`):** Run the bundled installer from Windows PowerShell 5.1. Signature verification and desktop-entry registration in `install.ps1` use Python 3.11+ on `PATH` (or `OPENBOX_PYTHON`) via the same `updates.py` Ed25519 verifier as the in-app updater (no `curl` or OpenSSL needed):
 
 ```powershell
-$Version = '3.0.0'
+$Version = '3.1.0'
 Invoke-WebRequest -UseBasicParsing -OutFile OpenBox-x86_64-windows.zip `
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v$Version/OpenBox-x86_64-windows.zip"
 Expand-Archive OpenBox-x86_64-windows.zip -DestinationPath .
@@ -489,10 +489,10 @@ powershell -ExecutionPolicy Bypass `
 
 ### macOS (universal app bundle)
 
-macOS 11 or newer on Apple Silicon and Intel installs from the signed universal `OpenBox-macos.zip` (**17.4 MiB** — 59.1% smaller than 2.1). The installer checks the pinned release public key, SHA-256 sidecar, and Ed25519 signature (using `python3` + `verify_release.py`), then installs `OpenBox.app` into `~/Applications` and symlinks `openbox` into `~/.local/bin`:
+macOS 11 or newer on Apple Silicon and Intel installs from the signed universal `OpenBox-macos.zip` (**17.4 MiB** v3.0.0 baseline, 59.1% smaller than 2.1). The installer checks the pinned release public key, SHA-256 sidecar, and Ed25519 signature (using `python3` + `verify_release.py`), then installs `OpenBox.app` into `~/Applications` and symlinks `openbox` into `~/.local/bin`:
 
 ```bash
-VERSION=3.0.0
+VERSION=3.1.0
 curl --proto '=https' --tlsv1.2 --fail --location \
   --output install-macos.sh \
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v${VERSION}/install-macos.sh"
@@ -540,7 +540,8 @@ The full user documentation is at [openboxgl.github.io](https://openboxgl.github
 | --- | --- |
 | [Getting started](https://openboxgl.github.io/getting-started/) | First-run walkthrough with disposable folder |
 | [Installation](https://openboxgl.github.io/install/) | AppImage, Flatpak, Windows, macOS, source, troubleshooting |
-| [3.0.0 Release Notes](docs/RELEASE_NOTES.md) | 3.0 benchmarks, UI redesign, 5 new features, download sizes |
+| [3.1.0 Release Notes](docs/RELEASE_NOTES.md) | 3.1.0 Rust server hardening, layout consolidation, platform fixes, and downloads |
+| [3.0.0 Release Notes](docs/archive/release-notes-3.0.0.md) | 3.0 benchmarks, UI redesign, 5 new features, download sizes |
 | [Upgrading to 3.0](docs/upgrade-3.0.md) | Upgrading from 2.x, 1.19 (schema 6), and 1.18 or earlier |
 | [Native Host Contract](docs/native-host-contract.md) | Linux/Windows/macOS host bridge, `/api/host/*`, IPC, persistence |
 | [ADR 0115 — Rust Backend](docs/adr/0115-rust-backend-migration.md) | 15-crate Rust workspace architecture and zero-regression invariants |
@@ -609,9 +610,9 @@ No. OpenBox does not distribute games, ROMs, BIOS files, firmware, or DRM circum
 
 No OpenBox account is required. Optional integrations (RetroAchievements, EmuMovies, IGDB, ScreenScraper, SteamGridDB) use their own accounts and credentials. Everything stays stored locally under your control.
 
-### Do I need Python installed to run OpenBox 3.0?
+### Do I need Python installed to run OpenBox 3.x?
 
-No. All prebuilt v3.0.0 releases (Linux AppImages, Linux Flatpak, Windows portable zips via `OpenBox\openbox.cmd`, and macOS universal `OpenBox.app`) run directly on the compiled native Rust `openbox-server` with zero bundled Python. Host Python 3.11+ is only needed if you run optional `.py` Plugin API v2 plugins, launch the legacy Python backend from source (`OPENBOX_BACKEND=python`), or run the signed release installer scripts (`install.ps1` / `install-macos.sh` / `install.sh`).
+No. All prebuilt v3.1.0 releases (Linux AppImages, Linux Flatpak, Windows portable zips via `OpenBox\openbox.cmd`, and macOS universal `OpenBox.app`) run directly on the compiled native Rust `openbox-server` with zero bundled Python. Host Python 3.11+ is only needed if you run optional `.py` Plugin API v2 plugins, launch the legacy Python backend from source (`OPENBOX_BACKEND=python`), or run the signed release installer scripts (`install.ps1` / `install-macos.sh` / `install.sh`).
 
 ### Can I upgrade safely from OpenBox 2.x (or 1.x)?
 

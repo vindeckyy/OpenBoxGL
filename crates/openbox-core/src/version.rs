@@ -1,6 +1,6 @@
 //! Canonical version and format constants for OpenBoxGL (ADR 0091, ADR 0093, ADR 0108, ADR 0115).
 
-pub const APP_VERSION: &str = "3.0.0";
+pub const APP_VERSION: &str = "3.1.0";
 pub const API_VERSION: u32 = 2;
 pub const STATE_SCHEMA_VERSION: u32 = 7;
 pub const STATE_FORMAT: &str = "openbox-library";

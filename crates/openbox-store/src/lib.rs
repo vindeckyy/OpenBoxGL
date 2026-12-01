@@ -358,4 +358,158 @@ mod tests {
         rm.schedule_rebuild(state, None);
         assert_eq!(rm.status()["enabled"], json!(true));
     }
+
+    #[test]
+    fn check_library_categories_match_python_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Missing library.json
+        let empty = check_library(dir.path());
+        assert_eq!(empty["status"], json!("healthy"));
+        assert_eq!(empty["exit_code"], json!(0));
+        assert_eq!(empty["categories"], json!({}));
+        assert!(empty["schema_version"].is_null());
+        assert_eq!(empty["games"], json!(0));
+
+        // 2. Corrupt library.json
+        let primary = dir.path().join("library.json");
+        std::fs::write(&primary, b"{not valid json").unwrap();
+        let corrupt = check_library(dir.path());
+        assert_eq!(corrupt["status"], json!("errors"));
+        assert_eq!(corrupt["exit_code"], json!(2));
+        assert_eq!(
+            corrupt["categories"]["primary_unreadable"]["severity"],
+            json!("error")
+        );
+        assert_eq!(
+            corrupt["categories"]["primary_unreadable"]["count"],
+            json!(1)
+        );
+        assert_eq!(
+            corrupt["categories"]["primary_unreadable"]["examples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. Schema < 6 reports schema_outdated with warning severity
+        std::fs::write(
+            &primary,
+            serde_json::to_vec(&json!({"schema_version": 5, "games": []})).unwrap(),
+        )
+        .unwrap();
+        let old = check_library(dir.path());
+        assert_eq!(old["status"], json!("warnings"));
+        assert_eq!(old["exit_code"], json!(1));
+        assert_eq!(
+            old["categories"]["schema_outdated"]["severity"],
+            json!("warning")
+        );
+        assert_eq!(old["categories"]["schema_outdated"]["count"], json!(1));
+
+        // 4. Token with empty library_root maps to library_root_missing + raw token example
+        let mut no_root_state = openbox_core::default_state();
+        no_root_state["games"] = json!([
+            {"game_id": "tok-1", "name": "Tok", "path": "@library/roms/a.iso"}
+        ]);
+        std::fs::write(&primary, serde_json::to_vec(&no_root_state).unwrap()).unwrap();
+        let no_root_report = check_library(dir.path());
+        assert_eq!(no_root_report["exit_code"], json!(2));
+        assert_eq!(
+            no_root_report["categories"]["library_root_missing"]["severity"],
+            json!("error")
+        );
+        assert_eq!(
+            no_root_report["categories"]["library_root_missing"]["examples"][0],
+            json!("tok-1: @library/roms/a.iso")
+        );
+
+        // 5. >20 missing paths keep full count while capping examples at 20, plus outside/escape/duplicate
+        let root = dir.path().join("games");
+        std::fs::create_dir_all(root.join("roms")).unwrap();
+        let present = root.join("roms").join("ok.iso");
+        std::fs::write(&present, b"x").unwrap();
+
+        let mut games = vec![
+            json!({"game_id": "ok-1", "name": "Ok", "path": "@library/roms/ok.iso"}),
+            json!({"game_id": "ok-1", "name": "Dup", "path": "@library/roms/ok.iso"}),
+            json!({"game_id": "esc-1", "name": "Esc", "path": "@library/../secret.iso"}),
+            json!({"game_id": "out-1", "name": "Out", "path": dir.path().join("outside_missing.iso").to_string_lossy()}),
+        ];
+        for i in 0..24 {
+            games.push(json!({
+                "game_id": format!("miss-{i}"),
+                "name": format!("Missing {i}"),
+                "path": format!("@library/roms/missing_{i}.iso"),
+            }));
+        }
+
+        let mut full_state = openbox_core::default_state();
+        full_state["path_mode"] = json!("portable");
+        full_state["library_root"] = json!(root.to_string_lossy());
+        full_state["games"] = serde_json::Value::Array(games);
+        std::fs::write(&primary, serde_json::to_vec(&full_state).unwrap()).unwrap();
+
+        let report = check_library(dir.path());
+        assert_eq!(report["status"], json!("errors"));
+        assert_eq!(report["exit_code"], json!(2));
+        // 24 missing @library paths + 1 missing outside path = 25 total; examples capped at 20
+        assert_eq!(
+            report["categories"]["game_path_missing"]["severity"],
+            json!("warning")
+        );
+        assert_eq!(
+            report["categories"]["game_path_missing"]["count"],
+            json!(25)
+        );
+        assert_eq!(
+            report["categories"]["game_path_missing"]["examples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20
+        );
+        assert_eq!(
+            report["categories"]["game_path_outside_root"]["count"],
+            json!(1)
+        );
+        assert_eq!(
+            report["categories"]["game_duplicate_id"]["severity"],
+            json!("error")
+        );
+        assert_eq!(report["categories"]["game_duplicate_id"]["count"], json!(1));
+        assert_eq!(
+            report["categories"]["path_token_escape"]["examples"][0],
+            json!("esc-1: @library/../secret.iso")
+        );
+
+        // 6. Unreadable path check (when OS enforces chmod 000)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.join("roms").join("locked.iso");
+            std::fs::write(&locked, b"x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = std::fs::File::open(&locked).is_err();
+            if denied {
+                let mut locked_state = openbox_core::default_state();
+                locked_state["path_mode"] = json!("portable");
+                locked_state["library_root"] = json!(root.to_string_lossy());
+                locked_state["games"] = json!([
+                    {"game_id": "lock-1", "name": "Locked", "path": "@library/roms/locked.iso"}
+                ]);
+                std::fs::write(&primary, serde_json::to_vec(&locked_state).unwrap()).unwrap();
+                let lock_rep = check_library(dir.path());
+                assert_eq!(
+                    lock_rep["categories"]["game_path_unreadable"]["severity"],
+                    json!("warning")
+                );
+                assert_eq!(
+                    lock_rep["categories"]["game_path_unreadable"]["count"],
+                    json!(1)
+                );
+            }
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644));
+        }
+    }
 }

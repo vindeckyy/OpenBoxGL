@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(PUBLIC_API_ROUTES.len(), 413);
         assert_eq!(HOST_API_ROUTES.len(), 4);
         let dump = dump_contracts_json();
-        assert_eq!(dump["app_version"], json!("3.0.0"));
+        assert_eq!(dump["app_version"], json!("3.1.0"));
         assert_eq!(dump["known_settings"].as_array().unwrap().len(), 161);
     }
 
@@ -240,7 +240,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let ver = body_json(resp).await;
-        assert_eq!(ver["version"], json!("3.0.0"));
+        assert_eq!(ver["version"], json!("3.1.0"));
         assert_eq!(ver["state_schema"], json!(7));
 
         // 9. Auth rate-limiting: 9 wrong -> 403, 10th wrong -> 429 RATE_LIMITED
@@ -605,5 +605,197 @@ mod tests {
             .unwrap();
         assert_eq!(fav_unknown.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(fav_unknown).await["code"], json!("BAD_REQUEST"));
+    }
+
+    #[tokio::test]
+    async fn projection_store_installed_and_playable_match_python_when_paths_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let existing_file = dir.path().join("present.exe");
+        std::fs::write(&existing_file, b"ok").unwrap();
+        let existing_dir = dir.path().join("steam_app");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let missing_file = dir.path().join("does_not_exist.exe");
+        let missing_dir = dir.path().join("missing_steam_app");
+
+        let mut state = openbox_core::default_state();
+        state["games"] = json!([
+            {
+                "game_id": "steam-missing-path",
+                "name": "Hollow Knight",
+                "platform": "PC",
+                "path": missing_file.to_string_lossy(),
+                "steam_app_id": "367520"
+            },
+            {
+                "game_id": "steam-missing-install-dir",
+                "name": "Portal",
+                "platform": "PC",
+                "path": existing_file.to_string_lossy(),
+                "install_dir": missing_dir.to_string_lossy(),
+                "steam_app_id": "400"
+            },
+            {
+                "game_id": "steam-present-install-dir",
+                "name": "Half-Life",
+                "platform": "PC",
+                "path": existing_file.to_string_lossy(),
+                "install_dir": existing_dir.to_string_lossy(),
+                "steam_app_id": "70"
+            },
+            {
+                "game_id": "store-explicit-false-with-launch",
+                "name": "Uninstalled Store Game",
+                "platform": "PC",
+                "path": missing_file.to_string_lossy(),
+                "launch": "steam://rungameid/10",
+                "steam_app_id": "10",
+                "store_catalog": true,
+                "store_installed": false
+            },
+            {
+                "game_id": "store-explicit-true",
+                "name": "Installed Store Game",
+                "platform": "PC",
+                "path": missing_file.to_string_lossy(),
+                "steam_app_id": "20",
+                "store_installed": true
+            },
+            {
+                "game_id": "local-missing-path",
+                "name": "Quake",
+                "platform": "PC",
+                "path": missing_file.to_string_lossy()
+            },
+            {
+                "game_id": "shelf-item",
+                "name": "Board Game",
+                "platform": "PC",
+                "manual_entry": true,
+                "store_installed": true
+            }
+        ]);
+        app.store.save(&state).unwrap();
+        app.cache.invalidate_all();
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/library?offset=0&limit=10")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload = body_json(resp).await;
+        let games = payload["games"].as_array().unwrap();
+        assert_eq!(games.len(), 7);
+
+        // 0: Steam game with missing path & omitted store_installed
+        assert_eq!(games[0]["path_exists"], json!(false));
+        assert_eq!(games[0]["store_installed"], json!(false));
+        assert_eq!(games[0]["steam_installable"], json!(true));
+        assert_eq!(games[0]["steam_repairable"], json!(false));
+        assert_eq!(games[0]["playable"], json!(false));
+
+        // 1: Steam game with existing path & missing install_dir
+        assert_eq!(games[1]["path_exists"], json!(true));
+        assert_eq!(games[1]["store_installed"], json!(false));
+        assert_eq!(games[1]["steam_installable"], json!(true));
+        assert_eq!(games[1]["steam_repairable"], json!(false));
+        assert_eq!(games[1]["playable"], json!(false));
+
+        // 2: Steam game with existing path & existing install_dir
+        assert_eq!(games[2]["path_exists"], json!(true));
+        assert_eq!(games[2]["store_installed"], json!(true));
+        assert_eq!(games[2]["steam_installable"], json!(false));
+        assert_eq!(games[2]["steam_repairable"], json!(true));
+        assert_eq!(games[2]["playable"], json!(true));
+
+        // 3: Explicit store_installed=false overrides launch string
+        assert_eq!(games[3]["store_installed"], json!(false));
+        assert_eq!(games[3]["playable"], json!(false));
+
+        // 4: Explicit store_installed=true stays playable
+        assert_eq!(games[4]["store_installed"], json!(true));
+        assert_eq!(games[4]["playable"], json!(true));
+
+        // 5: Local game with missing path
+        assert_eq!(games[5]["path_exists"], json!(false));
+        assert_eq!(games[5]["store_installed"], json!(false));
+        assert_eq!(games[5]["playable"], json!(false));
+
+        // 6: Shelf entry is never playable
+        assert_eq!(games[6]["manual_entry"], json!(true));
+        assert_eq!(games[6]["playable"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn library_integrity_endpoint_returns_category_objects_and_save_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let missing = dir.path().join("missing_rom.sfc");
+        let mut state = openbox_core::default_state();
+        state["games"] = json!([
+            {
+                "game_id": "g-miss",
+                "name": "Missing ROM",
+                "platform": "SNES",
+                "path": missing.to_string_lossy()
+            }
+        ]);
+        app.store.save(&state).unwrap();
+
+        let vault_dir = app.data_dir.join("save-vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::write(
+            vault_dir.join("index.json"),
+            serde_json::to_vec(&json!({
+                "snapshots": [
+                    {"id": "snap-1", "bytes": 128, "game_key": "g-miss"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/library/integrity")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["status"], json!("warnings"));
+        assert_eq!(report["exit_code"], json!(1));
+        assert_eq!(
+            report["categories"]["game_path_missing"]["severity"],
+            json!("warning")
+        );
+        assert_eq!(report["categories"]["game_path_missing"]["count"], json!(1));
+        assert_eq!(
+            report["categories"]["game_path_missing"]["examples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            report["save_vault"],
+            json!({"snapshots": 1, "bytes": 128, "games": 1})
+        );
     }
 }

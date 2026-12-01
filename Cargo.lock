@@ -1079,7 +1079,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openbox-cli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "jiff",
  "openbox-core",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hex",
  "jiff",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-discovery"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hex",
  "jiff",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-emulators"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-http"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-imports"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-integrations"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-io"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-metadata"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-parity-tests"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "http",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-platform"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "jiff",
  "libc",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-plugins"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hex",
  "jiff",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-runtime"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake2",
  "bytes",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-store"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake2",
  "hex",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "openbox-sync"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "csv",
  "hex",

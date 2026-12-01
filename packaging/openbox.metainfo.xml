@@ -41,6 +41,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="3.1.0" date="2026-12-01">
+      <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.1.0</url>
+      <description>
+        <p>OpenBox 3.1.0 hardens the native Rust server (openbox-server) across security, concurrency, HTTP streaming, session lifecycle, and platform parity while keeping library.json schema 7 and /api/v2 unchanged. Background scheduling, the durable media download queue, tracing log files, graceful shutdown draining, and window/display CLI flags now run natively in openbox-server, alongside lazy 64 KiB file streaming, non-blocking FTS5 SQLite search, and deadlock-free state recovery and migration.</p>
+        <p>Platform and parity updates add direct Win32 ShellExecuteW launching, Windows process-tree pause/resume, macOS Homebrew/MacPorts PATH resolution, typed macOS libproc lookups, missing-path library projection and structured integrity report parity (with live Save Vault summaries), expanded SSRF and archive size protections, and repository layout consolidation under app/, native/, packaging/, and scripts/ (ADR 0117).</p>
+      </description>
+    </release>
     <release version="3.0.0" date="2026-11-19">
       <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.0.0</url>
       <description>

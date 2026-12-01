@@ -257,35 +257,119 @@ fn media_manifest_enabled(raw: &Value) -> bool {
         .unwrap_or(true)
 }
 
-/// Read-only library integrity report matching `pkg/state/library_v7.py::check_library`.
-pub fn check_library(data_dir: &Path) -> Value {
-    let primary = data_dir.join(PRIMARY_NAME);
-    let mut categories: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut has_error = false;
-    let mut has_warn = false;
+fn category_severity(category: &str) -> &'static str {
+    match category {
+        "primary_unreadable"
+        | "schema_future"
+        | "game_duplicate_id"
+        | "path_token_escape"
+        | "path_token_invalid"
+        | "library_root_missing" => "error",
+        _ => "warning",
+    }
+}
 
-    let mut add_finding = |cat: &str, severity: &str, detail: String| {
-        if severity == "error" {
-            has_error = true;
-        } else {
-            has_warn = true;
+struct Findings {
+    counts: BTreeMap<String, usize>,
+    examples: BTreeMap<String, Vec<String>>,
+}
+
+impl Findings {
+    fn new() -> Self {
+        Self {
+            counts: BTreeMap::new(),
+            examples: BTreeMap::new(),
         }
-        let list = categories.entry(cat.to_owned()).or_default();
+    }
+
+    fn add(&mut self, category: &str, detail: String) {
+        *self.counts.entry(category.to_owned()).or_insert(0) += 1;
+        let list = self.examples.entry(category.to_owned()).or_default();
         if list.len() < EXAMPLE_LIMIT {
             list.push(detail);
         }
-    };
+    }
+
+    fn finish(self, mut report: Map<String, Value>) -> Value {
+        let mut categories = Map::new();
+        let mut has_error = false;
+        for (category, count) in self.counts {
+            let severity = category_severity(&category);
+            if severity == "error" {
+                has_error = true;
+            }
+            let examples = self.examples.get(&category).cloned().unwrap_or_default();
+            categories.insert(
+                category,
+                json!({
+                    "severity": severity,
+                    "count": count,
+                    "examples": examples,
+                }),
+            );
+        }
+        let (status, exit_code) = if has_error {
+            ("errors", 2)
+        } else if !categories.is_empty() {
+            ("warnings", 1)
+        } else {
+            ("healthy", 0)
+        };
+        report.insert("status".into(), Value::String(status.to_owned()));
+        report.insert("exit_code".into(), json!(exit_code));
+        report.insert("categories".into(), Value::Object(categories));
+        Value::Object(report)
+    }
+}
+
+fn is_path_readable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if meta.is_dir() {
+            return fs::read_dir(path).is_ok();
+        }
+        if meta.is_file() {
+            return fs::File::open(path).is_ok();
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Read-only library integrity report matching `pkg/state/library_v7.py::check_library`.
+pub fn check_library(data_dir: &Path) -> Value {
+    let primary = data_dir.join(PRIMARY_NAME);
+    let mut report = Map::new();
+    report.insert("format".into(), json!(REPORT_FORMAT));
+    report.insert(
+        "library_path".into(),
+        Value::String(primary.to_string_lossy().into_owned()),
+    );
+    report.insert("checked_at".into(), Value::String(utc_now()));
+    report.insert("schema_version".into(), Value::Null);
+    report.insert("library_id".into(), Value::Null);
+    report.insert("path_mode".into(), Value::Null);
+    report.insert("library_root".into(), Value::Null);
+    report.insert("games".into(), json!(0));
+
+    let mut findings = Findings::new();
 
     if !primary.is_file() {
-        return json!({
-            "format": 1,
-            "checked_at": utc_now(),
-            "library_path": primary.to_string_lossy(),
-            "status": "healthy",
-            "exit_code": 0,
-            "note": "No library.json yet; nothing to check.",
-            "categories": {},
-        });
+        report.insert("status".into(), Value::String("healthy".to_owned()));
+        report.insert("exit_code".into(), json!(0));
+        report.insert(
+            "note".into(),
+            Value::String("No library.json yet; nothing to check.".to_owned()),
+        );
+        report.insert("categories".into(), json!({}));
+        return Value::Object(report);
     }
 
     let raw = match fs::read_to_string(&primary)
@@ -294,58 +378,39 @@ pub fn check_library(data_dir: &Path) -> Value {
     {
         Some(v) => v,
         None => {
-            add_finding(
+            findings.add(
                 "primary_unreadable",
-                "error",
                 format!("Unable to read {}", primary.display()),
             );
-            return json!({
-                "format": 1,
-                "checked_at": utc_now(),
-                "library_path": primary.to_string_lossy(),
-                "status": "errors",
-                "exit_code": 2,
-                "categories": categories,
-            });
+            return findings.finish(report);
         }
     };
 
     let version = raw_schema_version(&raw);
+    report.insert("schema_version".into(), json!(version));
     if version > i64::from(STATE_SCHEMA_VERSION) {
-        add_finding(
+        findings.add(
             "schema_future",
-            "error",
             format!("schema {version}; this build supports {STATE_SCHEMA_VERSION}"),
         );
     } else if version < 6 {
-        add_finding(
+        findings.add(
             "schema_outdated",
-            "error",
             format!("schema {version}; open it with OpenBox 2.1 before upgrading"),
         );
     } else if version < i64::from(STATE_SCHEMA_VERSION) {
-        add_finding(
+        findings.add(
             "schema_outdated",
-            "warning",
             format!("schema {version}; run --migrate-library"),
         );
     }
 
     let Some(obj) = raw.as_object() else {
-        add_finding(
+        findings.add(
             "primary_unreadable",
-            "error",
             "library.json is not a JSON object".to_owned(),
         );
-        return json!({
-            "format": 1,
-            "checked_at": utc_now(),
-            "library_path": primary.to_string_lossy(),
-            "schema_version": version,
-            "status": "errors",
-            "exit_code": 2,
-            "categories": categories,
-        });
+        return findings.finish(report);
     };
 
     if version == i64::from(STATE_SCHEMA_VERSION)
@@ -355,9 +420,8 @@ pub fn check_library(data_dir: &Path) -> Value {
                 .and_then(Value::as_str)
                 .is_some_and(is_valid_library_id))
     {
-        add_finding(
+        findings.add(
             "envelope_incomplete",
-            "warning",
             "format or library_id is missing or invalid".to_owned(),
         );
     }
@@ -365,13 +429,23 @@ pub fn check_library(data_dir: &Path) -> Value {
     let path_mode = obj
         .get("path_mode")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .unwrap_or("absolute");
     let library_root = obj
         .get("library_root")
         .and_then(Value::as_str)
         .unwrap_or("");
+    report.insert(
+        "library_id".into(),
+        obj.get("library_id").cloned().unwrap_or(Value::Null),
+    );
+    report.insert("path_mode".into(), Value::String(path_mode.to_owned()));
+    report.insert(
+        "library_root".into(),
+        Value::String(library_root.to_owned()),
+    );
     if !library_root.is_empty() && !Path::new(library_root).is_dir() {
-        add_finding("library_root_missing", "error", library_root.to_owned());
+        findings.add("library_root_missing", library_root.to_owned());
     }
 
     let (windows, folded) = platform_rules();
@@ -380,6 +454,7 @@ pub fn check_library(data_dir: &Path) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    report.insert("games".into(), json!(games.len()));
     let mut seen = HashSet::new();
     for game in &games {
         let Some(g) = game.as_object() else {
@@ -387,7 +462,7 @@ pub fn check_library(data_dir: &Path) -> Value {
         };
         let gid = g.get("game_id").and_then(Value::as_str).unwrap_or("");
         if !seen.insert(gid.to_owned()) {
-            add_finding("game_duplicate_id", "error", gid.to_owned());
+            findings.add("game_duplicate_id", gid.to_owned());
         }
         let Some(p) = g
             .get("path")
@@ -403,34 +478,39 @@ pub fn check_library(data_dir: &Path) -> Value {
                 Err(err) => {
                     let cat = if err.code == "PATH_TOKEN_ESCAPE" {
                         "path_token_escape"
+                    } else if err.code == "LIBRARY_ROOT_MISSING" {
+                        "library_root_missing"
                     } else {
                         "path_token_invalid"
                     };
-                    add_finding(cat, "error", format!("{gid}: {}", err.code));
+                    findings.add(cat, format!("{gid}: {p}"));
                     continue;
                 }
             }
         } else {
             if kind == "absolute" && !library_root.is_empty() {
-                add_finding("game_path_outside_root", "warning", format!("{gid}: {p}"));
+                findings.add("game_path_outside_root", format!("{gid}: {p}"));
             }
             p.to_owned()
         };
-        if !Path::new(&resolved).exists() {
-            add_finding("game_path_missing", "warning", format!("{gid}: {resolved}"));
+        let resolved_path = Path::new(&resolved);
+        if !resolved_path.exists() {
+            findings.add("game_path_missing", format!("{gid}: {resolved}"));
+        } else if !is_path_readable(resolved_path) {
+            findings.add("game_path_unreadable", format!("{gid}: {resolved}"));
         }
     }
 
     let media_report = if media_manifest_enabled(&raw) {
         let v = media_manifest::verify(&data_dir.join("media"));
         for rel in &v.missing {
-            add_finding("media_missing", "warning", rel.clone());
+            findings.add("media_missing", rel.clone());
         }
         for rel in &v.changed {
-            add_finding("media_changed", "warning", rel.clone());
+            findings.add("media_changed", rel.clone());
         }
         for rel in &v.untracked {
-            add_finding("media_untracked", "warning", rel.clone());
+            findings.add("media_untracked", rel.clone());
         }
         json!({
             "enabled": true,
@@ -449,29 +529,12 @@ pub fn check_library(data_dir: &Path) -> Value {
         })
     };
 
-    let (status, exit_code) = if has_error {
-        ("errors", 2)
-    } else if has_warn {
-        ("warnings", 1)
-    } else {
-        ("healthy", 0)
-    };
-
-    json!({
-        "format": 1,
-        "checked_at": utc_now(),
-        "library_path": primary.to_string_lossy(),
-        "schema_version": version,
-        "library_id": obj.get("library_id").cloned().unwrap_or(Value::Null),
-        "path_mode": path_mode,
-        "library_root": library_root,
-        "games": games.len(),
-        "media_manifest": media_report,
-        "save_vault": { "snapshots": 0, "bytes": 0, "games": 0 },
-        "status": status,
-        "exit_code": exit_code,
-        "categories": categories,
-    })
+    report.insert("media_manifest".into(), media_report);
+    report.insert(
+        "save_vault".into(),
+        json!({ "snapshots": 0, "bytes": 0, "games": 0 }),
+    );
+    findings.finish(report)
 }
 
 pub fn repair_library(data_dir: &Path, refresh_backup: bool) -> Result<Value, String> {

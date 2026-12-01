@@ -537,6 +537,17 @@ fn achievement_sources_for_game(
     sources
 }
 
+fn json_truthy(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Null => false,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 fn project_game(
     app: &AppState,
     game: &Value,
@@ -556,24 +567,29 @@ fn project_game(
         }
     };
     let raw_path = str_k("path");
-    let shelf_entry = g
-        .get("manual_entry")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let shelf_entry = g.get("manual_entry").is_some_and(json_truthy);
     let path_exists = !raw_path.is_empty() && app.media_probe.probe_path(raw_path, false);
     let steam_id = str_k("steam_app_id");
+    let install_dir = str_k("install_dir");
     let heroic_id = str_k("heroic_app_id");
     let lutris_id = str_k("lutris_id");
     let gameyfin_id = str_k("gameyfin_id");
-    let store_catalog = g
-        .get("store_catalog")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let store_installed = g
-        .get("store_installed")
-        .and_then(Value::as_bool)
-        .unwrap_or(!store_catalog || path_exists);
-    let playable = !shelf_entry && (path_exists || !str_k("launch").is_empty());
+    let store_catalog = g.get("store_catalog").is_some_and(json_truthy);
+    let store_installed = if let Some(val) = g.get("store_installed") {
+        json_truthy(val)
+    } else if !steam_id.is_empty() && !install_dir.is_empty() {
+        path_exists && app.media_probe.probe_path(install_dir, false)
+    } else {
+        path_exists
+    };
+    let store_backed =
+        store_catalog || !steam_id.is_empty() || !heroic_id.is_empty() || !gameyfin_id.is_empty();
+    let playable = !shelf_entry
+        && if store_backed {
+            store_installed
+        } else {
+            path_exists || store_installed
+        };
 
     let cov = san("cover");
     let bg = san("background");

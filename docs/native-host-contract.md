@@ -99,7 +99,7 @@ All native routes are authenticated like every other route: unauthenticated call
   "gamepad": "webkit",
   "fullscreen": true,
   "clipboard": true,
-  "version": "3.0.0",
+  "version": "3.1.0",
   "platform": "linux",
   "data_dir": "/home/user/.local/share/openbox-game-launcher",
   "features": {

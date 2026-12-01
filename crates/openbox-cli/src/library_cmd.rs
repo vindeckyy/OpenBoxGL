@@ -49,7 +49,15 @@ pub fn run(argv: &[String], data_dir: Option<&Path>) -> i32 {
 
     match command {
         "--check-library" => {
-            let report = check_library(&directory);
+            let mut report = check_library(&directory);
+            if let Some(obj) = report.as_object_mut()
+                && obj.contains_key("save_vault")
+            {
+                obj.insert(
+                    "save_vault".to_owned(),
+                    openbox_sync::save_vault::vault_summary_readonly(&directory),
+                );
+            }
             let exit_code = report
                 .get("exit_code")
                 .and_then(serde_json::Value::as_i64)

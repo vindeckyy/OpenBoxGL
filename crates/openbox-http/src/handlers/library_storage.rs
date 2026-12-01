@@ -24,7 +24,15 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     if ctx.path != "/api/v2/library/integrity" {
         return None;
     }
-    let report = check_library(&ctx.app.data_dir);
+    let mut report = check_library(&ctx.app.data_dir);
+    if let Some(obj) = report.as_object_mut()
+        && obj.contains_key("save_vault")
+    {
+        obj.insert(
+            "save_vault".to_owned(),
+            openbox_sync::save_vault::vault_summary_readonly(&ctx.app.data_dir),
+        );
+    }
     Some(json_response(StatusCode::OK, &report, ctx.instance))
 }
 

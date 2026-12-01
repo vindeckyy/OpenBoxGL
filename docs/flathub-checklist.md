@@ -1,6 +1,6 @@
 # Flathub submission checklist
 
-OpenBox 3.0.0 keeps the release-gated x86_64 Flatpak path and maintains the
+OpenBox 3.1.0 keeps the release-gated x86_64 Flatpak path and maintains the
 manifest/AppStream metadata ready for a future Flathub submission. **Submission
 itself remains a maintainer decision** (ADR 0013); this list tracks the manual
 steps that remain when that decision is made.
@@ -11,7 +11,7 @@ steps that remain when that decision is made.
 - [x] `scripts/validate_flatpak_manifest.py` and `tests/test_packaging.py::test_flatpak_manifest` updated to `'49'`.
 - [x] AppStream `<content_rating type="oars-1.1">` added (`social-info=mild`; the launcher itself ships no mature content).
 - [x] AppStream `<developer id="io.openboxgl">` and `<screenshots>` block added (four 1920×1080 16:9 screenshots).
-- [x] `packaging/openbox.metainfo.xml` release history current through 3.0.0.
+- [x] `packaging/openbox.metainfo.xml` release history current through 3.1.0.
 - [x] `scripts/capture_readme_screenshots.py` already produces 1920×1080 16:9 screenshots (no extension needed).
 - [x] The v1.11.0 release workflow established the x86_64 bundle gate against GNOME Platform/SDK 49.
 
@@ -25,6 +25,10 @@ steps that remain when that decision is made.
 - [ ] **AppStream review.** Address reviewer notes on screenshots, metadata, and branding (the "unrelated to the Openbox window manager" disclaimer is already in the description).
 - [ ] **First submission cadence.** Agree on a release cadence with Flathub (AppImage remains the canonical artifact channel per ADR 0013).
 - [x] **Flatpak bundle gating for 1.11.0.** `release-flatpak.yml` built and published the x86_64 bundle against runtime 49. Repeat this check for each future release tag.
+
+## 3.1 status (2026-12-01)
+
+The 3.1.0 release keeps the Flatpak manifest (`packaging/io.openbox.GameLauncher.yml`) and GNOME Platform/SDK 51 runtime unchanged, bundles the updated Rust `openbox-server` binary, and adds a `3.1.0` `<release>` entry to `packaging/openbox.metainfo.xml`.
 
 ## 2.1 status (2026-11-01)
 
