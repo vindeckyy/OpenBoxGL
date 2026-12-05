@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "eslint": "^10.14.0",
-    "globals": "17.14.0",
+    "globals": "17.15.0",
     "typescript": "^7.0.2"
   },
   "overrides": {
