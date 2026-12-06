@@ -5,7 +5,7 @@
   "private": true,
   "license": "AGPL-3.0-or-later",
   "dependencies": {
-    "puppeteer": "25.19.0"
+    "puppeteer": "26.0.0"
   },
   "devDependencies": {
     "eslint": "^10.16.0",
