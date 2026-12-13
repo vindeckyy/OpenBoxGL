@@ -16,6 +16,23 @@ def _wait_for_exit_code(*args, **kwargs):
     return result.exit_code
 
 
+def _until(predicate, timeout):
+    """Poll until predicate is true or timeout seconds have passed.
+
+    A fixed iteration count is a fixed sleep in disguise: 200 tries at 10ms
+    is two seconds, and on a busy macOS Intel runner the stopped state was
+    still 'S' when that budget ran out. The caller still asserts the real
+    condition when this returns false.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
 def main():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         prev_data_dir = os.environ.get("OPENBOX_DATA_DIR")
@@ -46,28 +63,31 @@ def main():
                 assert RUNNING[session["launch_id"]]["paused"]
             elif is_macos:
                 # macOS has no /proc either: ask ps for the process state.
+                # The first letter is the run state (T is stopped). Extra
+                # flags such as '<s' do not count.
                 import subprocess
 
                 state = ""
-                for _ in range(200):
+
+                def _macos_stopped():
+                    nonlocal state
                     state = subprocess.run(
                         ["ps", "-o", "state=", "-p", str(session["pid"])],
                         capture_output=True, text=True, check=False,
                     ).stdout.strip()
-                    if state.startswith("T"):
-                        break
-                    time.sleep(.01)
-                else:
-                    assert state.startswith("T"), state
+                    return state.startswith("T")
+
+                assert _until(_macos_stopped, 15), state
             else:
-                for _ in range(200):
+                proc_status = ""
+
+                def _linux_stopped():
+                    nonlocal proc_status
                     with open(f"/proc/{session['pid']}/status", encoding="utf-8") as status_file:
-                        if "\nState:\tT" in status_file.read():
-                            break
-                    time.sleep(.01)
-                else:
-                    with open(f"/proc/{session['pid']}/status", encoding="utf-8") as status_file:
-                        assert "\nState:\tT" in status_file.read()
+                        proc_status = status_file.read()
+                    return "\nState:\tT" in proc_status
+
+                assert _until(_linux_stopped, 15), proc_status
             control_game_session(session["launch_id"], "resume")
             control_game_session(session["launch_id"], "resume")
             with mock.patch("pkg.state.launch.suspend_process_tree", return_value=False):
@@ -77,10 +97,7 @@ def main():
                 except ValueError:
                     pass
             control_game_session(session["launch_id"], "stop")
-            for _ in range(100):
-                if not RUNNING:
-                    break
-                time.sleep(.01)
+            assert _until(lambda: not RUNNING, 15)
             assert not RUNNING
 
             class FinishedProcess:
@@ -117,10 +134,9 @@ def main():
                 state = load_state()
                 del state["games"][0]
                 save_state(state)
-            for _ in range(200):
-                if session["launch_id"] not in RUNNING:
-                    break
-                time.sleep(0.02)
+            # The child sleeps for a second, then the watcher has to reap it
+            # and write history. Same bounded poll as the pause check.
+            assert _until(lambda: session["launch_id"] not in RUNNING, 15)
             state = load_state()
             assert len(state["games"]) == 1
             assert state["games"][0]["name"] == "Running"
