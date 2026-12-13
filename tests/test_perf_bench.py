@@ -120,7 +120,7 @@ class PerfBenchTests(unittest.TestCase):
                 "facet": {"p95_ms": 40.0, "runs": 3},
                 "picker_score": {"p95_ms": 100.0, "runs": 3},
                 "constellation_build": {"p95_ms": 300.0, "runs": 3},
-                "10k_write": {"p95_ms": 400.0, "runs": 3},
+                "10k_write": {"median_ms": 350.0, "p95_ms": 400.0, "runs": 3},
             },
             "20000": {
                 "library": {"p95_ms": 3000.0, "runs": 3},
@@ -131,7 +131,7 @@ class PerfBenchTests(unittest.TestCase):
                 "facet": {"p95_ms": 1500.0, "runs": 3},
                 "picker_score": {"p95_ms": 150.0, "runs": 3},
                 "constellation_build": {"p95_ms": 500.0, "runs": 3},
-                "20k_write": {"p95_ms": 900.0, "runs": 3},
+                "20k_write": {"median_ms": 800.0, "p95_ms": 900.0, "runs": 3},
             },
         }
         self.assertEqual(pb._check_gates(passing_results), [])
@@ -146,7 +146,7 @@ class PerfBenchTests(unittest.TestCase):
                 "facet": {"p95_ms": 40.0, "runs": 3},
                 "picker_score": {"p95_ms": 100.0, "runs": 3},
                 "constellation_build": {"p95_ms": 300.0, "runs": 3},
-                "10k_write": {"p95_ms": 400.0, "runs": 3},
+                "10k_write": {"median_ms": 350.0, "p95_ms": 400.0, "runs": 3},
             }
         }
         failures = pb._check_gates(failing_results)
@@ -165,6 +165,47 @@ class PerfBenchTests(unittest.TestCase):
         self.assertEqual(pb.GATES_10K["picker_score_ms_p95"], 200.0)
         self.assertEqual(pb.GATES_10K["constellation_build_ms_p95"], 1500.0)
 
+    def _hosted_20k(self, write):
+        return {
+            "20000": {
+                "library": {"p95_ms": 150.0, "runs": 5},
+                "library_gzip": {"p95_ms": 80.0, "runs": 5},
+                "favorite_mutation": {"p95_ms": 300.0, "runs": 5},
+                "single_mutation": {"p95_ms": 3000.0, "runs": 5},
+                "filtered_query": {"p95_ms": 50.0, "runs": 5},
+                "facet": {"p95_ms": 40.0, "runs": 5},
+                "picker_score": {"p95_ms": 100.0, "runs": 5},
+                "constellation_build": {"p95_ms": 300.0, "runs": 5},
+                "20k_write": write,
+            }
+        }
+
+    def test_write_gate_uses_median_and_hosted_disk_budget(self):
+        # One stalled fsync: p95 is over the old 2500 ms CI line, median is not.
+        spike = self._hosted_20k({"median_ms": 582.7, "p95_ms": 2645.9, "runs": 5})
+        # Throttled disk: every sample is slow, but still under the 5s hosted budget.
+        throttled = self._hosted_20k({"median_ms": 3313.2, "p95_ms": 3313.6, "runs": 5})
+        # Sustained past the hosted budget.
+        regressed = self._hosted_20k({"median_ms": 6000.0, "p95_ms": 6100.0, "runs": 5})
+        saved = os.environ.get("GITHUB_ACTIONS")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        try:
+            self.assertEqual(pb._check_gates(spike), [])
+            self.assertEqual(pb._check_gates(throttled), [])
+            failures = pb._check_gates(regressed)
+            self.assertTrue(any("20k_write.median_ms" in item for item in failures))
+            # Dev-machine budget stays 1000 ms, so the 3.3 s disk mode still fails
+            # a strict local run. The hosted multiplier is what lets CI through.
+            os.environ["OPENBOX_PERF_STRICT"] = "1"
+            strict = pb._check_gates(throttled)
+            self.assertTrue(any("20k_write.median_ms" in item for item in strict))
+        finally:
+            os.environ.pop("OPENBOX_PERF_STRICT", None)
+            if saved is None:
+                os.environ.pop("GITHUB_ACTIONS", None)
+            else:
+                os.environ["GITHUB_ACTIONS"] = saved
+
     def test_check_gates_20k_discovery_ops(self):
         slow_discovery = {
             "20000": {
@@ -176,7 +217,7 @@ class PerfBenchTests(unittest.TestCase):
                 "facet": {"p95_ms": 40.0, "runs": 3},
                 "picker_score": {"p95_ms": 250.0, "runs": 3},
                 "constellation_build": {"p95_ms": 1600.0, "runs": 3},
-                "20k_write": {"p95_ms": 500.0, "runs": 3},
+                "20k_write": {"median_ms": 400.0, "p95_ms": 500.0, "runs": 3},
             }
         }
         failures = pb._check_gates(slow_discovery)
@@ -192,7 +233,7 @@ class PerfBenchTests(unittest.TestCase):
                 "single_mutation": {"p95_ms": 300.0, "runs": 3},
                 "filtered_query": {"p95_ms": 2001.0, "runs": 3},
                 "facet": {"p95_ms": 40.0, "runs": 3},
-                "20k_write": {"p95_ms": 500.0, "runs": 3},
+                "20k_write": {"median_ms": 400.0, "p95_ms": 500.0, "runs": 3},
             }
         }
         failures = pb._check_gates(failing_20k)
@@ -209,7 +250,7 @@ class PerfBenchTests(unittest.TestCase):
                 "facet": {"p95_ms": 40.0, "runs": 3},
                 "picker_score": {"p95_ms": 100.0, "runs": 3},
                 "constellation_build": {"p95_ms": 300.0, "runs": 3},
-                "10k_write": {"p95_ms": 400.0, "runs": 3},
+                "10k_write": {"median_ms": 350.0, "p95_ms": 400.0, "runs": 3},
             }
         }
         self.assertEqual(pb._check_gates(only_10k), [])
