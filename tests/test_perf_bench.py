@@ -30,6 +30,7 @@ class PerfBenchTests(unittest.TestCase):
             "GITHUB_ACTIONS": os.environ.pop("GITHUB_ACTIONS", None),
             "OPENBOX_PERF_STRICT": os.environ.pop("OPENBOX_PERF_STRICT", None),
             "OPENBOX_PERF_CI_MULT": os.environ.pop("OPENBOX_PERF_CI_MULT", None),
+            "OPENBOX_PERF_CI_WRITE_MULT": os.environ.pop("OPENBOX_PERF_CI_WRITE_MULT", None),
         }
 
     def tearDown(self):

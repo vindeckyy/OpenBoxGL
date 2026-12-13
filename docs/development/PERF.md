@@ -302,6 +302,8 @@ CI gates and the 50,000-game run is the release verification run (ADR 0116).
 | `filtered_query_ms_p95` | 2000 |
 | `facet_ms_p95` | 2000 |
 | `20k_write_ms_p95` | 1000 |
+| `picker_score_ms_p95` | 200 |
+| `constellation_build_ms_p95` | 1500 |
 
 The 1000 ms figure is the dev-machine budget. The `perf-20k` job compares the
 median of the write samples, not the p95. On GitHub-hosted runners the 20k
@@ -310,8 +312,6 @@ Other gates, including the 10k write, stay on `OPENBOX_PERF_CI_MULT` (default
 2.5). A single stalled fsync was failing the p95 while the median stayed around
 600 ms, and a throttled hosted disk holds every 20k sample around 3.0-3.3 s,
 over the old 2.5 s CI line and under the 5 s line.
-| `picker_score_ms_p95` | 200 |
-| `constellation_build_ms_p95` | 1500 |
 
 CI command:
 
