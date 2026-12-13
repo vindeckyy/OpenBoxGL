@@ -77,12 +77,33 @@ GATES_20K = {
 }
 
 
+# Read-path gates, and the 10k write, are fine at 2.5x: on the red runs the
+# 10k write p95 stayed under 310 ms against a 1250 ms CI line. The 20k write
+# fsyncs library.json plus a second full copy. That file is about 70 MB, and
+# on hosted disks the median sits in two clusters, roughly 0.3-1.0 s or about
+# 3.0-3.3 s when the volume is throttled. 2.5x the 1000 ms budget is 2500 ms,
+# inside the slow cluster, so a dependency-only push fails. 5x puts that one
+# hosted budget at 5000 ms, above every slow sample on those pushes (worst
+# median 3313 ms) and still well under a write path that actually got slower.
+DEFAULT_CI_MULT = 2.5
+DEFAULT_CI_WRITE_MULT = 5.0
+
+
+def _ci_multiplier(key: str) -> float:
+    """Scale a dev-machine budget for a GitHub-hosted runner. 1.0 off CI."""
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("OPENBOX_PERF_STRICT") == "1":
+        return 1.0
+    if key == "20k_write_ms_p95":
+        raw = os.environ.get("OPENBOX_PERF_CI_WRITE_MULT")
+        if raw:
+            return float(raw)
+        return DEFAULT_CI_WRITE_MULT
+    return float(os.environ.get("OPENBOX_PERF_CI_MULT", str(DEFAULT_CI_MULT)))
+
+
 def _effective_gates(gates: dict[str, float]) -> dict[str, float]:
     """Relax gates on GitHub-hosted runners where IO is slower than dev hardware."""
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("OPENBOX_PERF_STRICT") == "1":
-        return gates
-    multiplier = float(os.environ.get("OPENBOX_PERF_CI_MULT", "2.5"))
-    return {key: value * multiplier for key, value in gates.items()}
+    return {key: value * _ci_multiplier(key) for key, value in gates.items()}
 
 
 def _start_server(data_dir):
@@ -485,15 +506,21 @@ def _check_size_gates(results, size_key: str, gates: dict, label: str) -> list[s
             write_gate_key = "10k_write_ms_p95"
         elif size_key == "20000":
             write_gate_key = "20k_write_ms_p95"
-        if wp.get("runs", 0) >= 1 and "p95_ms" in wp:
+        # Five fsyncs: p95 is the slowest of them. One stalled sync fails the
+        # build while the other four are fine (seen on hosted runners: median
+        # 583 ms, p95 2646 ms, gate 2500 ms). The median is the gate statistic,
+        # same reason scripts/check_perf_regression.py gives. The budget above
+        # is still the dev-machine p95 target; CI scales it in _effective_gates.
+        median = wp.get("median_ms")
+        if wp.get("runs", 0) >= 1 and isinstance(median, (int, float)):
             gate = gates.get(write_gate_key)
-            if gate is not None and wp["p95_ms"] > gate:
+            if gate is not None and median > gate:
                 failures.append(
-                    f"{write_key}.p95_ms {wp['p95_ms']} ms exceeds gate {write_gate_key} {gate} ms at {label}"
+                    f"{write_key}.median_ms {median} ms exceeds gate {write_gate_key} {gate} ms at {label}"
                 )
         else:
             detail = wp.get("error", "no successful runs")
-            failures.append(f"{write_key} missing p95_ms at {label}: {detail}")
+            failures.append(f"{write_key} missing median_ms at {label}: {detail}")
     else:
         failures.append(f"missing {label} write-path benchmark: {write_key}")
 

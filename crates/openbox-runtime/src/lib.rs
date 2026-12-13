@@ -165,8 +165,23 @@ mod tests {
             })
             .unwrap();
         let jid = job["job_id"].as_str().unwrap().to_owned();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let op = app.operations.get(&jid).unwrap();
+        // The worker is spawn_blocking'd after the operation is marked running.
+        // A fixed sleep races that thread on a busy runner: macos-15-intel CI
+        // observed state "running" at 80ms and failed the assertion. Wait until
+        // the operation leaves the active states, and fail if it never does.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let op = loop {
+            let op = app.operations.get(&jid).expect("operation was created");
+            let state = op["state"].as_str().unwrap_or("");
+            if state != "queued" && state != "running" && state != "cancelling" {
+                break op;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job {jid} still {state} after 10s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         assert_eq!(op["state"], json!("done"));
     }
 
