@@ -48,6 +48,22 @@ def _dead_child_pid():
     return child.pid
 
 
+def _wait_until_frozen(counter, *, timeout=10.0, quiet=0.15):
+    """Return the counter size once it stops growing, or the size at the deadline.
+
+    A fixed sleep after SIGSTOP races signal delivery on a busy runner: the
+    child is still writing, and the sample says suspend failed. Callers still
+    hold the size for a beat afterwards and assert it did not move.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        before = counter.stat().st_size
+        time.sleep(min(quiet, max(0.0, deadline - time.monotonic())))
+        if counter.stat().st_size == before:
+            return before
+    return counter.stat().st_size
+
+
 def _wait_dead(child, *, timeout=10.0):
     """Wait for *child* to exit and reap it.
 
@@ -328,9 +344,8 @@ class ProcessProbeTests(unittest.TestCase):
                 while counter.stat().st_size == 0 and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(pc.suspend_process_tree(child.pid, pgid=999999999))
-                time.sleep(0.2)
-                paused = counter.stat().st_size
-                time.sleep(0.3)
+                paused = _wait_until_frozen(counter)
+                time.sleep(0.4)
                 self.assertEqual(counter.stat().st_size, paused)
                 self.assertTrue(pc.resume_process_tree(child.pid, pgid=999999999))
                 deadline = time.monotonic() + 10
@@ -529,9 +544,8 @@ class SuspendResumeTests(unittest.TestCase):
                 self.assertGreater(counter.stat().st_size, 0, "child never started ticking")
 
                 self.assertTrue(pc.suspend_process_tree(child.pid))
-                time.sleep(0.2)  # let any in-flight write land before sampling
-                paused = counter.stat().st_size
-                time.sleep(0.4)
+                paused = _wait_until_frozen(counter)
+                time.sleep(0.4)  # an in-flight write may still land; then it must stay put
                 self.assertEqual(counter.stat().st_size, paused, "child kept running while suspended")
 
                 self.assertTrue(pc.resume_process_tree(child.pid))
