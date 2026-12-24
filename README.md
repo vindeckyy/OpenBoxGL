@@ -290,7 +290,7 @@ Canonical `library.json` (schema 7) formally graduated to **50,000 games** on `o
 
 For review-first workflows, use the UI rather than editing files by hand:
 
-- **LaunchBox XML:** open the LaunchBox migration panel, choose one bounded XML export, review parsed entries, path mappings, exclusions, and emulator mappings, then apply the preview. Any file or library change invalidates the preview; XML never supplies executable commands.
+- **LaunchBox XML:** open **Tools → Artwork & details**, scroll down in the LaunchBox Games Database dialog to the **LaunchBox migration** section, choose one bounded XML export, review parsed entries, path mappings, exclusions, and emulator mappings, then apply the preview. Any file or library change invalidates the preview; XML never supplies executable commands.
 - **Catalog sync:** configure a mounted folder in Settings, enable **library catalog sync**, preview incoming changes, resolve conflicts, apply the reviewed plan, and publish local changes explicitly. Paths, launch commands, credentials, media, and play statistics stay local.
 - **Shelf entries:** use **Add shelf entry** for titles without local files; convert to a playable entry only after choosing an existing absolute file.
 
