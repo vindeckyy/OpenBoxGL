@@ -1,12 +1,13 @@
 const fs = require('fs');
 const puppeteer = require('./node_modules/puppeteer');
 
-// Accessibility smoke for the Settings surfaces added in 2.0/2.1 (plan W7-08).
+// Accessibility smoke for the Settings surfaces (plan W7-08) and the 3.2
+// Continue shelf, Add games -> LaunchBox/ES-DE opener, and Recap bookmark controls.
 //
-// Checks the keyboard contract, not the mouse one: focus moves into the settings dialog,
-// every new control is reachable with Tab in document order, every new control has an
-// accessible name, Escape leaves the dialog (no keyboard trap), and the reduced-motion
-// setting collapses the motion tokens.
+// Checks the keyboard contract, not the mouse one: focus moves into dialogs,
+// every control is reachable with Tab in document order, every control has an
+// accessible name, Escape leaves dialogs cleanly (no keyboard trap), and the
+// reduced-motion setting collapses the motion tokens.
 
 const failures = [];
 
@@ -80,8 +81,8 @@ const PANELS = [
     }
   }
 
-  // 3. Every new control has an accessible name.
-  const names = await page.evaluate((ids) => {
+  // 3. Every Settings control has an accessible name.
+  const collectAccessibleNames = async (selectors) => page.evaluate((sels) => {
     const accessibleName = (element) => {
       const aria = element.getAttribute('aria-label');
       if (aria && aria.trim()) return aria.trim();
@@ -93,16 +94,20 @@ const PANELS = [
       if (forLabel) return (forLabel.textContent || '').trim();
       return (element.textContent || '').trim();
     };
-    return ids.map((id) => {
-      const element = document.getElementById(id);
-      return { id, name: element ? accessibleName(element) : '' };
+    return sels.map((sel) => {
+      const element = sel.startsWith('#') || sel.startsWith('[') || sel.includes(' ')
+        ? document.querySelector(sel)
+        : document.getElementById(sel);
+      return { id: sel, present: Boolean(element), name: element ? accessibleName(element) : '' };
     });
-  }, PANELS.flatMap(panel => panel.ids));
+  }, selectors);
+
+  const names = await collectAccessibleNames(PANELS.flatMap(panel => panel.ids));
   for (const row of names) {
     if (!row.name) failures.push(`#${row.id} has no accessible name`);
   }
 
-  // 4. Escape leaves the dialog: no keyboard trap.
+  // 4. Escape leaves the settings dialog: no keyboard trap.
   await page.keyboard.press('Escape');
   await new Promise(r => setTimeout(r, 600));
   const closed = await page.evaluate(() => {
@@ -112,8 +117,150 @@ const PANELS = [
   if (closed.open) failures.push('Escape did not close the settings dialog');
   if (closed.focusedInside) failures.push('focus stayed inside the closed dialog');
 
+  // 5. 3.2 Continue shelf (#homeHero) accessible names & keyboard Tab reachability.
+  // Ensure at least one game is pinned even when run after desktop smoke mutations.
+  const pinnedForA11y = await page.evaluate(async (tok) => {
+    const hero = document.getElementById('homeHero');
+    if (hero && hero.hidden && AppState.games.length > 0) {
+      const target = AppState.games.find(g => !g.hidden && g.game_id) || AppState.games[0];
+      const rev = Number(AppState.continueShelf?.revision || 0);
+      await fetch('/api/v2/library/pins', {
+        method: 'POST',
+        headers: {'X-OpenBox-Token': tok, 'Content-Type': 'application/json'},
+        body: JSON.stringify({action: 'pin', game_id: target.game_id, expected_revision: rev}),
+      });
+      const lib = await import('/static/library.js');
+      await lib.refresh();
+      return target.game_id;
+    }
+    return '';
+  }, process.env.TOKEN);
+  await new Promise(r => setTimeout(r, 500));
+  const heroA11y = await collectAccessibleNames(['#homeHero', '#homeHeroPlay', '#homeHeroDismiss', '#continueOtherWays > summary']);
+  for (const row of heroA11y) {
+    if (!row.present || !row.name) {
+      failures.push(`Continue shelf control ${row.id} missing or lacks accessible name (${JSON.stringify(row)})`);
+    }
+  }
+  await page.evaluate(() => document.getElementById('homeHeroDismiss')?.focus());
+  const heroTabVisited = new Set();
+  for (let i = 0; i < 12; i += 1) {
+    const info = await page.evaluate(() => ({
+      id: document.activeElement?.id || '',
+      tag: document.activeElement?.tagName || '',
+      inOtherWays: Boolean(document.activeElement?.closest?.('#continueOtherWays')),
+    }));
+    if (info.id) heroTabVisited.add(info.id);
+    if (info.tag === 'SUMMARY' && info.inOtherWays) heroTabVisited.add('continueOtherWaysSummary');
+    if (heroTabVisited.has('homeHeroPlay') && heroTabVisited.has('homeHeroDismiss') && heroTabVisited.has('continueOtherWaysSummary')) break;
+    await page.keyboard.press('Tab');
+  }
+  for (const key of ['homeHeroPlay', 'homeHeroDismiss', 'continueOtherWaysSummary']) {
+    if (!heroTabVisited.has(key)) failures.push(`Tab cannot reach Continue shelf control ${key}`);
+  }
+
+  // 6. 3.2 Add games -> LaunchBox / ES-DE opener: accessible names, focus handoff, Escape close without trap.
+  await page.evaluate(() => {
+    const btn = document.getElementById('addMenuButton');
+    btn?.focus();
+    btn?.click();
+  });
+  await new Promise(r => setTimeout(r, 250));
+  const addImportNames = await collectAccessibleNames([
+    '#addMenu [data-add-action="launchbox"]',
+    '#addMenu [data-add-action="esde"]',
+  ]);
+  for (const row of addImportNames) {
+    if (!row.present || !row.name) {
+      failures.push(`Add games importer item ${row.id} missing or lacks accessible name`);
+    }
+  }
+  await page.evaluate(() => document.querySelector('#addMenu [data-add-action="launchbox"]')?.click());
+  await new Promise(r => setTimeout(r, 400));
+  const importOpened = await page.evaluate(() => ({
+    open: Boolean(document.getElementById('metadataDialog')?.open),
+    activeId: document.activeElement?.id || '',
+  }));
+  if (!importOpened.open || importOpened.activeId !== 'launchboxXmlPath') {
+    failures.push(`Add games -> LaunchBox did not hand focus to #launchboxXmlPath (${JSON.stringify(importOpened)})`);
+  }
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 400));
+  const importClosed = await page.evaluate(() => {
+    const dialog = document.getElementById('metadataDialog');
+    return {
+      open: Boolean(dialog?.open),
+      focusedInside: Boolean(dialog?.contains(document.activeElement)),
+    };
+  });
+  if (importClosed.open || importClosed.focusedInside) {
+    failures.push(`Escape did not cleanly close LaunchBox import dialog (${JSON.stringify(importClosed)})`);
+  }
+
+  // 7. 3.2 Recap bookmark controls: accessible names, Tab reachability, Escape close without trap.
+  await page.evaluate(async () => {
+    if (AppState.appSettings) {
+      AppState.appSettings.session_recap_enabled = true;
+      AppState.appSettings.track_session_history = true;
+      AppState.appSettings.museum_kiosk_enabled = false;
+    }
+    const mod = await import('/static/recap.js');
+    const game = AppState.games.find(g => g.name === 'Quake') || AppState.games[0];
+    await mod.showSessionRecap({
+      launch_id: 'a11y-recap-launch-1',
+      game_id: game?.game_id || '',
+      name: game?.name || 'Quake',
+      seconds: 90,
+      started_at: '2026-10-18T20:15:00',
+      exit_code: 0,
+      screenshots_taken: 0,
+      checkpoint: {status: 'saved', capture_id: 'a11y-cap-1', from_this_launch: true},
+      vault: {status: 'saved', snapshot_id: 'a11y-snap-1', from_this_launch: true},
+    });
+  });
+  await new Promise(r => setTimeout(r, 400));
+  const recapControls = ['#recapBookmarkNote', '#recapKeepCheckpoint', '#recapPinContinue', '#recapSaveBookmark'];
+  const recapNames = await collectAccessibleNames(recapControls);
+  for (const row of recapNames) {
+    if (!row.present || !row.name) {
+      failures.push(`Recap bookmark control ${row.id} missing or lacks accessible name (${JSON.stringify(row)})`);
+    }
+  }
+  const recapTabVisited = new Set();
+  for (let i = 0; i < 40; i += 1) {
+    const id = await page.evaluate(() => document.activeElement?.id || '');
+    if (id) recapTabVisited.add(id);
+    if (['recapBookmarkNote', 'recapKeepCheckpoint', 'recapPinContinue', 'recapSaveBookmark'].every(k => recapTabVisited.has(k))) break;
+    await page.keyboard.press('Tab');
+  }
+  for (const key of ['recapBookmarkNote', 'recapKeepCheckpoint', 'recapPinContinue', 'recapSaveBookmark']) {
+    if (!recapTabVisited.has(key)) failures.push(`Tab cannot reach Recap bookmark control #${key}`);
+  }
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 400));
+  const recapClosed = await page.evaluate(() => {
+    const dialog = document.getElementById('recapDialog');
+    return {
+      open: Boolean(dialog?.open),
+      focusedInside: Boolean(dialog?.contains(document.activeElement)),
+    };
+  });
+  if (recapClosed.open || recapClosed.focusedInside) {
+    failures.push(`Escape did not cleanly close Recap dialog (${JSON.stringify(recapClosed)})`);
+  }
+
+  if (pinnedForA11y) {
+    await page.evaluate(async (gid, tok) => {
+      const rev = Number(AppState.continueShelf?.revision || 0);
+      await fetch('/api/v2/library/pins', {
+        method: 'POST',
+        headers: {'X-OpenBox-Token': tok, 'Content-Type': 'application/json'},
+        body: JSON.stringify({action: 'unpin', game_id: gid, expected_revision: rev}),
+      });
+    }, pinnedForA11y, process.env.TOKEN);
+  }
   if (errors.length) failures.push(...errors);
-  console.log('a11y:', JSON.stringify({ motion, names, visited: visited.slice(0, 16) }));
+  console.log('a11y:', JSON.stringify({ motion, names, heroA11y, addImportNames, recapNames, visited: visited.slice(0, 16) }));
   await browser.close();
   if (failures.length) {
     console.error('A11Y SMOKE FAILED');

@@ -15,6 +15,7 @@ const failures = [];
   // Pin reduced motion for the functional flows: headless Chrome inherits the OS setting, so leaving it unset makes\r\n  // dialog closes synchronous on Windows and animated on Linux. The motion block below turns real motion on explicitly.
   await page.emulateMediaFeatures([{name: 'prefers-reduced-motion', value: 'reduce'}]);
   const errors = [];
+  let allowExpectedHttpErrors = false;
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   page.on('console', m => {
     if (m.type() === 'error') {
@@ -22,6 +23,7 @@ const failures = [];
       // frame-ancestors and X-Frame-Options are expected for top-level; ignore in harness
       if (text.includes('frame-ancestors') || text.includes("Framing 'http") || text.includes('X-Frame-Options') || text.includes('Refused to display')) return;
       if (text.includes('Failed to load resource') && text.includes('404')) return;
+      if (allowExpectedHttpErrors && text.includes('Failed to load resource') && (text.includes('409') || text.includes('400'))) return;
       errors.push('console: ' + text);
     }
   });
@@ -30,16 +32,21 @@ const failures = [];
   await browserContext.overridePermissions(`http://127.0.0.1:${process.env.PORT}`, ['clipboard-read', 'clipboard-write']);
   await new Promise(r => setTimeout(r, 3000));
 
-  // 1. Initial grid and card click
+  // 1. Initial grid, first-paint Continue shelf (#homeHero), and card click
   const before = await page.evaluate(() => ({
     gamesLen: AppState.games.length,
     cardCount: document.querySelectorAll('.card').length,
     filtered: filteredGames().map(g => g.name),
     hero: document.getElementById('homeHero')?.hidden === false
       ? document.getElementById('homeHero').innerText : '',
+    heroShelf: Boolean(document.querySelector('#homeHero .continue-shelf')),
+    heroActiveId: document.querySelector('#homeHero .continue-shelf')?.dataset?.activeGameId || '',
+    heroPlayBtn: Boolean(document.getElementById('homeHeroPlay')),
     status: document.getElementById('status').textContent,
   }));
-  if (!before.hero.includes('Quake')) failures.push(`initial Jump back in hero (${JSON.stringify(before.hero)})`);
+  if (!before.hero.includes('Quake') || !before.heroShelf || !before.heroActiveId || !before.heroPlayBtn) {
+    failures.push(`initial Continue shelf hero (${JSON.stringify({hero: before.hero, shelf: before.heroShelf, activeId: before.heroActiveId, play: before.heroPlayBtn})})`);
+  }
   const clicked = await page.evaluate(() => {
     const c = document.querySelector('.card-main');
     if (!c) return false;
@@ -50,8 +57,8 @@ const failures = [];
   const after = await page.evaluate(() => ({ details: document.getElementById('details').innerText.slice(0, 200) }));
   console.log(JSON.stringify({before, clicked, after}, null, 2));
 
-  // 2. All 5 stock themes render menus cleanly above content
-  const themeNames = ['Midnight Circuit', 'Harbor Light', 'Cinema Marquee', 'Nordic Mist', 'Phosphor Terminal'];
+  // 2. All 6 stock themes render menus cleanly above content
+  const themeNames = ['Midnight Circuit', 'Harbor Light', 'Cinema Marquee', 'Nordic Mist', 'Phosphor Terminal', 'High Contrast'];
   const themeResults = [];
   for (const name of themeNames) {
     await page.evaluate(async (n, t) => {
@@ -104,8 +111,10 @@ const failures = [];
 
   // 4. IGDB search platform parameter forwarding & API route mapping
   const interceptedRequests = [];
+  let customRequestHandler = null;
   await page.setRequestInterception(true);
   page.on('request', request => {
+    if (customRequestHandler && customRequestHandler(request)) return;
     if (request.url().includes('/metadata/igdb/search')) {
       interceptedRequests.push(request.url());
       request.respond({status: 200, contentType: 'application/json', body: '{"results":[],"ok":true,"state":"running"}'});
@@ -2476,6 +2485,735 @@ const failures = [];
   (!smoke22.capsuleDialog || !smoke22.capsuleRedacted) && failures.push('smoke22: Seal capsule dialog opened & server redacted body');
   (!smoke22.dealsOptIn) && failures.push('smoke22: Deal Radar opt-in names store.steampowered.com');
   (!smoke22.itineraryWizard) && failures.push('smoke22: Backlog Itinerary wizard renders');
+
+  // ── 3.2 Behavioral Suite (§7: Continue shelf, Recap/Save guards, Imports & Library Matching) ──
+  const baseUrl32 = `http://127.0.0.1:${process.env.PORT}`;
+  const tok32 = process.env.TOKEN;
+  const apiNode32 = async (method, apiPath, body = null) => {
+    const opts = {method, headers: {'X-OpenBox-Token': tok32}};
+    if (body !== null) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(`${baseUrl32}${apiPath}`, opts);
+    let data = null;
+    try { data = await res.json(); } catch {}
+    return {status: res.status, data};
+  };
+
+  // 3.2A: Continue Shelf — 0 / 1 / 6 items, hidden-game exclusion, pin/replace/unpin,
+  // separate stable Play / Resume / Bookmark slots, narrow 320px prev/next layout.
+  const smoke32 = {};
+  {
+    const realTruePath = fs.realpathSync('/bin/true');
+    const lib0 = (await apiNode32('GET', '/api/v2/library')).data;
+    const origGames = (lib0.games || []).map(g => ({...g}));
+    const addedNames = [];
+    const hiddenOriginals = [];
+    const getPinRev = async () => Number((await apiNode32('GET', '/api/v2/library')).data?.continue_shelf?.revision || 0);
+    try {
+      // Temporarily hide any existing eligible games & add a hidden Playing game -> 0 eligible Continue items!
+      for (let i = 0; i < origGames.length; i += 1) {
+        const g = origGames[i];
+        if (!g.hidden && (g.last_played || g.progress === 'Playing')) {
+          hiddenOriginals.push({game_id: g.game_id, orig: g});
+          await apiNode32('POST', '/api/v2/game', {game_id: g.game_id, game: {...g, path: realTruePath, hidden: true}});
+        }
+      }
+      await apiNode32('POST', '/api/v2/game', {
+        game: {
+          name: 'Smoke32 Hidden Game',
+          platform: 'PC',
+          path: realTruePath,
+          progress: 'Playing',
+          hidden: true,
+        },
+      });
+      addedNames.push('Smoke32 Hidden Game');
+      const libZero = (await apiNode32('GET', '/api/v2/library')).data;
+      const hiddenGame = (libZero.games || []).find(g => g.name === 'Smoke32 Hidden Game');
+      const hiddenPinAttempt = await apiNode32('POST', '/api/v2/library/pins', {
+        action: 'pin',
+        game_id: hiddenGame.game_id,
+        expected_revision: await getPinRev(),
+      });
+      smoke32.hiddenPinRejected = hiddenPinAttempt.status === 400 && hiddenPinAttempt.data?.code === 'GAME_HIDDEN';
+
+      await page.goto(`${baseUrl32}/?token=${tok32}`, {waitUntil: 'networkidle2', timeout: 20000});
+      await new Promise(r => setTimeout(r, 1400));
+      smoke32.zeroItemsHidden = await page.evaluate(() => {
+        const hero = document.getElementById('homeHero');
+        return Boolean(hero && hero.hidden && hero.innerHTML === '');
+      });
+
+      // 1 item: add 1 visible Playing game -> single-card shelf (no strip, no pager, hidden still excluded)
+      addedNames.push('Smoke32 Continue 1');
+      await apiNode32('POST', '/api/v2/game', {
+        game: {
+          name: 'Smoke32 Continue 1',
+          platform: 'PC',
+          path: realTruePath,
+          progress: 'Playing',
+        },
+      });
+      await page.evaluate(async () => {
+        const mod = await import('/static/library.js');
+        await mod.refresh();
+      });
+      await new Promise(r => setTimeout(r, 600));
+      smoke32.oneItemSingle = await page.evaluate(() => {
+        const hero = document.getElementById('homeHero');
+        return {
+          visible: hero?.hidden === false,
+          singleClass: Boolean(hero?.querySelector('.continue-shelf--single')),
+          noStrip: !hero?.querySelector('.continue-strip-list'),
+          noPager: !document.getElementById('continuePrev') && !document.getElementById('continueNext'),
+          hasPlay: Boolean(document.getElementById('homeHeroPlay')),
+          noHiddenLeak: !(hero?.innerText || '').includes('Smoke32 Hidden Game'),
+        };
+      });
+
+      // 6 items: add 5 more Playing games (plus hidden 7th stays excluded!)
+      for (let k = 2; k <= 6; k += 1) {
+        const gname = `Smoke32 Continue ${k}`;
+        addedNames.push(gname);
+        await apiNode32('POST', '/api/v2/game', {
+          game: {
+            name: gname,
+            platform: 'PC',
+            path: realTruePath,
+            progress: 'Playing',
+          },
+        });
+      }
+      const libSix = (await apiNode32('GET', '/api/v2/library')).data;
+      const gByName = Object.fromEntries((libSix.games || []).map(g => [g.name, g]));
+      const primaryId = gByName['Smoke32 Continue 1'].game_id;
+      let rev = Number(libSix?.continue_shelf?.revision || 0);
+      const p1 = await apiNode32('POST', '/api/v2/library/pins', {action: 'pin', game_id: primaryId, expected_revision: rev});
+      rev = Number(p1.data?.continue_shelf?.revision ?? rev + 1);
+      const p2 = await apiNode32('POST', '/api/v2/library/pins', {action: 'pin', game_id: gByName['Smoke32 Continue 2'].game_id, expected_revision: rev});
+      rev = Number(p2.data?.continue_shelf?.revision ?? rev + 1);
+      const p3 = await apiNode32('POST', '/api/v2/library/pins', {action: 'pin', game_id: gByName['Smoke32 Continue 3'].game_id, expected_revision: rev});
+      rev = Number(p3.data?.continue_shelf?.revision ?? rev + 1);
+      const pFull = await apiNode32('POST', '/api/v2/library/pins', {action: 'pin', game_id: gByName['Smoke32 Continue 4'].game_id, expected_revision: rev});
+      const pRep = await apiNode32('POST', '/api/v2/library/pins', {
+        action: 'pin',
+        game_id: gByName['Smoke32 Continue 4'].game_id,
+        replace_game_id: gByName['Smoke32 Continue 3'].game_id,
+        expected_revision: rev,
+      });
+      rev = Number(pRep.data?.continue_shelf?.revision ?? rev + 1);
+      const pUnpin = await apiNode32('POST', '/api/v2/library/pins', {
+        action: 'unpin',
+        game_id: gByName['Smoke32 Continue 4'].game_id,
+        expected_revision: rev,
+      });
+      rev = Number(pUnpin.data?.continue_shelf?.revision ?? rev + 1);
+      smoke32.pinsLifecycle = (
+        p1.status === 200 && p2.status === 200 && p3.status === 200
+        && pFull.status === 409 && pFull.data?.code === 'PINS_FULL'
+        && pRep.status === 200 && pUnpin.status === 200
+      );
+
+      // Attach a Moment to Smoke32 Continue 1's pin and verify separate stable Play / Resume / Bookmark slots!
+      const mom32 = await apiNode32('POST', '/api/v2/moments', {
+        game_id: primaryId,
+        note: 'Desktop Continue bookmark reminder',
+        capture: false,
+        resume_state: false,
+      });
+      const mom32Id = mom32.data?.item?.moment_id || mom32.data?.moment_id || '';
+      await apiNode32('POST', '/api/v2/library/pins', {action: 'pin', game_id: primaryId, moment_id: mom32Id, expected_revision: rev});
+
+      customRequestHandler = req => {
+        const u = req.url();
+        if (u.includes('/api/v2/resume/status')) {
+          req.respond({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              game_id: primaryId,
+              enabled: true,
+              capable: true,
+              available: true,
+              stale: false,
+              corrupt: false,
+              hardcore_restricted: false,
+              unsafe_template: false,
+              state: {capture_id: 'cap-slot-1', captured_at: '2026-12-20T18:00:00Z'},
+            }),
+          });
+          return true;
+        }
+        if (u.includes(`/api/v2/moments?moment_id=${encodeURIComponent(mom32Id)}`)) {
+          req.respond({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              resume_state_available: true,
+              item: {
+                moment_id: mom32Id,
+                game_id: primaryId,
+                note: 'Desktop Continue bookmark reminder',
+                created_at: '2026-12-19T12:00:00Z',
+                resume_state_available: true,
+                resume_state: {
+                  file: 'moments/m1.state',
+                  immutable: true,
+                  sha256: 'a'.repeat(64),
+                  captured_at: '2026-12-19T12:00:00Z',
+                },
+              },
+            }),
+          });
+          return true;
+        }
+        return false;
+      };
+
+      await page.evaluate(async () => {
+        const mod = await import('/static/library.js');
+        await mod.refresh();
+      });
+      await new Promise(r => setTimeout(r, 900));
+      customRequestHandler = null;
+
+      smoke32.sixItemsAndSlots = await page.evaluate(() => {
+        const hero = document.getElementById('homeHero');
+        const tiles = [...(hero?.querySelectorAll('.continue-tile') || [])];
+        const playBtn = document.getElementById('homeHeroPlay');
+        const resumeSlot = document.getElementById('continueResumeSlot');
+        const bookmarkSlot = document.getElementById('continueBookmarkSlot');
+        const reminder = document.getElementById('continueBookmarkReminder');
+        return {
+          tileCount: tiles.length,
+          noHiddenLeak: !tiles.some(el => el.textContent.includes('Smoke32 Hidden Game')),
+          playIntact: Boolean(playBtn && !resumeSlot?.contains(playBtn) && !bookmarkSlot?.contains(playBtn)),
+          resumeInOwnSlot: Boolean(resumeSlot?.querySelector('#continueResumeBtn')),
+          bookmarkInOwnSlot: Boolean(bookmarkSlot?.querySelector('#continueBookmarkBtn')),
+          reminderVisible: Boolean(reminder && !reminder.hidden && reminder.textContent.includes('Desktop Continue bookmark reminder')),
+        };
+      });
+
+      // Narrow 320px prev/next layout & focus preservation
+      await page.setViewport({width: 320, height: 800});
+      await new Promise(r => setTimeout(r, 300));
+      smoke32.narrow320 = await page.evaluate(() => {
+        const hero = document.getElementById('homeHero');
+        const prev = document.getElementById('continuePrev');
+        const next = document.getElementById('continueNext');
+        const posBefore = document.getElementById('continuePosition')?.textContent || '';
+        const prevRect = prev?.getBoundingClientRect();
+        const nextRect = next?.getBoundingClientRect();
+        next?.focus();
+        next?.click();
+        const posAfter = document.getElementById('continuePosition')?.textContent || '';
+        const focusedId = document.activeElement?.id || '';
+        const shelfOverflow = Boolean(hero && hero.scrollWidth > hero.clientWidth + 2);
+        const controlsInView = Boolean(
+          prevRect && prevRect.width > 0 && prevRect.left >= 0 && prevRect.right <= window.innerWidth + 2
+          && nextRect && nextRect.width > 0 && nextRect.left >= 0 && nextRect.right <= window.innerWidth + 2
+        );
+        return {
+          controlsVisible: controlsInView,
+          advanced: posBefore !== posAfter && posAfter.includes('2'),
+          focusKept: focusedId === 'continueNext',
+          noOverflow: !shelfOverflow,
+        };
+      });
+      await page.setViewport({width: 1280, height: 800});
+      await new Promise(r => setTimeout(r, 200));
+    } finally {
+      customRequestHandler = null;
+      await page.setViewport({width: 1280, height: 800});
+      // Unpin temporary pins and delete temporary Smoke32 games to restore clean fixture
+      let curLib = (await apiNode32('GET', '/api/v2/library')).data;
+      let curRev = Number(curLib?.continue_shelf?.revision || 0);
+      for (const pin of (curLib?.continue_shelf?.pins || [])) {
+        const uRes = await apiNode32('POST', '/api/v2/library/pins', {action: 'unpin', game_id: pin.game_id, expected_revision: curRev});
+        curRev = Number(uRes.data?.continue_shelf?.revision ?? curRev + 1);
+      }
+      for (const gname of addedNames) {
+        const latest = (await apiNode32('GET', '/api/v2/library')).data;
+        const idx = (latest.games || []).findIndex(g => g.name === gname);
+        if (idx >= 0) await apiNode32('POST', '/api/v2/game/delete', {id: idx});
+      }
+      for (const entry of hiddenOriginals) {
+        await apiNode32('POST', '/api/v2/game', {game_id: entry.game_id, game: {...entry.orig, path: realTruePath, hidden: false}});
+      }
+      await page.evaluate(async () => {
+        const mod = await import('/static/library.js');
+        await mod.refresh();
+      });
+    }
+  }
+
+  // 3.2B: Recap bookmarking + Retry pin reuse (no duplicate Moment) + truthful backup / partial-restore UI guards
+  {
+    allowExpectedHttpErrors = true;
+    try {
+      smoke32.recapAndSaveGuards = await page.evaluate(async () => {
+        if (AppState.appSettings) {
+          AppState.appSettings.session_recap_enabled = true;
+          AppState.appSettings.track_session_history = true;
+          AppState.appSettings.museum_kiosk_enabled = false;
+        }
+        const recapMod = await import('/static/recap.js');
+        const svMod = await import('/static/savevault.js');
+        const game = AppState.games.find(g => g.name === 'Quake') || AppState.games[0];
+        const origFetch = window.fetch;
+        let jobsStage = 0;
+        let momentPostCount = 0;
+        let pinAttempts = 0;
+        let secondPinMomentId = '';
+        const jsonResp = (obj, status = 200) => {
+          const text = JSON.stringify(obj);
+          return {ok: status >= 200 && status < 300, status, text: async () => text, json: async () => obj};
+        };
+        window.fetch = async (url, opts = {}) => {
+          const href = String(url);
+          const method = (opts.method || 'GET').toUpperCase();
+          if (href.includes('/api/v2/jobs') && method === 'GET') {
+            if (jobsStage === 0) {
+              return jsonResp({
+                jobs: [
+                  {job_id: 'recap-vault-partial', state: 'running'},
+                  {job_id: 'recap-zip-ok', state: 'running'},
+                ],
+              });
+            }
+            return jsonResp({
+              jobs: [
+                {
+                  job_id: 'recap-vault-partial',
+                  state: 'done',
+                  result: {counts: {copied: 2, error: 1}, partial_failure: true},
+                },
+                {
+                  job_id: 'recap-zip-ok',
+                  state: 'done',
+                  result: {backup: 'quake-close.zip'},
+                  finished_at: '2026-12-20T18:01:00Z',
+                },
+              ],
+            });
+          }
+          if (href.includes('/api/v2/moments') && method === 'POST') {
+            momentPostCount += 1;
+            return jsonResp({item: {moment_id: 'mom-smoke-reuse-1', game_id: game.game_id, note: 'Keep this note'}}, 201);
+          }
+          if (href.includes('/api/v2/library/pins') && method === 'POST') {
+            pinAttempts += 1;
+            const body = JSON.parse(opts.body || '{}');
+            if (pinAttempts === 1) {
+              return jsonResp({code: 'PIN_REVISION_CONFLICT', message: 'Revision conflict'}, 409);
+            }
+            secondPinMomentId = body.moment_id || '';
+            return jsonResp({continue_shelf: {revision: 2, pins: [{game_id: game.game_id, moment_id: body.moment_id}]}});
+          }
+          return origFetch(url, opts);
+        };
+        try {
+          await recapMod.showSessionRecap({
+            launch_id: 'smoke32-launch-recap-1',
+            game_id: game.game_id,
+            name: game.name,
+            seconds: 120,
+            started_at: '2026-12-20T18:00:00',
+            exit_code: 0,
+            screenshots_taken: 0,
+            checkpoint: {status: 'saved', capture_id: 'cap-r1', from_this_launch: true, captured_at: '2026-12-20T18:00:00Z'},
+            vault: {status: 'running', job_id: 'recap-vault-partial', from_this_launch: true},
+            zip_backup: {status: 'running', job_id: 'recap-zip-ok', from_this_launch: true},
+          });
+          await new Promise(r => setTimeout(r, 150));
+          const initialRunning = (
+            document.querySelector('[data-recap-outcome="vault"]')?.classList.contains('is-running')
+            && document.querySelector('[data-recap-outcome="zip_backup"]')?.classList.contains('is-running')
+          );
+
+          // Advance mock jobs to terminal states & fire job.finished SSE callbacks via fallback poll
+          jobsStage = 1;
+          await new Promise(r => setTimeout(r, 1800));
+          const vaultEl = document.querySelector('[data-recap-outcome="vault"]');
+          const zipEl = document.querySelector('[data-recap-outcome="zip_backup"]');
+          const vaultPartialHonest = Boolean(vaultEl && vaultEl.classList.contains('is-warn') && !vaultEl.classList.contains('is-ok'));
+          const zipSavedHonest = Boolean(zipEl && zipEl.classList.contains('is-ok'));
+
+          // Bookmark save + failed pin -> preserves text + retry pin reuses same moment_id without second POST /moments!
+          const noteEl = document.getElementById('recapBookmarkNote');
+          noteEl.value = 'Remember to check the secret door';
+          document.getElementById('recapSaveBookmark').click();
+          await new Promise(r => setTimeout(r, 300));
+          const retryBtn = document.getElementById('recapRetryPin');
+          const notePreserved = noteEl.value === 'Remember to check the secret door';
+          const retryShown = Boolean(retryBtn);
+          retryBtn?.click();
+          await new Promise(r => setTimeout(r, 300));
+
+          // Partial-restore UI truth guard (exercises savevault.js::classifyRestoreOutcome when present)
+          let partialRestoreGuardOk = true;
+          if (typeof svMod.classifyRestoreOutcome === 'function') {
+            const badCases = [
+              {state: 'done', result: {counts: {restored: 2, error: 1}}},
+              {state: 'done', result: {partial_failure: true, counts: {restored: 2, error: 0}}},
+              {state: 'done', result: {truncated: true}},
+              {state: 'cancelled', result: {cancelled: true}},
+              {state: 'interrupted', result: {}},
+            ];
+            partialRestoreGuardOk = badCases.every(j => {
+              const cls = svMod.classifyRestoreOutcome(j);
+              return cls && cls.level !== 'ok' && cls.status !== 'ok' && cls.status !== 'restored' && cls.ok !== true;
+            });
+          }
+
+          document.getElementById('closeRecap')?.click();
+          return {
+            initialRunning,
+            vaultPartialHonest,
+            zipSavedHonest,
+            notePreserved,
+            retryShown,
+            singleMomentCreated: momentPostCount === 1,
+            retryReusedMomentId: secondPinMomentId === 'mom-smoke-reuse-1',
+            partialRestoreGuardOk,
+          };
+        } finally {
+          window.fetch = origFetch;
+        }
+      });
+    } finally {
+      allowExpectedHttpErrors = false;
+    }
+  }
+
+  // 3.2C: Add games menu & '>' Command Palette reaching LaunchBox & ES-DE forms with focus handoff
+  {
+    await page.click('#addMenuButton');
+    await new Promise(r => setTimeout(r, 250));
+    await page.click('#addMenu [data-add-action="launchbox"]');
+    await new Promise(r => setTimeout(r, 400));
+    const addLb = await page.evaluate(() => ({
+      open: Boolean(document.getElementById('metadataDialog')?.open),
+      reviewHidden: Boolean(document.getElementById('metadataReviewPanel')?.hidden),
+      searchVisible: document.getElementById('metadataSearchForm')?.hidden === false,
+      activeId: document.activeElement?.id || '',
+    }));
+    await page.keyboard.press('Escape');
+    await new Promise(r => setTimeout(r, 350));
+    const lbReturnFocus = await page.evaluate(() => document.activeElement?.id || '');
+
+    await page.click('#addMenuButton');
+    await new Promise(r => setTimeout(r, 250));
+    await page.click('#addMenu [data-add-action="esde"]');
+    await new Promise(r => setTimeout(r, 400));
+    const addEsde = await page.evaluate(() => ({
+      open: Boolean(document.getElementById('metadataDialog')?.open),
+      activeId: document.activeElement?.id || '',
+    }));
+    await page.keyboard.press('Escape');
+    await new Promise(r => setTimeout(r, 350));
+
+    // Command palette '>' localized keyword search -> ES-DE opener
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyK');
+    await page.keyboard.up('Control');
+    await new Promise(r => setTimeout(r, 350));
+    await page.evaluate(() => {
+      const inp = document.getElementById('commandPaletteInput');
+      if (inp) {
+        inp.value = '> xml';
+        inp.dispatchEvent(new Event('input', {bubbles: true}));
+      }
+    });
+    await new Promise(r => setTimeout(r, 250));
+    const paletteXmlHasLb = await page.evaluate(() => (document.getElementById('commandPaletteResults')?.innerText || '').toLowerCase().includes('launchbox'));
+    await page.evaluate(() => {
+      const inp = document.getElementById('commandPaletteInput');
+      if (inp) {
+        inp.value = '> gamelist';
+        inp.dispatchEvent(new Event('input', {bubbles: true}));
+      }
+    });
+    await new Promise(r => setTimeout(r, 250));
+    const paletteGamelistHasEsde = await page.evaluate(() => {
+      const list = document.getElementById('commandPaletteResults');
+      const items = [...(list?.querySelectorAll('button, [role="option"]') || [])];
+      const esdeItem = items.find(el => el.textContent.toLowerCase().includes('es-de'));
+      if (esdeItem) esdeItem.click();
+      return Boolean(esdeItem);
+    });
+    await new Promise(r => setTimeout(r, 400));
+    const paletteEsdeFocus = await page.evaluate(() => ({
+      open: Boolean(document.getElementById('metadataDialog')?.open),
+      activeId: document.activeElement?.id || '',
+    }));
+    smoke32.importDestinations = {
+      addLbOk: addLb.open && addLb.reviewHidden && addLb.searchVisible && addLb.activeId === 'launchboxXmlPath',
+      lbFocusReturned: lbReturnFocus === 'addMenuButton',
+      addEsdeOk: addEsde.open && addEsde.activeId === 'esdeXmlPath',
+      paletteXmlHasLb,
+      paletteGamelistHasEsde,
+      paletteEsdeFocusOk: paletteEsdeFocus.open && paletteEsdeFocus.activeId === 'esdeXmlPath',
+    };
+  }
+
+  // 3.2D: 51-row LaunchBox & ES-DE import pagination + compact apply (<64 KiB verified via Puppeteer request interception)
+  {
+    const makeOps51 = prefix => {
+      const ops = [];
+      for (let i = 1; i <= 48; i += 1) ops.push({action: 'add', source_id: `${prefix}-${i}`, game: {name: `${prefix.toUpperCase()} Game ${i}`, path: `/roms/${prefix}-${i}.sfc`}});
+      ops.push({action: 'merge', source_id: `${prefix}-49`, game: {name: `${prefix.toUpperCase()} Merge 49`}, changes: {}});
+      ops.push({action: 'skip', reason: 'duplicate_source', source_id: `${prefix}-50`, game: {name: `${prefix.toUpperCase()} Dup 50`}});
+      ops.push({action: 'exclude', reason: 'import_exclusion', source_id: `${prefix}-51`, game: {name: `${prefix.toUpperCase()} Excl 51`}});
+      return ops;
+    };
+    const lbOps51 = makeOps51('lb');
+    const esdeOps51 = makeOps51('esde');
+    const interceptedApplies = {};
+
+    customRequestHandler = req => {
+      const u = req.url();
+      const method = req.method();
+      if (u.includes('/api/v2/import/launchbox/preview') && method === 'POST') {
+        req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            preview_token: 'tok-lb-51',
+            source_digest: 'dig-lb-51',
+            state_revision: 'rev-lb-51',
+            counts: {total_in_xml: 51, added: 48, merged: 1, duplicates: 1, skipped: 1, excluded: 1, skipped_malformed: 1},
+            plan: {
+              preview_token: 'tok-lb-51',
+              source_digest: 'dig-lb-51',
+              state_revision: 'rev-lb-51',
+              counts: {total_in_xml: 51, added: 48, merged: 1, duplicates: 1, skipped: 1, excluded: 1, skipped_malformed: 1},
+              operations: lbOps51,
+              errors: ['Row 52 missing ID'],
+            },
+          }),
+        });
+        return true;
+      }
+      if (u.includes('/api/v2/import/launchbox/apply') && method === 'POST') {
+        const raw = req.postData() || '';
+        interceptedApplies.launchbox = {bytes: Buffer.byteLength(raw, 'utf8'), body: JSON.parse(raw || '{}')};
+        req.respond({status: 200, contentType: 'application/json', body: JSON.stringify({added: 48, merged: 1, skipped: 1, excluded: 1})});
+        return true;
+      }
+      if (u.includes('/api/v2/import/esde/preview') && method === 'POST') {
+        req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            preview_token: 'tok-esde-51',
+            source_digest: 'dig-esde-51',
+            state_revision: 'rev-esde-51',
+            counts: {total_in_xml: 51, added: 48, merged: 1, duplicates: 1, skipped: 1, excluded: 1, skipped_malformed: 0},
+            operations: esdeOps51,
+            errors: [],
+          }),
+        });
+        return true;
+      }
+      if (u.includes('/api/v2/import/esde/apply') && method === 'POST') {
+        const raw = req.postData() || '';
+        interceptedApplies.esde = {bytes: Buffer.byteLength(raw, 'utf8'), body: JSON.parse(raw || '{}')};
+        req.respond({status: 200, contentType: 'application/json', body: JSON.stringify({added: 48, merged: 1, skipped: 1, excluded: 1})});
+        return true;
+      }
+      return false;
+    };
+
+    try {
+      await page.evaluate(() => {
+        const lbIn = document.getElementById('launchboxXmlPath');
+        lbIn.value = '/tmp/smoke-platforms.xml';
+        lbIn.dispatchEvent(new Event('input', {bubbles: true}));
+        document.getElementById('previewLaunchBox').click();
+      });
+      await new Promise(r => setTimeout(r, 500));
+      const lbPageCheck = await page.evaluate(() => {
+        const rep = document.getElementById('launchboxReport');
+        const p1Rows = rep.querySelectorAll('[data-import-row]').length;
+        const p1Status = rep.querySelector('[data-import-page-status]')?.textContent || '';
+        rep.querySelector('[data-import-page="next"]')?.click();
+        const p2Rows = rep.querySelectorAll('[data-import-row]').length;
+        const p2Text = rep.innerText;
+        const focusAfterNext = document.activeElement?.dataset?.importPage || '';
+        // Filter to "add" — Apply must still submit the full compact plan!
+        rep.querySelector('[data-import-filter="add"]')?.click();
+        return {p1Rows, p1Status, p2Rows, has51st: p2Text.includes('LB Excl 51'), focusAfterNext};
+      });
+      await page.evaluate(() => document.getElementById('applyLaunchBox').click());
+      await new Promise(r => setTimeout(r, 350));
+      await page.evaluate(() => document.getElementById('a11yConfirmOk')?.click());
+      await new Promise(r => setTimeout(r, 450));
+
+      await page.evaluate(() => {
+        const esIn = document.getElementById('esdeXmlPath');
+        esIn.value = '/tmp/smoke-gamelist.xml';
+        esIn.dispatchEvent(new Event('input', {bubbles: true}));
+        document.getElementById('previewEsde').click();
+      });
+      await new Promise(r => setTimeout(r, 500));
+      const esdePageCheck = await page.evaluate(() => {
+        const rep = document.getElementById('esdeReport');
+        const p1Rows = rep.querySelectorAll('[data-import-row]').length;
+        rep.querySelector('[data-import-page="next"]')?.click();
+        const p2Rows = rep.querySelectorAll('[data-import-row]').length;
+        const has51st = rep.innerText.includes('ESDE Excl 51');
+        return {p1Rows, p2Rows, has51st};
+      });
+      await page.evaluate(() => document.getElementById('applyEsde').click());
+      await new Promise(r => setTimeout(r, 350));
+      await page.evaluate(() => document.getElementById('a11yConfirmOk')?.click());
+      await new Promise(r => setTimeout(r, 450));
+
+      const isCompact = entry => Boolean(
+        entry
+        && entry.bytes > 0 && entry.bytes < 65536 && entry.bytes < 1024
+        && entry.body.xml_path && entry.body.preview_token && entry.body.source_digest
+        && !('plan' in entry.body) && !('operations' in entry.body) && !('normalized_games' in entry.body)
+      );
+      smoke32.importsPaginationAndCompact = {
+        lbPaged51: lbPageCheck.p1Rows === 50 && lbPageCheck.p2Rows === 1 && lbPageCheck.has51st && lbPageCheck.focusAfterNext === 'prev',
+        esdePaged51: esdePageCheck.p1Rows === 50 && esdePageCheck.p2Rows === 1 && esdePageCheck.has51st,
+        lbCompactApply: isCompact(interceptedApplies.launchbox),
+        esdeCompactApply: isCompact(interceptedApplies.esde),
+      };
+    } finally {
+      customRequestHandler = null;
+    }
+  }
+
+  // 3.2E: 201-item Whole-library Match (scope:"library" <64B) & Bulk accept advancing 200 -> 1 -> 0
+  {
+    const all201 = Array.from({length: 201}, (_, idx) => ({
+      game_id: `g-${String(idx + 1).padStart(3, '0')}`,
+      class: 'likely',
+      score: {title_similarity: 0.95, token_overlap: 0.9, platform_exact: true, reasons: ['Exact platform']},
+      current: {title: `Library Game ${idx + 1}`, platform: 'NES', media_categories: []},
+      proposed: {database_id: String(8000 + idx + 1), title: `Library Game ${idx + 1}`, platform: 'NES', media_categories: []},
+      alternatives: [],
+    }));
+    const decided201 = new Map();
+    let rev201 = 1;
+    let previewPostRaw = '';
+    const decisionBatches201 = [];
+
+    customRequestHandler = req => {
+      const u = req.url();
+      const method = req.method();
+      if (u.includes('/api/v2/metadata/status') && method === 'GET') {
+        req.respond({status: 200, contentType: 'application/json', body: JSON.stringify({ready: true, coverage: {games: 201}})});
+        return true;
+      }
+      if (u.includes('/api/v2/metadata/matches/preview') && method === 'POST') {
+        previewPostRaw = req.postData() || '';
+        req.respond({status: 202, contentType: 'application/json', body: JSON.stringify({preview_id: 'smoke-201', revision: rev201, job_id: 'job-201', state: 'ready', scope: 'library', target_count: 201})});
+        return true;
+      }
+      if (u.includes('/api/v2/metadata/matches/preview?') && method === 'GET') {
+        const remaining = all201.filter(it => !decided201.has(it.game_id)).length;
+        req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            preview_id: 'smoke-201',
+            revision: rev201,
+            state: 'ready',
+            counts: {auto_applied: 0, exact_review: 0, likely: 201, possible: 0, unmatched: 0},
+            undecided_counts: {exact_review: 0, likely: remaining, possible: 0, unmatched: 0},
+          }),
+        });
+        return true;
+      }
+      if (u.includes('/api/v2/metadata/matches/items?') && method === 'GET') {
+        const q = new URL(u).searchParams;
+        const limit = Number(q.get('limit') || '50');
+        const undecidedOnly = q.get('undecided') === '1';
+        let list = all201.map(it => ({...it, decision: decided201.get(it.game_id) || null}));
+        if (undecidedOnly) list = list.filter(it => !it.decision);
+        req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            preview_id: 'smoke-201',
+            revision: rev201,
+            cursor: null,
+            next_cursor: list.length > limit ? 'more' : null,
+            total: list.length,
+            items: list.slice(0, limit),
+          }),
+        });
+        return true;
+      }
+      if (u.includes('/api/v2/metadata/matches/decisions') && method === 'POST') {
+        const body = JSON.parse(req.postData() || '{}');
+        decisionBatches201.push({revision: body.revision, ids: (body.items || []).map(i => i.game_id)});
+        for (const it of (body.items || [])) decided201.set(it.game_id, it);
+        rev201 += 1;
+        const remaining = all201.filter(it => !decided201.has(it.game_id)).length;
+        req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            preview_id: 'smoke-201',
+            accepted: (body.items || []).length,
+            revision: rev201,
+            undecided_counts: {exact_review: 0, likely: remaining, possible: 0, unmatched: 0},
+          }),
+        });
+        return true;
+      }
+      return false;
+    };
+
+    try {
+      await page.evaluate(() => document.getElementById('autoMatchMetadata')?.click());
+      await new Promise(r => setTimeout(r, 350));
+      await page.evaluate(() => document.getElementById('a11yConfirmOk')?.click());
+      await new Promise(r => setTimeout(r, 600));
+
+      const labelBefore = await page.evaluate(() => document.getElementById('matchReviewBulkLikely')?.textContent || '');
+      await page.evaluate(() => document.getElementById('matchReviewBulkLikely')?.click());
+      await new Promise(r => setTimeout(r, 450));
+      const midState = await page.evaluate(() => ({
+        label: document.getElementById('matchReviewBulkLikely')?.textContent || '',
+        disabled: Boolean(document.getElementById('matchReviewBulkLikely')?.disabled),
+      }));
+      await page.evaluate(() => document.getElementById('matchReviewBulkLikely')?.click());
+      await new Promise(r => setTimeout(r, 450));
+      const endDisabled = await page.evaluate(() => Boolean(document.getElementById('matchReviewBulkLikely')?.disabled));
+      await page.evaluate(() => document.getElementById('closeMetadata')?.click());
+
+      const parsedPreviewReq = JSON.parse(previewPostRaw || '{}');
+      smoke32.matchLibrary201 = {
+        scopeLibrarySmallBody: Buffer.byteLength(previewPostRaw, 'utf8') < 64 && parsedPreviewReq.scope === 'library' && !('game_ids' in parsedPreviewReq),
+        initialLabelHonest: /200/.test(labelBefore) && /201/.test(labelBefore),
+        firstBatch200: decisionBatches201[0]?.ids.length === 200 && decisionBatches201[0]?.revision === 1,
+        midShowsOneRemaining: !midState.disabled && /\b1\b/.test(midState.label),
+        secondBatchExact201st: decisionBatches201.length === 2 && decisionBatches201[1]?.ids.length === 1 && decisionBatches201[1]?.ids[0] === 'g-201' && decisionBatches201[1]?.revision === 2,
+        endDisabled,
+      };
+    } finally {
+      customRequestHandler = null;
+    }
+  }
+  console.log('smoke32:', JSON.stringify(smoke32, null, 2));
+  (!smoke32.hiddenPinRejected) && failures.push('smoke32: hidden game pin rejected with 400 GAME_HIDDEN');
+  (!smoke32.zeroItemsHidden) && failures.push('smoke32: Continue shelf hidden for 0 eligible items (with hidden game present)');
+  (!smoke32.oneItemSingle?.visible || !smoke32.oneItemSingle?.singleClass || !smoke32.oneItemSingle?.noStrip || !smoke32.oneItemSingle?.noPager || !smoke32.oneItemSingle?.hasPlay || !smoke32.oneItemSingle?.noHiddenLeak) && failures.push(`smoke32: 1-item Continue shelf (${JSON.stringify(smoke32.oneItemSingle)})`);
+  (!smoke32.pinsLifecycle) && failures.push('smoke32: pin/full-409/replace/unpin lifecycle');
+  (!smoke32.sixItemsAndSlots || smoke32.sixItemsAndSlots.tileCount !== 6 || !smoke32.sixItemsAndSlots.noHiddenLeak || !smoke32.sixItemsAndSlots.playIntact || !smoke32.sixItemsAndSlots.resumeInOwnSlot || !smoke32.sixItemsAndSlots.bookmarkInOwnSlot || !smoke32.sixItemsAndSlots.reminderVisible) && failures.push(`smoke32: 6-item Continue shelf & separate stable Play/Resume/Bookmark slots (${JSON.stringify(smoke32.sixItemsAndSlots)})`);
+  (!smoke32.narrow320?.controlsVisible || !smoke32.narrow320?.advanced || !smoke32.narrow320?.focusKept || !smoke32.narrow320?.noOverflow) && failures.push(`smoke32: narrow 320px Continue prev/next layout (${JSON.stringify(smoke32.narrow320)})`);
+  (!smoke32.recapAndSaveGuards?.initialRunning || !smoke32.recapAndSaveGuards?.vaultPartialHonest || !smoke32.recapAndSaveGuards?.zipSavedHonest || !smoke32.recapAndSaveGuards?.notePreserved || !smoke32.recapAndSaveGuards?.retryShown || !smoke32.recapAndSaveGuards?.singleMomentCreated || !smoke32.recapAndSaveGuards?.retryReusedMomentId || !smoke32.recapAndSaveGuards?.partialRestoreGuardOk) && failures.push(`smoke32: Recap bookmarking & truthful backup/partial-restore UI guards (${JSON.stringify(smoke32.recapAndSaveGuards)})`);
+  (!smoke32.importDestinations?.addLbOk || !smoke32.importDestinations?.lbFocusReturned || !smoke32.importDestinations?.addEsdeOk || !smoke32.importDestinations?.paletteXmlHasLb || !smoke32.importDestinations?.paletteGamelistHasEsde || !smoke32.importDestinations?.paletteEsdeFocusOk) && failures.push(`smoke32: Add games & '>' palette LaunchBox/ES-DE destinations (${JSON.stringify(smoke32.importDestinations)})`);
+  (!smoke32.importsPaginationAndCompact?.lbPaged51 || !smoke32.importsPaginationAndCompact?.esdePaged51 || !smoke32.importsPaginationAndCompact?.lbCompactApply || !smoke32.importsPaginationAndCompact?.esdeCompactApply) && failures.push(`smoke32: 51-row import pagination & <64KiB compact apply (${JSON.stringify(smoke32.importsPaginationAndCompact)})`);
+  (!smoke32.matchLibrary201?.scopeLibrarySmallBody || !smoke32.matchLibrary201?.initialLabelHonest || !smoke32.matchLibrary201?.firstBatch200 || !smoke32.matchLibrary201?.midShowsOneRemaining || !smoke32.matchLibrary201?.secondBatchExact201st || !smoke32.matchLibrary201?.endDisabled) && failures.push(`smoke32: 201-item scope:'library' match & bulk accept (${JSON.stringify(smoke32.matchLibrary201)})`);
   console.log('JS errors:', errors.length ? errors.join('\n') : 'none');
   await browser.close();
   (errors.length) && failures.push("no page or console errors");
