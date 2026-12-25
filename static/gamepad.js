@@ -2,16 +2,25 @@
  *
  * Surfaces register a {priority, isActive, tick, wantsLoop} handler; each
  * frame the loop dispatches to the highest-priority active surface:
- *   Big Box pause overlay (10) → on-screen keyboard (15) → arcade room (20)
- *   → Big Box (30) → library (40).
+ *   on-screen keyboard (5) → active modal dialog (8) → Big Box pause (10)
+ *   → Big Box Continue shelf (12) → arcade room (20) → Big Box (30) → library (40).
  * wantsLoop keeps the loop alive for surfaces that need frames with no pad
  * connected (Big Box attract/screensaver timer); otherwise pad presence
- * drives it. Surfaces own their input handling — this module only owns the
- * frame.
+ * drives it.
+ *
+ * Also owns held-button consumption (`consumeGamepadButtons`) so layer
+ * transitions (closing OSK, closing a confirmation modal, closing Continue)
+ * never fire a held Confirm/Back button twice on the underlying surface.
  */
+
+import { defaultControllerMap } from './util.js';
+import { AppState } from './state.js';
 
 const surfaces = [];
 let gamepadFrame = 0;
+let consumeUntilRelease = false;
+let lastConsumedState = {};
+let modalPrevState = {};
 
 /** Register a surface's gamepad handling. Lower priority number wins. */
 export function registerGamepadSurface({ priority, isActive, tick, wantsLoop = false }) {
@@ -19,12 +28,56 @@ export function registerGamepadSurface({ priority, isActive, tick, wantsLoop = f
   surfaces.sort((a, b) => a.priority - b.priority);
 }
 
-function anyGamepadConnected() {
+/** Read the first connected standard gamepad, if any. */
+export function firstConnectedGamepad() {
   try {
-    return Boolean(navigator.getGamepads && [...navigator.getGamepads()].filter(Boolean).length);
+    const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+    return pads[0] || null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Read normalized digital/axis state for a gamepad using current controller_map. */
+export function readGamepadState(pad) {
+  if (!pad) return {};
+  const mapping = { ...defaultControllerMap, ...(AppState.appSettings?.controller_map || {}) };
+  const pressed = action => Boolean(pad.buttons?.[mapping[action]]?.pressed);
+  return {
+    left: Boolean(pad.buttons?.[14]?.pressed) || (pad.axes?.[0] ?? 0) < -0.6,
+    right: Boolean(pad.buttons?.[15]?.pressed) || (pad.axes?.[0] ?? 0) > 0.6,
+    up: Boolean(pad.buttons?.[12]?.pressed) || (pad.axes?.[1] ?? 0) < -0.6,
+    down: Boolean(pad.buttons?.[13]?.pressed) || (pad.axes?.[1] ?? 0) > 0.6,
+    play: pressed('play'),
+    back: pressed('back'),
+    favorite: pressed('favorite'),
+    random: pressed('random'),
+    pageLeft: pressed('page_left'),
+    pageRight: pressed('page_right'),
+    pause: pressed('pause'),
+    menu: pressed('menu'),
+  };
+}
+
+/**
+ * Latch all currently held buttons so the next surface waits until they are
+ * released before firing any edge action. Prevents Confirm/Back double-fires
+ * across OSK, confirmation modals, Recap, and Continue shelf transitions.
+ */
+export function consumeGamepadButtons() {
+  const pad = firstConnectedGamepad();
+  const current = readGamepadState(pad);
+  consumeUntilRelease = Object.values(current).some(Boolean);
+  lastConsumedState = current;
+  modalPrevState = current;
+  if (AppState && typeof AppState === 'object') {
+    AppState.gamepadState = { ...current };
+    AppState.backPressedAt = 0;
+  }
+}
+
+function anyGamepadConnected() {
+  return Boolean(firstConnectedGamepad());
 }
 
 function safeActive(surface) {
@@ -38,18 +91,122 @@ function safeActive(surface) {
 function loopWanted() {
   if (typeof document !== 'undefined' && document.hidden) return false;
   if (anyGamepadConnected()) return true;
-  return surfaces.some(surface => surface.wantsLoop && safeActive(surface));
+  return surfaces.some(surface => {
+    const wants = typeof surface.wantsLoop === 'function' ? surface.wantsLoop() : Boolean(surface.wantsLoop);
+    return wants && safeActive(surface);
+  });
 }
+
+function topmostOpenDialog() {
+  if (typeof document === 'undefined') return null;
+  const open = [...document.querySelectorAll('dialog[open]')];
+  return open.length ? open[open.length - 1] : null;
+}
+
+function dialogFocusableControls(dialog) {
+  if (!dialog) return [];
+  return [...dialog.querySelectorAll(
+    'button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), summary',
+  )].filter(el => {
+    if (el.closest('[hidden]')) return false;
+    if (el.closest('#bigBoxOsk')) return false;
+    return true;
+  });
+}
+
+function pollActiveModalDialog() {
+  if (document.hidden || !document.hasFocus()) {
+    stopGamepadLoop();
+    return;
+  }
+  const dialog = topmostOpenDialog();
+  if (!dialog) return;
+  const pad = firstConnectedGamepad();
+  if (!pad) return;
+  const current = readGamepadState(pad);
+  const edge = action => Boolean(current[action]) && !modalPrevState[action];
+  const controls = dialogFocusableControls(dialog);
+  const active = document.activeElement;
+  let index = controls.indexOf(active);
+
+  if (edge('down') || edge('right')) {
+    if (active?.tagName === 'SELECT' && edge('right') && active.options.length) {
+      active.selectedIndex = (active.selectedIndex + 1) % active.options.length;
+      active.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (controls.length) {
+      index = index < 0 ? 0 : (index + 1) % controls.length;
+      controls[index].focus();
+    }
+  } else if (edge('up') || edge('left')) {
+    if (active?.tagName === 'SELECT' && edge('left') && active.options.length) {
+      active.selectedIndex = (active.selectedIndex - 1 + active.options.length) % active.options.length;
+      active.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (controls.length) {
+      index = index < 0 ? controls.length - 1 : (index - 1 + controls.length) % controls.length;
+      controls[index].focus();
+    }
+  } else if (edge('play')) {
+    const target = index >= 0 ? controls[index] : (dialog.querySelector('.primary:not([disabled])') || controls[0]);
+    if (target) {
+      if (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(target.type))) {
+        target.focus();
+        document.dispatchEvent(new CustomEvent('openbox:open-osk', { detail: { target } }));
+      } else {
+        target.click();
+      }
+      consumeGamepadButtons();
+      return;
+    }
+  } else if (edge('back')) {
+    consumeGamepadButtons();
+    const cancelBtn = dialog.querySelector('[data-dialog-cancel], #a11yConfirmCancel, #a11yChoiceCancel, #a11yInputCancel, #recapDone, #closeRecap');
+    if (cancelBtn instanceof HTMLElement && !cancelBtn.hidden) {
+      cancelBtn.click();
+    } else {
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+      if (dialog.open) dialog.close();
+    }
+    return;
+  }
+
+  if (Object.keys(current).some(edge)) {
+    AppState.bigBoxLastInput = performance.now();
+  }
+  modalPrevState = current;
+  AppState.gamepadState = { ...current };
+}
+
+registerGamepadSurface({
+  priority: 8,
+  isActive: () => Boolean(topmostOpenDialog()) && anyGamepadConnected(),
+  tick: pollActiveModalDialog,
+});
 
 function tick() {
   gamepadFrame = 0;
   if (!loopWanted()) return;
-  const surface = surfaces.find(safeActive);
-  if (surface) {
-    try {
-      surface.tick();
-    } catch {
-      // One surface must not kill the loop for the others.
+  let dispatchAllowed = true;
+  if (consumeUntilRelease) {
+    const pad = firstConnectedGamepad();
+    const current = readGamepadState(pad);
+    const stillHeld = Object.keys(lastConsumedState).some(k => lastConsumedState[k] && current[k]);
+    modalPrevState = current;
+    if (AppState && typeof AppState === 'object') AppState.gamepadState = { ...current };
+    if (stillHeld) {
+      dispatchAllowed = false;
+    } else {
+      consumeUntilRelease = false;
+      lastConsumedState = {};
+    }
+  }
+  if (dispatchAllowed) {
+    const surface = surfaces.find(safeActive);
+    if (surface) {
+      try {
+        surface.tick();
+      } catch {
+        // One surface must not kill the loop for the others.
+      }
     }
   }
   gamepadFrame = requestAnimationFrame(tick);

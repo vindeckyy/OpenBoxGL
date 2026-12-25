@@ -6,11 +6,20 @@ import { $, escapeHtml, duration, fact, gameLinks, RATIO_BUCKETS, RATIO_REP, cov
 import { token, AppState, gameIdOf, selectedIds, media, coverSource, badgeVisibility, renderBadges, api, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, notify, showToast, setButtonBusy, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, scheduleSearch, resetQuery, invalidateFilterCache } from './state.js';
 import { loadTheme, deletePlaylist } from './settings.js';
 import { importFolder, importDroppedFolder } from './imports.js';
-import { openGameDialog, convertShelfEntry, confirmAction, promptInput, openDialog, closeDialog } from './dialogs.js';
+import { openGameDialog, convertShelfEntry, confirmAction, promptInput, promptChoice, openDialog, closeDialog } from './dialogs.js';
 import { syncHash } from './router.js';
 import { openMetadata, steamMetadata, loadAchievements, renderAchievementTabs } from './metadata.js';
 import { captureScreenshot, downloadBezel } from './media.js';
-import { launch, backupSaves, discoverSaves, loadBackups, openSaveHistory } from './sessions.js';
+import { launch, openSessions, backupSaves, discoverSaves, loadBackups, openSaveHistory } from './sessions.js';
+import {
+  resolveDiscoveryContinueIds,
+  selectContinueShelf,
+  shouldShowDesktopContinueShelf,
+  isResumeCheckpointReady,
+  isBookmarkSnapshotLoadable,
+  isBookmarkOlderThanLatest,
+  formatShortShelfDate,
+} from './continue_shelf.js';
 import { renderVaultSummaryBadge } from './savevault.js';
 import { openSealCapsuleDialog } from './playerlog.js';
 import { watchSteamAppFromGame } from './deals.js';
@@ -931,6 +940,10 @@ function markFilterAria() {
       AppState.startupErrors = Array.isArray(state.startup_errors) ? state.startup_errors : [];
       AppState.sourceLabels = state.source_labels && typeof state.source_labels === 'object' ? state.source_labels : {};
       AppState.appSettings = state.settings || AppState.appSettings;
+      AppState.discovery = state.discovery && typeof state.discovery === 'object' ? state.discovery : null;
+      AppState.continueShelf = state.continue_shelf && typeof state.continue_shelf === 'object' ? state.continue_shelf : null;
+      AppState.continueDiscoveryIds = resolveDiscoveryContinueIds(AppState.games, AppState.discovery);
+      invalidateContinueShelfCache();
       AppState.mediaEpoch = state.media_epoch || 0;
       AppState._refreshCounter = (AppState._refreshCounter || 0) + 1;
       _trashItems = null;
@@ -1410,7 +1423,7 @@ function markFilterAria() {
       grid.focus({ preventScroll: true });
     }
     function renderGrid({fromScroll} = {}) {
-      renderHomeHero();
+      if (!fromScroll) renderHomeHero();
       if (isTrashView()) { renderTrashView({fromScroll}); return; }
       const pane = gridPane();
       if (pane) gridScrollTop = Math.max(0, pane.scrollTop - gridTopInPane());
@@ -1593,39 +1606,655 @@ function markFilterAria() {
       syncHash();
     }
     const HERO_DISMISSED_KEY = 'openbox.hero.dismissed';
+    let _continueShelfCache = null;
+    let _continueShelfCacheKey = '';
+    let _continueActiveGameId = '';
+    let _continueLastRenderKey = '';
+    let _continueProbeController = null;
+    let _continueProbeTimer = 0;
+    let _continueProbeGen = 0;
+
+    function isRestrictedContext() {
+      if (AppState.appSettings?.museum_kiosk_enabled) return true;
+      const saver = $('screenSaver');
+      if (saver && !saver.hidden) return true;
+      return false;
+    }
+
+    function isHistoryTrackingEnabled() {
+      return AppState.appSettings?.track_session_history !== false
+        && AppState.appSettings?.history_enabled !== false;
+    }
+
+    function invalidateContinueShelfCache() {
+      _continueShelfCache = null;
+      _continueShelfCacheKey = '';
+      _continueLastRenderKey = '';
+    }
+
+    function abortContinueProbes() {
+      if (_continueProbeTimer) {
+        clearTimeout(_continueProbeTimer);
+        _continueProbeTimer = 0;
+      }
+      _continueProbeGen += 1;
+      _continueProbeController?.abort();
+      _continueProbeController = null;
+    }
+
+    function getDerivedContinueShelf({ isBigBox = false } = {}) {
+      const restricted = isRestrictedContext();
+      const historyEnabled = isHistoryTrackingEnabled();
+      const runningKey = (AppState.runningGames || []).map(s => String(s?.game_id || '')).sort().join(',');
+      const rev = AppState.continueShelf?.revision ?? 'legacy';
+      const pinKey = (AppState.continueShelf?.pins || []).map(p => `${p.game_id}:${p.moment_id || ''}:${p.moment_missing ? '1' : '0'}`).join('|');
+      const hiddenKey = isBigBox
+        ? `${(AppState.appSettings?.bigbox_hidden_platforms || []).join(',')}|${(AppState.appSettings?.bigbox_hidden_categories || []).join(',')}`
+        : '';
+      const cacheKey = `${AppState._refreshCounter || 0}:${rev}:${pinKey}:${runningKey}:${historyEnabled}:${restricted}:${isBigBox}:${hiddenKey}`;
+      if (!isBigBox && _continueShelfCache && _continueShelfCacheKey === cacheKey) {
+        return _continueShelfCache;
+      }
+      const derived = selectContinueShelf({
+        games: AppState.games,
+        continueShelf: AppState.continueShelf,
+        discovery: AppState.discovery,
+        discoveryIds: Array.isArray(AppState.continueDiscoveryIds) ? AppState.continueDiscoveryIds : null,
+        historyEnabled,
+        isBigBox,
+        hiddenPlatforms: AppState.appSettings?.bigbox_hidden_platforms || [],
+        hiddenCategories: AppState.appSettings?.bigbox_hidden_categories || [],
+        platformCategoryFor,
+        runningGames: AppState.runningGames || [],
+        restricted,
+      });
+      if (!isBigBox) {
+        _continueShelfCache = derived;
+        _continueShelfCacheKey = cacheKey;
+      }
+      return derived;
+    }
+
+    function isGamePinned(gameId) {
+      const gid = String(gameId || '').trim();
+      if (!gid || !Array.isArray(AppState.continueShelf?.pins)) return false;
+      return AppState.continueShelf.pins.some(p => String(p?.game_id || '').trim() === gid);
+    }
+
+    function pinnedMomentForGame(gameId) {
+      const gid = String(gameId || '').trim();
+      if (!gid || !Array.isArray(AppState.continueShelf?.pins)) return '';
+      const pin = AppState.continueShelf.pins.find(p => String(p?.game_id || '').trim() === gid);
+      return pin && typeof pin.moment_id === 'string' ? pin.moment_id : '';
+    }
+
+    async function choosePinReplacement(pins) {
+      const choices = (pins || [])
+        .map(pin => {
+          const g = AppState.games.find(item => String(item.game_id || '') === String(pin.game_id || ''));
+          if (!g || g.hidden) return null;
+          const label = `${g.name}${g.platform ? ` (${g.platform})` : ''}`;
+          return { value: String(pin.game_id), label };
+        })
+        .filter(Boolean);
+      if (!choices.length) return null;
+      return promptChoice({
+        title: t('continue.replace_title'),
+        message: t('continue.replace_message'),
+        label: t('continue.replace_label'),
+        choices,
+        defaultValue: choices[choices.length - 1].value,
+      });
+    }
+
+    async function pinGameToContinue({ gameId, momentId = null, replaceGameId = null, silent = false } = {}) {
+      const gid = String(gameId || '').trim();
+      if (!gid || !AppState.continueShelf) return { ok: false, error: null };
+      const expectedRevision = Number.isInteger(AppState.continueShelf.revision) ? AppState.continueShelf.revision : 0;
+      const body = {
+        action: 'pin',
+        game_id: gid,
+        expected_revision: expectedRevision,
+      };
+      if (momentId) body.moment_id = String(momentId).trim();
+      if (replaceGameId) body.replace_game_id = String(replaceGameId).trim();
+      try {
+        const result = await api('/api/v2/library/pins', { method: 'POST', body: JSON.stringify(body) });
+        if (result?.continue_shelf) {
+          AppState.continueShelf = result.continue_shelf;
+          invalidateContinueShelfCache();
+          _continueActiveGameId = gid;
+          renderHomeHero();
+          const selected = AppState.games.find(item => item.id === AppState.selectedId);
+          if (selected && String(selected.game_id || '') === gid) updateDetailsPinButton(selected);
+        }
+        if (!silent) notify(t('continue.pin_saved'));
+        document.dispatchEvent(new CustomEvent('continue:pins-changed', { detail: { continueShelf: AppState.continueShelf } }));
+        return { ok: true, continueShelf: AppState.continueShelf };
+      } catch (error) {
+        if (error?.code === 'PINS_FULL' && error?.detail?.continue_shelf) {
+          AppState.continueShelf = error.detail.continue_shelf;
+          invalidateContinueShelfCache();
+          const chosen = await choosePinReplacement(AppState.continueShelf.pins);
+          if (!chosen) return { ok: false, cancelled: true, error };
+          return pinGameToContinue({ gameId: gid, momentId, replaceGameId: chosen, silent });
+        }
+        if (error?.code === 'PIN_REVISION_CONFLICT') {
+          if (error?.detail?.continue_shelf) {
+            AppState.continueShelf = error.detail.continue_shelf;
+            invalidateContinueShelfCache();
+            renderHomeHero();
+          } else {
+            refresh().catch(() => {});
+          }
+          if (!silent) notify(t('continue.pin_conflict'));
+          return { ok: false, conflict: true, error };
+        }
+        if (!silent) notify(error?.message || t('continue.pin_failed'));
+        return { ok: false, error };
+      }
+    }
+
+    async function unpinGameFromContinue({ gameId, silent = false } = {}) {
+      const gid = String(gameId || '').trim();
+      if (!gid || !AppState.continueShelf) return { ok: false };
+      const expectedRevision = Number.isInteger(AppState.continueShelf.revision) ? AppState.continueShelf.revision : 0;
+      try {
+        const result = await api('/api/v2/library/pins', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'unpin', game_id: gid, expected_revision: expectedRevision }),
+        });
+        if (result?.continue_shelf) {
+          AppState.continueShelf = result.continue_shelf;
+          invalidateContinueShelfCache();
+          renderHomeHero();
+          const selected = AppState.games.find(item => item.id === AppState.selectedId);
+          if (selected && String(selected.game_id || '') === gid) updateDetailsPinButton(selected);
+        }
+        if (!silent) notify(t('continue.pin_removed'));
+        document.dispatchEvent(new CustomEvent('continue:pins-changed', { detail: { continueShelf: AppState.continueShelf } }));
+        return { ok: true, continueShelf: AppState.continueShelf };
+      } catch (error) {
+        if (error?.code === 'PIN_REVISION_CONFLICT') {
+          if (error?.detail?.continue_shelf) {
+            AppState.continueShelf = error.detail.continue_shelf;
+            invalidateContinueShelfCache();
+            renderHomeHero();
+          } else {
+            refresh().catch(() => {});
+          }
+          if (!silent) notify(t('continue.pin_conflict'));
+          return { ok: false, conflict: true, error };
+        }
+        if (!silent) notify(error?.message || t('continue.pin_failed'));
+        return { ok: false, error };
+      }
+    }
+
+    async function confirmAndPreflightGame(game) {
+      if (!game?.game_id) return false;
+      if (game.launch_confirm) {
+        const ok = await confirmAction({
+          title: 'Launch game',
+          target: game.name || 'Untitled',
+          consequence: 'Launch now?',
+          confirmLabel: 'Launch',
+        });
+        if (!ok) return false;
+      }
+      const preflight = await api('/api/v2/launch/preflight', {
+        method: 'POST',
+        body: JSON.stringify({ game_id: game.game_id, candidate: null }),
+      });
+      if (preflight.status === 'blocked') {
+        const messages = (preflight.checks || []).map(check => check.message).filter(Boolean);
+        notify(messages.join(' · ') || 'Launch blocked');
+        return false;
+      }
+      if (preflight.status === 'warning') {
+        const warnings = (preflight.checks || []).filter(check => check.severity === 'warning').map(check => check.message).filter(Boolean);
+        const ok = await confirmAction({
+          title: 'Launch warning',
+          message: warnings.join('\n') || 'Some launch checks reported warnings.',
+          consequence: 'Continue launching anyway?',
+        });
+        if (!ok) return false;
+      }
+      return true;
+    }
+
+    async function launchResumeCheckpoint(game, status, trigger = null) {
+      if (!game?.game_id || !isResumeCheckpointReady(status)) return false;
+      setButtonBusy(trigger, true);
+      try {
+        const ok = await confirmAndPreflightGame(game);
+        if (!ok) return false;
+        // Never send allow_stale from the shelf; validate expected_capture_id.
+        await api('/api/v2/resume', {
+          method: 'POST',
+          body: JSON.stringify({
+            game_id: game.game_id,
+            expected_capture_id: String(status.state.capture_id),
+          }),
+        });
+        notify(t('moments.resume_started'));
+        await refresh();
+        return true;
+      } catch (error) {
+        if (error?.code === 'RESUME_CAPTURE_CHANGED' || error?.code === 'CONFLICT') {
+          notify(t('continue.checkpoint_changed'));
+        } else {
+          notify(error?.message || t('moments.resume_unavailable'));
+        }
+        return false;
+      } finally {
+        setButtonBusy(trigger, false);
+      }
+    }
+
+    async function launchBookmarkSnapshot(game, momentItem, resumeStatus = null, trigger = null) {
+      if (!game?.game_id || !momentItem?.moment_id) return false;
+      setButtonBusy(trigger, true);
+      try {
+        const bmCaptured = momentItem.resume_state?.captured_at || momentItem.created_at || '';
+        const latestCaptured = resumeStatus?.state?.captured_at || '';
+        if (isBookmarkOlderThanLatest(bmCaptured, latestCaptured)) {
+          const okOlder = await confirmAction({
+            title: t('continue.older_bookmark_title'),
+            message: t('continue.older_bookmark_message', {
+              bookmark_date: formatShortShelfDate(bmCaptured),
+              latest_date: formatShortShelfDate(latestCaptured),
+            }),
+            consequence: t('continue.older_bookmark_consequence'),
+            confirmLabel: t('continue.older_bookmark_confirm'),
+          });
+          if (!okOlder) return false;
+        }
+        const ok = await confirmAndPreflightGame(game);
+        if (!ok) return false;
+        await api('/api/v2/moments/resume', {
+          method: 'POST',
+          body: JSON.stringify({ game_id: game.game_id, moment_id: momentItem.moment_id }),
+        });
+        notify(t('moments.resume_started'));
+        await refresh();
+        return true;
+      } catch (error) {
+        notify(error?.message || t('moments.resume_unavailable'));
+        return false;
+      } finally {
+        setButtonBusy(trigger, false);
+      }
+    }
+
+    function shelfSourceLabel(game) {
+      const raw = String(game?.source || '').trim();
+      if (!raw) return '';
+      return AppState.sourceLabels?.[raw] || raw;
+    }
+
+    function shelfPrimaryLabel(action) {
+      if (action === 'running') return t('continue.running_now');
+      if (action === 'locate') return t('continue.locate_game');
+      if (action === 'install') return t('continue.install');
+      if (action === 'setup_launch') return t('continue.setup_launch');
+      return t('continue.play');
+    }
+
+    async function runShelfPrimaryAction(item, trigger) {
+      const game = item?.game;
+      if (!game) return;
+      if (item.action === 'running') {
+        openSessions();
+        return;
+      }
+      if (item.action === 'locate') {
+        openRepairWizard();
+        return;
+      }
+      if (item.action === 'setup_launch') {
+        try {
+          if (await convertShelfEntry(game)) {
+            await refresh();
+            notify(t('notify.library.shelf_ready'));
+          }
+        } catch (error) { notify(error.message); }
+        return;
+      }
+      if (item.action === 'install') {
+        if (game.steam_installable) {
+          try {
+            await api('/api/v2/game/store-action', {
+              method: 'POST',
+              body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }),
+            });
+            notify(t('notify.app.steam_install_queued'));
+          } catch (error) { notify(error.message); }
+        } else if (game.gameyfin_id && !game.store_installed) {
+          await installGameyfin(game);
+        }
+        return;
+      }
+      await launch(game, trigger);
+    }
+
+    function scheduleContinueSettledProbe(item, { immediate = false } = {}) {
+      abortContinueProbes();
+      if (!item || !item.gameId || isRestrictedContext()) return;
+      const host = $('homeHero');
+      if (!host || host.hidden) return;
+      const expectedGameId = item.gameId;
+      const generation = ++_continueProbeGen;
+      const run = async () => {
+        _continueProbeTimer = 0;
+        if (generation !== _continueProbeGen || _continueActiveGameId !== expectedGameId) return;
+        if (isRestrictedContext() || $('homeHero')?.hidden) return;
+        const controller = new AbortController();
+        _continueProbeController = controller;
+        const statusLive = $('continueLiveStatus');
+        const resumeSlot = $('continueResumeSlot');
+        const bookmarkSlot = $('continueBookmarkSlot');
+        const reminderBox = $('continueBookmarkReminder');
+        const thumbImg = $('continueActiveThumb');
+        const shouldProbeResume = item.playable && !item.running;
+        try {
+          const [resumeStatus, momentPayload] = await Promise.all([
+            shouldProbeResume
+              ? api(`/api/v2/resume/status?game_id=${encodeURIComponent(expectedGameId)}`, { signal: controller.signal }).catch(() => null)
+              : Promise.resolve(null),
+            item.momentId
+              ? api(`/api/v2/moments?moment_id=${encodeURIComponent(item.momentId)}`, { signal: controller.signal }).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (controller.signal.aborted || generation !== _continueProbeGen || _continueActiveGameId !== expectedGameId) return;
+          if (isRestrictedContext() || $('homeHero')?.hidden) return;
+
+          // Separate stable focus target for latest validated checkpoint (never mutates Play!)
+          if (resumeSlot) {
+            resumeSlot.innerHTML = '';
+            if (isResumeCheckpointReady(resumeStatus)) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.id = 'continueResumeBtn';
+              btn.className = 'icon-button continue-resume-btn';
+              const at = formatShortShelfDate(resumeStatus.state?.captured_at);
+              btn.textContent = at ? t('continue.resume_checkpoint_at', { time: at }) : t('continue.resume_checkpoint');
+              btn.onclick = () => launchResumeCheckpoint(item.game, resumeStatus, btn);
+              resumeSlot.appendChild(btn);
+              if (statusLive) statusLive.textContent = t('continue.status_ready');
+            }
+          }
+
+          // Bookmark reminder, approved Moment thumbnail, and separate Load bookmark button
+          const momentItem = momentPayload?.item || null;
+          if (momentItem && thumbImg instanceof HTMLImageElement) {
+            const sIdx = Number(momentItem.screenshot_index);
+            if (Number.isInteger(sIdx) && sIdx >= 0) {
+              const fallbackSrc = thumbImg.src;
+              thumbImg.onerror = () => { thumbImg.onerror = null; thumbImg.src = fallbackSrc; };
+              thumbImg.src = media(item.game, 'screenshot', sIdx);
+            }
+          }
+
+          if (reminderBox) {
+            const parts = [];
+            if (momentItem?.note) {
+              parts.push(`<p class="continue-reminder-text">${escapeHtml(momentItem.note)}</p>`);
+            }
+            if (momentItem?.resume_state && !isBookmarkSnapshotLoadable({ momentPayload, resumeStatus })) {
+              parts.push(`<p class="continue-notice">${escapeHtml(t('continue.snapshot_unavailable'))}</p>`);
+            }
+            if (parts.length) {
+              reminderBox.innerHTML = parts.join('');
+              reminderBox.hidden = false;
+            }
+          }
+
+          if (bookmarkSlot) {
+            bookmarkSlot.innerHTML = '';
+            if (momentItem && isBookmarkSnapshotLoadable({ momentPayload, resumeStatus }) && !item.running) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.id = 'continueBookmarkBtn';
+              btn.className = 'icon-button continue-bookmark-btn';
+              const at = formatShortShelfDate(momentItem.resume_state?.captured_at || momentItem.created_at);
+              btn.textContent = at ? t('continue.load_bookmark_at', { time: at }) : t('continue.load_bookmark');
+              btn.onclick = () => launchBookmarkSnapshot(item.game, momentItem, resumeStatus, btn);
+              bookmarkSlot.appendChild(btn);
+            }
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError' || controller.signal.aborted) return;
+        }
+      };
+      if (immediate) run();
+      else _continueProbeTimer = setTimeout(run, 80);
+    }
+
     function renderHomeHero() {
       const host = $('homeHero');
       if (!host) return;
       let dismissed = false;
       try { dismissed = sessionStorage.getItem(HERO_DISMISSED_KEY) === '1'; } catch {}
-      const recent = [...AppState.games].filter(game => game.last_played && !game.hidden)
-        .sort((a,b) => String(b.last_played).localeCompare(String(a.last_played)))[0];
-      const query = $('sidebarSearch')?.value?.trim();
-      const show = !dismissed && Boolean(recent) && AppState.platform === 'all' && AppState.platformCategory === 'all'
-        && !AppState.activePlaylist && !AppState.activeFilterPreset && !AppState.bulkMode && !query && !isTrashView();
-      host.hidden = !show;
-      if (!show) { host.innerHTML = ''; return; }
-      host.innerHTML = `<article class="home-hero-card">
-    <div class="home-hero-copy">
-      <p class="home-hero-kicker">${escapeHtml(t('library.jump_back_in'))}</p>
-      <h2>${escapeHtml(recent.name)}</h2>
-      <p>${escapeHtml(recent.platform || '')} · ${escapeHtml(t('library.jump_back_last_played',{date:String(recent.last_played).replace('T',' ').slice(0,16)}))}${recent.total_playtime_seconds || recent.playtime_seconds ? ` · ${escapeHtml(t('library.jump_back_playtime',{time:duration(recent.total_playtime_seconds || recent.playtime_seconds)}))}` : ''}</p>
-    </div>
-    <div class="home-hero-actions">
-      <button type="button" class="play" id="homeHeroPlay">${escapeHtml(t('library.jump_back_play'))}</button>
-      <button type="button" class="icon-button" id="homeHeroDetails">${escapeHtml(t('library.jump_back_details'))}</button>
-      <button type="button" class="icon-button home-hero-dismiss" id="homeHeroDismiss" aria-label="${escapeHtml(t('library.dismiss_hero'))}" title="${escapeHtml(t('library.dismiss_hero'))}">×</button>
-    </div>
-  </article>`;
-      if (recent.has_background) host.querySelector('.home-hero-card').style.setProperty('--hero-art', `url('${media(recent,'background')}')`);
-      $('homeHeroPlay').onclick = () => launch(recent.id);
-      $('homeHeroDetails').onclick = () => selectGame(recent.id);
+      const derived = getDerivedContinueShelf({ isBigBox: false });
+      const items = derived.items.filter(entry => entry.game && !entry.game.hidden);
+      const show = shouldShowDesktopContinueShelf({
+        dismissed,
+        gamesCount: AppState.games.length,
+        itemsCount: items.length,
+        restricted: derived.restricted,
+        view: $('view')?.value || 'all',
+        platform: AppState.platform,
+        platformCategory: AppState.platformCategory,
+        activePlaylist: AppState.activePlaylist,
+        activeFilterPreset: AppState.activeFilterPreset,
+        bulkMode: AppState.bulkMode,
+        searchQuery: $('sidebarSearch')?.value || '',
+        esrbFilter: $('esrbFilter')?.value || '',
+        sourceFilter: $('sourceFilter')?.value || '',
+        explorerRules: AppState.explorerRules,
+        smartFilterRules: AppState.smartFilterRules,
+        filterExclusions: AppState.filterExclusions,
+        importBatchId: AppState.importBatchId,
+        isTrash: isTrashView(),
+      });
+      if (!show) {
+        abortContinueProbes();
+        host.hidden = true;
+        if (host.innerHTML) host.innerHTML = '';
+        _continueLastRenderKey = '';
+        return;
+      }
+
+      const activeEl = document.activeElement;
+      const hadFocusInHero = Boolean(activeEl && host.contains(activeEl));
+      let focusRestore = null;
+      if (hadFocusInHero) {
+        if (activeEl.id === 'continuePrev' || activeEl.id === 'continueNext' || activeEl.id === 'homeHeroPlay') {
+          focusRestore = { kind: 'id', value: activeEl.id };
+        } else if (activeEl.dataset?.continueId) {
+          focusRestore = { kind: 'tile', value: activeEl.dataset.continueId };
+        }
+      }
+
+      if (!items.some(entry => entry.gameId === _continueActiveGameId)) {
+        _continueActiveGameId = items[0].gameId;
+      }
+      const activeIdx = Math.max(0, items.findIndex(entry => entry.gameId === _continueActiveGameId));
+      const active = items[activeIdx];
+      const renderKey = [
+        derived.revision,
+        derived.hideRecency ? '1' : '0',
+        derived.serverSupportsPins ? '1' : '0',
+        active.gameId,
+        items.map(it => `${it.gameId}:${it.pinned ? 1 : 0}:${it.momentId}:${it.momentMissing ? 1 : 0}:${it.action}`).join('|'),
+      ].join('::');
+      if (!host.hidden && renderKey === _continueLastRenderKey) return;
+      _continueLastRenderKey = renderKey;
+      host.hidden = false;
+
+      const game = active.game;
+      const sourceLabel = shelfSourceLabel(game);
+      const dateText = !derived.hideRecency && game.last_played ? formatShortShelfDate(game.last_played) : '';
+      const metaParts = [game.platform || '', sourceLabel, dateText].filter(Boolean);
+      const single = items.length === 1;
+      const primaryClass = active.action === 'play' ? 'play' : 'icon-button continue-remedy-btn';
+      const primaryLabel = shelfPrimaryLabel(active.action);
+
+      const otherWaysItems = [
+        `<button type="button" class="icon-button" id="continueDetailsBtn">${escapeHtml(t('continue.details'))}</button>`,
+        derived.serverSupportsPins
+          ? `<button type="button" class="icon-button" id="continuePinToggleBtn">${escapeHtml(active.pinned ? t('continue.unpin') : t('continue.pin'))}</button>`
+          : '',
+        `<button type="button" class="icon-button" id="continueMomentsBtn">${escapeHtml(t('continue.manage_moments'))}</button>`,
+        AppState.appSettings?.save_management_enabled !== false
+          ? `<button type="button" class="icon-button" id="continueSaveHistoryBtn">${escapeHtml(t('continue.save_history'))}</button>`
+          : '',
+        ...(game.versions || []).map((v, idx) => `<button type="button" class="icon-button" data-continue-version="${idx}">${escapeHtml(v.name || `Version ${idx + 1}`)}</button>`),
+      ].filter(Boolean).join('');
+
+      const stripCards = !single ? `<div class="continue-strip-list" role="list" aria-label="${escapeHtml(t('continue.title'))}">${items.map((entry, idx) => {
+        const g = entry.game;
+        const isCurrent = entry.gameId === active.gameId;
+        return `<button type="button" class="continue-tile${isCurrent ? ' is-active' : ''}" data-continue-id="${escapeHtml(entry.gameId)}" aria-current="${isCurrent ? 'true' : 'false'}" role="listitem">
+          <span class="continue-tile-thumb">${g.has_cover ? `<img src="${coverSource(g)}" alt="" loading="lazy" decoding="async">` : `<span class="continue-tile-fallback">${escapeHtml(g.name || '')}</span>`}</span>
+          <span class="continue-tile-copy">
+            <span class="continue-tile-name">${escapeHtml(g.name || '')}</span>
+            <span class="continue-tile-meta">${escapeHtml([g.platform || '', entry.pinned ? t('continue.pinned') : ''].filter(Boolean).join(' · '))}</span>
+          </span>
+        </button>`;
+      }).join('')}</div>` : '';
+
+      const pagerControls = !single ? `<div class="continue-pager">
+        <button type="button" class="icon-button continue-nav-btn" id="continuePrev" aria-label="${escapeHtml(t('continue.prev'))}">‹</button>
+        <span class="continue-position" id="continuePosition">${escapeHtml(t('continue.position', { index: activeIdx + 1, total: items.length }))}</span>
+        <button type="button" class="icon-button continue-nav-btn" id="continueNext" aria-label="${escapeHtml(t('continue.next'))}">›</button>
+      </div>` : '';
+
+      host.innerHTML = `<article class="home-hero-card continue-shelf${single ? ' continue-shelf--single' : ''}" data-active-game-id="${escapeHtml(active.gameId)}">
+        <div class="continue-shelf-top">
+          <div class="continue-shelf-head">
+            <p class="home-hero-kicker">${escapeHtml(t('continue.title'))}</p>
+            ${pagerControls}
+          </div>
+          <button type="button" class="icon-button home-hero-dismiss" id="homeHeroDismiss" aria-label="${escapeHtml(t('continue.dismiss'))}" title="${escapeHtml(t('continue.dismiss'))}">×</button>
+        </div>
+        <div class="continue-active-row">
+          <div class="continue-active-cover">${game.has_cover ? `<img id="continueActiveThumb" src="${coverSource(game)}" alt="" decoding="async">` : `<div class="cover-title">${escapeHtml(game.name || '')}</div>`}</div>
+          <div class="home-hero-copy continue-active-copy">
+            <div class="continue-title-line">
+              <h2>${escapeHtml(game.name || '')}</h2>
+              ${active.pinned ? `<span class="continue-pin-badge">${escapeHtml(t('continue.pinned'))}</span>` : ''}
+            </div>
+            ${metaParts.length ? `<p class="continue-meta-line">${escapeHtml(metaParts.join(' · '))}</p>` : ''}
+            ${active.momentMissing ? `<p class="continue-notice">${escapeHtml(t('continue.bookmark_unavailable'))}</p>` : ''}
+            <div class="continue-reminder-box" id="continueBookmarkReminder" hidden></div>
+            <div class="home-hero-actions continue-active-actions">
+              <button type="button" class="${primaryClass}" id="homeHeroPlay">${escapeHtml(primaryLabel)}</button>
+              <span class="continue-action-slot" id="continueResumeSlot"></span>
+              <span class="continue-action-slot" id="continueBookmarkSlot"></span>
+              <details class="continue-other-ways" id="continueOtherWays">
+                <summary class="icon-button">${escapeHtml(t('continue.other_ways'))}</summary>
+                <div class="continue-other-ways-menu">${otherWaysItems}</div>
+              </details>
+            </div>
+            <span class="visually-hidden" id="continueLiveStatus" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+        ${stripCards}
+      </article>`;
+
+      if (game.has_background) {
+        host.querySelector('.home-hero-card')?.style.setProperty('--hero-art', `url('${media(game, 'background')}')`);
+      }
+
+      const selectActiveIndex = (nextIndex, focusSelector = null) => {
+        const clamped = (nextIndex + items.length) % items.length;
+        _continueActiveGameId = items[clamped].gameId;
+        _continueLastRenderKey = '';
+        renderHomeHero();
+        if (focusSelector) {
+          const target = host.querySelector(focusSelector);
+          if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+        }
+      };
+
+      $('homeHeroPlay').onclick = () => runShelfPrimaryAction(active, $('homeHeroPlay'));
       $('homeHeroDismiss').onclick = () => {
         try { sessionStorage.setItem(HERO_DISMISSED_KEY, '1'); } catch {}
+        abortContinueProbes();
         host.hidden = true;
         host.innerHTML = '';
+        _continueLastRenderKey = '';
       };
+      if ($('continuePrev')) $('continuePrev').onclick = () => selectActiveIndex(activeIdx - 1, '#continuePrev');
+      if ($('continueNext')) $('continueNext').onclick = () => selectActiveIndex(activeIdx + 1, '#continueNext');
+      host.querySelectorAll('[data-continue-id]').forEach(btn => {
+        btn.onclick = () => {
+          const gid = btn.dataset.continueId;
+          if (!gid || gid === _continueActiveGameId) return;
+          _continueActiveGameId = gid;
+          _continueLastRenderKey = '';
+          renderHomeHero();
+          const nextTile = [...host.querySelectorAll('[data-continue-id]')]
+            .find(el => el.dataset.continueId === gid);
+          if (nextTile instanceof HTMLElement) nextTile.focus({ preventScroll: true });
+        };
+      });
+      if (focusRestore && !host.contains(document.activeElement)) {
+        if (focusRestore.kind === 'id') {
+          $(focusRestore.value)?.focus({ preventScroll: true });
+        } else if (focusRestore.kind === 'tile') {
+          const tile = [...host.querySelectorAll('[data-continue-id]')]
+            .find(el => el.dataset.continueId === focusRestore.value);
+          (tile || $('homeHeroPlay'))?.focus({ preventScroll: true });
+        }
+      }
+      if ($('continueDetailsBtn')) $('continueDetailsBtn').onclick = () => selectGame(game.id);
+      if ($('continuePinToggleBtn')) $('continuePinToggleBtn').onclick = () => {
+        if (active.pinned) unpinGameFromContinue({ gameId: active.gameId });
+        else pinGameToContinue({ gameId: active.gameId });
+      };
+      if ($('continueMomentsBtn')) $('continueMomentsBtn').onclick = () => {
+        selectGame(game.id);
+        setTimeout(() => document.getElementById('momentsTab')?.click(), 0);
+      };
+      if ($('continueSaveHistoryBtn')) $('continueSaveHistoryBtn').onclick = () => openSaveHistory(game.id, { gameId: game.game_id, tab: 'vault' });
+      host.querySelectorAll('[data-continue-version]').forEach(btn => {
+        btn.onclick = () => launchExtra(game.id, 'versions', Number(btn.dataset.continueVersion));
+      });
+
+      scheduleContinueSettledProbe(active, { immediate: single });
     }
+
+    function updateDetailsPinButton(game) {
+      const btn = $('pinContinueButton');
+      if (!btn || !game?.game_id) return;
+      const pinned = isGamePinned(game.game_id);
+      btn.textContent = pinned ? t('continue.unpin') : t('continue.pin');
+      btn.setAttribute('aria-pressed', String(pinned));
+    }
+
+    document.addEventListener('app:palette-show-continue', () => {
+      try { sessionStorage.removeItem(HERO_DISMISSED_KEY); } catch {}
+      if ($('view') && $('view').value !== 'all') $('view').value = 'all';
+      AppState.platform = 'all';
+      AppState.platformCategory = 'all';
+      AppState.activePlaylist = '';
+      AppState.activeFilterPreset = '';
+      AppState.bulkMode = false;
+      if ($('sidebarSearch')) $('sidebarSearch').value = '';
+      if ($('esrbFilter')) $('esrbFilter').value = '';
+      if ($('sourceFilter')) $('sourceFilter').value = '';
+      AppState.explorerRules = {};
+      AppState.smartFilterRules = {};
+      AppState.filterExclusions = {};
+      AppState.importBatchId = '';
+      invalidateContinueShelfCache();
+      render();
+      const playBtn = $('homeHeroPlay');
+      if (playBtn) playBtn.focus();
+    });
     const ONBOARDING_DISMISSED_KEY = 'openbox.onboarding.dismissed';
     function onboardingDismissed() {
       if (AppState.onboardingDismissed) return true;
@@ -1749,7 +2378,7 @@ function markFilterAria() {
           <div class="rating"><strong>${game.favorite ? '★ Favorite' : game.rating ? `${game.rating} ★` : 'Library'}</strong><span>${escapeHtml(game.progress || game.genre || '')}</span><span class="badge-row">${renderBadges(game)}</span></div>
           <button class="play" id="playButton" ${shelfEntry ? '' : game.steam_installable ? '' : game.path_exists && game.store_installed !== false ? '' : game.gameyfin_id && !game.store_installed ? '' : 'disabled'}>${shelfEntry ? 'SET UP LAUNCH' : game.steam_installable ? '⬇ INSTALL' : game.gameyfin_id && !game.store_installed ? '⬇ INSTALL' : '▶ PLAY'}</button>
           <div class="extras">${game.steam_repairable ? '<button class="icon-button" id="steamRepair">Verify Steam files</button>' : ''}</div>
-          <div class="detail-actions"><span id="resumeActionSlot" class="resume-action-slot"></span><button class="icon-button" id="favoriteButton">${game.favorite ? 'Remove favorite' : 'Add favorite'}</button><button class="icon-button" id="editButton">${shelfEntry ? 'Edit shelf entry' : 'Edit metadata'}</button>${shelfEntry ? '<button class="icon-button" id="convertShelfButton">Set up launch</button>' : ''}<button class="icon-button" id="databaseMetadataButton">Find metadata</button><button class="icon-button" id="dnaMoreLikeThis">${escapeHtml(t('dna.more_like_this'))}</button></div>
+          <div class="detail-actions"><span id="resumeActionSlot" class="resume-action-slot"></span>${AppState.continueShelf && game.game_id ? `<button class="icon-button" id="pinContinueButton" aria-pressed="${isGamePinned(game.game_id) ? 'true' : 'false'}">${escapeHtml(isGamePinned(game.game_id) ? t('continue.unpin') : t('continue.pin'))}</button>` : ''}<button class="icon-button" id="favoriteButton">${game.favorite ? 'Remove favorite' : 'Add favorite'}</button><button class="icon-button" id="editButton">${shelfEntry ? 'Edit shelf entry' : 'Edit metadata'}</button>${shelfEntry ? '<button class="icon-button" id="convertShelfButton">Set up launch</button>' : ''}<button class="icon-button" id="databaseMetadataButton">Find metadata</button><button class="icon-button" id="dnaMoreLikeThis">${escapeHtml(t('dna.more_like_this'))}</button></div>
           <details class="detail-more-actions"><summary>${escapeHtml(t('library.more_actions'))}</summary><div class="detail-more-grid"><button class="icon-button" id="popoutDetailsButton">Pop out</button><button class="icon-button" id="sealMemoryButton">${escapeHtml(t('playerlog.seal_memory'))}</button>${game.steam_app_id ? `<button class="icon-button" id="steamMetadataButton">Use Steam data</button><button class="icon-button" id="watchDealsButton">${escapeHtml(t('deals.watch_for_deals'))}</button>` : ''}<button class="icon-button" id="captureScreenshot">Capture screenshot</button><button class="icon-button" id="downloadBezel">Download bezel</button>${game.gameyfin_id && game.store_installed ? '<button class="icon-button" id="uninstallGameyfin">Uninstall Gameyfin copy</button>' : ''}${game.path ? '<button class="icon-button" id="showInFolderButton">Show in folder</button>' : ''}<button class="icon-button danger-button" id="removeGameButton">Remove game</button></div></details>
           <div class="detail-card"><h3>Information</h3>${infoFacts ? `<div class="facts">${infoFacts}</div>` : ''}${game.description ? `<p class="description">${escapeHtml(game.description)}</p>` : ''}
           ${applications.length || versions.length || documents.length ? `<div class="extras">${applications.map((item,index) => `<button class="icon-button" data-extra="applications:${index}">App · ${escapeHtml(item.name)}</button>`).join('')}${versions.map((item,index) => `<button class="icon-button" data-extra="versions:${index}">Version · ${escapeHtml(item.name)}</button>`).join('')}${documents.map((item,index) => `<button class="icon-button" data-document="${index}">Read ${escapeHtml(item.name)}</button><button class="icon-button" data-extra="documents:${index}" aria-label="Open ${escapeHtml(item.name)} externally">↗</button>`).join('')}</div>` : ''}</div>
@@ -1827,6 +2456,10 @@ function markFilterAria() {
         catch (error) { notify(error.message); }
       };
       $('favoriteButton').onclick = () => favorite(game.id);
+      if ($('pinContinueButton')) $('pinContinueButton').onclick = () => {
+        if (isGamePinned(game.game_id)) unpinGameFromContinue({ gameId: game.game_id });
+        else pinGameToContinue({ gameId: game.game_id });
+      };
       $('editButton').onclick = () => openGameDialog(game);
       wireBacklogControls(game);
       if ($('convertShelfButton')) $('convertShelfButton').onclick = () => $('playButton').click();
@@ -3308,4 +3941,4 @@ export function openDuplicatesDialog() {
 document.addEventListener('app:open-repair-wizard', () => openRepairWizard());
 document.addEventListener('app:open-duplicates', () => openDuplicatesDialog());
 
-export { refresh, render, renderGrid, renderDetails, renderPlaylists, renderFilterPresets, renderPlatformCategories, renderPlatforms, renderQueryChips, selectGame, favorite, updateGameStatus, removeGame, launchExtra, loadRelated, isVirtualEnabled, getSearchWorker, workerSearch, searchWithFallback, verifyWorkerParity, ensureVirtualObserver, visibleGameIds, focusGameIndex, focusSelectedGame, gridMetrics, isTrashView, renderTrashView, showTrashUndoToast, restoreTrashEntry, exportStoryPng };
+export { refresh, render, renderGrid, renderDetails, renderPlaylists, renderFilterPresets, renderPlatformCategories, renderPlatforms, renderQueryChips, selectGame, favorite, updateGameStatus, removeGame, launchExtra, loadRelated, isVirtualEnabled, getSearchWorker, workerSearch, searchWithFallback, verifyWorkerParity, ensureVirtualObserver, visibleGameIds, focusGameIndex, focusSelectedGame, gridMetrics, isTrashView, renderTrashView, showTrashUndoToast, restoreTrashEntry, exportStoryPng, pinGameToContinue, unpinGameFromContinue, launchResumeCheckpoint, launchBookmarkSnapshot, isGamePinned, pinnedMomentForGame, getDerivedContinueShelf, isRestrictedContext, isHistoryTrackingEnabled, shelfSourceLabel };

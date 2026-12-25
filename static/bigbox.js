@@ -4,7 +4,7 @@ import { AppState, media, coverSource, filteredGames, api, token, notify, gameFo
 import { createPointerNavigator } from './pointer_nav.js';
 import { readBattery, batteryLabel } from './battery.js';
 import { configureThemeSounds, startThemeMusic, stopThemeMusic, playThemeSound } from './sfx.js';
-import { refresh } from './library.js';
+import { refresh, getDerivedContinueShelf, launchResumeCheckpoint, launchBookmarkSnapshot, isRestrictedContext, isHistoryTrackingEnabled, shelfSourceLabel } from './library.js';
 import { launch, openSessions } from './sessions.js';
 import { openReader } from './reader.js';
 import { loadAchievements, renderAchievementTabs } from './metadata.js';
@@ -16,7 +16,9 @@ import { captureMomentInteractive } from './moments.js';
 import { captureClip } from './clips.js';
 import { openSetupCenter } from './setup.js';
 import { t } from './i18n.js';
-import { registerGamepadSurface, ensureGamepadLoop, stopGamepadLoop, syncGamepadLoop } from './gamepad.js';
+import { registerGamepadSurface, ensureGamepadLoop, stopGamepadLoop, syncGamepadLoop, consumeGamepadButtons } from './gamepad.js';
+import { oskIsOpen } from './osk.js';
+import { isResumeCheckpointReady, isBookmarkSnapshotLoadable, formatShortShelfDate } from './continue_shelf.js';
 import { dnaSearchMode, setDnaSearchMode, scheduleBigBoxSmartSearch, cancelBigBoxSmartSearch, dnaMoreLikeThisBigBox } from './dna.js';
 import { renderCoverModel, bindCoverModel, coverModelFor } from './model3d.js';
 
@@ -47,20 +49,20 @@ function releaseBigBoxBack() {
 }
 
     async function activateCurrentGame(game, trigger) {
-      if (!game) return;
+      if (!game) return false;
       playThemeSound('select');
       if (game.steam_installable) {
         try {
-          await api('/api/game/store-action', { method: 'POST', body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }) });
+          await api('/api/v2/game/store-action', { method: 'POST', body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }) });
           notify(t('notify.app.steam_install_queued'));
-        } catch (error) { notify(error.message); }
-        return;
+          return true;
+        } catch (error) { notify(error.message); return false; }
       }
       if (game.gameyfin_id && !game.store_installed) {
         await installGameyfin(game);
-        return;
+        return true;
       }
-      await launch(game, trigger || $('bigBoxPlay') || $('playButton'));
+      return Boolean(await launch(game, trigger || $('bigBoxPlay') || $('playButton')));
     }
 
     function bigBoxTypingActive() {
@@ -202,6 +204,7 @@ function releaseBigBoxBack() {
     }
     async function closeBigBox() {
       stopScreenSaver();
+      closeBigBoxContinue({ restoreFocus: false });
       stopThemeMusic();
       syncGamepadLoop();
       $('bigBoxMenu').hidden = true;
@@ -288,16 +291,294 @@ function releaseBigBoxBack() {
     }
     function openBigBoxMenu() {
       ensureBigBoxHealthTile();
+      syncBigBoxContinueVisibility();
       $('bigBoxFilter').value = AppState.bigBoxFilter;
       $('bigBoxSort').value = AppState.bigBoxSort;
       $('bigBoxRaFilter').value = AppState.bigBoxRaFilter;
       $('bigBoxMenu').hidden = false;
+      consumeGamepadButtons();
       $('bigBoxFilter').focus();
     }
     function closeBigBoxMenu() {
       $('bigBoxMenu').hidden = true;
+      consumeGamepadButtons();
       $('bigBox').focus();
       AppState.bigBoxLastInput = performance.now();
+    }
+
+    // ── Big Box Continue shelf (3.2 Work Package D) ─────────────────────────
+    let bigBoxContinueActiveId = '';
+    let bigBoxContinueReminderShown = false;
+    let bigBoxContinueProbeController = null;
+    let bigBoxContinueProbeGen = 0;
+
+    function bigBoxContinueOpen() {
+      const panel = $('bigBoxContinue');
+      return Boolean(panel && !panel.hidden && $('bigBox') && !$('bigBox').hidden);
+    }
+
+    function abortBigBoxContinueProbe() {
+      bigBoxContinueProbeGen += 1;
+      bigBoxContinueProbeController?.abort();
+      bigBoxContinueProbeController = null;
+    }
+
+    function syncBigBoxContinueVisibility() {
+      const derived = getDerivedContinueShelf({ isBigBox: true });
+      const populated = !derived.restricted && derived.items.length > 0;
+      const menuBtn = $('bigBoxContinueMenuButton');
+      const hint = $('bigBoxContinueHint');
+      if (menuBtn) menuBtn.hidden = !populated;
+      if (hint) hint.hidden = !populated;
+      if (!populated && bigBoxContinueOpen()) closeBigBoxContinue({ restoreFocus: true });
+      return derived;
+    }
+
+    function closeBigBoxContinue({ restoreFocus = true } = {}) {
+      abortBigBoxContinueProbe();
+      const panel = $('bigBoxContinue');
+      if (panel) {
+        panel.hidden = true;
+        panel.innerHTML = '';
+      }
+      bigBoxContinueReminderShown = false;
+      AppState.bigBoxLastInput = performance.now();
+      consumeGamepadButtons();
+      if (restoreFocus && $('bigBox') && !$('bigBox').hidden) {
+        $('bigBox').focus();
+      }
+    }
+
+    function openBigBoxContinue() {
+      if (isRestrictedContext()) return;
+      const derived = syncBigBoxContinueVisibility();
+      if (!derived.items.length) return;
+      if (!derived.items.some(it => it.gameId === bigBoxContinueActiveId)) {
+        bigBoxContinueActiveId = derived.items[0].gameId;
+      }
+      bigBoxContinueReminderShown = false;
+      const panel = $('bigBoxContinue');
+      if (!panel) return;
+      panel.hidden = false;
+      AppState.bigBoxLastInput = performance.now();
+      consumeGamepadButtons();
+      renderBigBoxContinue();
+      ensureGamepadLoop();
+    }
+
+    async function runBigBoxContinuePrimary(item, trigger) {
+      const game = item?.game;
+      if (!game) return;
+      if (item.action === 'running') {
+        closeBigBoxContinue({ restoreFocus: false });
+        openBigBoxPause();
+        return;
+      }
+      if (item.action === 'desktop_only') {
+        notify(t('continue.manage_on_desktop'));
+        return;
+      }
+      if (await activateCurrentGame(game, trigger)) {
+        closeBigBoxContinue({ restoreFocus: true });
+      }
+    }
+
+    function probeBigBoxContinueItem(item) {
+      abortBigBoxContinueProbe();
+      if (!item || !item.gameId || isRestrictedContext() || !bigBoxContinueOpen()) return;
+      const expectedGameId = item.gameId;
+      const gen = ++bigBoxContinueProbeGen;
+      const controller = new AbortController();
+      bigBoxContinueProbeController = controller;
+      const shouldProbeResume = item.playable && !item.running;
+      Promise.all([
+        shouldProbeResume
+          ? api(`/api/v2/resume/status?game_id=${encodeURIComponent(expectedGameId)}`, { signal: controller.signal }).catch(() => null)
+          : Promise.resolve(null),
+        item.momentId
+          ? api(`/api/v2/moments?moment_id=${encodeURIComponent(item.momentId)}`, { signal: controller.signal }).catch(() => null)
+          : Promise.resolve(null),
+      ]).then(([resumeStatus, momentPayload]) => {
+        if (controller.signal.aborted || gen !== bigBoxContinueProbeGen || bigBoxContinueActiveId !== expectedGameId) return;
+        if (isRestrictedContext() || !bigBoxContinueOpen()) return;
+
+        // Separate stable Resume checkpoint button (never mutates Play!)
+        const resumeSlot = $('bigBoxContinueResumeSlot');
+        if (resumeSlot) {
+          resumeSlot.innerHTML = '';
+          if (isResumeCheckpointReady(resumeStatus)) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = 'bigBoxContinueResumeBtn';
+            btn.className = 'icon-button';
+            const at = formatShortShelfDate(resumeStatus.state?.captured_at);
+            btn.textContent = at ? t('continue.resume_checkpoint_at', { time: at }) : t('continue.resume_checkpoint');
+            btn.onclick = async () => {
+              if (await launchResumeCheckpoint(item.game, resumeStatus, btn)) {
+                closeBigBoxContinue({ restoreFocus: true });
+              }
+            };
+            resumeSlot.appendChild(btn);
+          }
+        }
+
+        const momentItem = momentPayload?.item || null;
+        // Approved Moment thumbnail only when available
+        const thumbImg = $('bigBoxContinueThumb');
+        if (momentItem && thumbImg instanceof HTMLImageElement) {
+          const sIdx = Number(momentItem.screenshot_index);
+          if (Number.isInteger(sIdx) && sIdx >= 0) {
+            const fallback = thumbImg.src;
+            thumbImg.onerror = () => { thumbImg.onerror = null; thumbImg.src = fallback; };
+            thumbImg.src = media(item.game, 'screenshot', sIdx);
+          }
+        }
+
+        // On TV / Big Box, reveal bookmark text ONLY on explicit request!
+        const reminderHost = $('bigBoxContinueReminderHost');
+        if (reminderHost && momentItem?.note) {
+          reminderHost.hidden = false;
+          reminderHost.innerHTML = `<button type="button" class="icon-button" id="bigBoxContinueReminderToggle" aria-expanded="${bigBoxContinueReminderShown ? 'true' : 'false'}">${escapeHtml(bigBoxContinueReminderShown ? t('continue.hide_reminder') : t('continue.show_reminder'))}</button><p class="bigbox-continue-reminder" id="bigBoxContinueReminderText" ${bigBoxContinueReminderShown ? '' : 'hidden'}>${escapeHtml(momentItem.note)}</p>`;
+          const toggle = $('bigBoxContinueReminderToggle');
+          const textEl = $('bigBoxContinueReminderText');
+          if (toggle && textEl) {
+            toggle.onclick = () => {
+              bigBoxContinueReminderShown = !bigBoxContinueReminderShown;
+              toggle.setAttribute('aria-expanded', String(bigBoxContinueReminderShown));
+              toggle.textContent = bigBoxContinueReminderShown ? t('continue.hide_reminder') : t('continue.show_reminder');
+              textEl.hidden = !bigBoxContinueReminderShown;
+            };
+          }
+        }
+
+        // Separate stable Load bookmark button
+        const bookmarkSlot = $('bigBoxContinueBookmarkSlot');
+        if (bookmarkSlot) {
+          bookmarkSlot.innerHTML = '';
+          if (momentItem && isBookmarkSnapshotLoadable({ momentPayload, resumeStatus }) && !item.running) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = 'bigBoxContinueBookmarkBtn';
+            btn.className = 'icon-button';
+            const at = formatShortShelfDate(momentItem.resume_state?.captured_at || momentItem.created_at);
+            btn.textContent = at ? t('continue.load_bookmark_at', { time: at }) : t('continue.load_bookmark');
+            btn.onclick = async () => {
+              if (await launchBookmarkSnapshot(item.game, momentItem, resumeStatus, btn)) {
+                closeBigBoxContinue({ restoreFocus: true });
+              }
+            };
+            bookmarkSlot.appendChild(btn);
+          }
+        }
+      }).catch(() => {});
+    }
+
+    function renderBigBoxContinue() {
+      const panel = $('bigBoxContinue');
+      if (!panel || panel.hidden) return;
+      const derived = getDerivedContinueShelf({ isBigBox: true });
+      if (derived.restricted || !derived.items.length) {
+        closeBigBoxContinue({ restoreFocus: true });
+        return;
+      }
+      const items = derived.items;
+      if (!items.some(it => it.gameId === bigBoxContinueActiveId)) {
+        bigBoxContinueActiveId = items[0].gameId;
+      }
+      const activeIdx = Math.max(0, items.findIndex(it => it.gameId === bigBoxContinueActiveId));
+      const active = items[activeIdx];
+      const game = active.game;
+      const sourceLabel = shelfSourceLabel(game);
+      const dateText = isHistoryTrackingEnabled() && game.last_played ? formatShortShelfDate(game.last_played) : '';
+      const meta = [game.platform || '', sourceLabel, dateText].filter(Boolean).join(' · ');
+      const primaryLabel = active.action === 'running'
+        ? t('continue.running_now')
+        : active.action === 'install'
+          ? t('continue.install')
+          : active.action === 'desktop_only'
+            ? t('continue.manage_on_desktop')
+            : t('continue.play');
+
+      panel.innerHTML = `<div class="bigbox-continue-panel">
+        <div class="bigbox-continue-head">
+          <h2>${escapeHtml(t('continue.title'))}</h2>
+          <span class="bigbox-continue-pos">${escapeHtml(t('continue.position', { index: activeIdx + 1, total: items.length }))}</span>
+          <button type="button" class="icon-button" id="bigBoxContinueClose">${escapeHtml(t('continue.bigbox_close'))}</button>
+        </div>
+        <div class="bigbox-continue-strip" role="list">${items.map(it => {
+          const g = it.game;
+          const isCur = it.gameId === active.gameId;
+          return `<button type="button" class="bigbox-continue-card${isCur ? ' is-active' : ''}" data-bb-continue-id="${escapeHtml(it.gameId)}" aria-current="${isCur ? 'true' : 'false'}" role="listitem">
+            ${g.has_cover ? `<img src="${coverSource(g)}" alt="" loading="lazy" decoding="async">` : `<span class="continue-tile-fallback">${escapeHtml(g.name || '')}</span>`}
+            <span>${escapeHtml(g.name || '')}</span>
+          </button>`;
+        }).join('')}</div>
+        <div class="bigbox-continue-stage">
+          <div class="bigbox-continue-cover">${game.has_cover ? `<img id="bigBoxContinueThumb" src="${coverSource(game)}" alt="">` : `<div class="cover-title">${escapeHtml(game.name || '')}</div>`}</div>
+          <div class="bigbox-continue-copy">
+            <div class="hero-kicker">${escapeHtml(meta)}${active.pinned ? ` · ${escapeHtml(t('continue.pinned'))}` : ''}</div>
+            <h3>${escapeHtml(game.name || '')}</h3>
+            ${active.momentMissing ? `<p class="continue-notice">${escapeHtml(t('continue.bookmark_unavailable'))}</p>` : ''}
+            <div id="bigBoxContinueReminderHost" hidden></div>
+            <div class="bigbox-continue-actions">
+              <button type="button" class="${active.action === 'play' ? 'bigbox-play' : 'icon-button'}" id="bigBoxContinuePlay" ${active.action === 'desktop_only' ? 'disabled' : ''}>${escapeHtml(primaryLabel)}</button>
+              <span id="bigBoxContinueResumeSlot" class="continue-action-slot"></span>
+              <span id="bigBoxContinueBookmarkSlot" class="continue-action-slot"></span>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+      $('bigBoxContinueClose').onclick = () => closeBigBoxContinue({ restoreFocus: true });
+      $('bigBoxContinuePlay').onclick = () => runBigBoxContinuePrimary(active, $('bigBoxContinuePlay'));
+      panel.querySelectorAll('[data-bb-continue-id]').forEach(btn => {
+        btn.onclick = () => {
+          const gid = btn.dataset.bbContinueId;
+          if (!gid || gid === bigBoxContinueActiveId) return;
+          bigBoxContinueActiveId = gid;
+          bigBoxContinueReminderShown = false;
+          renderBigBoxContinue();
+        };
+      });
+      const focusTarget = $('bigBoxContinuePlay')?.disabled ? $('bigBoxContinueClose') : $('bigBoxContinuePlay');
+      focusTarget?.focus();
+      probeBigBoxContinueItem(active);
+    }
+
+    function handleBigBoxContinueGamepad(edge) {
+      const panel = $('bigBoxContinue');
+      const derived = getDerivedContinueShelf({ isBigBox: true });
+      const items = derived.items;
+
+      if (edge('back')) {
+        closeBigBoxContinue({ restoreFocus: true });
+        return;
+      }
+      if ((edge('left') || edge('right')) && items.length > 1) {
+        const curIdx = Math.max(0, items.findIndex(it => it.gameId === bigBoxContinueActiveId));
+        const delta = edge('left') ? -1 : 1;
+        bigBoxContinueActiveId = items[(curIdx + delta + items.length) % items.length].gameId;
+        bigBoxContinueReminderShown = false;
+        playThemeSound('move');
+        renderBigBoxContinue();
+      } else if (edge('up') || edge('down')) {
+        const buttons = [...(panel?.querySelectorAll('.bigbox-continue-actions button:not([disabled]), #bigBoxContinueReminderToggle, #bigBoxContinueClose') || [])]
+          .filter(el => !el.closest('[hidden]'));
+        if (buttons.length) {
+          let idx = buttons.indexOf(document.activeElement);
+          const delta = edge('up') ? -1 : 1;
+          idx = idx < 0 ? 0 : (idx + delta + buttons.length) % buttons.length;
+          buttons[idx].focus();
+        }
+      } else if (edge('play')) {
+        const focused = document.activeElement?.closest?.('#bigBoxContinue button:not([disabled])');
+        const target = focused || $('bigBoxContinuePlay');
+        if (target && !target.disabled) {
+          playThemeSound('select');
+          consumeGamepadButtons();
+          target.click();
+        }
+      }
     }
     // ── Library health tile (Flagship 8, H5) ───────────────────────────────
     // Read-only on the couch: cached score + worst dimension, controller-
@@ -553,6 +834,7 @@ function releaseBigBoxBack() {
     // --- end video snap ---
     function renderBigBox() {
       const game = AppState.bigBoxGames[AppState.bigBoxIndex];
+      syncBigBoxContinueVisibility();
       applyMoodForGame(game).catch(() => {});
       syncBigBoxBackdrop(game);
       if (!game) {
@@ -858,26 +1140,39 @@ function releaseBigBoxBack() {
         }
         if (partyOverlayOpen()) {
           partyGamepad(edge);
+        } else if (bigBoxContinueOpen()) {
+          handleBigBoxContinueGamepad(edge);
         } else if (!$('bigBoxMenu').hidden) {
-          const selects = [$('bigBoxFilter'),$('bigBoxSort'),$('bigBoxQuickPreset'),$('bigBoxRaFilter')].filter(Boolean);
-          let active = selects.indexOf(document.activeElement);
+          const controls = [...$('bigBoxMenu').querySelectorAll('select:not([disabled]), button:not([disabled])')]
+            .filter(el => !el.hidden && !el.closest('[hidden]'));
+          let active = controls.indexOf(document.activeElement);
           if (active < 0) active = 0;
           if (edge('up')) {
-            active = (active - 1 + selects.length) % selects.length;
-            selects[active].focus();
+            active = (active - 1 + controls.length) % controls.length;
+            controls[active]?.focus();
           }
           if (edge('down')) {
-            active = (active + 1) % selects.length;
-            selects[active].focus();
+            active = (active + 1) % controls.length;
+            controls[active]?.focus();
           }
           if (edge('left') || edge('right')) {
-            const select = selects[active], change = edge('left') ? -1 : 1;
-            if (select && select.options.length) {
-              select.selectedIndex = (select.selectedIndex + change + select.options.length) % select.options.length;
+            const focused = controls[active];
+            const change = edge('left') ? -1 : 1;
+            if (focused?.tagName === 'SELECT' && focused.options.length) {
+              focused.selectedIndex = (focused.selectedIndex + change + focused.options.length) % focused.options.length;
             }
           }
-          if (edge('play')) applyBigBoxMenu();
-          if (edge('back') || edge('menu')) closeBigBoxMenu();
+          if (edge('play')) {
+            const focused = controls[active];
+            consumeGamepadButtons();
+            if (focused?.tagName === 'BUTTON') focused.click();
+            else applyBigBoxMenu();
+            return;
+          }
+          if (edge('back') || edge('menu')) {
+            closeBigBoxMenu();
+            return;
+          }
         } else {
           const edged = Object.fromEntries(Object.keys(current).map(action => [action, edge(action)]));
           const action = firstEdge(edged, ACTION_ORDER);
@@ -910,7 +1205,7 @@ function releaseBigBoxBack() {
       // Attract mode must not cover an open overlay: the pause panel and the
       // Party game-night overlay both own the screen while visible.
       // (Port: this guard was dropped by a461edd; restored.)
-      if ($('screenSaver').hidden && $('bigBoxMenu').hidden && $('bigBoxPause').hidden && !partyOverlayOpen() && (() => {
+      if ($('screenSaver').hidden && $('bigBoxMenu').hidden && $('bigBoxPause').hidden && !bigBoxContinueOpen() && !partyOverlayOpen() && !oskIsOpen() && !document.querySelector('dialog[open]') && (() => {
         const delay = Number(AppState.appSettings.attract_mode_seconds ?? AppState.appSettings.screensaver_seconds ?? 0);
         return delay && performance.now() - AppState.bigBoxLastInput >= delay * 1000;
       })()) startScreenSaver();
@@ -929,7 +1224,41 @@ function releaseBigBoxBack() {
       window.addEventListener('pagehide', () => { pointerNavigator?.destroy(); pointerNavigator = null; });
       // (visibilitychange/gamepad lifecycle is owned by the unified loop in gamepad.js)
       $('bigBoxHybridSearch')?.addEventListener('focus', () => { AppState.bigBoxSearchMode = true; });
-      $('partyMenuButton')?.addEventListener('click', () => { closeBigBoxMenu(); openParty(); });      $('bigBoxHybridSearch')?.addEventListener('blur', () => { AppState.bigBoxSearchMode = false; });
+      $('partyMenuButton')?.addEventListener('click', () => { closeBigBoxMenu(); openParty(); });
+      $('bigBoxContinueMenuButton')?.addEventListener('click', () => { closeBigBoxMenu(); openBigBoxContinue(); });
+      document.addEventListener('keydown', event => {
+        if (!$('bigBox') || $('bigBox').hidden) return;
+        if (event.key === 'Escape' && bigBoxContinueOpen()
+          && !oskIsOpen() && !document.querySelector('dialog[open]')
+          && $('bigBoxPause')?.hidden !== false) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeBigBoxContinue({ restoreFocus: true });
+          return;
+        }
+        if ((event.key === 'c' || event.key === 'C') && !event.ctrlKey && !event.metaKey && !event.altKey
+          && !bigBoxTypingActive() && $('bigBoxMenu')?.hidden && $('bigBoxPause')?.hidden
+          && !bigBoxContinueOpen() && !partyOverlayOpen() && !document.querySelector('dialog[open]')) {
+          const derived = syncBigBoxContinueVisibility();
+          if (!derived.restricted && derived.items.length) {
+            event.preventDefault();
+            openBigBoxContinue();
+          }
+        }
+      });
+      document.addEventListener('continue:pins-changed', () => {
+        if ($('bigBox') && !$('bigBox').hidden) {
+          syncBigBoxContinueVisibility();
+          if (bigBoxContinueOpen()) renderBigBoxContinue();
+        }
+      });
+      document.addEventListener('app:state-refreshed', () => {
+        if ($('bigBox') && !$('bigBox').hidden) {
+          syncBigBoxContinueVisibility();
+          if (bigBoxContinueOpen()) renderBigBoxContinue();
+        }
+      });
+      $('bigBoxHybridSearch')?.addEventListener('blur', () => { AppState.bigBoxSearchMode = false; });
       $('bigBoxStartupVideo')?.addEventListener('ended', () => {
         const video = $('bigBoxStartupVideo');
         if (!video) return;
@@ -967,4 +1296,4 @@ if (typeof document !== 'undefined') {
   });
 }
 
-export { openBigBox, closeBigBox, filteredBigBoxGames, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, applyLibraryMusic, openBigBoxPause, closeBigBoxPause, bigBoxPauseOpen, startScreenSaver, stopScreenSaver, favoriteBigBox, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack, syncPointerNavigator };
+export { openBigBox, closeBigBox, filteredBigBoxGames, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, applyLibraryMusic, openBigBoxPause, closeBigBoxPause, bigBoxPauseOpen, openBigBoxContinue, closeBigBoxContinue, bigBoxContinueOpen, startScreenSaver, stopScreenSaver, favoriteBigBox, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack, syncPointerNavigator };

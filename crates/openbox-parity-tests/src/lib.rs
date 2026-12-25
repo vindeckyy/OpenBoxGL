@@ -1,7 +1,7 @@
 //! Differential & golden parity integration test crate for OpenBoxGL.
 //!
-//! Verifies 100% native route coverage across all 417 registered HTTP routes
-//! (413 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
+//! Verifies 100% native route coverage across all 418 registered HTTP routes
+//! (414 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
 
 #[cfg(test)]
 mod tests {
@@ -52,8 +52,8 @@ mod tests {
         }
         assert_eq!(
             routes.len(),
-            417,
-            "expected exactly 417 registered routes (413 public + 4 host)"
+            418,
+            "expected exactly 418 registered routes (414 public + 4 host)"
         );
 
         let mut missing = Vec::new();

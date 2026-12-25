@@ -22,7 +22,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from api_errors import BadRequest, NotFound  # noqa: E402
+from api_errors import BadRequest, Conflict, NotFound  # noqa: E402
+from handlers.pins import downgrade_pins_for_deleted_moment, pinned_moment_ids_for_game  # noqa: E402
 import openbox  # noqa: E402
 from pkg.parity.parity_integrations import capture_screenshot  # noqa: E402
 from pkg.parity.parity_resume import (  # noqa: E402
@@ -176,10 +177,95 @@ def _moment_public(moment, game=None):
     return payload
 
 
-def _resume_link(game, state, requested, *, snapshot_id=""):
+def _cleanup_owned_snapshot_file(game, removed, remaining_moments):
+    """Remove an owned moments/ state copy if no remaining moment still points at it."""
+    link = removed.get("resume_state") if isinstance(removed, dict) else None
+    if not isinstance(link, dict) or link.get("immutable") is not True:
+        return
+    relative = str(link.get("file") or "")
+    norm = relative.replace("\\", "/")
+    if not norm or not norm.startswith("moments/"):
+        return
+    for item in remaining_moments or []:
+        if not isinstance(item, dict):
+            continue
+        other = item.get("resume_state")
+        if isinstance(other, dict) and str(other.get("file") or "").replace("\\", "/") == norm:
+            return
+    try:
+        state_dir = state_dir_for(game, _data_parent())
+        moments_root = (state_dir / "moments").resolve()
+        candidate = state_dir / relative
+        if candidate.is_symlink():
+            return
+        resolved = candidate.resolve()
+        if resolved.is_file() and (resolved.parent == moments_root or moments_root in resolved.parents):
+            resolved.unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def _evaluate_moment_resume_availability(state, game, moment) -> tuple[bool, str]:
+    """Check whether a moment's immutable resume snapshot is loadable on this host."""
+    link = moment.get("resume_state") if isinstance(moment, dict) else None
+    if not isinstance(link, dict):
+        return False, "none"
+    if link.get("immutable") is not True:
+        return False, "missing-snapshot"
+    relative = str(link.get("file") or "")
+    if not relative or not relative.replace("\\", "/").startswith("moments/"):
+        return False, "invalid-snapshot"
+    try:
+        status = resume_status(
+            game,
+            state.get("settings", {}),
+            profiles=state.get("profiles", {}),
+            data_parent=_data_parent(),
+        )
+    except Exception:  # noqa: BLE001
+        return False, "unsupported"
+    if not status.get("enabled"):
+        return False, "disabled"
+    if not status.get("capable"):
+        return False, "unsupported"
+    adapter, _precedence = adapter_for_launch(game, state.get("profiles", {}))
+    if not adapter:
+        return False, "unsupported"
+    if str(link.get("adapter_id") or "") != str(adapter.get("adapter_id") or ""):
+        return False, "adapter-changed"
+    if str(link.get("emulator_version") or "") != emulator_fingerprint(adapter):
+        return False, "emulator-changed"
+    try:
+        state_dir = state_dir_for(game, _data_parent())
+        candidate = state_dir / relative
+        if candidate.is_symlink():
+            return False, "missing-snapshot"
+        resolved = candidate.resolve()
+        root = state_dir.resolve()
+        if root not in resolved.parents or not resolved.is_file():
+            return False, "missing-snapshot"
+    except (OSError, ValueError, RuntimeError):
+        return False, "missing-snapshot"
+    return True, "ok"
+
+
+_UNSET = object()
+
+
+def _resume_link(game, state, requested=_UNSET, *, snapshot_id="", require_checkpoint=False):
     """Copy the current state into an immutable moment snapshot."""
-    if requested is False:
+    strict = bool(require_checkpoint) or (isinstance(requested, dict) and bool(requested.get("strict")))
+
+    def _fail():
+        if strict:
+            raise Conflict(
+                "This session's checkpoint is no longer available. You can still save the reminder note alone.",
+                code="CHECKPOINT_UNAVAILABLE",
+            )
         return None
+
+    if requested is False or requested is None:
+        return _fail() if require_checkpoint else None
     try:
         status = resume_status(
             game,
@@ -189,27 +275,37 @@ def _resume_link(game, state, requested, *, snapshot_id=""):
         )
     except Exception:  # noqa: BLE001 - a capability probe must never block a note
         LOGGER.debug("Moments: resume capability probe failed", exc_info=True)
-        return None
+        return _fail()
     if not status.get("enabled") or not status.get("capable") or not status.get("available") or status.get("stale"):
-        return None
+        return _fail()
     current = status.get("state")
     if not isinstance(current, dict) or not current.get("file"):
-        return None
+        return _fail()
+    current_capture = str(current.get("capture_id") or "")
+    current_launch = str(current.get("launch_id") or "")
     if isinstance(requested, dict):
         requested_file = str(requested.get("file") or "")
         if requested_file and requested_file != str(current.get("file")):
-            return None
-        requested_capture = str(requested.get("capture_id") or "")
-        current_capture = str(current.get("capture_id") or "")
-        if requested_capture and requested_capture != current_capture:
-            return None
+            return _fail()
+        requested_capture = str(requested.get("capture_id") or "").strip()
+        if strict and not requested_capture:
+            return _fail()
+        if requested_capture and (not current_capture or requested_capture != current_capture):
+            return _fail()
+        requested_launch = str(requested.get("launch_id") or "").strip()
+        if strict and not requested_launch:
+            return _fail()
+        if requested_launch and (not current_launch or requested_launch != current_launch):
+            return _fail()
+    elif strict:
+        return _fail()
     try:
         state_dir = state_dir_for(game, _data_parent())
         source = state_dir / str(current["file"])
         source_resolved = source.resolve()
         state_root = state_dir.resolve()
         if source.is_symlink() or not source_resolved.is_file() or state_root not in source_resolved.parents:
-            return None
+            return _fail()
         moment_id = str(snapshot_id or f"moment-{secrets.token_hex(12)}")
         suffix = "".join(source_resolved.suffixes) or ".state"
         snapshot_dir = state_dir / "moments"
@@ -220,12 +316,13 @@ def _resume_link(game, state, requested, *, snapshot_id=""):
         size = snapshot.stat().st_size
     except (OSError, ValueError, RuntimeError):
         LOGGER.debug("Moments: immutable resume snapshot failed", exc_info=True)
-        return None
+        return _fail()
     return {
         # Relative snapshot references are stored POSIX-style so a library
         # moved between platforms keeps resolving; readers normalize already.
         "file": snapshot.relative_to(state_dir).as_posix(),
-        "capture_id": str(current.get("capture_id") or ""),
+        "capture_id": current_capture,
+        "launch_id": current_launch,
         "snapshot_id": str(snapshot_id or ""),
         "immutable": True,
         "sha256": digest,
@@ -269,8 +366,13 @@ def _new_moment(game, state, payload):
     screenshot, capture_error = _capture_for_moment(game, payload)
     now = str(payload.get("created_at") or _utc_now())
     moment_id = f"moment-{secrets.token_hex(12)}"
+    requested_resume = payload["resume_state"] if "resume_state" in payload else _UNSET
     resume = _resume_link(
-        game, state, payload.get("resume_state"), snapshot_id=moment_id
+        game,
+        state,
+        requested_resume,
+        snapshot_id=moment_id,
+        require_checkpoint=bool(payload.get("require_checkpoint")),
     )
     item = {
         "moment_id": moment_id,
@@ -371,7 +473,13 @@ def moments_list(handler, parsed):
     requested_moment = str(query.get("moment_id", [""])[0] or "").strip()
     if requested_moment:
         game, item = _find_moment(state, {"moment_id": requested_moment})
-        handler.send_json(200, {"game_id": str(game.get("game_id") or ""), "item": _moment_public(item, game)})
+        resume_available, resume_reason = _evaluate_moment_resume_availability(state, game, item)
+        handler.send_json(200, {
+            "game_id": str(game.get("game_id") or ""),
+            "item": _moment_public(item, game),
+            "resume_state_available": resume_available,
+            "resume_state_reason": resume_reason,
+        })
         return
     if query.get("game", [""])[0] and not query.get("game_id", [""])[0]:
         query["game_id"] = query["game"]
@@ -416,6 +524,8 @@ def moments_resume(handler, payload):
     )
     if not adapter:
         raise BadRequest("This launch path cannot resume from a saved state.", code="RESUME_UNSUPPORTED")
+    if not isinstance(link, dict) or link.get("immutable") is not True:
+        raise NotFound("This moment has no immutable resume snapshot.", code="MOMENT_RESUME_MISSING")
     if str(link.get("adapter_id") or "") != str(adapter.get("adapter_id") or ""):
         raise BadRequest("The moment was captured by a different adapter.", code="MOMENT_RESUME_STALE")
     if str(link.get("emulator_version") or "") != emulator_fingerprint(adapter):
@@ -448,6 +558,7 @@ def moments_create(handler, payload):
     item = _new_moment(game, state, payload if isinstance(payload, dict) else {})
 
     def mutate(current):
+        pinned_ids = pinned_moment_ids_for_game(current, stable_id)
         target = _game_or_400(current, {"game_id": stable_id})
         moments = target.setdefault("moments", [])
         if not isinstance(moments, list):
@@ -460,10 +571,24 @@ def moments_create(handler, payload):
         if item["screenshot"] and item["screenshot"] not in screenshots:
             screenshots.append(item["screenshot"])
         moments.append(copy.deepcopy(item))
-        del moments[:-MAX_MOMENTS_PER_GAME]
-        return copy.deepcopy(item)
+        evicted = []
+        while len(moments) > MAX_MOMENTS_PER_GAME:
+            drop_idx = next(
+                (
+                    idx
+                    for idx, candidate in enumerate(moments)
+                    if not isinstance(candidate, dict)
+                    or str(candidate.get("moment_id") or "") not in pinned_ids
+                ),
+                0,
+            )
+            evicted.append(moments.pop(drop_idx))
+        remaining = copy.deepcopy(moments) if evicted else []
+        return copy.deepcopy(item), evicted, remaining
 
-    committed, saved = transact_state(mutate)
+    committed, (saved, evicted_moments, remaining_moments) = transact_state(mutate)
+    for old in evicted_moments:
+        _cleanup_owned_snapshot_file(game, old, remaining_moments)
     if item["screenshot"]:
         bump_media_epoch()
     committed_game = _game_or_400(committed, {"game_id": stable_id})
@@ -513,12 +638,26 @@ def moments_delete(handler, payload):
 
     def mutate(current):
         game, item = _find_moment(current, {"moment_id": moment_id, **({"game_id": body["game_id"]} if body.get("game_id") is not None else {})})
+        found_gid = str(game.get("game_id") or "")
         moments = game.get("moments") or []
-        game["moments"] = [
+        remaining = [
             candidate for candidate in moments
             if not isinstance(candidate, dict) or str(candidate.get("moment_id") or "") != moment_id
         ]
-        return True
+        game["moments"] = remaining
+        downgraded = downgrade_pins_for_deleted_moment(current, found_gid, moment_id)
+        return True, downgraded, copy.deepcopy(game), copy.deepcopy(item), copy.deepcopy(remaining)
 
-    _committed, deleted = transact_state(mutate)
-    handler.send_json(200, {"ok": True, "deleted": bool(deleted), "moment_id": moment_id})
+    _committed, (deleted, downgraded_pin, deleted_game, deleted_item, remaining_moments) = transact_state(mutate)
+    _cleanup_owned_snapshot_file(deleted_game, deleted_item, remaining_moments)
+    if downgraded_pin:
+        try:
+            broadcast_event("state.changed", {"reason": "continue_shelf"})
+        except Exception:
+            pass
+    handler.send_json(200, {
+        "ok": True,
+        "deleted": bool(deleted),
+        "moment_id": moment_id,
+        "downgraded_pin": bool(downgraded_pin),
+    })
