@@ -118,6 +118,9 @@ pub fn sanitize_continue_shelf(state: &Value) -> Value {
         let Some(game) = games_by_id.get(gid) else {
             continue;
         };
+        if game.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
         let moment_opt = obj
             .get("moment_id")
             .and_then(Value::as_str)
@@ -397,6 +400,17 @@ fn evaluate_pin_mutation(state: &Value, req: &PinRequest) -> Result<PinEval, Api
             })
         }
         PinAction::Pin => {
+            if target_game
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(ApiError::new(
+                    400,
+                    "GAME_HIDDEN",
+                    "Hidden games cannot be pinned to Continue.",
+                ));
+            }
             if let Some(ref mid) = req.moment_id
                 && !game_has_moment(target_game, mid)
             {
@@ -1042,5 +1056,45 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(err["code"], json!("CHECKPOINT_UNAVAILABLE"));
+    }
+
+    #[tokio::test]
+    async fn hidden_games_cannot_be_pinned_and_are_omitted_from_continue_shelf() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = setup_router(dir.path());
+
+        // Pin g-1 while visible, then mark g-1 and g-2 hidden on disk
+        let (st, _) = call_json(
+            &router,
+            Method::POST,
+            "/api/v2/library/pins",
+            Some(json!({"action": "pin", "game_id": "g-1", "expected_revision": 0})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let mut st_val = app.load_state().unwrap();
+        st_val["games"][0]["hidden"] = json!(true);
+        st_val["games"][1]["hidden"] = json!(true);
+        app.store.save(&st_val).unwrap();
+        app.invalidate_caches();
+
+        // Read omits hidden pinned game without rewriting disk
+        let sig_before = app.store.signature();
+        let (st, full) = call_json(&router, Method::GET, "/api/v2/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(full["continue_shelf"], json!({"revision": 1, "pins": []}));
+        assert_eq!(app.store.signature(), sig_before);
+
+        // Pinning a hidden game returns 400 GAME_HIDDEN
+        let (st, err) = call_json(
+            &router,
+            Method::POST,
+            "/api/v2/library/pins",
+            Some(json!({"action": "pin", "game_id": "g-2", "expected_revision": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["code"], json!("GAME_HIDDEN"));
     }
 }

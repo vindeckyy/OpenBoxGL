@@ -76,7 +76,7 @@ def sanitize_continue_shelf(state) -> dict:
             continue
         seen.add(gid)
         game = games_by_id.get(gid)
-        if game is None:
+        if game is None or bool(game.get("hidden")):
             continue
         entry: dict = {"game_id": gid}
         raw_mid = raw.get("moment_id")
@@ -232,6 +232,9 @@ def _evaluate_pin_mutation(state: dict, req: dict) -> tuple[bool, int, list[dict
         live_pins.pop(pos)
         next_rev = current_rev + 1
         return True, next_rev, live_pins, {"revision": next_rev, "pins": copy.deepcopy(live_pins)}
+
+    if bool(target_game.get("hidden")):
+        raise BadRequest("Hidden games cannot be pinned to Continue.", code="GAME_HIDDEN")
 
     if req["moment_id"] is not None and not _game_has_moment(target_game, req["moment_id"]):
         raise NotFound("Moment not found for this game.", code="MOMENT_NOT_FOUND")

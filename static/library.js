@@ -1689,11 +1689,14 @@ function markFilterAria() {
     }
 
     async function choosePinReplacement(pins) {
-      const choices = (pins || []).map(pin => {
-        const g = AppState.games.find(item => String(item.game_id || '') === String(pin.game_id || ''));
-        const label = g ? `${g.name}${g.platform ? ` (${g.platform})` : ''}` : String(pin.game_id);
-        return { value: String(pin.game_id), label };
-      });
+      const choices = (pins || [])
+        .map(pin => {
+          const g = AppState.games.find(item => String(item.game_id || '') === String(pin.game_id || ''));
+          if (!g || g.hidden) return null;
+          const label = `${g.name}${g.platform ? ` (${g.platform})` : ''}`;
+          return { value: String(pin.game_id), label };
+        })
+        .filter(Boolean);
       if (!choices.length) return null;
       return promptChoice({
         title: t('continue.replace_title'),
@@ -1921,7 +1924,7 @@ function markFilterAria() {
       if (item.action === 'install') {
         if (game.steam_installable) {
           try {
-            await api('/api/game/store-action', {
+            await api('/api/v2/game/store-action', {
               method: 'POST',
               body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }),
             });
@@ -2063,6 +2066,17 @@ function markFilterAria() {
         return;
       }
 
+      const activeEl = document.activeElement;
+      const hadFocusInHero = Boolean(activeEl && host.contains(activeEl));
+      let focusRestore = null;
+      if (hadFocusInHero) {
+        if (activeEl.id === 'continuePrev' || activeEl.id === 'continueNext' || activeEl.id === 'homeHeroPlay') {
+          focusRestore = { kind: 'id', value: activeEl.id };
+        } else if (activeEl.dataset?.continueId) {
+          focusRestore = { kind: 'tile', value: activeEl.dataset.continueId };
+        }
+      }
+
       if (!items.some(entry => entry.gameId === _continueActiveGameId)) {
         _continueActiveGameId = items[0].gameId;
       }
@@ -2154,11 +2168,15 @@ function markFilterAria() {
         host.querySelector('.home-hero-card')?.style.setProperty('--hero-art', `url('${media(game, 'background')}')`);
       }
 
-      const selectActiveIndex = nextIndex => {
+      const selectActiveIndex = (nextIndex, focusSelector = null) => {
         const clamped = (nextIndex + items.length) % items.length;
         _continueActiveGameId = items[clamped].gameId;
         _continueLastRenderKey = '';
         renderHomeHero();
+        if (focusSelector) {
+          const target = host.querySelector(focusSelector);
+          if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+        }
       };
 
       $('homeHeroPlay').onclick = () => runShelfPrimaryAction(active, $('homeHeroPlay'));
@@ -2169,8 +2187,8 @@ function markFilterAria() {
         host.innerHTML = '';
         _continueLastRenderKey = '';
       };
-      if ($('continuePrev')) $('continuePrev').onclick = () => selectActiveIndex(activeIdx - 1);
-      if ($('continueNext')) $('continueNext').onclick = () => selectActiveIndex(activeIdx + 1);
+      if ($('continuePrev')) $('continuePrev').onclick = () => selectActiveIndex(activeIdx - 1, '#continuePrev');
+      if ($('continueNext')) $('continueNext').onclick = () => selectActiveIndex(activeIdx + 1, '#continueNext');
       host.querySelectorAll('[data-continue-id]').forEach(btn => {
         btn.onclick = () => {
           const gid = btn.dataset.continueId;
@@ -2178,8 +2196,20 @@ function markFilterAria() {
           _continueActiveGameId = gid;
           _continueLastRenderKey = '';
           renderHomeHero();
+          const nextTile = [...host.querySelectorAll('[data-continue-id]')]
+            .find(el => el.dataset.continueId === gid);
+          if (nextTile instanceof HTMLElement) nextTile.focus({ preventScroll: true });
         };
       });
+      if (focusRestore && !host.contains(document.activeElement)) {
+        if (focusRestore.kind === 'id') {
+          $(focusRestore.value)?.focus({ preventScroll: true });
+        } else if (focusRestore.kind === 'tile') {
+          const tile = [...host.querySelectorAll('[data-continue-id]')]
+            .find(el => el.dataset.continueId === focusRestore.value);
+          (tile || $('homeHeroPlay'))?.focus({ preventScroll: true });
+        }
+      }
       if ($('continueDetailsBtn')) $('continueDetailsBtn').onclick = () => selectGame(game.id);
       if ($('continuePinToggleBtn')) $('continuePinToggleBtn').onclick = () => {
         if (active.pinned) unpinGameFromContinue({ gameId: active.gameId });

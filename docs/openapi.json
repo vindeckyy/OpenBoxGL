@@ -7192,6 +7192,36 @@
         "x-openbox-schema": "untyped"
       }
     },
+    "/api/v2/library/pins": {
+      "post": {
+        "operationId": "post_api_v2_library_pins",
+        "summary": "POST /api/v2/library/pins",
+        "tags": [
+          "library"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
     "/api/v2/library/playtime/delete": {
       "post": {
         "operationId": "post_api_v2_library_playtime_delete",

@@ -570,17 +570,39 @@ class PinsAndBookmarksTests(unittest.TestCase):
              patch.object(moments, "emulator_fingerprint", return_value="fp-1"):
             self.assertEqual(moments._evaluate_moment_resume_availability(state, game, valid_m), (True, "ok"))
 
-        # Cleanup skips when another moment still references the file
-        moments._cleanup_owned_snapshot_file(game, valid_m, [valid_m])
+        # Cleanup skips when another moment still references the file, ignores non-dicts/symlinks/errors
+        moments._cleanup_owned_snapshot_file(game, valid_m, ["bad-item", valid_m])
         self.assertTrue(snap.is_file())
         moments._cleanup_owned_snapshot_file(game, {"resume_state": None}, [])
         moments._cleanup_owned_snapshot_file(game, {"resume_state": {"immutable": True, "file": "other/x.state"}}, [])
+        sym = snap_dir / "sym.state"
+        sym.symlink_to(snap)
+        sym_m = {"resume_state": {"immutable": True, "file": "moments/sym.state", "adapter_id": "retroarch-snes", "emulator_version": "fp-1"}}
+        moments._cleanup_owned_snapshot_file(game, sym_m, [])
+        self.assertTrue(sym.is_symlink())
+        with patch.object(moments, "resume_status", return_value={"enabled": True, "capable": True}), \
+             patch.object(moments, "adapter_for_launch", return_value=({"adapter_id": "retroarch-snes"}, "default")), \
+             patch.object(moments, "emulator_fingerprint", return_value="fp-1"):
+            self.assertEqual(moments._evaluate_moment_resume_availability(state, game, sym_m), (False, "missing-snapshot"))
+        sym.unlink()
+        with patch.object(moments, "state_dir_for", side_effect=OSError("disk error")):
+            moments._cleanup_owned_snapshot_file(game, valid_m, [])
+            with patch.object(moments, "resume_status", return_value={"enabled": True, "capable": True}), \
+                 patch.object(moments, "adapter_for_launch", return_value=({"adapter_id": "retroarch-snes"}, "default")), \
+                 patch.object(moments, "emulator_fingerprint", return_value="fp-1"):
+                self.assertEqual(moments._evaluate_moment_resume_availability(state, game, valid_m), (False, "missing-snapshot"))
+        with patch.object(moments, "resume_status", side_effect=RuntimeError("probe boom")):
+            self.assertEqual(moments._evaluate_moment_resume_availability(state, game, valid_m), (False, "unsupported"))
         moments._cleanup_owned_snapshot_file(game, valid_m, [])
         self.assertFalse(snap.exists())
 
-        # Strict _resume_link rejects missing capture_id, missing launch_id, and False with require_checkpoint
+        # Strict _resume_link rejects missing capture_id, missing launch_id, non-dict requested, and False with require_checkpoint
         with self.assertRaises(Conflict):
             moments._resume_link(game, state, False, require_checkpoint=True)
+        with patch.object(moments, "resume_status", side_effect=RuntimeError("probe fail")):
+            self.assertIsNone(moments._resume_link(game, state, {}))
+        with patch.object(moments, "resume_status", return_value={"enabled": True, "capable": True, "available": True, "stale": False, "state": None}):
+            self.assertIsNone(moments._resume_link(game, state, {}))
         with patch.object(moments, "resume_status", return_value={
             "enabled": True, "capable": True, "available": True, "stale": False,
             "state": {"file": "a.state", "capture_id": "c1", "launch_id": "l1"},
@@ -591,6 +613,50 @@ class PinsAndBookmarksTests(unittest.TestCase):
                 moments._resume_link(game, state, {"capture_id": "c1", "strict": True})
             with self.assertRaises(Conflict):
                 moments._resume_link(game, state, {"file": "other.state", "capture_id": "c1", "launch_id": "l1", "strict": True})
+            with self.assertRaises(Conflict):
+                moments._resume_link(game, state, True, require_checkpoint=True)
+            # Non-existent source state file in strict mode -> 409
+            with self.assertRaises(Conflict):
+                moments._resume_link(game, state, {"capture_id": "c1", "launch_id": "l1", "strict": True})
+            # Symlink source file -> rejected
+            bad_src = state_dir / "a.state"
+            bad_src.symlink_to(self.root / "game1.sfc")
+            self.assertIsNone(moments._resume_link(game, state, {"capture_id": "c1", "launch_id": "l1"}))
+            bad_src.unlink()
+            # Copy error -> fails cleanly
+            real_src = state_dir / "a.state"
+            real_src.write_bytes(b"ok")
+            with patch.object(moments.shutil, "copyfile", side_effect=OSError("disk full")):
+                self.assertIsNone(moments._resume_link(game, state, {"capture_id": "c1", "launch_id": "l1"}))
+            real_src.unlink()
+
+        # moments_delete SSE broadcast failure still returns 200 with downgraded_pin=True
+        m_del = self._create_moment(self.g1, note="Delete with broken SSE")
+        self._pin({"action": "pin", "game_id": self.g1, "moment_id": m_del["moment_id"], "expected_revision": 0})
+        handler = _Handler()
+        with patch.object(moments, "broadcast_event", side_effect=RuntimeError("sse broken")):
+            moments.moments_delete(handler, {"game_id": self.g1, "moment_id": m_del["moment_id"]})
+        self.assertEqual(handler.responses[-1][0], 200)
+        self.assertTrue(handler.responses[-1][1]["downgraded_pin"])
+
+    def test_hidden_games_cannot_be_pinned_and_are_omitted_on_read(self):
+        self._pin({"action": "pin", "game_id": self.g1, "expected_revision": 0})
+        raw = openbox.load_state()
+        raw["games"][0]["hidden"] = True
+        raw["games"][1]["hidden"] = True
+        openbox.save_state(raw)
+        webapp_state.CACHE_EPOCH._invalidate_all()
+
+        # Read omits hidden pinned game without rewriting disk
+        before_bytes = self.data_path.read_bytes()
+        pub = _build_public_state()
+        self.assertEqual(pub["continue_shelf"], {"revision": 1, "pins": []})
+        self.assertEqual(self.data_path.read_bytes(), before_bytes)
+
+        # Pinning a hidden game returns 400 GAME_HIDDEN
+        with self.assertRaises(BadRequest) as ctx:
+            pins.library_pins(_Handler(), {"action": "pin", "game_id": self.g2, "expected_revision": 1})
+        self.assertEqual(ctx.exception.code, "GAME_HIDDEN")
 
 
 if __name__ == "__main__":

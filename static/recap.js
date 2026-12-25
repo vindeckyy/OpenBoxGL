@@ -37,7 +37,11 @@ let _activeJobUnsubs = [];
 let _recapProbeController = null;
 
 function recapEnabled() {
-  return !AppState.appSettings || AppState.appSettings.session_recap_enabled !== false;
+  if (!AppState.appSettings) return true;
+  if (AppState.appSettings.session_recap_enabled === false) return false;
+  if (AppState.appSettings.track_session_history === false) return false;
+  if (AppState.appSettings.history_enabled === false) return false;
+  return true;
 }
 
 function _esc(value) {
@@ -181,7 +185,7 @@ function _fallbackTrackSaveJob(jobId, kind, { launchId, onUpdate }) {
       return { status: 'partial', job_id: jobId, snapshot_id: res.snapshot_id || null, reason: job.error?.message || '' };
     }
     if (state === 'done') {
-      if (res.truncated && !res.counts) {
+      if (res.truncated && (!res.counts || typeof res.counts !== 'object' || Object.keys(res.counts).length === 0)) {
         return { status: 'unknown', job_id: jobId };
       }
       if (res.no_saves || res.status === 'no_saves') {
@@ -201,7 +205,7 @@ function _fallbackTrackSaveJob(jobId, kind, { launchId, onUpdate }) {
   const check = async () => {
     if (stopped || _activeRecapLaunchId !== launchId) return;
     try {
-      const data = await api(`/api/v2/jobs?job_id=${encodeURIComponent(jobId)}`);
+      const data = await api('/api/v2/jobs?limit=100');
       if (stopped || _activeRecapLaunchId !== launchId) return;
       const job = data.job || (Array.isArray(data.jobs) ? data.jobs.find(j => j.job_id === jobId) : null);
       const outcome = resolveJob(job);
@@ -484,7 +488,7 @@ function _bindActions(payload, game, hooks, initialCheckpoint) {
 }
 
 async function showSessionRecap(payload) {
-  if (!payload || typeof payload !== 'object' || !recapEnabled()) return;
+  if (!payload || typeof payload !== 'object' || !recapEnabled() || isRestrictedContext()) return;
   const launchId = String(payload.launch_id || '');
   if (launchId && launchId === _lastShownLaunchId) return;
   if (launchId) _lastShownLaunchId = launchId;

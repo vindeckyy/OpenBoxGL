@@ -49,20 +49,20 @@ function releaseBigBoxBack() {
 }
 
     async function activateCurrentGame(game, trigger) {
-      if (!game) return;
+      if (!game) return false;
       playThemeSound('select');
       if (game.steam_installable) {
         try {
-          await api('/api/game/store-action', { method: 'POST', body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }) });
+          await api('/api/v2/game/store-action', { method: 'POST', body: JSON.stringify({ id: game.id, game_id: game.game_id, action: 'install' }) });
           notify(t('notify.app.steam_install_queued'));
-        } catch (error) { notify(error.message); }
-        return;
+          return true;
+        } catch (error) { notify(error.message); return false; }
       }
       if (game.gameyfin_id && !game.store_installed) {
         await installGameyfin(game);
-        return;
+        return true;
       }
-      await launch(game, trigger || $('bigBoxPlay') || $('playButton'));
+      return Boolean(await launch(game, trigger || $('bigBoxPlay') || $('playButton')));
     }
 
     function bigBoxTypingActive() {
@@ -370,6 +370,7 @@ function releaseBigBoxBack() {
       const game = item?.game;
       if (!game) return;
       if (item.action === 'running') {
+        closeBigBoxContinue({ restoreFocus: false });
         openBigBoxPause();
         return;
       }
@@ -377,7 +378,9 @@ function releaseBigBoxBack() {
         notify(t('continue.manage_on_desktop'));
         return;
       }
-      await activateCurrentGame(game, trigger);
+      if (await activateCurrentGame(game, trigger)) {
+        closeBigBoxContinue({ restoreFocus: true });
+      }
     }
 
     function probeBigBoxContinueItem(item) {
@@ -410,7 +413,11 @@ function releaseBigBoxBack() {
             btn.className = 'icon-button';
             const at = formatShortShelfDate(resumeStatus.state?.captured_at);
             btn.textContent = at ? t('continue.resume_checkpoint_at', { time: at }) : t('continue.resume_checkpoint');
-            btn.onclick = () => launchResumeCheckpoint(item.game, resumeStatus, btn);
+            btn.onclick = async () => {
+              if (await launchResumeCheckpoint(item.game, resumeStatus, btn)) {
+                closeBigBoxContinue({ restoreFocus: true });
+              }
+            };
             resumeSlot.appendChild(btn);
           }
         }
@@ -455,7 +462,11 @@ function releaseBigBoxBack() {
             btn.className = 'icon-button';
             const at = formatShortShelfDate(momentItem.resume_state?.captured_at || momentItem.created_at);
             btn.textContent = at ? t('continue.load_bookmark_at', { time: at }) : t('continue.load_bookmark');
-            btn.onclick = () => launchBookmarkSnapshot(item.game, momentItem, resumeStatus, btn);
+            btn.onclick = async () => {
+              if (await launchBookmarkSnapshot(item.game, momentItem, resumeStatus, btn)) {
+                closeBigBoxContinue({ restoreFocus: true });
+              }
+            };
             bookmarkSlot.appendChild(btn);
           }
         }
@@ -1217,7 +1228,9 @@ function releaseBigBoxBack() {
       $('bigBoxContinueMenuButton')?.addEventListener('click', () => { closeBigBoxMenu(); openBigBoxContinue(); });
       document.addEventListener('keydown', event => {
         if (!$('bigBox') || $('bigBox').hidden) return;
-        if (event.key === 'Escape' && bigBoxContinueOpen()) {
+        if (event.key === 'Escape' && bigBoxContinueOpen()
+          && !oskIsOpen() && !document.querySelector('dialog[open]')
+          && $('bigBoxPause')?.hidden !== false) {
           event.preventDefault();
           event.stopPropagation();
           closeBigBoxContinue({ restoreFocus: true });
