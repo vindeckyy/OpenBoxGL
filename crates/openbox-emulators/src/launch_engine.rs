@@ -312,31 +312,162 @@ fn build_ra_recap_block(game: Option<&Value>, baseline: Option<&Value>, current:
     })
 }
 
-fn resume_state_available_verified(
+fn build_recap_resume_state(
     root_dir: &Path,
     data_dir: &Path,
-    state: &Value,
-    game: &Value,
-) -> bool {
-    let settings = state
-        .get("settings")
+    state_opt: Option<&Value>,
+    game_opt: Option<&Value>,
+    game_id: &str,
+    launch_id: &str,
+    clean_exit: bool,
+) -> (bool, Value) {
+    let settings = state_opt
+        .and_then(|s| s.get("settings"))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let profiles = state
-        .get("profiles")
+    if !settings
+        .get("quick_resume_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        return (
+            false,
+            json!({
+                "status": "off",
+                "job_id": Value::Null,
+                "snapshot_id": Value::Null,
+                "capture_id": Value::Null,
+                "reason": "Quick Resume is disabled.",
+                "captured_at": Value::Null,
+                "from_this_launch": false,
+            }),
+        );
+    }
+    let Some(game) = game_opt.filter(|_| !game_id.trim().is_empty()) else {
+        return (
+            false,
+            json!({
+                "status": "skipped",
+                "job_id": Value::Null,
+                "snapshot_id": Value::Null,
+                "capture_id": Value::Null,
+                "reason": "",
+                "captured_at": Value::Null,
+                "from_this_launch": false,
+            }),
+        );
+    };
+    let profiles = state_opt
+        .and_then(|s| s.get("profiles"))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     let adapters = load_adapters(root_dir, Some(data_dir));
     let status = resume_status(game, &settings, &profiles, &adapters, data_dir);
-    status.get("enabled").and_then(Value::as_bool) == Some(true)
-        && status.get("capable").and_then(Value::as_bool) == Some(true)
-        && status.get("available").and_then(Value::as_bool) == Some(true)
-        && status.get("stale").and_then(Value::as_bool) == Some(false)
-        && status.get("corrupt").and_then(Value::as_bool) == Some(false)
-        && status.get("hardcore_restricted").and_then(Value::as_bool) == Some(false)
-        && status.get("unsafe_template").and_then(Value::as_bool) == Some(false)
+    let enabled = status
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let capable = status
+        .get("capable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let available = status
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stale = status
+        .get("stale")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let corrupt = status
+        .get("corrupt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hardcore = status
+        .get("hardcore_restricted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unsafe_tpl = status
+        .get("unsafe_template")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let verified_avail =
+        enabled && capable && available && !stale && !corrupt && !hardcore && !unsafe_tpl;
+    let resume_avail = clean_exit && verified_avail;
+    let reason = status.get("reason").and_then(Value::as_str).unwrap_or("");
+    if !capable {
+        return (
+            resume_avail,
+            json!({
+                "status": "off",
+                "job_id": Value::Null,
+                "snapshot_id": Value::Null,
+                "capture_id": Value::Null,
+                "reason": reason,
+                "captured_at": Value::Null,
+                "from_this_launch": false,
+            }),
+        );
+    }
+    let state_info = status.get("state").and_then(Value::as_object);
+    let capture_id = state_info
+        .and_then(|s| s.get("capture_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let captured_at = state_info
+        .and_then(|s| s.get("captured_at"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_launch_id = state_info
+        .and_then(|s| s.get("launch_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let lid = launch_id.trim();
+    if verified_avail && !lid.is_empty() && state_launch_id == lid {
+        return (
+            resume_avail,
+            json!({
+                "status": "saved",
+                "job_id": Value::Null,
+                "snapshot_id": capture_id.map(Value::from).unwrap_or(Value::Null),
+                "capture_id": capture_id.map(Value::from).unwrap_or(Value::Null),
+                "reason": "",
+                "captured_at": captured_at.map(Value::from).unwrap_or(Value::Null),
+                "from_this_launch": true,
+            }),
+        );
+    }
+    if verified_avail {
+        return (
+            resume_avail,
+            json!({
+                "status": "skipped",
+                "job_id": Value::Null,
+                "snapshot_id": capture_id.map(Value::from).unwrap_or(Value::Null),
+                "capture_id": capture_id.map(Value::from).unwrap_or(Value::Null),
+                "reason": "Using an earlier checkpoint; this session did not produce a new one.",
+                "captured_at": captured_at.map(Value::from).unwrap_or(Value::Null),
+                "from_this_launch": false,
+            }),
+        );
+    }
+    (
+        resume_avail,
+        json!({
+            "status": "no_saves",
+            "job_id": Value::Null,
+            "snapshot_id": Value::Null,
+            "capture_id": Value::Null,
+            "reason": reason,
+            "captured_at": Value::Null,
+            "from_this_launch": false,
+        }),
+    )
 }
 
 pub fn cmd_fingerprint(args: &[String]) -> String {
@@ -963,8 +1094,10 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
     let stopped_at = jiff::Timestamp::now().to_string();
     // Never credit playtime when no real game process was ever observed
     // (e.g. NotObserved after discovery timeout, or Ambiguous opener without install_dir).
+    // For observed sessions, match Python's `max(1, int(elapsed))` floor so real sub-second
+    // runs (such as fast controlled scripts) record 1s instead of 0s.
     let elapsed_seconds = if outcome.observed_game {
-        seconds.max(0)
+        seconds.max(1)
     } else {
         0
     };
@@ -1178,13 +1311,19 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
             json!({})
         };
         let ra_block = build_ra_recap_block(game_opt, baseline.as_ref(), &ra_current);
-        let resume_avail = if outcome.is_clean()
-            && let (Some(st), Some(game)) = (committed_state.as_deref(), game_opt)
-        {
-            resume_state_available_verified(&app.root_dir, &app.data_dir, st, game)
-        } else {
-            false
-        };
+        let (resume_avail, default_checkpoint) = build_recap_resume_state(
+            &app.root_dir,
+            &app.data_dir,
+            committed_state.as_deref(),
+            game_opt,
+            game_id,
+            launch_id,
+            outcome.is_clean(),
+        );
+        let checkpoint_block = checkpoint_outcome
+            .as_ref()
+            .map(|cp| cp.to_recap_checkpoint())
+            .unwrap_or(default_checkpoint);
         let static_dir = app.root_dir.join("static");
         let mut recap = json!({
             "launch_id": launch_id,
@@ -1209,16 +1348,12 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
             "screenshots_taken": screenshots_taken,
             "ra": ra_block,
             "resume_state_available": resume_avail,
+            "checkpoint": checkpoint_block,
             "capture": {
                 "moment": static_dir.join("moments.js").is_file(),
                 "clip": static_dir.join("clips.js").is_file(),
             },
         });
-        if let Some(ref cp) = checkpoint_outcome
-            && let Some(recap_obj) = recap.as_object_mut()
-        {
-            recap_obj.insert("checkpoint".into(), cp.to_recap_checkpoint());
-        }
         if let Some(Value::Object(extras)) = hook_extras
             && let Some(recap_obj) = recap.as_object_mut()
         {
@@ -1971,5 +2106,64 @@ mod tests {
         );
         assert_eq!(after["history"][0]["seconds"], json!(0));
         assert_eq!(after["history"][0]["exit_code"], json!(-1));
+    }
+
+    #[test]
+    fn observed_subsecond_pc_exit_credits_one_second_and_emits_checkpoint_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_exe = tmp.path().join("game.sh");
+        std::fs::write(&fake_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        let app = AppState::new(
+            Some(tmp.path().join("data")),
+            tmp.path().to_path_buf(),
+            Some("tok".into()),
+        );
+        let mut st = openbox_core::default_state();
+        st["games"].as_array_mut().unwrap().push(json!({
+            "name": "Fast PC Script",
+            "platform": "PC",
+            "path": fake_exe.to_string_lossy(),
+            "launch": format!("{} arg1", fake_exe.to_string_lossy()),
+            "playtime_seconds": 10,
+        }));
+        app.store.save(&st).unwrap();
+        let gid = app.load_state().unwrap()["games"][0]["game_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let empty_shots = HashSet::new();
+        finalize_session_once(FinalizeArgs {
+            app: &app,
+            launch_id: "fast-pc-lid-1",
+            game_id: &gid,
+            game_name: "Fast PC Script",
+            platform: "PC",
+            started_at: "2026-12-25T00:00:00Z",
+            outcome: SessionExitOutcome::clean(),
+            seconds: 0,
+            lease: None,
+            shots_before: &empty_shots,
+            save_paths_fingerprint: None,
+            armed_launch: None,
+        });
+        let after = app.load_state().unwrap();
+        assert_eq!(after["games"][0]["playtime_seconds"], json!(11));
+        assert_eq!(after["history"][0]["seconds"], json!(1));
+        let recap = app.sse.last_session_recap().expect("recap published");
+        assert_eq!(recap["seconds"], json!(1));
+        assert_eq!(recap["exit_kind"], json!("clean"));
+        assert_eq!(recap["timed_out"], json!(false));
+        assert_eq!(
+            recap["checkpoint"],
+            json!({
+                "status": "off",
+                "job_id": Value::Null,
+                "snapshot_id": Value::Null,
+                "capture_id": Value::Null,
+                "reason": "custom-launch",
+                "captured_at": Value::Null,
+                "from_this_launch": false,
+            })
+        );
     }
 }

@@ -634,6 +634,8 @@ def build_session_recap(
     zip_outcome=None,
     checkpoint_outcome=None,
     from_history=False,
+    timed_out=None,
+    exit_kind=None,
 ):
     """Assemble the recap payload. Pure data shaping — never performs I/O
     beyond the two bounded filesystem probes (RA cache, resume_states)."""
@@ -644,6 +646,17 @@ def build_session_recap(
     shots_before = {str(p) for p in (game_before or {}).get("screenshots") or [] if p}
     shots_after = {str(p) for p in (game or {}).get("screenshots") or [] if p}
     exit_code = int(exit_code or 0)
+    is_timed_out = bool(session.get("timed_out", False)) if timed_out is None else bool(timed_out)
+    kind_raw = str(exit_kind or session.get("outcome") or "").strip()
+    if not kind_raw:
+        if is_timed_out:
+            kind_raw = "timed_out"
+        elif exit_code == 0:
+            kind_raw = "clean"
+        elif exit_code < 0:
+            kind_raw = "signaled"
+        else:
+            kind_raw = "failed"
     resume_avail = _resume_state_available(
         data_parent,
         game_id,
@@ -675,7 +688,9 @@ def build_session_recap(
         "stopped_at": str(stopped_at or ""),
         "seconds": max(0, int(seconds or 0)),
         "exit_code": exit_code,
-        "partial": bool(game_missing or exit_code != 0),
+        "exit_kind": kind_raw,
+        "timed_out": is_timed_out,
+        "partial": bool(game_missing or exit_code != 0 or is_timed_out),
         "game_missing": game_missing,
         "progress": str((game or {}).get("progress") or ""),
         "screenshots_taken": len(shots_after - shots_before),
@@ -790,6 +805,8 @@ def session_recap_from_history(state=None):
         vault_outcome=vault_out,
         zip_outcome=_default_save_outcome("zip_backup", status="unknown"),
         from_history=True,
+        timed_out=bool(entry.get("timed_out", False)),
+        exit_kind=entry.get("outcome"),
     )
     payload["partial"] = True
     return payload

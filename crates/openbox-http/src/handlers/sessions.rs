@@ -56,6 +56,25 @@ fn build_history_fallback_recap(
         openbox_sync::post_session::build_checkpoint_outcome("unknown", None, "", None, false);
     let zip_outcome =
         openbox_sync::post_session::build_zip_outcome("unknown", None, None, "", None, false);
+    let exit_code = entry.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
+    let timed_out = entry
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exit_kind = entry
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if timed_out {
+            "timed_out"
+        } else if exit_code == 0 {
+            "clean"
+        } else if exit_code < 0 {
+            "signaled"
+        } else {
+            "failed"
+        });
     json!({
         "launch_id": lid,
         "game_id": gid,
@@ -74,8 +93,9 @@ fn build_history_fallback_recap(
         "started_at": entry.get("started").and_then(Value::as_str).unwrap_or(""),
         "stopped_at": entry.get("stopped").and_then(Value::as_str).unwrap_or(""),
         "seconds": entry.get("seconds").and_then(Value::as_i64).unwrap_or(0).max(0),
-        "exit_code": entry.get("exit_code").and_then(Value::as_i64).unwrap_or(0),
-        "timed_out": entry.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+        "exit_code": exit_code,
+        "exit_kind": exit_kind,
+        "timed_out": timed_out,
         "partial": true,
         "game_missing": game_missing,
         "progress": matched_game
