@@ -1153,6 +1153,7 @@ dependencies = [
  "hex",
  "hmac",
  "jiff",
+ "libc",
  "openbox-core",
  "openbox-io",
  "openbox-platform",

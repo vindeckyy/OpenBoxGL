@@ -969,6 +969,26 @@ def _command_includes_target(command: str) -> bool:
     return any(token in folded for token in _TARGET_TOKENS)
 
 
+def effective_core_for_adapter(adapter, prefix=None):
+    """Return the effective libretro core path or filename for *adapter*."""
+    if not isinstance(adapter, dict):
+        return ""
+    prefix = list(prefix or [])
+    explicit = str(adapter.get("core_path") or "").strip()
+    if explicit:
+        return flatpak_core_path(explicit, prefix)
+    startup = resolved_startup_args(adapter)
+    emu_dir = path_parent(prefix[0]) if prefix else ""
+    try:
+        idx = list(startup).index("-L")
+        cand = str(startup[idx + 1] or "").replace("{EmulatorDir}", emu_dir).strip()
+        if cand:
+            return flatpak_core_path(cand, prefix)
+    except (ValueError, IndexError, TypeError):
+        pass
+    return str(adapter.get("retroarch_core") or "").strip()
+
+
 def resolve_launch(game, profiles, *, which=None, data_dir="", state=None, emulator_id=""):
     which = which or shutil.which
     path = str(game.get("path", "") or "")
@@ -981,6 +1001,8 @@ def resolve_launch(game, profiles, *, which=None, data_dir="", state=None, emula
     platform = str(game.get("platform", "") or "")
     precedence = "direct_exe"
     args = None
+    resolved_adapter = None
+    effective_core = ""
 
     if game_command:
         args = build_launch_args(game_command, game, path=launch_path, data_dir=data_dir)
@@ -990,11 +1012,18 @@ def resolve_launch(game, profiles, *, which=None, data_dir="", state=None, emula
     else:
         adapter = find_adapter(game.get("emulator_adapter_id", ""), game.get("emulator_id", ""))
         if adapter:
-            try:
-                args = build_adapter_argv(adapter, game, launch_path, data_dir=data_dir, which=which)
-                precedence = "game_adapter"
-            except FileNotFoundError:
-                args = None
+            effective = apply_core_override(adapter, game)
+            prefix = detect_adapter_prefix(effective, which=which)
+            if prefix:
+                try:
+                    args = build_adapter_argv(
+                        effective, game, launch_path, prefix=prefix, data_dir=data_dir, which=which
+                    )
+                    resolved_adapter = effective
+                    effective_core = effective_core_for_adapter(effective, prefix)
+                    precedence = "game_adapter"
+                except FileNotFoundError:
+                    args = None
         if args is None:
             profile_command = str(profiles.get(platform, "") or "").strip()
             if profile_command:
@@ -1005,11 +1034,18 @@ def resolve_launch(game, profiles, *, which=None, data_dir="", state=None, emula
         if args is None:
             detected = detect_adapter_for_platform(platform, which=which)
             if detected:
-                try:
-                    args = build_adapter_argv(detected, game, launch_path, data_dir=data_dir, which=which)
-                    precedence = "registry_adapter"
-                except FileNotFoundError:
-                    args = None
+                effective = apply_core_override(detected, game)
+                prefix = detect_adapter_prefix(effective, which=which)
+                if prefix:
+                    try:
+                        args = build_adapter_argv(
+                            effective, game, launch_path, prefix=prefix, data_dir=data_dir, which=which
+                        )
+                        resolved_adapter = effective
+                        effective_core = effective_core_for_adapter(effective, prefix)
+                        precedence = "registry_adapter"
+                    except FileNotFoundError:
+                        args = None
     if args is None:
         if Path(launch_path).suffix.lower() == ".sh":
             # Probe for an interpreter but record the plain name: a host-specific
@@ -1044,6 +1080,8 @@ def resolve_launch(game, profiles, *, which=None, data_dir="", state=None, emula
         "cwd": str(Path(launch_path).parent),
         "precedence": precedence,
         "warnings": warnings,
+        "adapter": resolved_adapter,
+        "effective_core": effective_core,
     }
 
 

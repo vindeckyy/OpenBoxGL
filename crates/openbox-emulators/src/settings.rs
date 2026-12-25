@@ -250,6 +250,125 @@ fn insert_before_rom(argv: &[String], flags: &[String]) -> Vec<String> {
     out
 }
 
+/// Attach a RetroArch `--appendconfig` path to `argv`, merging into any existing
+/// `--appendconfig` flag instead of emitting a duplicate flag (RetroArch only honors
+/// the last `--appendconfig` argument when repeated).
+pub fn attach_appendconfig(argv: &[String], config_path: &Path) -> Vec<String> {
+    let path = config_path.to_string_lossy().into_owned();
+    let mut updated = argv.to_vec();
+    for idx in 0..updated.len() {
+        if updated[idx] == "--appendconfig" {
+            if idx + 1 < updated.len() {
+                let existing = updated[idx + 1].trim();
+                if existing.is_empty() {
+                    updated[idx + 1] = path;
+                } else if !existing.split('|').any(|part| part.trim() == path) {
+                    updated[idx + 1] = format!("{existing}|{path}");
+                }
+            } else {
+                updated.push(path);
+            }
+            return updated;
+        }
+        if let Some(existing) = updated[idx].strip_prefix("--appendconfig=") {
+            let trimmed = existing.trim();
+            if trimmed.is_empty() {
+                updated[idx] = format!("--appendconfig={path}");
+            } else if !trimmed.split('|').any(|part| part.trim() == path) {
+                updated[idx] = format!("--appendconfig={trimmed}|{path}");
+            }
+            return updated;
+        }
+    }
+    insert_before_rom(&updated, &["--appendconfig".to_owned(), path])
+}
+
+/// Replace any existing `--appendconfig` value in `argv` with a single merged `config_path`,
+/// or insert `--appendconfig <config_path>` before the ROM argument if absent.
+pub fn set_single_appendconfig(argv: &[String], config_path: &Path) -> Vec<String> {
+    let path = config_path.to_string_lossy().into_owned();
+    let mut updated = Vec::with_capacity(argv.len() + 2);
+    let mut replaced = false;
+    let mut idx = 0;
+    while idx < argv.len() {
+        if argv[idx] == "--appendconfig" {
+            if !replaced {
+                updated.push("--appendconfig".to_owned());
+                updated.push(path.clone());
+                replaced = true;
+            }
+            idx += if idx + 1 < argv.len() { 2 } else { 1 };
+            continue;
+        }
+        if argv[idx].starts_with("--appendconfig=") {
+            if !replaced {
+                updated.push("--appendconfig".to_owned());
+                updated.push(path.clone());
+                replaced = true;
+            }
+            idx += 1;
+            continue;
+        }
+        updated.push(argv[idx].clone());
+        idx += 1;
+    }
+    if replaced {
+        updated
+    } else {
+        insert_before_rom(&updated, &["--appendconfig".to_owned(), path])
+    }
+}
+
+fn retroarch_config_lines(vals: &Map<String, Value>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = vals
+        .get("display_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fullscreen");
+    lines.push(format!(
+        "video_fullscreen = \"{}\"",
+        if mode == "windowed" { "false" } else { "true" }
+    ));
+    lines.push(format!(
+        "video_windowed_fullscreen = \"{}\"",
+        if mode == "borderless" {
+            "true"
+        } else {
+            "false"
+        }
+    ));
+    let run_ahead = vals.get("run_ahead").and_then(Value::as_i64).unwrap_or(0);
+    lines.push(format!(
+        "run_ahead_enabled = \"{}\"",
+        if run_ahead > 0 { "true" } else { "false" }
+    ));
+    if run_ahead > 0 {
+        lines.push(format!("run_ahead_frames = \"{run_ahead}\""));
+    }
+    let rewind = vals.get("rewind").and_then(Value::as_bool).unwrap_or(false);
+    lines.push(format!(
+        "rewind_enable = \"{}\"",
+        if rewind { "true" } else { "false" }
+    ));
+    let upscale = vals
+        .get("upscale")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    lines.push(format!("video_scale = \"{upscale}\""));
+    lines
+}
+
+/// Return RetroArch config lines when OpenBox manages RetroArch settings for `state`.
+/// Returns an empty vector when RetroArch settings are unmanaged.
+pub fn retroarch_managed_config_lines(state: &Value, platform: &str) -> Vec<String> {
+    if !is_managed(state, "retroarch") {
+        return Vec::new();
+    }
+    let vals = effective_values(state, "retroarch", platform);
+    retroarch_config_lines(&vals)
+}
+
 pub fn apply_to_command(
     emulator_id: &str,
     platform: &str,
@@ -299,36 +418,7 @@ pub fn apply_to_command(
             (insert_before_rom(argv, &flags), warnings)
         }
         "retroarch" => {
-            let mut lines = Vec::new();
-            let mode = vals
-                .get("display_mode")
-                .and_then(Value::as_str)
-                .unwrap_or("fullscreen");
-            lines.push(format!(
-                "video_fullscreen = \"{}\"",
-                if mode == "windowed" { "false" } else { "true" }
-            ));
-            lines.push(format!(
-                "video_windowed_fullscreen = \"{}\"",
-                if mode == "borderless" {
-                    "true"
-                } else {
-                    "false"
-                }
-            ));
-            let run_ahead = vals.get("run_ahead").and_then(Value::as_i64).unwrap_or(0);
-            lines.push(format!(
-                "run_ahead_enabled = \"{}\"",
-                if run_ahead > 0 { "true" } else { "false" }
-            ));
-            if run_ahead > 0 {
-                lines.push(format!("run_ahead_frames = \"{run_ahead}\""));
-            }
-            let rewind = vals.get("rewind").and_then(Value::as_bool).unwrap_or(false);
-            lines.push(format!(
-                "rewind_enable = \"{}\"",
-                if rewind { "true" } else { "false" }
-            ));
+            let lines = retroarch_config_lines(&vals);
             let cfg_dir = data_dir.join("emulator-configs");
             let safe_plat: String = platform
                 .chars()
@@ -343,16 +433,7 @@ pub fn apply_to_command(
                 }
             ));
             match atomic_write_text(&cfg_path, &(lines.join("\n") + "\n"), 0o600) {
-                Ok(_) => (
-                    insert_before_rom(
-                        argv,
-                        &[
-                            "--appendconfig".to_owned(),
-                            cfg_path.to_string_lossy().into_owned(),
-                        ],
-                    ),
-                    warnings,
-                ),
+                Ok(_) => (attach_appendconfig(argv, &cfg_path), warnings),
                 Err(err) => {
                     warnings.push(format!("Could not write RetroArch config: {err}"));
                     (argv.to_vec(), warnings)
@@ -484,4 +565,90 @@ pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
         .lock()
         .insert(key, (Instant::now(), val.clone()));
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn attach_and_set_single_appendconfig_merge_cleanly() {
+        let cfg = PathBuf::from("/data/resume_states/g1/openbox-session.cfg");
+        assert_eq!(
+            attach_appendconfig(
+                &[
+                    "retroarch".into(),
+                    "--appendconfig".into(),
+                    "/tmp/a.cfg".into(),
+                    "/roms/game.sfc".into(),
+                ],
+                &cfg
+            ),
+            vec![
+                "retroarch",
+                "--appendconfig",
+                "/tmp/a.cfg|/data/resume_states/g1/openbox-session.cfg",
+                "/roms/game.sfc",
+            ]
+        );
+        assert_eq!(
+            attach_appendconfig(
+                &[
+                    "retroarch".into(),
+                    "--appendconfig=/tmp/a.cfg".into(),
+                    "/roms/game.sfc".into(),
+                ],
+                &cfg
+            ),
+            vec![
+                "retroarch",
+                "--appendconfig=/tmp/a.cfg|/data/resume_states/g1/openbox-session.cfg",
+                "/roms/game.sfc",
+            ]
+        );
+        assert_eq!(
+            set_single_appendconfig(
+                &[
+                    "retroarch".into(),
+                    "--appendconfig".into(),
+                    "/tmp/a.cfg".into(),
+                    "--appendconfig=/tmp/b.cfg".into(),
+                    "/roms/game.sfc".into(),
+                ],
+                &cfg
+            ),
+            vec![
+                "retroarch",
+                "--appendconfig",
+                "/data/resume_states/g1/openbox-session.cfg",
+                "/roms/game.sfc",
+            ]
+        );
+    }
+
+    #[test]
+    fn retroarch_managed_config_lines_respects_managed_flag() {
+        let unmanaged = json!({
+            "emulator_settings": {
+                "retroarch": {"managed": false, "global": {"run_ahead": 2}}
+            }
+        });
+        assert!(retroarch_managed_config_lines(&unmanaged, "SNES").is_empty());
+
+        let managed = json!({
+            "emulator_settings": {
+                "retroarch": {
+                    "managed": true,
+                    "global": {"display_mode": "windowed", "run_ahead": 2, "rewind": true, "upscale": 3}
+                }
+            }
+        });
+        let lines = retroarch_managed_config_lines(&managed, "SNES");
+        assert!(lines.iter().any(|l| l == "video_fullscreen = \"false\""));
+        assert!(lines.iter().any(|l| l == "run_ahead_enabled = \"true\""));
+        assert!(lines.iter().any(|l| l == "run_ahead_frames = \"2\""));
+        assert!(lines.iter().any(|l| l == "rewind_enable = \"true\""));
+        assert!(lines.iter().any(|l| l == "video_scale = \"3\""));
+    }
 }

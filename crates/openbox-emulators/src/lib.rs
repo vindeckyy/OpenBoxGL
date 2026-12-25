@@ -15,6 +15,7 @@ pub mod highscores;
 pub mod launch_engine;
 pub mod netplay;
 pub mod perf;
+pub mod resume;
 pub mod settings;
 pub mod tokens;
 pub mod tracking;
@@ -34,7 +35,7 @@ pub use defs::{
 pub use launch_engine::{
     LaunchOptions, cmd_fingerprint, control_game_session, reap_sessions_for_shutdown,
     reconcile_sessions_on_startup, resolve_game_from_payload, spawn_reattached_session_watcher,
-    start_game, start_game_with_extra_args, start_game_with_options,
+    start_game, start_game_with_extra_args, start_game_with_options, start_game_with_resume,
     verify_persisted_session_identity,
 };
 
