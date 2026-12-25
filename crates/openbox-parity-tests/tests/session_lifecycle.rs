@@ -61,13 +61,102 @@ fn copy_controlled_bin(dest: &Path) -> PathBuf {
     #[cfg(not(windows))]
     let dest = dest.to_path_buf();
 
-    fs::copy(CONTROLLED_GAME_BIN, &dest).expect("copy controlled_game binary");
+    // Prefer hard-linking (no writable FD opened on the target inode, avoiding Linux ETXTBSY
+    // under parallel test `fork()`/`execve()`). Fall back to atomic tmp-copy + rename across mounts.
+    if fs::hard_link(CONTROLLED_GAME_BIN, &dest).is_ok() {
+        return dest;
+    }
+    let tmp = dest.with_extension(format!(
+        "copy.{}.tmp",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::copy(CONTROLLED_GAME_BIN, &tmp).expect("copy controlled_game binary");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    fs::rename(&tmp, &dest).expect("rename controlled_game binary into place");
     dest
+}
+
+/// Spawn a child command with bounded retry on Linux `ETXTBSY` (errno 26), which can occur
+/// momentarily when another parallel test thread is copying an executable while `fork()` runs.
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> Child {
+    for attempt in 0..25 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(26))
+                    && attempt < 24 =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed to spawn controlled_game: {err}"),
+        }
+    }
+    unreachable!()
+}
+
+fn is_etxtbsy_api_error(err: &openbox_core::ApiError) -> bool {
+    err.message.contains("Text file busy") || err.message.contains("os error 26")
+}
+
+fn start_game_retry(
+    app: &Arc<AppState>,
+    index: usize,
+    gid: &str,
+) -> Result<Value, openbox_core::ApiError> {
+    for attempt in 0..25 {
+        match start_game(app, index, gid) {
+            Ok(v) => return Ok(v),
+            Err(err) if is_etxtbsy_api_error(&err) && attempt < 24 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn start_game_with_extra_args_retry(
+    app: &Arc<AppState>,
+    index: usize,
+    gid: &str,
+    extra_args: &[String],
+) -> Result<Value, openbox_core::ApiError> {
+    for attempt in 0..25 {
+        match start_game_with_extra_args(app, index, gid, extra_args) {
+            Ok(v) => return Ok(v),
+            Err(err) if is_etxtbsy_api_error(&err) && attempt < 24 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn start_game_with_options_retry(
+    app: &Arc<AppState>,
+    index: usize,
+    gid: &str,
+    options: LaunchOptions,
+) -> Result<Value, openbox_core::ApiError> {
+    for attempt in 0..25 {
+        match start_game_with_options(app, index, gid, options.clone()) {
+            Ok(v) => return Ok(v),
+            Err(err) if is_etxtbsy_api_error(&err) && attempt < 24 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) -> bool {
@@ -247,20 +336,30 @@ async fn a1_controlled_executable_records_argv_writes_save_and_state_only_when_a
     }
     assert!(app.sse.subscriber_count() >= 1);
 
-    // Launch via real HTTP POST /api/v2/launch on the bound loopback socket.
-    let mut post_stream = TcpStream::connect(format!("127.0.0.1:{port}"))
-        .await
-        .unwrap();
+    // Launch via real HTTP POST /api/v2/launch on the bound loopback socket (retry transient ETXTBSY).
     let req_body = serde_json::to_vec(&json!({"game_id": gids[0]})).unwrap();
     let post_req = format!(
         "POST /api/v2/launch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OpenBox-Token: tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         req_body.len()
     );
-    post_stream.write_all(post_req.as_bytes()).await.unwrap();
-    post_stream.write_all(&req_body).await.unwrap();
-    let mut post_raw = Vec::new();
-    post_stream.read_to_end(&mut post_raw).await.unwrap();
-    let post_text = String::from_utf8_lossy(&post_raw);
+    let mut post_text = String::new();
+    for attempt in 0..25 {
+        let mut post_stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        post_stream.write_all(post_req.as_bytes()).await.unwrap();
+        post_stream.write_all(&req_body).await.unwrap();
+        let mut post_raw = Vec::new();
+        post_stream.read_to_end(&mut post_raw).await.unwrap();
+        post_text = String::from_utf8_lossy(&post_raw).into_owned();
+        if post_text.starts_with("HTTP/1.1 200")
+            || !(post_text.contains("Text file busy") || post_text.contains("os error 26"))
+            || attempt == 24
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         post_text.starts_with("HTTP/1.1 200"),
         "expected HTTP 200 from live server, got: {post_text}"
@@ -314,7 +413,7 @@ async fn a1_controlled_executable_records_argv_writes_save_and_state_only_when_a
     assert!(events[0].outcome.is_clean());
 
     // 2. Armed launch passing explicit `--arm-state`
-    let launched2 = start_game_with_extra_args(
+    let launched2 = start_game_with_extra_args_retry(
         &app,
         0,
         &gids[0],
@@ -411,7 +510,7 @@ async fn a1_a2_opener_wrapper_exits_early_while_child_writes_final_save_later() 
         }))
     }));
 
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -512,19 +611,19 @@ async fn a2_not_observed_ignores_preexisting_and_marks_unreliable() {
     // Start a PRE-EXISTING process inside `install_dir` BEFORE launching the game!
     let pre_ready = tmp.path().join("pre_ready.sig");
     let pre_go = tmp.path().join("pre_go.sig");
-    let pre_child = Command::new(&preexisting_bin)
-        .current_dir(&install_dir)
-        .args([
-            "--ready-file",
-            pre_ready.to_str().unwrap(),
-            "--wait-file",
-            pre_go.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let pre_child = spawn_retry_etxtbsy(
+        Command::new(&preexisting_bin)
+            .current_dir(&install_dir)
+            .args([
+                "--ready-file",
+                pre_ready.to_str().unwrap(),
+                "--wait-file",
+                pre_go.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let pre_pid = pre_child.id() as i32;
     let _pre_guard = KillOnDrop(Some(pre_child));
     assert!(wait_for_file(&pre_ready, Duration::from_secs(5)));
@@ -552,7 +651,7 @@ async fn a2_not_observed_ignores_preexisting_and_marks_unreliable() {
         None
     }));
 
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -638,7 +737,7 @@ async fn a2_opener_without_install_dir_is_ambiguous() {
         None
     }));
 
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -702,7 +801,7 @@ async fn a2_long_running_game_outlives_discovery_timeout_and_bounded_max_timeout
         None
     }));
 
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -749,7 +848,7 @@ async fn a2_long_running_game_outlives_discovery_timeout_and_bounded_max_timeout
         Ok(())
     })
     .unwrap();
-    let launched2 = start_game_with_options(
+    let launched2 = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -789,18 +888,18 @@ async fn a2_process_name_mode_tracks_new_ignores_preexisting_and_never_kills_by_
     // Start a PRE-EXISTING process with the exact same name!
     let pre_ready = tmp.path().join("pre_ready.sig");
     let pre_go = tmp.path().join("pre_go.sig");
-    let pre_proc = Command::new(&target_bin)
-        .args([
-            "--ready-file",
-            pre_ready.to_str().unwrap(),
-            "--wait-file",
-            pre_go.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let pre_proc = spawn_retry_etxtbsy(
+        Command::new(&target_bin)
+            .args([
+                "--ready-file",
+                pre_ready.to_str().unwrap(),
+                "--wait-file",
+                pre_go.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let pre_pid = pre_proc.id() as i32;
     let _pre_guard = KillOnDrop(Some(pre_proc));
     assert!(wait_for_file(&pre_ready, Duration::from_secs(5)));
@@ -842,7 +941,7 @@ async fn a2_process_name_mode_tracks_new_ignores_preexisting_and_never_kills_by_
     }));
 
     // Case 1: Clean close of newly spawned process finishes session even while pre-existing lives.
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -877,7 +976,7 @@ async fn a2_process_name_mode_tracks_new_ignores_preexisting_and_never_kills_by_
     let _ = fs::remove_file(&child_ready);
     let _ = fs::remove_file(&child_go);
     let _ = fs::remove_file(&child_pid_file);
-    let launched2 = start_game_with_options(
+    let launched2 = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -946,7 +1045,7 @@ async fn a2_original_process_pause_resume_and_stop_while_paused() {
     );
 
     let router = build_router(HttpState::new(Arc::clone(&app), None));
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
@@ -1051,7 +1150,7 @@ async fn a3_immediate_exit_double_launch_signal_termination_and_start_write_roll
         None
     }));
 
-    let launched = start_game(&app, 0, &gids[0]).unwrap();
+    let launched = start_game_retry(&app, 0, &gids[0]).unwrap();
     let lid = launched["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&lid) && app.registry.is_empty(),
@@ -1095,7 +1194,7 @@ async fn a3_immediate_exit_double_launch_signal_termination_and_start_write_roll
     assert_eq!(*last_outcome.lock().unwrap(), Some(SessionExitKind::Clean));
 
     // 2. Non-zero exit code is preserved truthfully.
-    let crash_launch = start_game(&app, 1, &gids[1]).unwrap();
+    let crash_launch = start_game_retry(&app, 1, &gids[1]).unwrap();
     let crash_lid = crash_launch["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&crash_lid) && app.registry.is_empty(),
@@ -1129,14 +1228,14 @@ async fn a3_immediate_exit_double_launch_signal_termination_and_start_write_roll
     let bar_a = Arc::clone(&barrier);
     let t1 = std::thread::spawn(move || {
         bar_a.wait();
-        start_game(&app_a, 0, &gid_a)
+        start_game_retry(&app_a, 0, &gid_a)
     });
     let app_b = Arc::clone(&app);
     let gid_b = gids[0].clone();
     let bar_b = Arc::clone(&barrier);
     let t2 = std::thread::spawn(move || {
         bar_b.wait();
-        start_game(&app_b, 0, &gid_b)
+        start_game_retry(&app_b, 0, &gid_b)
     });
     let (res1, res2) = (t1.join().unwrap(), t2.join().unwrap());
     let (winner, loser) = match (res1, res2) {
@@ -1260,9 +1359,9 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
     );
 
     // 1. Two simultaneous different games + library reorder + mid-session deletion!
-    let l1 = start_game(&app, 0, &gids[0]).unwrap();
+    let l1 = start_game_retry(&app, 0, &gids[0]).unwrap();
     let lid1 = l1["launch_id"].as_str().unwrap().to_owned();
-    let l2 = start_game(&app, 1, &gids[1]).unwrap();
+    let l2 = start_game_retry(&app, 1, &gids[1]).unwrap();
     let lid2 = l2["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_for_file(&r1, Duration::from_secs(5)));
     assert!(wait_for_file(&r2, Duration::from_secs(5)));
@@ -1315,18 +1414,18 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
     //    accept verified live process and reattach watcher with single-finalizer ownership!
     let re_ready = tmp.path().join("re_ready.sig");
     let re_go = tmp.path().join("re_go.sig");
-    let re_child = Command::new(&game_bin)
-        .args([
-            "--ready-file",
-            re_ready.to_str().unwrap(),
-            "--wait-file",
-            re_go.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let re_child = spawn_retry_etxtbsy(
+        Command::new(&game_bin)
+            .args([
+                "--ready-file",
+                re_ready.to_str().unwrap(),
+                "--wait-file",
+                re_go.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let re_pid = re_child.id() as i32;
     let mut re_guard = KillOnDrop(Some(re_child));
     assert!(wait_for_file(&re_ready, Duration::from_secs(5)));
@@ -1406,18 +1505,18 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
     //     `Signaled` (NOT clean `TrackedClose` / exit_code 0)!
     let rek_ready = tmp.path().join("rek_ready.sig");
     let rek_go = tmp.path().join("rek_go.sig");
-    let rek_child = Command::new(&game_bin)
-        .args([
-            "--ready-file",
-            rek_ready.to_str().unwrap(),
-            "--wait-file",
-            rek_go.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let rek_child = spawn_retry_etxtbsy(
+        Command::new(&game_bin)
+            .args([
+                "--ready-file",
+                rek_ready.to_str().unwrap(),
+                "--wait-file",
+                rek_go.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let rek_pid = rek_child.id() as i32;
     let mut rek_guard = KillOnDrop(Some(rek_child));
     assert!(wait_for_file(&rek_ready, Duration::from_secs(5)));
@@ -1470,7 +1569,7 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
         Ok(())
     })
     .unwrap();
-    let rst_launch = start_game(&app, 0, &gids[2]).unwrap();
+    let rst_launch = start_game_retry(&app, 0, &gids[2]).unwrap();
     let rst_lid1 = rst_launch["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_for_file(&rst_ready, Duration::from_secs(5)));
     let _ = fs::remove_file(&rst_ready);
@@ -1560,7 +1659,7 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
     // Privacy test 1 (mirrors test_recap.py::test_no_recap_when_history_tracking_off):
     // `track_session_history = false` -> NO recap SSE, NO cached recap, 404 on GET,
     // empty history, YET post-session hook STILL runs (explicit save protection preserved!).
-    let l1 = start_game(&app, 0, &gids[0]).unwrap();
+    let l1 = start_game_retry(&app, 0, &gids[0]).unwrap();
     let lid1 = l1["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&lid1) && app.registry.is_empty(),
@@ -1597,7 +1696,7 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
     )
     .await;
     assert_eq!(set_s, 200);
-    let l2 = start_game(&app, 0, &gids[0]).unwrap();
+    let l2 = start_game_retry(&app, 0, &gids[0]).unwrap();
     let lid2 = l2["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&lid2) && app.registry.is_empty(),
@@ -1634,7 +1733,7 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
     )
     .await;
     assert_eq!(set_on, 200);
-    let la = start_game(&app, 0, &gids[0]).unwrap();
+    let la = start_game_retry(&app, 0, &gids[0]).unwrap();
     let lida = la["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&lida) && app.registry.is_empty(),
@@ -1668,7 +1767,7 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
 
     // Test 4: Game B stops while recaps are off, then recaps are re-enabled ->
     //         GET /api/v2/sessions/recap MUST NEVER return Game A's recap for Game B's newer stop!
-    let lb = start_game(&app, 1, &gids[1]).unwrap();
+    let lb = start_game_retry(&app, 1, &gids[1]).unwrap();
     let lidb = lb["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_until(
         || app.is_session_finalized(&lidb) && app.registry.is_empty(),
@@ -1854,7 +1953,7 @@ async fn a2_explicit_folder_mode_non_opener_wrapper_tracks_child_in_install_dir(
         None
     }));
 
-    let launched = start_game_with_options(
+    let launched = start_game_with_options_retry(
         &app,
         0,
         &gids[0],
