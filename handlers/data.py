@@ -403,24 +403,52 @@ class DataHandlers:
     def backup_game_saves(self, payload):
         if self._save_management_off():
             return
+        from api_errors import Conflict
+        from pkg.state.registry import attach_save_op_job, release_save_op, try_reserve_save_op
+
         game = game_from_payload(load_state(), payload)
         game_id = str(game.get("game_id") or "")
+        token_id = None
+        if game_id:
+            token_id, conflict = try_reserve_save_op(
+                game_id, "manual_backup", label="Backing up saves", block_if_running=False
+            )
+            if conflict is not None:
+                raise Conflict(
+                    "Another save operation is already in progress for this game.",
+                    code="SAVE_OPERATION_IN_PROGRESS",
+                    detail=conflict,
+                )
 
         def worker(_cancel_event):
-            archive = backup_saves(game, DATA.parent / "save-backups")
-            removed = enforce_backup_limit(
-                game,
-                DATA.parent / "save-backups",
-                load_state().get("settings", {}).get("save_backup_limit", 10),
-            )
-            return {"backup": archive.name, "trimmed": removed, "game_id": game_id}
+            try:
+                archive = backup_saves(game, DATA.parent / "save-backups")
+                removed = enforce_backup_limit(
+                    game,
+                    DATA.parent / "save-backups",
+                    load_state().get("settings", {}).get("save_backup_limit", 10),
+                )
+                return {"backup": archive.name, "trimmed": removed, "game_id": game_id}
+            finally:
+                if game_id and token_id is not None:
+                    release_save_op(game_id, token_id)
 
-        job = JOB_MANAGER.submit(f"saves-backup:{game_id or 'game'}", worker)
+        try:
+            job = JOB_MANAGER.submit(f"saves-backup:{game_id or 'game'}", worker)
+        except Exception:
+            if game_id and token_id is not None:
+                release_save_op(game_id, token_id)
+            raise
+        if game_id and token_id is not None and job.get("job_id"):
+            attach_save_op_job(game_id, token_id, str(job["job_id"]))
         self.send_json(202, {"state": "queued", "job_id": job["job_id"]})
 
     def restore_game_saves(self, payload):
         if self._save_management_off():
             return
+        from api_errors import Conflict
+        from pkg.state.registry import attach_save_op_job, release_save_op, try_reserve_save_op
+
         game = game_from_payload(load_state(), payload)
         game_id = str(game.get("game_id") or "")
         backup_name = str(payload["backup"])
@@ -428,12 +456,28 @@ class DataHandlers:
         dry_run = bool(payload.get("dry_run"))
         if selected is not None and not isinstance(selected, list):
             raise BadRequest("selected must be a list of archive paths.")
+        token_id = None
+        if not dry_run and game_id:
+            token_id, conflict = try_reserve_save_op(
+                game_id, "restoring_saves", label="Restoring saves", block_if_running=True
+            )
+            if conflict is not None:
+                code = "SAVE_OPERATION_CONFLICT" if conflict.get("kind") == "game_running" else "SAVE_OPERATION_IN_PROGRESS"
+                raise Conflict(
+                    conflict.get("message") or "Cannot restore saves while this game is active.",
+                    code=code,
+                    detail=conflict,
+                )
         if not dry_run:
             try:
                 preview = preview_restore(game, DATA.parent / "save-backups", backup_name, selected)
             except (OSError, ValueError) as error:
+                if game_id and token_id is not None:
+                    release_save_op(game_id, token_id)
                 raise BadRequest(str(error)) from None
             if preview.get("conflict") and not payload.get("confirm_conflict"):
+                if game_id and token_id is not None:
+                    release_save_op(game_id, token_id)
                 self.send_json(409, {
                     "error": "Restoring this backup would overwrite local save files.",
                     "preview": preview,
@@ -441,12 +485,23 @@ class DataHandlers:
                 return
 
         def worker(_cancel_event):
-            archive = restore_saves(game, DATA.parent / "save-backups", backup_name, selected=selected, dry_run=dry_run)
-            if isinstance(archive, dict):
-                return archive
-            return {"restored": archive.name, "game_id": game_id}
+            try:
+                archive = restore_saves(game, DATA.parent / "save-backups", backup_name, selected=selected, dry_run=dry_run)
+                if isinstance(archive, dict):
+                    return archive
+                return {"restored": archive.name, "game_id": game_id}
+            finally:
+                if game_id and token_id is not None:
+                    release_save_op(game_id, token_id)
 
-        job = JOB_MANAGER.submit(f"saves-restore:{game_id or 'game'}", worker)
+        try:
+            job = JOB_MANAGER.submit(f"saves-restore:{game_id or 'game'}", worker)
+        except Exception:
+            if game_id and token_id is not None:
+                release_save_op(game_id, token_id)
+            raise
+        if game_id and token_id is not None and job.get("job_id"):
+            attach_save_op_job(game_id, token_id, str(job["job_id"]))
         self.send_json(202, {"state": "queued", "job_id": job["job_id"]})
 
     def add_game_save_path(self, payload):

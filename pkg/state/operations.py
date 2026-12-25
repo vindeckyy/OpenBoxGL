@@ -86,6 +86,7 @@ OPERATION_POLICIES: dict[str, dict] = {
     "gameyfin.install": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "saves.scan": {"resume": "checkpoint", "retry": True, "refuse_cancel_promote": False},
     "saves.backup": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
+    "saves.restore": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "library.backup": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "library.restore": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "library.export": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
@@ -159,8 +160,57 @@ def _normalize_error(error) -> dict | None:
 def _normalize_result(result) -> dict | None:
     if not isinstance(result, dict):
         return None
-    allowed = ("added", "merged", "skipped", "excluded", "failed", "completed", "downloaded")
-    cleaned = {key: int(result[key]) for key in allowed if key in result}
+    cleaned: dict = {}
+    int_keys = (
+        "added",
+        "merged",
+        "skipped",
+        "excluded",
+        "failed",
+        "completed",
+        "downloaded",
+        "updated",
+        "files",
+        "bytes",
+        "pruned",
+        "trimmed",
+    )
+    for key in int_keys:
+        if key in result and not isinstance(result[key], bool):
+            try:
+                cleaned[key] = int(result[key])
+            except (TypeError, ValueError):
+                pass
+    counts = result.get("counts")
+    if isinstance(counts, dict):
+        clean_counts = {}
+        for ck, cv in counts.items():
+            if not isinstance(cv, bool):
+                try:
+                    clean_counts[str(ck)] = int(cv)
+                except (TypeError, ValueError):
+                    pass
+        if clean_counts:
+            cleaned["counts"] = clean_counts
+    if "safety_snapshot_id" in result and (result["safety_snapshot_id"] is None or isinstance(result["safety_snapshot_id"], str)):
+        cleaned["safety_snapshot_id"] = result["safety_snapshot_id"]
+    for key in ("snapshot_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
+        if isinstance(result.get(key), str):
+            cleaned[key] = result[key][:240]
+    for key in (
+        "dry_run",
+        "no_saves",
+        "precheck_failed",
+        "partial_failure",
+        "cancelled",
+        "truncated",
+        "result_truncated",
+    ):
+        if isinstance(result.get(key), bool):
+            cleaned[key] = result[key]
+    sample = result.get("failure_sample")
+    if isinstance(sample, list) and sample:
+        cleaned["failure_sample"] = sample[:25]
     return cleaned or None
 
 

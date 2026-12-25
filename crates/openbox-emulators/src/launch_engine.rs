@@ -482,6 +482,7 @@ fn start_game_internal(
 
     let launch_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let shots_before = game_screenshots_set(&game);
+    let launch_save_paths_fp = openbox_runtime::save_paths_fingerprint(&game);
 
     // Phase 2: Atomically reserve the stable game ID before launch preparation.
     // Released automatically by `pending_guard` on any failure path.
@@ -502,6 +503,27 @@ fn start_game_internal(
                 return Err(ApiError::conflict("This game is already launching.")
                     .with_code("LAUNCH_ALREADY_ACTIVE")
                     .with_detail(json!({"stable_game_id": gid, "state": "pending"})));
+            }
+            if let Some(save_op) = reg.save_operations.get(&gid)
+                && matches!(
+                    save_op.kind.as_str(),
+                    "finalizing_backup" | "restoring_saves"
+                )
+            {
+                let msg = if save_op.kind == "finalizing_backup" {
+                    "Finishing backup for this game. Wait a moment or cancel the backup before launching."
+                } else {
+                    "Save restore is in progress for this game."
+                };
+                return Err(ApiError::conflict(msg)
+                    .with_code("SAVE_OPERATION_IN_PROGRESS")
+                    .with_detail(json!({
+                        "kind": save_op.kind,
+                        "label": save_op.label,
+                        "job_ids": save_op.job_ids,
+                        "game_id": gid,
+                        "launch_id": save_op.launch_id,
+                    })));
             }
             reg.pending_launches.insert(
                 gid.clone(),
@@ -670,6 +692,7 @@ fn start_game_internal(
     let started_sup = started_iso.clone();
     let start_tok_sup = start_tok.clone();
     let shots_sup = shots_before;
+    let save_fp_sup = launch_save_paths_fp.clone();
     let lease_sup = Arc::clone(&lease);
     let gate_sup = Arc::clone(&start_gate);
     let control_sup = Arc::clone(&control);
@@ -719,6 +742,7 @@ fn start_game_internal(
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &shots_sup,
+                save_paths_fingerprint: Some(&save_fp_sup),
                 armed_launch: armed_sup.as_ref(),
             });
             mark_done(&done_sup);
@@ -757,6 +781,7 @@ fn start_game_internal(
         "status": SESSION_ACTIVE,
         "paused": false,
         "precedence": plan.precedence,
+        "save_paths_fingerprint": launch_save_paths_fp,
     });
 
     // Phase 6: Persist active session & first-play updates BEFORE registering `running`
@@ -888,6 +913,7 @@ struct FinalizeArgs<'a> {
     seconds: i64,
     lease: Option<&'a PerfLease>,
     shots_before: &'a HashSet<String>,
+    save_paths_fingerprint: Option<&'a str>,
     armed_launch: Option<&'a ArmedResumeLaunch>,
 }
 
@@ -905,6 +931,7 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         seconds,
         lease,
         shots_before,
+        save_paths_fingerprint,
         armed_launch,
     } = args;
 
@@ -1126,6 +1153,10 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         outcome: outcome.clone(),
         history_enabled,
         recap_enabled,
+        save_paths_fingerprint: save_paths_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
     let hook_extras = app.invoke_post_session_hook(&post_event);
 
@@ -1501,6 +1532,12 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
         perf_profile.clone(),
         !perf_profile.is_empty(),
     ));
+    let saved_fp = obj
+        .get("save_paths_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let identity_map = obj.clone();
 
     let control = WaitControl::new();
@@ -1512,6 +1549,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
     let gname_sup = gname.clone();
     let plat_sup = plat.clone();
     let started_sup = started_at.clone();
+    let saved_fp_sup = saved_fp.clone();
     let lease_sup = Arc::clone(&lease);
     let control_sup = Arc::clone(&control);
     let done_sup = Arc::clone(&done);
@@ -1556,6 +1594,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &empty_shots,
+                save_paths_fingerprint: saved_fp_sup.as_deref(),
                 armed_launch: None,
             });
             mark_done(&done_sup);
@@ -1582,6 +1621,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
             seconds: 0,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            save_paths_fingerprint: saved_fp.as_deref(),
             armed_launch: None,
         });
     }
@@ -1734,6 +1774,11 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let saved_fp = s
+            .get("save_paths_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         let lease = PerfLease::new(perf_profile.clone(), !perf_profile.is_empty());
         let seconds = (jiff::Timestamp::now().as_second() - started_secs).max(0);
         finalize_session_once(FinalizeArgs {
@@ -1747,6 +1792,7 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
             seconds,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            save_paths_fingerprint: saved_fp,
             armed_launch: None,
         });
     }
@@ -1914,6 +1960,7 @@ mod tests {
             seconds: 45,
             lease: None,
             shots_before: &empty_shots,
+            save_paths_fingerprint: None,
             armed_launch: None,
         });
         let after = app.load_state().unwrap();

@@ -20,8 +20,14 @@ use crate::middleware::{api_error_response, json_response, state_error_response}
 
 static BIGBOX_ENTERED: AtomicBool = AtomicBool::new(false);
 
-fn build_history_fallback_recap(state: &Value, entry: &Value, root_dir: &Path) -> Value {
+fn build_history_fallback_recap(
+    state: &Value,
+    entry: &Value,
+    root_dir: &Path,
+    data_dir: &Path,
+) -> Value {
     let gid = entry.get("game_id").and_then(Value::as_str).unwrap_or("");
+    let lid = entry.get("launch_id").and_then(Value::as_str).unwrap_or("");
     let matched_game = if !gid.is_empty() {
         state
             .get("games")
@@ -35,8 +41,23 @@ fn build_history_fallback_recap(state: &Value, entry: &Value, root_dir: &Path) -
     };
     let game_missing = matched_game.is_none();
     let static_dir = root_dir.join("static");
+    let vault_outcome = if !gid.is_empty() && !lid.is_empty() {
+        if let Some(snap) = openbox_sync::save_vault::find_snapshot_for_launch(data_dir, gid, lid) {
+            let sid = snap.get("id").and_then(Value::as_str);
+            let cat = snap.get("created_at").and_then(Value::as_str);
+            openbox_sync::post_session::build_vault_outcome("saved", None, sid, "", cat, true)
+        } else {
+            openbox_sync::post_session::build_vault_outcome("unknown", None, None, "", None, false)
+        }
+    } else {
+        openbox_sync::post_session::build_vault_outcome("unknown", None, None, "", None, false)
+    };
+    let checkpoint_outcome =
+        openbox_sync::post_session::build_checkpoint_outcome("unknown", None, "", None, false);
+    let zip_outcome =
+        openbox_sync::post_session::build_zip_outcome("unknown", None, None, "", None, false);
     json!({
-        "launch_id": entry.get("launch_id").and_then(Value::as_str).unwrap_or(""),
+        "launch_id": lid,
         "game_id": gid,
         "name": entry
             .get("game")
@@ -78,6 +99,9 @@ fn build_history_fallback_recap(state: &Value, entry: &Value, root_dir: &Path) -
             "earned_hardcore_delta": 0
         },
         "resume_state_available": false,
+        "checkpoint": checkpoint_outcome,
+        "vault": vault_outcome,
+        "zip_backup": zip_outcome,
         "capture": {
             "moment": static_dir.join("moments.js").is_file(),
             "clip": static_dir.join("clips.js").is_file(),
@@ -262,7 +286,12 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         ctx.instance,
                     ));
                 };
-                let recap = build_history_fallback_recap(&state, entry, &ctx.app.root_dir);
+                let recap = build_history_fallback_recap(
+                    &state,
+                    entry,
+                    &ctx.app.root_dir,
+                    &ctx.app.data_dir,
+                );
                 return Some(json_response(StatusCode::OK, &recap, ctx.instance));
             }
 
@@ -293,7 +322,12 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         ctx.instance,
                     ));
                 };
-                let recap = build_history_fallback_recap(&state, entry, &ctx.app.root_dir);
+                let recap = build_history_fallback_recap(
+                    &state,
+                    entry,
+                    &ctx.app.root_dir,
+                    &ctx.app.data_dir,
+                );
                 return Some(json_response(StatusCode::OK, &recap, ctx.instance));
             }
 
@@ -312,7 +346,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             };
-            let recap = build_history_fallback_recap(&state, last, &ctx.app.root_dir);
+            let recap =
+                build_history_fallback_recap(&state, last, &ctx.app.root_dir, &ctx.app.data_dir);
             Some(json_response(StatusCode::OK, &recap, ctx.instance))
         }
         _ => None,

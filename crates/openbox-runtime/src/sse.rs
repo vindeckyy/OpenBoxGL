@@ -41,6 +41,7 @@ pub struct SseHub {
     next_id: AtomicU64,
     subscribers: Mutex<HashMap<u64, mpsc::Sender<SseMessage>>>,
     last_recap: Mutex<Option<Value>>,
+    pending_recap_fields: Mutex<Vec<(String, String, Value)>>,
     /// Most recent stopped session in this process: `(launch_id, recap_eligible)`.
     /// Prevents polling recovery from returning an older game's recap for a newer stop.
     last_stopped: Mutex<Option<(String, bool)>>,
@@ -75,6 +76,7 @@ impl SseHub {
             next_id: AtomicU64::new(1),
             subscribers: Mutex::new(HashMap::new()),
             last_recap: Mutex::new(None),
+            pending_recap_fields: Mutex::new(Vec::new()),
             last_stopped: Mutex::new(None),
             published_recaps: Mutex::new(VecDeque::new()),
             suppressed_recaps: Mutex::new(VecDeque::new()),
@@ -229,15 +231,39 @@ impl SseHub {
     }
 
     pub fn store_session_recap(&self, payload: Value) {
-        *self.last_recap.lock() = Some(payload);
+        let _ = self.store_session_recap_merged(payload);
     }
 
-    pub fn clear_session_recap(&self) {
-        *self.last_recap.lock() = None;
+    fn store_session_recap_merged(&self, mut payload: Value) -> Value {
+        let mut guard = self.last_recap.lock();
+        let lid = payload
+            .get("launch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !lid.is_empty() {
+            let mut pending = self.pending_recap_fields.lock();
+            if let Some(obj) = payload.as_object_mut() {
+                for (p_lid, key, val) in pending.iter() {
+                    if p_lid == &lid {
+                        obj.insert(key.clone(), val.clone());
+                    }
+                }
+            }
+            pending.retain(|(p_lid, _, _)| p_lid != &lid);
+        }
+        *guard = Some(payload.clone());
+        payload
     }
 
     pub fn last_session_recap(&self) -> Option<Value> {
         self.last_recap.lock().clone()
+    }
+
+    pub fn clear_session_recap(&self) {
+        let mut guard = self.last_recap.lock();
+        *guard = None;
+        self.pending_recap_fields.lock().clear();
     }
 
     /// Record the most recent stopped session in this process.
@@ -297,8 +323,8 @@ impl SseHub {
                 seen.pop_front();
             }
         }
-        self.store_session_recap(payload.clone());
-        self.broadcast_event("session.recap", &payload);
+        let stored = self.store_session_recap_merged(payload);
+        self.broadcast_event("session.recap", &stored);
         true
     }
 
@@ -317,6 +343,31 @@ impl SseHub {
         {
             updater(recap);
             return true;
+        }
+        false
+    }
+
+    /// Set a single top-level field on the cached recap for `launch_id`, or stash it
+    /// atomically if the background job completed before `store_session_recap` ran.
+    pub fn patch_session_recap_field(&self, launch_id: &str, key: &str, value: Value) -> bool {
+        if launch_id.is_empty() || key.is_empty() {
+            return false;
+        }
+        let mut guard = self.last_recap.lock();
+        if let Some(recap) = guard.as_mut()
+            && recap.get("launch_id").and_then(Value::as_str) == Some(launch_id)
+        {
+            if let Some(obj) = recap.as_object_mut() {
+                obj.insert(key.to_owned(), value);
+                return true;
+            }
+            return false;
+        }
+        let mut pending = self.pending_recap_fields.lock();
+        pending.retain(|(p_lid, p_key, _)| !(p_lid == launch_id && p_key == key));
+        pending.push((launch_id.to_owned(), key.to_owned(), value));
+        while pending.len() > SESSION_RA_BASELINE_LIMIT {
+            pending.remove(0);
         }
         false
     }

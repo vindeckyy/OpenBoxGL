@@ -1,7 +1,7 @@
 """Game launch lifecycle, process supervision, and session tracking."""
 
 import copy
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
@@ -547,6 +547,25 @@ def _reserve_launch(stable_game_id, launch_id, *, game_name="", profile=""):
                 code="LAUNCH_ALREADY_ACTIVE",
                 detail={"stable_game_id": stable_game_id, "state": "pending"},
             )
+        from pkg.state.registry import SAVE_OPERATIONS
+        save_op = SAVE_OPERATIONS.get(stable_game_id)
+        if save_op is not None and save_op.get("kind") in {"finalizing_backup", "restoring_saves"}:
+            msg = (
+                "Finishing backup for this game. Wait a moment or cancel the backup before launching."
+                if save_op.get("kind") == "finalizing_backup"
+                else "Save restore is in progress for this game."
+            )
+            raise Conflict(
+                msg,
+                code="SAVE_OPERATION_IN_PROGRESS",
+                detail={
+                    "kind": save_op.get("kind", ""),
+                    "label": save_op.get("label", ""),
+                    "job_ids": list(save_op.get("job_ids") or []),
+                    "game_id": stable_game_id,
+                    "launch_id": save_op.get("launch_id", ""),
+                },
+            )
         PENDING_LAUNCHES[stable_game_id] = {
             "launch_id": str(launch_id),
             "stable_game_id": stable_game_id,
@@ -1004,33 +1023,249 @@ def finish_session(launch_id, game_index, started, process, lease):
         seconds = max(1, int((datetime.now() - started).total_seconds()))
         if running_snapshot.get("replay_buffer_armed"):
             _release_obs_replay(settings, owned=bool(running_snapshot.get("replay_buffer_owned")))
-        if game_snapshot:
-            if settings.get("save_management_enabled", True) and settings.get("backup_on_close") and game_snapshot.get("save_paths"):
-                try:
-                    bk_saves(game_snapshot, data_parent / "save-backups", label="on-close")
-                    enf_limit(game_snapshot, data_parent / "save-backups", settings.get("save_backup_limit", 10))
-                except (OSError, FileNotFoundError):
-                    pass
-            if settings.get("save_management_enabled", True) and settings.get("save_vault_enabled", True) and settings.get("save_vault_on_close"):
-                try:
-                    from pkg.parity.parity_save_vault import create_snapshot as vault_create_snapshot
-                    keep_vault = settings.get("save_vault_keep", 5)
-                    gid_vault = str(game_snapshot.get("game_id") or "")
+        settled_timed_out_early = bool(exit_code[1]) if isinstance(exit_code, (list, tuple)) and len(exit_code) > 1 else False
+        vault_outcome = {"status": "off", "job_id": None, "snapshot_id": None, "reason": "", "captured_at": None, "from_this_launch": False}
+        zip_outcome = {"status": "off", "job_id": None, "snapshot_id": None, "backup": None, "reason": "", "captured_at": None, "from_this_launch": False}
+        save_mgmt = settings.get("save_management_enabled", True) is not False
+        want_zip = bool(save_mgmt and settings.get("backup_on_close"))
+        want_vault = bool(save_mgmt and settings.get("save_vault_enabled", True) is not False and settings.get("save_vault_on_close"))
+        if not save_mgmt:
+            vault_outcome["reason"] = "Save management is turned off."
+            zip_outcome["reason"] = "Save management is turned off."
+        elif want_zip or want_vault:
+            from pkg.state.registry import attach_save_op_job, release_save_op, try_reserve_save_op
+            from pkg.state.sse import patch_session_recap_field
+
+            gid_close = str(game_snapshot.get("game_id") or identity.get("stable_game_id") or "")
+            history_on = settings.get("track_session_history", True) is not False
+            # Re-resolve game by stable ID from fresh state and verify save_paths unchanged
+            fresh_state = load_fn()
+            fresh_game = res_game(fresh_state, identity, fallback_index=None) if gid_close else res_game(fresh_state, identity, fallback_index=game_index)
+            orig_paths = sorted({str(p).strip() for p in (game_snapshot.get("save_paths") or []) if str(p).strip()})
+            fresh_paths = sorted({str(p).strip() for p in ((fresh_game or {}).get("save_paths") or []) if str(p).strip()})
+            if settled_timed_out_early:
+                reason = "Session end could not be reliably confirmed; automatic backup skipped. You can take a manual snapshot once safe."
+                if want_vault:
+                    vault_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+                if want_zip:
+                    zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+            elif not game_snapshot or fresh_game is None:
+                reason = "Game was removed from the library; automatic backup skipped."
+                if want_vault:
+                    vault_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+                if want_zip:
+                    zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+            elif orig_paths != fresh_paths:
+                reason = "Game save paths changed during the session; automatic backup skipped."
+                if want_vault:
+                    vault_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+                if want_zip:
+                    zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+            else:
+                run_zip = want_zip and bool(fresh_paths)
+                if want_zip and not fresh_paths:
+                    zip_outcome = {"status": "no_saves", "job_id": None, "snapshot_id": None, "backup": None, "reason": "No explicit save paths configured for this game.", "captured_at": None, "from_this_launch": True}
+                token_id = None
+                conflict = None
+                if (run_zip or want_vault) and gid_close:
+                    token_id, conflict = try_reserve_save_op(
+                        gid_close,
+                        "finalizing_backup",
+                        launch_id=launch_id,
+                        label="Finishing backup",
+                        block_if_running=True,
+                        exclude_launch_id=launch_id,
+                    )
+                if conflict is not None:
+                    reason = "Skipped because another session or save operation is already active for this game."
+                    if want_vault:
+                        vault_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+                    if run_zip:
+                        zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": reason, "captured_at": None, "from_this_launch": False}
+                else:
+                    active_workers = {"n": 0}
+                    worker_lock = threading.Lock()
+
+                    def _release_once():
+                        with worker_lock:
+                            active_workers["n"] -= 1
+                            should_free = active_workers["n"] <= 0
+                        if should_free and gid_close and token_id is not None:
+                            release_save_op(gid_close, token_id)
+
                     jm = _ns("JOB_MANAGER", None)
-                    if jm is not None:
-                        vault_game_copy = copy.deepcopy(game_snapshot)
-                        jm.submit(
-                            f"save-vault-snapshot:{gid_vault or 'game'}",
-                            lambda _ctx, g=vault_game_copy, dp=data_parent, kv=keep_vault: vault_create_snapshot(
-                                dp, g, trigger="session_close", include_shared=False, keep=kv,
-                            ),
-                        )
-                    else:
-                        vault_create_snapshot(
-                            data_parent, game_snapshot, trigger="session_close", include_shared=False, keep=keep_vault,
-                        )
-                except Exception:
-                    LOGGER.debug("Save Vault on-close snapshot skipped/failed", exc_info=True)
+                    if run_zip:
+                        try:
+                            zip_copy = copy.deepcopy(fresh_game)
+                            backup_lim = settings.get("save_backup_limit", 10)
+                            archive = bk_saves(zip_copy, data_parent / "save-backups", label="on-close")
+                            enf_limit(zip_copy, data_parent / "save-backups", backup_lim)
+                            bname = archive.name if archive is not None else None
+                            zip_outcome = {
+                                "status": "saved" if bname else "no_saves",
+                                "job_id": None,
+                                "snapshot_id": None,
+                                "backup": bname,
+                                "reason": "" if bname else "No configured save paths currently exist.",
+                                "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if bname else None,
+                                "from_this_launch": True,
+                            }
+                        except FileNotFoundError:
+                            zip_outcome = {"status": "no_saves", "job_id": None, "snapshot_id": None, "backup": None, "reason": "No configured save paths currently exist.", "captured_at": None, "from_this_launch": True}
+                        except PermissionError:
+                            zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": "Permission denied accessing save files; automatic backup skipped.", "captured_at": None, "from_this_launch": True}
+                        except OSError as error:
+                            zip_outcome = {"status": "failed", "job_id": None, "snapshot_id": None, "backup": None, "reason": str(error), "captured_at": None, "from_this_launch": True}
+
+                    if want_vault:
+                        try:
+                            from api_errors import VaultNoSaves
+                            from pkg.parity.parity_save_vault import create_snapshot as vault_create_snapshot
+                            keep_vault = settings.get("save_vault_keep", 5)
+                            vault_lid = launch_id if history_on else None
+                            if jm is not None:
+                                job_name = f"save-vault-snapshot:{gid_close or 'game'}"
+                                prev_snap = jm.snapshot(job_name) if hasattr(jm, "snapshot") else {}
+                                prev_active_jid = (
+                                    str(prev_snap.get("job_id") or "")
+                                    if isinstance(prev_snap, dict) and prev_snap.get("state") in {"queued", "running"}
+                                    else ""
+                                )
+                                vault_worker_released = {"done": False}
+                                vault_unscheduled = {"flag": False}
+
+                                def _release_vault_worker():
+                                    with worker_lock:
+                                        if vault_worker_released["done"]:
+                                            return
+                                        vault_worker_released["done"] = True
+                                    _release_once()
+
+                                def _mark_unscheduled():
+                                    vault_unscheduled["flag"] = True
+                                    _release_vault_worker()
+
+                                active_workers["n"] += 1
+                                vault_game_copy = copy.deepcopy(fresh_game)
+
+                                def _vault_worker(ctx, g=vault_game_copy, dp=data_parent, kv=keep_vault, vlid=vault_lid, lid=launch_id):
+                                    try:
+                                        snap = vault_create_snapshot(
+                                            dp, g, trigger="session_close", include_shared=False,
+                                            keep=kv, launch_id=vlid, cancel_event=ctx,
+                                        )
+                                        patch_session_recap_field(
+                                            lid,
+                                            "vault",
+                                            {
+                                                "status": "saved",
+                                                "job_id": ctx.job_id,
+                                                "snapshot_id": snap.get("snapshot_id"),
+                                                "reason": "",
+                                                "captured_at": snap.get("created_at"),
+                                                "from_this_launch": True,
+                                            },
+                                        )
+                                        return snap
+                                    except VaultNoSaves:
+                                        patch_session_recap_field(
+                                            lid,
+                                            "vault",
+                                            {
+                                                "status": "no_saves",
+                                                "job_id": ctx.job_id,
+                                                "snapshot_id": None,
+                                                "reason": "No eligible saves found.",
+                                                "captured_at": None,
+                                                "from_this_launch": True,
+                                            },
+                                        )
+                                        return {"no_saves": True, "game_id": gid_close, "trigger": "session_close", "reason": "No eligible saves found."}
+                                    except Exception as err:
+                                        st = "cancelled" if ctx.is_cancelled() else "failed"
+                                        err_msg = str(err)
+                                        patch_session_recap_field(
+                                            lid,
+                                            "vault",
+                                            {
+                                                "status": st,
+                                                "job_id": ctx.job_id,
+                                                "snapshot_id": None,
+                                                "reason": err_msg,
+                                                "captured_at": None,
+                                                "from_this_launch": True,
+                                            },
+                                        )
+                                        raise
+                                    finally:
+                                        _release_vault_worker()
+
+                                try:
+                                    try:
+                                        submitted = jm.submit(job_name, _vault_worker, on_unscheduled=_mark_unscheduled)
+                                    except TypeError:
+                                        submitted = jm.submit(job_name, _vault_worker)
+                                except Exception:
+                                    _release_vault_worker()
+                                    raise
+                                jid_v = str((submitted or {}).get("job_id") or "")
+                                if vault_unscheduled["flag"] or not jid_v or (prev_active_jid and jid_v == prev_active_jid):
+                                    _release_vault_worker()
+                                    vault_outcome = {
+                                        "status": "skipped",
+                                        "job_id": None,
+                                        "snapshot_id": None,
+                                        "reason": "Skipped because another Save Vault snapshot job is already running for this game.",
+                                        "captured_at": None,
+                                        "from_this_launch": False,
+                                    }
+                                else:
+                                    if gid_close and token_id is not None and jid_v:
+                                        attach_save_op_job(gid_close, token_id, jid_v)
+                                    vault_outcome = {
+                                        "status": "running",
+                                        "job_id": jid_v or None,
+                                        "snapshot_id": None,
+                                        "reason": "Backing up saves",
+                                        "captured_at": None,
+                                        "from_this_launch": True,
+                                    }
+                            else:
+                                try:
+                                    snap = vault_create_snapshot(
+                                        data_parent, fresh_game, trigger="session_close",
+                                        include_shared=False, keep=keep_vault, launch_id=vault_lid,
+                                    )
+                                    vault_outcome = {
+                                        "status": "saved",
+                                        "job_id": None,
+                                        "snapshot_id": snap.get("snapshot_id"),
+                                        "reason": "",
+                                        "captured_at": snap.get("created_at"),
+                                        "from_this_launch": True,
+                                    }
+                                except VaultNoSaves:
+                                    vault_outcome = {
+                                        "status": "no_saves",
+                                        "job_id": None,
+                                        "snapshot_id": None,
+                                        "reason": "No eligible saves found.",
+                                        "captured_at": None,
+                                        "from_this_launch": True,
+                                    }
+                        except Exception as error:
+                            LOGGER.debug("Save Vault on-close snapshot skipped/failed", exc_info=True)
+                            vault_outcome = {
+                                "status": "failed",
+                                "job_id": None,
+                                "snapshot_id": None,
+                                "reason": str(error),
+                                "captured_at": None,
+                                "from_this_launch": True,
+                            }
+                    if active_workers["n"] == 0 and gid_close and token_id is not None:
+                        release_save_op(gid_close, token_id)
+        if game_snapshot:
             try:
                 obs_rec(game_snapshot, started, settings)
             except (OSError, ValueError, FileNotFoundError):
@@ -1068,6 +1303,7 @@ def finish_session(launch_id, game_index, started, process, lease):
             else:
                 game_name_local = original_game_name
             session_local = {
+                "launch_id": launch_id,
                 "game": game_name_local,
                 "started": started.isoformat(timespec="seconds"),
                 "seconds": seconds,
@@ -1161,6 +1397,8 @@ def finish_session(launch_id, game_index, started, process, lease):
                 identity=identity,
                 data_parent=data_parent,
                 fallback_index=game_index,
+                vault_outcome=vault_outcome,
+                zip_outcome=zip_outcome,
             )
         except Exception:
             LOGGER.exception("Failed to publish session recap")

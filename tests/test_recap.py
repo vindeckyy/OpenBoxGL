@@ -554,6 +554,330 @@ class RecapStoreTest(RecapBase):
         self.assertIsNotNone(recap)
         self.assertEqual(recap["launch_id"], "lid-1")
 
+    def test_recap_structured_save_outcomes_toggles_history_privacy_and_launch_id_filter(self):
+        from api_errors import NotFound
+        from openbox import DATA
+        from pkg.parity import parity_save_vault as sv
+        from urllib.parse import urlparse
+
+        save_dir = Path(DATA).parent / "pc_saves_recap"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "slot1.sav").write_bytes(b"PC-SAVE-1")
+        self.addCleanup(lambda: __import__("shutil").rmtree(save_dir, ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(Path(DATA).parent / "save-vault", ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(Path(DATA).parent / "save-backups", ignore_errors=True))
+
+        # 1. Both on-close switches enabled -> both Vault and ZIP run independently & report outcomes
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"name": "PC Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={
+                "track_session_history": True,
+                "save_management_enabled": True,
+                "backup_on_close": True,
+                "save_vault_enabled": True,
+                "save_vault_on_close": True,
+                "save_vault_keep": 5,
+            },
+        ))
+        gid = self._seed_running(launch_id="lid-both", game_name="PC Game")
+        with mock.patch("webapp_state.JOB_MANAGER", None):
+            self._finish(launch_id="lid-both")
+        recap = self.sse.last_session_recap()
+        self.assertIsNotNone(recap)
+        self.assertIn("checkpoint", recap)
+        self.assertEqual(recap["vault"]["status"], "saved")
+        self.assertTrue(recap["vault"]["from_this_launch"])
+        self.assertIsNotNone(recap["vault"]["snapshot_id"])
+        self.assertEqual(recap["zip_backup"]["status"], "saved")
+        self.assertTrue(recap["zip_backup"]["from_this_launch"])
+        self.assertTrue(str(recap["zip_backup"]["backup"]).endswith("-on-close.zip"))
+
+        # Strict Moment/launch join finds this exact snapshot
+        matched = sv.find_snapshot_for_launch(Path(DATA).parent, gid, "lid-both")
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["id"], recap["vault"]["snapshot_id"])
+
+        # GET /api/v2/sessions/recap?launch_id=... honors exact launch matching
+        h_ok = self.handler()
+        h_ok._api_get_api_v2_sessions_recap(urlparse("/api/v2/sessions/recap?launch_id=lid-both"))
+        self.assertEqual(h_ok.responses[0][0], 200)
+        with self.assertRaises(NotFound):
+            h_miss = self.handler()
+            h_miss._api_get_api_v2_sessions_recap(urlparse("/api/v2/sessions/recap?launch_id=lid-other"))
+
+        # 2. History off -> explicit save protection STILL creates Vault snapshot, omitting launch_id
+        self.sse.LAST_SESSION_RECAP.clear()
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "PC Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={
+                "track_session_history": False,
+                "save_management_enabled": True,
+                "backup_on_close": False,
+                "save_vault_enabled": True,
+                "save_vault_on_close": True,
+            },
+        ))
+        self._seed_running(launch_id="lid-no-hist", game_name="PC Game")
+        with mock.patch("webapp_state.JOB_MANAGER", None):
+            self._finish(launch_id="lid-no-hist")
+        self.assertIsNone(self.sse.last_session_recap())
+        # Snapshot WAS created, but launch_id was NOT persisted!
+        self.assertEqual(len(sv.list_snapshots(Path(DATA).parent, game_id=gid)), 2)
+        self.assertIsNone(sv.find_snapshot_for_launch(Path(DATA).parent, gid, "lid-no-hist"))
+
+        # 3. save_management_enabled=False -> neither ZIP nor Vault runs
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "PC Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={
+                "track_session_history": True,
+                "save_management_enabled": False,
+                "backup_on_close": True,
+                "save_vault_enabled": True,
+                "save_vault_on_close": True,
+            },
+        ))
+        self._seed_running(launch_id="lid-optout", game_name="PC Game")
+        with mock.patch("webapp_state.JOB_MANAGER", None):
+            self._finish(launch_id="lid-optout")
+        recap_off = self.sse.last_session_recap()
+        self.assertEqual(recap_off["vault"]["status"], "off")
+        self.assertEqual(recap_off["zip_backup"]["status"], "off")
+        self.assertEqual(len(sv.list_snapshots(Path(DATA).parent, game_id=gid)), 2)
+
+        # 4. Timed-out / unreliable exit skips automatic file operations
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "PC Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={
+                "track_session_history": True,
+                "save_management_enabled": True,
+                "backup_on_close": True,
+                "save_vault_enabled": True,
+                "save_vault_on_close": True,
+            },
+        ))
+        self._seed_running(launch_id="lid-timeout", game_name="PC Game")
+        with mock.patch("webapp_state.JOB_MANAGER", None), mock.patch(
+            "webapp_state.wait_for_exit", return_value=(0, True)
+        ):
+            self._finish(launch_id="lid-timeout")
+        recap_to = self.sse.last_session_recap()
+        self.assertEqual(recap_to["vault"]["status"], "skipped")
+        self.assertEqual(recap_to["zip_backup"]["status"], "skipped")
+        self.assertEqual(len(sv.list_snapshots(Path(DATA).parent, game_id=gid)), 2)
+
+    def test_recap_on_close_edge_cases_async_job_and_sse_helpers(self):
+        import time
+        import job_manager
+        from api_errors import Conflict, VaultNoSaves
+        from openbox import DATA
+        from pkg.parity import parity_save_vault as sv
+        from pkg.state import launch as launch_mod
+        from pkg.state.registry import clear_save_ops, release_save_op, try_reserve_save_op
+
+        clear_save_ops()
+        self.addCleanup(clear_save_ops)
+        save_dir = Path(DATA).parent / "pc_saves_edges"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "slot1.sav").write_bytes(b"EDGE-SAVE-1")
+        self.addCleanup(lambda: __import__("shutil").rmtree(save_dir, ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(Path(DATA).parent / "save-vault", ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(Path(DATA).parent / "save-backups", ignore_errors=True))
+
+        # 1. SSE recap helpers: clear, mismatch, match, quick_resume off, resume_status error, from_this=True
+        self.sse.clear_session_recap()
+        self.assertIsNone(self.sse.last_session_recap())
+        self.assertFalse(self.sse.update_session_recap_for_launch("", lambda r: None))
+        self.assertFalse(self.sse.update_session_recap_for_launch("lid-missing", lambda r: None))
+        self.sse.store_session_recap({"launch_id": "lid-upd", "vault": {"status": "running"}})
+        self.assertFalse(self.sse.update_session_recap_for_launch("lid-other", lambda r: None))
+        self.assertTrue(self.sse.update_session_recap_for_launch("lid-upd", lambda r: r.__setitem__("vault", {"status": "saved"})))
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "saved")
+        self.sse.clear_session_recap()
+
+        cp_off = self.sse._build_checkpoint_outcome(Path(DATA).parent, "g1", "lid-1", game={"game_id": "g1"}, settings={"quick_resume_enabled": False})
+        self.assertEqual(cp_off["status"], "off")
+        with mock.patch("pkg.parity.parity_resume.resume_status", side_effect=OSError("bad")):
+            cp_err = self.sse._build_checkpoint_outcome(Path(DATA).parent, "g1", "lid-1", game={"game_id": "g1"}, settings={"quick_resume_enabled": True})
+            self.assertEqual(cp_err["status"], "off")
+        with mock.patch("pkg.parity.parity_resume.resume_status", return_value={"enabled": True, "capable": True, "available": True, "stale": False, "state": {"capture_id": "cap-1", "captured_at": "2026-01-02T00:00:00Z", "launch_id": "lid-1"}}):
+            cp_saved = self.sse._build_checkpoint_outcome(Path(DATA).parent, "g1", "lid-1", game={"game_id": "g1"}, settings={"quick_resume_enabled": True})
+            self.assertEqual(cp_saved["status"], "saved")
+            self.assertTrue(cp_saved["from_this_launch"])
+        with mock.patch("pkg.parity.parity_resume.resume_status", return_value={"enabled": True, "capable": True, "available": False, "stale": False, "state": {}}):
+            cp_none = self.sse._build_checkpoint_outcome(Path(DATA).parent, "g1", "lid-1", game={"game_id": "g1"}, settings={"quick_resume_enabled": True})
+            self.assertEqual(cp_none["status"], "no_saves")
+
+        # 2. _reserve_launch blocks relaunch while finalizing_backup is held (409 SAVE_OPERATION_IN_PROGRESS)
+        tok_blk, _ = try_reserve_save_op("g-blk", "finalizing_backup", launch_id="lid-fin", label="Finishing backup")
+        try:
+            with self.assertRaises(Conflict) as err_blk:
+                launch_mod._reserve_launch("g-blk", "lid-new", game_name="Game")
+            self.assertEqual(err_blk.exception.code, "SAVE_OPERATION_IN_PROGRESS")
+        finally:
+            release_save_op("g-blk", tok_blk)
+
+        # 3. Deleted game before finish -> skipped
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"name": "Gone Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        gid = self._seed_running(launch_id="lid-del", game_name="Gone Game")
+        self.STATE_STORE.save(_fresh_state(
+            games=[],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        with mock.patch("webapp_state.JOB_MANAGER", None):
+            self._finish(launch_id="lid-del")
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "skipped")
+        self.assertEqual(self.sse.last_session_recap()["zip_backup"]["status"], "skipped")
+
+        # 4. Changed save_paths during session -> skipped
+        other_dir = Path(DATA).parent / "pc_saves_other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: __import__("shutil").rmtree(other_dir, ignore_errors=True))
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "Edge Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        self._seed_running(launch_id="lid-chg", game_name="Edge Game")
+
+        def _mutate_paths_mid_session(_proc, _game, _settings):
+            self.STATE_STORE.save(_fresh_state(
+                games=[{"game_id": gid, "name": "Edge Game", "path": "/bin/true", "save_paths": [str(other_dir)]}],
+                settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+            ))
+            return 0
+
+        with mock.patch("webapp_state.JOB_MANAGER", None), mock.patch(
+            "webapp_state.wait_for_exit", side_effect=_mutate_paths_mid_session
+        ):
+            self._finish(launch_id="lid-chg")
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "skipped")
+        self.assertEqual(self.sse.last_session_recap()["zip_backup"]["status"], "skipped")
+
+        # 5. Competing active save op -> skipped
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "Edge Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        self._seed_running(launch_id="lid-busy", game_name="Edge Game")
+        tok_busy, _ = try_reserve_save_op(gid, "restoring_saves", label="Restoring", block_if_running=False)
+        self.assertIsNotNone(tok_busy)
+        try:
+            with mock.patch("webapp_state.JOB_MANAGER", None):
+                self._finish(launch_id="lid-busy")
+            self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "skipped")
+            self.assertEqual(self.sse.last_session_recap()["zip_backup"]["status"], "skipped")
+        finally:
+            release_save_op(gid, tok_busy)
+
+        # 6. Empty save_paths -> zip no_saves; VaultNoSaves & error without JOB_MANAGER
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "Edge Game", "path": "/bin/true", "save_paths": []}],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        self._seed_running(launch_id="lid-empty", game_name="Edge Game")
+        with mock.patch("webapp_state.JOB_MANAGER", None):
+            self._finish(launch_id="lid-empty")
+        self.assertEqual(self.sse.last_session_recap()["zip_backup"]["status"], "no_saves")
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "no_saves")
+
+        # 7. ZIP FileNotFoundError / PermissionError / OSError & Vault RuntimeError without JOB_MANAGER
+        self.STATE_STORE.save(_fresh_state(
+            games=[{"game_id": gid, "name": "Edge Game", "path": "/bin/true", "save_paths": [str(save_dir)]}],
+            settings={"track_session_history": True, "backup_on_close": True, "save_vault_on_close": True},
+        ))
+        for exc_cls, expected in ((FileNotFoundError, "no_saves"), (PermissionError, "skipped"), (OSError, "failed")):
+            self._seed_running(launch_id=f"lid-zip-{expected}", game_name="Edge Game")
+            with (
+                mock.patch("webapp_state.JOB_MANAGER", None),
+                mock.patch("pkg.state.launch.backup_saves", side_effect=exc_cls("zip fault")),
+                mock.patch("pkg.parity.parity_save_vault.create_snapshot", side_effect=RuntimeError("vault fault")),
+            ):
+                self._finish(launch_id=f"lid-zip-{expected}")
+            self.assertEqual(self.sse.last_session_recap()["zip_backup"]["status"], expected)
+            self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "failed")
+
+        # 8. Async JOB_MANAGER path: saved -> updates recap, VaultNoSaves, and exception
+        jm = job_manager.JobManager(max_workers=1)
+        self.addCleanup(lambda: jm.shutdown(wait=True))
+
+        def _wait_all(job_id):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = jm.snapshot(f"save-vault-snapshot:{gid}")
+                if snap.get("job_id") == job_id and snap.get("state") in {"done", "error", "cancelled", "partial"}:
+                    return snap
+                time.sleep(0.02)
+            self.fail(f"job {job_id} did not finish")
+
+        self._seed_running(launch_id="lid-jm-ok", game_name="Edge Game")
+        with mock.patch("webapp_state.JOB_MANAGER", jm):
+            self._finish(launch_id="lid-jm-ok")
+        jid_ok = self.sse.last_session_recap()["vault"]["job_id"]
+        self.assertIsNotNone(jid_ok)
+        _wait_all(jid_ok)
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "saved")
+
+        # session_recap_from_history joins Vault snapshot strictly by (game_id, launch_id)
+        rec_hist = self.sse.session_recap_from_history(self.load_state())
+        self.assertEqual(rec_hist["vault"]["status"], "saved")
+        with mock.patch.object(sv, "find_snapshot_for_launch", side_effect=RuntimeError("db err")):
+            rec_hist_err = self.sse.session_recap_from_history(self.load_state())
+            self.assertEqual(rec_hist_err["vault"]["status"], "unknown")
+
+        self._seed_running(launch_id="lid-jm-nosaves", game_name="Edge Game")
+        with (
+            mock.patch("webapp_state.JOB_MANAGER", jm),
+            mock.patch("pkg.parity.parity_save_vault.create_snapshot", side_effect=VaultNoSaves("none")),
+        ):
+            self._finish(launch_id="lid-jm-nosaves")
+        _wait_all(self.sse.last_session_recap()["vault"]["job_id"])
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "no_saves")
+
+        self._seed_running(launch_id="lid-jm-fail", game_name="Edge Game")
+        with (
+            mock.patch("webapp_state.JOB_MANAGER", jm),
+            mock.patch("pkg.parity.parity_save_vault.create_snapshot", side_effect=RuntimeError("disk full")),
+        ):
+            self._finish(launch_id="lid-jm-fail")
+        _wait_all(self.sse.last_session_recap()["vault"]["job_id"])
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "failed")
+
+        # 9. Reservation MUST be released when jm.submit raises OR reuses an already-running job
+        from pkg.state.registry import active_save_op
+
+        self._seed_running(launch_id="lid-jm-suberr", game_name="Edge Game")
+        with (
+            mock.patch("webapp_state.JOB_MANAGER", jm),
+            mock.patch.object(jm, "submit", side_effect=RuntimeError("queue full")),
+        ):
+            self._finish(launch_id="lid-jm-suberr")
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "failed")
+        self.assertIsNone(active_save_op(gid))
+
+        import threading
+        hold_ev = threading.Event()
+        entered_ev = threading.Event()
+
+        def _hold_job(_ctx):
+            entered_ev.set()
+            hold_ev.wait(3.0)
+            return {"snapshot_id": "pre-existing"}
+
+        existing = jm.submit(f"save-vault-snapshot:{gid}", _hold_job)
+        self.assertTrue(entered_ev.wait(2.0))
+        try:
+            self._seed_running(launch_id="lid-jm-reused", game_name="Edge Game")
+            with mock.patch("webapp_state.JOB_MANAGER", jm):
+                self._finish(launch_id="lid-jm-reused")
+            # Reused pre-existing job MUST NOT leak SAVE_OPERATIONS[gid]
+            self.assertIsNone(active_save_op(gid))
+            self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "skipped")
+        finally:
+            hold_ev.set()
+            _wait_all(existing["job_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

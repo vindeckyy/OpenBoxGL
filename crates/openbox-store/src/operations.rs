@@ -69,6 +69,7 @@ fn policy_for(op_type: &str) -> OpPolicy {
         | "emulator.update"
         | "gameyfin.install"
         | "saves.backup"
+        | "saves.restore"
         | "library.backup"
         | "library.restore"
         | "library.export"

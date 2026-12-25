@@ -406,4 +406,70 @@ mod tests {
 
         assert_eq!(audit::public_summary(None, 42), json!({"scanned": false}));
     }
+
+    #[test]
+    fn start_game_rejects_same_game_during_save_finalization_but_allows_other_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = openbox_runtime::AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("tok-excl".to_owned()),
+        );
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {"game_id": "g-1", "name": "Game One", "platform": "PC", "path": "/bin/true"},
+            {"game_id": "g-2", "name": "Game Two", "platform": "PC", "path": "/nonexistent-bin"}
+        ]);
+        app.store.save(&st).unwrap();
+
+        let guard = app
+            .registry
+            .try_reserve_save_op(
+                "g-1",
+                "finalizing_backup",
+                "lid-prev",
+                "Finishing backup",
+                true,
+                None,
+            )
+            .unwrap();
+        guard.attach_job("job-fin-1");
+
+        // Same game is blocked with 409 SAVE_OPERATION_IN_PROGRESS + job_ids
+        let err = start_game(&app, 0, "g-1").unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "SAVE_OPERATION_IN_PROGRESS");
+        let detail = err.detail.unwrap();
+        assert_eq!(detail["kind"], json!("finalizing_backup"));
+        assert_eq!(detail["job_ids"], json!(["job-fin-1"]));
+
+        // A different game is NOT blocked by g-1's per-game reservation
+        let err_other = start_game(&app, 1, "g-2").unwrap_err();
+        assert_ne!(err_other.code, "SAVE_OPERATION_IN_PROGRESS");
+
+        drop(guard);
+
+        // Verify start_game captures launch-time save_paths_fingerprint onto PostSessionEvent
+        let save_dir = dir.path().join("saves_orig");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        st["games"][0]["save_paths"] = json!([save_dir.to_string_lossy()]);
+        app.store.save(&st).unwrap();
+        let expected_fp = openbox_runtime::save_paths_fingerprint(&st["games"][0]);
+        let seen_fp = std::sync::Arc::new(parking_lot::Mutex::new(None::<Option<String>>));
+        let seen_fp_w = std::sync::Arc::clone(&seen_fp);
+        app.set_post_session_hook(std::sync::Arc::new(move |_app, ev| {
+            *seen_fp_w.lock() = Some(ev.save_paths_fingerprint.clone());
+            None
+        }));
+        let _started = start_game(&app, 0, "g-1").expect("launch /bin/true");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let captured = loop {
+            if let Some(fp) = seen_fp.lock().clone() {
+                break fp;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(captured.as_deref(), Some(expected_fp.as_str()));
+    }
 }

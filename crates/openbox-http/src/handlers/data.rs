@@ -16,11 +16,12 @@ use openbox_integrations::gameyfin::{
 };
 use openbox_integrations::misc::{export_highscores, import_highscores, read_local_highscores};
 use openbox_platform::{open_path, user_symlink_component};
+use openbox_runtime::SaveOperationConflict;
 use openbox_sync::save_tools::{run_hoard, run_ludusavi, save_tool_status};
 use openbox_sync::saves::{
-    SaveError, backup_saves, discover_save_paths, enforce_backup_limit, expand_user_path,
-    extra_save_candidates, inspect_save_backup, list_backup_metadata, preview_restore,
-    restore_saves, scan_all_saves,
+    SaveError, backup_saves_cancellable, discover_save_paths, enforce_backup_limit,
+    expand_user_path, extra_save_candidates, inspect_save_backup, list_backup_metadata,
+    preview_restore, restore_saves, scan_all_saves,
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -661,16 +662,46 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let reservation = if !game_id.is_empty() {
+                match ctx.app.registry.try_reserve_save_op(
+                    &game_id,
+                    "manual_backup",
+                    "",
+                    "Backing up saves",
+                    false,
+                    None,
+                ) {
+                    Ok(g) => Some(Arc::new(g)),
+                    Err(conflict) => {
+                        let err =
+                            ApiError::new(409, "SAVE_OPERATION_IN_PROGRESS", conflict.message());
+                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                }
+            } else {
+                None
+            };
             let app = Arc::clone(&ctx.app);
             let name = format!(
                 "saves-backup:{}",
                 if game_id.is_empty() { "game" } else { &game_id }
             );
-            let job = match ctx.app.jobs.submit(&name, false, None, None, move |_jctx| {
+            let res_worker = reservation.clone();
+            let job = match ctx.app.jobs.submit(&name, false, None, None, move |jctx| {
+                let _hold = res_worker;
                 let root = app.data_dir.join("save-backups");
-                let archive = backup_saves(&game, &root, "manual", false, None, None, None)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "No configured save paths currently exist.".to_owned())?;
+                let archive = backup_saves_cancellable(
+                    &game,
+                    &root,
+                    "manual",
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(jctx.cancel_flag()),
+                )
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "No configured save paths currently exist.".to_owned())?;
                 let limit = app
                     .load_state_view()
                     .ok()
@@ -692,6 +723,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
+            if let (Some(guard), Some(jid)) = (reservation, job["job_id"].as_str()) {
+                guard.attach_job(jid);
+            }
             Some(json_response(
                 StatusCode::ACCEPTED,
                 &json!({"state": "queued", "job_id": job["job_id"]}),
@@ -805,6 +839,28 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             };
             let root = ctx.app.data_dir.join("save-backups");
+            let reservation = if !dry_run && !game_id.is_empty() {
+                match ctx.app.registry.try_reserve_save_op(
+                    &game_id,
+                    "restoring_saves",
+                    "",
+                    "Restoring saves",
+                    true,
+                    None,
+                ) {
+                    Ok(g) => Some(Arc::new(g)),
+                    Err(conflict) => {
+                        let code = match &conflict {
+                            SaveOperationConflict::GameRunning { .. } => "SAVE_OPERATION_CONFLICT",
+                            SaveOperationConflict::ActiveSaveOp(_) => "SAVE_OPERATION_IN_PROGRESS",
+                        };
+                        let err = ApiError::new(409, code, conflict.message());
+                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                }
+            } else {
+                None
+            };
             if !dry_run {
                 let preview = match preview_restore(&game, &root, &backup_name, selected.as_deref())
                 {
@@ -837,7 +893,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 "saves-restore:{}",
                 if game_id.is_empty() { "game" } else { &game_id }
             );
+            let res_worker = reservation.clone();
             let job = match ctx.app.jobs.submit(&name, false, None, None, move |_jctx| {
+                let _hold = res_worker;
                 let res = restore_saves(&game, &root, &backup_name, selected.as_deref(), dry_run)
                     .map_err(|e| e.to_string())?;
                 if dry_run {
@@ -858,6 +916,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
+            if let (Some(guard), Some(jid)) = (reservation, job["job_id"].as_str()) {
+                guard.attach_job(jid);
+            }
             Some(json_response(
                 StatusCode::ACCEPTED,
                 &json!({"state": "queued", "job_id": job["job_id"]}),

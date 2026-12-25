@@ -28,7 +28,7 @@ use openbox_sync::backup::{
     AUTO_BACKUP_ITEMS, AUTO_BACKUP_KEEP, auto_backup_due, create_backup, restore_backup,
 };
 use openbox_sync::library_health::{normalize_rescan_setting, rescan_due};
-use openbox_sync::save_vault::{auto_vault_due, run_auto_vault_pass};
+use openbox_sync::save_vault::{auto_vault_due, run_auto_vault_pass_with_registry};
 use serde_json::json;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::EnvFilter;
@@ -290,6 +290,22 @@ fn main() {
             }
         }
 
+        // Register post-session save-protection coordinator BEFORE reattached watchers start
+        // (avoids reverse dependency from openbox-emulators to openbox-sync; ADR 0115 / Package C1).
+        app.set_post_session_hook(Arc::new(|hook_app, ev| {
+            let res = openbox_sync::post_session::coordinate_post_session_saves(
+                hook_app,
+                openbox_sync::post_session::PostSessionSaveInput {
+                    game_id: ev.game_id.clone(),
+                    launch_id: ev.launch_id.clone(),
+                    reliable_exit: ev.outcome.is_confirmed_exit(),
+                    unreliable_reason: ev.outcome.reason.clone().unwrap_or_default(),
+                    expected_save_paths_fingerprint: ev.save_paths_fingerprint.clone(),
+                },
+            );
+            Some(res.to_recap_patch())
+        }));
+
         // Reconcile persisted active_sessions from previous run and refresh tray recent + theme bg
         let reconciled = if let Ok(state) = app.load_state_view() {
             let theme = state
@@ -513,6 +529,7 @@ fn main() {
         app.shutdown_webhooks(Duration::from_secs(2)).await;
         app.jobs.cancel("auto-import");
         app.jobs.shutdown();
+        app.registry.clear_save_ops();
         let _ = std::fs::remove_file(app.data_dir.join("server.token"));
         let _ = std::fs::remove_file(app.data_dir.join("server.port"));
         if let Ok(state) = app.load_state_view() {
@@ -664,10 +681,11 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
             .jobs
             .submit("save-vault-auto", false, None, None, move |jctx| {
                 let st = vault_app.load_state_view().map_err(|e| e.to_string())?;
-                Ok(run_auto_vault_pass(
+                Ok(run_auto_vault_pass_with_registry(
                     &vault_app.data_dir,
                     &st,
                     Some(jctx.cancel_flag()),
+                    Some(&vault_app.registry),
                 ))
             });
     }

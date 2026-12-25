@@ -164,8 +164,10 @@ try {
         const explained = CODE_MESSAGE_KEYS[payload.code];
         const error = new Error(explained ? tr(explained) : (payload.error || 'Request failed'));
         error.code = payload.code;
+        error.status = response.status;
         error.requestId = payload.request_id;
         error.detail = payload.detail;
+        if (payload.context) error.context = payload.context;
         if (payload.preview) error.preview = payload.preview;
         throw error;
       }
@@ -885,17 +887,39 @@ try {
       }
     }
 
-    async function waitForJob(jobId, { onProgress = null, timeoutMs = 120000, intervalMs = 450 } = {}) {
+    async function fetchJobById(jobId) {
+      if (!jobId) return null;
+      let cursor = null;
+      for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
+        const query = cursor ? `?cursor=${encodeURIComponent(cursor)}&limit=100` : '?limit=100';
+        const page = await api(`/api/v2/jobs${query}`);
+        const found = (page.jobs || []).find(entry => entry.job_id === jobId) || null;
+        if (found) return found;
+        cursor = page.next_cursor || null;
+        if (!cursor) break;
+      }
+      return null;
+    }
+
+    async function waitForJob(jobId, { onProgress = null, timeoutMs = 120000, intervalMs = 450, signal = null } = {}) {
       if (!jobId) return null;
       const deadline = Date.now() + timeoutMs;
+      let seen = false;
       for (;;) {
-        const page = await api('/api/v2/jobs?limit=100');
-        const job = (page.jobs || []).find(entry => entry.job_id === jobId) || null;
-        if (job && onProgress) onProgress(job);
-        if (job && !['queued', 'running', 'cancelling'].includes(job.state)) return job;
+        if (signal?.aborted) {
+          return { job_id: jobId, state: 'cancelled', aborted: true };
+        }
+        const job = await fetchJobById(jobId);
+        if (job) {
+          seen = true;
+          if (onProgress) onProgress(job);
+          if (!['queued', 'running', 'cancelling'].includes(job.state)) return job;
+        } else if (seen) {
+          return { job_id: jobId, state: 'missing', missing: true };
+        }
         if (Date.now() >= deadline) throw new Error(`Timed out waiting for job ${jobId}`);
         await new Promise(resolve => setTimeout(resolve, intervalMs));
       }
     }
 
-export { waitForJob, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };
+export { fetchJobById, waitForJob, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };
