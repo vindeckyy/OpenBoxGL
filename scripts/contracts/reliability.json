@@ -192,7 +192,7 @@
     "188:mame-normal-play-vs-explicit-quick-resume-load-with-nested-s",
     "189:save-vault-restore-encounters-a-corrupted-payload-partial-fi",
     "190:a-save-vault-backup-or-restore-overlaps-a-running-session-or",
-    "191:continue-shelf-pin-mutations-race-across-tabs-exceed-6-pins-",
+    "191:continue-shelf-pin-mutations-race-across-tabs-exceed-3-pins-",
     "192:a-moment-bookmark-is-pinned-while-rolling-checkpoints-rotate",
     "193:a-launchbox-xml-or-es-de-gamelist-plan-exceeds-64-kib-or-goe",
     "194:whole-library-metadata-matching-runs-on-a-large-library-scop"

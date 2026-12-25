@@ -8,7 +8,7 @@ Coming from OpenBox 1.19 (schema 6) or earlier? Read [`docs/upgrade-3.0.md`](upg
 
 - **Test on a disposable copy if you rely on custom emulator profiles or large saves:** Copy your data directory (and keep a separate copy of live save roots, `resume_states/`, and `save-vault/`) if you plan to evaluate 3.2 side by side with 3.1.
 - **Check local RetroArch overrides and signed definition packs:** OpenBox 3.2 refuses legacy RetroArch `state.template` / `state.capture` entries containing `-s {state_path}` (which pointed battery SRAM at savestates) before launching (`400`). Bundled `emulator_defs/retroarch-*.yaml` files already use safe `--appendconfig {state_config}`. If you maintain a local override under `<data_dir>/emulator_defs/` or an older installed definition pack, update it or roll back the pack under **Tools → Emulators → Emulator definitions**.
-- **Review on-close save settings under Settings → Sessions:** In 3.2, `openbox-server` executes both `save_vault_on_close` and ZIP `backup_saves_on_close` natively on clean session exit. If both switches are enabled, OpenBox writes both formats and consumes disk space twice—leave only the method(s) you want enabled.
+- **Review on-close save settings under Settings → Sessions:** In 3.2, `openbox-server` executes both `save_vault_on_close` and ZIP `backup_on_close` natively on clean session exit. If both switches are enabled, OpenBox writes both formats and consumes disk space twice—leave only the method(s) you want enabled.
 - **Check where capture files live:** Quick Resume checkpoints are written under `<data_dir>/resume_states/` and Save Vault snapshots under `<data_dir>/save-vault/`. Both can be toggled off under **Settings → Sessions**.
 
 ## Upgrade
