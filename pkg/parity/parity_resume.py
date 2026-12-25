@@ -388,8 +388,9 @@ def _flatpak_version(app_id):
             ["flatpak", "info", "--show-version", str(app_id)],
             capture_output=True, text=True, timeout=3, check=False,
         )
-        return result.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
+        stdout = result.stdout
+        return stdout.strip() or None if isinstance(stdout, str) else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
         return None
 
 
