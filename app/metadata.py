@@ -646,6 +646,39 @@ MAX_MATCH_DECISION_BATCH = 200
 DEFAULT_MATCH_ITEMS_LIMIT = 50
 MAX_MATCH_ITEMS_LIMIT = 200
 MAX_REJECTED_IDS = 20
+MATCH_COMMIT_BATCH_SIZE = 250
+
+
+def commit_staged_auto_matches(state, batch):
+    """Revalidate identity, title, platform, rejected IDs, and existing bindings in one batch."""
+    if not batch:
+        return []
+    games = state.get("games")
+    if not isinstance(games, list):
+        return []
+    by_id = {}
+    for game in games:
+        if isinstance(game, dict):
+            gid = str(game.get("game_id") or "")
+            if gid and gid not in by_id:
+                by_id[gid] = game
+    committed = []
+    for entry in batch:
+        game = by_id.get(entry["game_id"])
+        if game is None:
+            continue
+        if game.get("launchbox_db_id"):
+            continue
+        if str(game.get("name") or "").strip() != entry["expected_title"]:
+            continue
+        if str(game.get("platform") or "") != entry["expected_platform"]:
+            continue
+        rejected = {str(item) for item in (game.get("rejected_launchbox_ids") or [])}
+        if entry["database_id"] in rejected:
+            continue
+        game["launchbox_db_id"] = entry["database_id"]
+        committed.append(entry["game_id"])
+    return committed
 
 
 def _match_data_path(data_dir=None):
@@ -704,18 +737,29 @@ def load_match_preview(preview_id, *, data_dir=None, allow_expired=False):
     return preview
 
 
-def create_match_preview_record(*, game_ids=None, import_batch_id=None, data_dir=None):
-    has_games = bool(game_ids)
-    has_batch = bool(str(import_batch_id or "").strip())
-    if has_games == has_batch:
-        raise BadRequest("Provide either game_ids or import_batch_id.")
+def create_match_preview_record(*, game_ids=None, import_batch_id=None, scope=None, target_count=None, data_dir=None):
+    scope_clean = str(scope).strip() if scope is not None else None
+    if scope_clean is not None:
+        if scope_clean != "library":
+            raise BadRequest("scope must be 'library'.")
+        if game_ids is not None or bool(str(import_batch_id or "").strip()):
+            raise BadRequest("scope='library' is mutually exclusive with game_ids and import_batch_id.")
+    else:
+        has_games = bool(game_ids)
+        has_batch = bool(str(import_batch_id or "").strip())
+        if has_games == has_batch:
+            raise BadRequest("Provide either game_ids, import_batch_id, or scope='library'.")
     preview_id = uuid.uuid4().hex
+    count_hint = int(target_count) if target_count is not None else len(game_ids or [])
     preview = {
         "preview_id": preview_id,
         "revision": 1,
         "expires_at": _match_expires_at(),
         "state": "queued",
+        "cancelled": False,
         "job_id": None,
+        "scope": scope_clean,
+        "target_count": count_hint,
         "game_ids": list(game_ids or []),
         "import_batch_id": str(import_batch_id or ""),
         "counts": {
@@ -724,6 +768,11 @@ def create_match_preview_record(*, game_ids=None, import_batch_id=None, data_dir
             "likely": 0,
             "possible": 0,
             "unmatched": 0,
+            "already_matched": 0,
+            "skipped_stale": 0,
+            "processed": 0,
+            "pending": count_hint,
+            "total": count_hint,
         },
         "items": {},
         "decisions": {},
@@ -733,13 +782,30 @@ def create_match_preview_record(*, game_ids=None, import_batch_id=None, data_dir
     return preview
 
 
+def undecided_counts_for_preview(preview):
+    undecided = {"exact_review": 0, "likely": 0, "possible": 0, "unmatched": 0}
+    decisions = preview.get("decisions") or {}
+    for gid, item in (preview.get("items") or {}).items():
+        if gid in decisions:
+            continue
+        cls = item.get("class") or "unmatched"
+        if cls in undecided:
+            undecided[cls] += 1
+    return undecided
+
+
 def match_preview_document(preview):
     return {
         "preview_id": preview["preview_id"],
         "revision": preview["revision"],
         "state": preview.get("state", "ready"),
+        "cancelled": bool(preview.get("cancelled", False)),
         "job_id": preview.get("job_id"),
+        "scope": preview.get("scope"),
+        "target_count": int(preview.get("target_count") or 0),
         "counts": dict(preview.get("counts") or {}),
+        "undecided_counts": undecided_counts_for_preview(preview),
+        "decided_count": len(preview.get("decisions") or {}),
     }
 
 
@@ -761,27 +827,49 @@ def _decode_match_cursor(cursor, *, preview_id, revision):
     return int(payload.get("offset") or 0)
 
 
-def list_match_preview_items(preview_id, *, cursor=None, limit=DEFAULT_MATCH_ITEMS_LIMIT, match_class=None, data_dir=None):
+def list_match_preview_items(
+    preview_id,
+    *,
+    cursor=None,
+    limit=DEFAULT_MATCH_ITEMS_LIMIT,
+    match_class=None,
+    undecided_only=False,
+    data_dir=None,
+):
     preview = load_match_preview(preview_id, data_dir=data_dir)
     revision = int(preview.get("revision") or 1)
     offset = _decode_match_cursor(cursor or "", preview_id=preview_id, revision=revision)
-    items = list((preview.get("items") or {}).values())
-    if match_class:
-        items = [item for item in items if item.get("class") == match_class]
+    decisions = preview.get("decisions") or {}
+    items = []
+    for gid, item in (preview.get("items") or {}).items():
+        if undecided_only and gid in decisions:
+            continue
+        if match_class and item.get("class") != match_class:
+            continue
+        entry = dict(item)
+        entry["decision"] = decisions.get(gid)
+        items.append(entry)
+    total = len(items)
     page = items[offset : offset + limit]
     next_offset = offset + len(page)
-    next_cursor = _encode_match_cursor(preview_id, revision, next_offset) if next_offset < len(items) else None
+    next_cursor = _encode_match_cursor(preview_id, revision, next_offset) if next_offset < total else None
     return {
         "preview_id": preview_id,
         "revision": revision,
         "cursor": cursor,
         "next_cursor": next_cursor,
+        "total": total,
         "items": page,
     }
 
 
-def _selected_games(state, preview):
+def _selected_games(state, preview, resolved_game_ids=None):
     games = state.get("games") or []
+    if resolved_game_ids is not None:
+        wanted = {str(game_id) for game_id in resolved_game_ids}
+        return [game for game in games if str(game.get("game_id")) in wanted]
+    if preview.get("scope") == "library":
+        return [game for game in games if str(game.get("game_id") or "").strip()]
     if preview.get("game_ids"):
         wanted = {str(game_id) for game_id in preview["game_ids"]}
         return [game for game in games if str(game.get("game_id")) in wanted]
@@ -789,12 +877,23 @@ def _selected_games(state, preview):
     return [game for game in games if str(game.get("import_batch_id") or "") == batch_id]
 
 
-def run_match_preview_job(preview_id, *, database_path, transact_state, cancel_event=None, data_dir=None, checkpoint=None):
+def run_match_preview_job(
+    preview_id,
+    *,
+    database_path,
+    transact_state,
+    cancel_event=None,
+    data_dir=None,
+    checkpoint=None,
+    resolved_game_ids=None,
+    batch_size=MATCH_COMMIT_BATCH_SIZE,
+):
     preview = load_match_preview(preview_id, data_dir=data_dir, allow_expired=True)
     from openbox import load_state
 
     state = load_state()
-    games = _selected_games(state, preview)
+    games = _selected_games(state, preview, resolved_game_ids=resolved_game_ids)
+    total_targets = len(games)
     start_index = 0
     if checkpoint and checkpoint.get("last_game_id"):
         for index, game in enumerate(games):
@@ -802,40 +901,95 @@ def run_match_preview_job(preview_id, *, database_path, transact_state, cancel_e
                 start_index = index + 1
                 break
 
-    counts = {key: 0 for key in preview["counts"]}
+    counts = {
+        "auto_applied": 0,
+        "exact_review": 0,
+        "likely": 0,
+        "possible": 0,
+        "unmatched": 0,
+        "already_matched": 0,
+        "skipped_stale": 0,
+        "processed": start_index,
+        "pending": max(0, total_targets - start_index),
+        "total": total_targets,
+    }
     items = dict(preview.get("items") or {})
     auto_applied = list(preview.get("auto_applied") or [])
+    effective_batch = max(1, int(batch_size or MATCH_COMMIT_BATCH_SIZE))
+    staged = []
+    processed = start_index
+    cancelled = False
+
+    def flush_staged():
+        if not staged:
+            return
+        batch = list(staged)
+        staged.clear()
+        batch_committed = []
+
+        def mutate(current_state):
+            batch_committed.clear()
+            batch_committed.extend(commit_staged_auto_matches(current_state, batch))
+            return list(batch_committed)
+
+        transact_state(mutate)
+        committed_count = len(batch_committed)
+        counts["auto_applied"] += committed_count
+        counts["skipped_stale"] += max(0, len(batch) - committed_count)
+        auto_applied.extend(batch_committed)
 
     for game in games[start_index:]:
         if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
             break
+        processed += 1
+        if game.get("launchbox_db_id"):
+            counts["already_matched"] += 1
+            continue
         rejected_ids = list(game.get("rejected_launchbox_ids") or [])
         match_class, item, auto_id = classify_game_match(database_path, game, rejected_ids=rejected_ids)
         game_id = str(game.get("game_id"))
         if match_class == "auto" and auto_id:
-            def mutate(state, game_id=game_id, auto_id=auto_id):
-                target = next(g for g in state["games"] if str(g.get("game_id")) == game_id)
-                if not target.get("launchbox_db_id"):
-                    target["launchbox_db_id"] = auto_id
-            transact_state(mutate)
-            counts["auto_applied"] += 1
-            auto_applied.append(game_id)
+            staged.append({
+                "game_id": game_id,
+                "expected_title": str(game.get("name") or "").strip(),
+                "expected_platform": str(game.get("platform") or ""),
+                "database_id": str(auto_id),
+            })
+            if len(staged) >= effective_batch:
+                flush_staged()
         elif item:
             items[game_id] = item
             counts[item["class"]] += 1
         if cancel_event is not None:
             checkpoint = {"last_game_id": game_id}
 
+    if not cancelled:
+        flush_staged()
+    elif staged:
+        # Uncommitted exact matches from an interrupted partial batch are NOT written
+        # after cancellation; count them in pending so committed + pending match disk state.
+        processed = max(0, processed - len(staged))
+        staged.clear()
+
+    counts["processed"] = processed
+    counts["pending"] = max(0, total_targets - processed)
+    counts["total"] = total_targets
+    preview["target_count"] = total_targets
     preview["counts"] = counts
     preview["items"] = items
     preview["auto_applied"] = auto_applied
-    preview["state"] = "ready"
+    preview["cancelled"] = cancelled
+    preview["state"] = "cancelled" if cancelled else "ready"
     save_match_preview(preview, data_dir=data_dir)
     return preview
 
 
-def apply_match_decisions(preview_id, decision_items, *, data_dir=None):
+def apply_match_decisions(preview_id, decision_items, *, revision=None, data_dir=None):
     preview = load_match_preview(preview_id, data_dir=data_dir)
+    cur_rev = int(preview.get("revision") or 1)
+    if revision is not None and int(revision) != cur_rev:
+        raise PreviewStale("Preview revision is stale.")
     if not isinstance(decision_items, list) or not decision_items:
         raise BadRequest("items must be a non-empty array.")
     if len(decision_items) > MAX_MATCH_DECISION_BATCH:
@@ -874,14 +1028,18 @@ def apply_match_decisions(preview_id, decision_items, *, data_dir=None):
             chosen += 1
         else:
             skipped += 1
+    next_rev = cur_rev + 1
     preview["decisions"] = decisions
-    preview["revision"] = int(preview.get("revision") or 1) + 1
+    preview["revision"] = next_rev
+    undecided = undecided_counts_for_preview(preview)
     save_match_preview(preview, data_dir=data_dir)
     return {
         "accepted": accepted,
         "chosen": chosen,
         "skipped": skipped,
         "never": never,
+        "revision": next_rev,
+        "undecided_counts": undecided,
     }, never_rejections
 
 
@@ -961,23 +1119,42 @@ def apply_match_preview(
             continue
         if decision.get("action") in {"accept", "choose"} and decision.get("database_id"):
             targets.append((game_id, str(decision["database_id"])))
-    for game_id, database_id in targets:
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        _, record = _load_metadata_record(database_path, database_id)
+    pending_records = []
 
-        def mutate(state, game_id=game_id, database_id=database_id, record=record):
-            game = next(item for item in state["games"] if str(item.get("game_id")) == game_id)
-            _apply_fields(
-                game,
-                record,
-                database_id,
-                field_allow_list,
-                media_allow_list,
-                replace_existing,
-            )
+    def flush_apply():
+        if not pending_records:
+            return
+        batch = list(pending_records)
+        pending_records.clear()
+
+        def mutate(state):
+            by_id = {str(item.get("game_id")): item for item in state.get("games", []) if isinstance(item, dict)}
+            for gid, db_id, rec in batch:
+                game = by_id.get(gid)
+                if game is None:
+                    continue
+                _apply_fields(
+                    game,
+                    rec,
+                    db_id,
+                    field_allow_list,
+                    media_allow_list,
+                    replace_existing,
+                )
 
         transact_state(mutate)
+
+    cancelled_apply = False
+    for game_id, database_id in targets:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled_apply = True
+            break
+        _, record = _load_metadata_record(database_path, database_id)
+        pending_records.append((game_id, database_id, record))
+        if len(pending_records) >= MATCH_COMMIT_BATCH_SIZE:
+            flush_apply()
+    if not cancelled_apply:
+        flush_apply()
     return preview
 
 

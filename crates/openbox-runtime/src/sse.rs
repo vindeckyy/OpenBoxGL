@@ -1,7 +1,7 @@
 //! Server-Sent Events (SSE) hub, bounded subscriber cap (`503 SSE_BUSY`),
 //! and session recap state. Mirrors `pkg/state/sse.py`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,7 @@ pub const SSE_QUEUE_SIZE: usize = 128;
 pub const SSE_MAX_EVENT_BYTES: usize = 64 * 1024;
 pub const SSE_BUSY_RETRY_AFTER: u64 = 5;
 pub const SESSION_RA_BASELINE_LIMIT: usize = 64;
+const DEDUPE_LAUNCH_LIMIT: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct SseMessage {
@@ -41,6 +42,15 @@ pub struct SseHub {
     subscribers: Mutex<HashMap<u64, mpsc::Sender<SseMessage>>>,
     last_recap: Mutex<Option<Value>>,
     pending_recap_fields: Mutex<Vec<(String, String, Value)>>,
+    /// Most recent stopped session in this process: `(launch_id, recap_eligible)`.
+    /// Prevents polling recovery from returning an older game's recap for a newer stop.
+    last_stopped: Mutex<Option<(String, bool)>>,
+    /// Bounded set of launch_ids whose `session.recap` SSE has already been broadcast.
+    published_recaps: Mutex<VecDeque<String>>,
+    /// Bounded set of launch_ids whose recap was explicitly suppressed (privacy/toggle off).
+    suppressed_recaps: Mutex<VecDeque<String>>,
+    /// Bounded set of launch_ids whose `stopped` session event has already been emitted.
+    emitted_stopped: Mutex<VecDeque<String>>,
     ra_baselines: Mutex<Vec<(String, Value)>>,
 }
 
@@ -67,6 +77,10 @@ impl SseHub {
             subscribers: Mutex::new(HashMap::new()),
             last_recap: Mutex::new(None),
             pending_recap_fields: Mutex::new(Vec::new()),
+            last_stopped: Mutex::new(None),
+            published_recaps: Mutex::new(VecDeque::new()),
+            suppressed_recaps: Mutex::new(VecDeque::new()),
+            emitted_stopped: Mutex::new(VecDeque::new()),
             ra_baselines: Mutex::new(Vec::new()),
         }
     }
@@ -142,6 +156,16 @@ impl SseHub {
         data_dir: &Path,
         params: SessionEventParams<'_>,
     ) {
+        if params.kind == "stopped" && !params.launch_id.is_empty() {
+            let mut emitted = self.emitted_stopped.lock();
+            if emitted.iter().any(|id| id == params.launch_id) {
+                return;
+            }
+            emitted.push_back(params.launch_id.to_owned());
+            while emitted.len() > DEDUPE_LAUNCH_LIMIT {
+                emitted.pop_front();
+            }
+        }
         let mut ev = Map::new();
         ev.insert("kind".into(), Value::String(params.kind.to_owned()));
         ev.insert(
@@ -206,7 +230,11 @@ impl SseHub {
             .map(|idx| guard.remove(idx).1)
     }
 
-    pub fn store_session_recap(&self, mut payload: Value) {
+    pub fn store_session_recap(&self, payload: Value) {
+        let _ = self.store_session_recap_merged(payload);
+    }
+
+    fn store_session_recap_merged(&self, mut payload: Value) -> Value {
         let mut guard = self.last_recap.lock();
         let lid = payload
             .get("launch_id")
@@ -224,7 +252,8 @@ impl SseHub {
             }
             pending.retain(|(p_lid, _, _)| p_lid != &lid);
         }
-        *guard = Some(payload);
+        *guard = Some(payload.clone());
+        payload
     }
 
     pub fn last_session_recap(&self) -> Option<Value> {
@@ -237,8 +266,70 @@ impl SseHub {
         self.pending_recap_fields.lock().clear();
     }
 
-    /// Update the cached session recap in place ONLY when its `launch_id` matches.
-    /// Prevents a slow backup job from an older session from mutating a newer session's recap.
+    /// Record the most recent stopped session in this process.
+    /// If `recap_eligible` is false (e.g. privacy disabled), any cached recap is cleared
+    /// and `launch_id` is recorded as recap-suppressed so subsequent `?launch_id=` polls
+    /// never fall back to `history` for a launch whose recap was suppressed.
+    pub fn record_stopped_launch(&self, launch_id: &str, recap_eligible: bool) {
+        if !launch_id.is_empty() {
+            *self.last_stopped.lock() = Some((launch_id.to_owned(), recap_eligible));
+            if !recap_eligible {
+                let mut suppressed = self.suppressed_recaps.lock();
+                if !suppressed.iter().any(|id| id == launch_id) {
+                    suppressed.push_back(launch_id.to_owned());
+                    while suppressed.len() > DEDUPE_LAUNCH_LIMIT {
+                        suppressed.pop_front();
+                    }
+                }
+            }
+        }
+        if !recap_eligible {
+            self.clear_session_recap();
+        }
+    }
+
+    /// True if `launch_id` finished while recaps or history tracking were disabled.
+    pub fn is_recap_suppressed(&self, launch_id: &str) -> bool {
+        if launch_id.is_empty() {
+            return false;
+        }
+        self.suppressed_recaps
+            .lock()
+            .iter()
+            .any(|id| id == launch_id)
+    }
+
+    /// Return `(launch_id, recap_eligible)` for the most recent stopped session in this process.
+    pub fn last_stopped_launch(&self) -> Option<(String, bool)> {
+        self.last_stopped.lock().clone()
+    }
+
+    /// Store and broadcast `session.recap` at most once per `launch_id`.
+    /// Returns `true` if published, `false` if deduplicated.
+    pub fn publish_session_recap_once(&self, payload: Value) -> bool {
+        let launch_id = payload
+            .get("launch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !launch_id.is_empty() {
+            let mut seen = self.published_recaps.lock();
+            if seen.iter().any(|id| id == &launch_id) {
+                return false;
+            }
+            seen.push_back(launch_id);
+            while seen.len() > DEDUPE_LAUNCH_LIMIT {
+                seen.pop_front();
+            }
+        }
+        let stored = self.store_session_recap_merged(payload);
+        self.broadcast_event("session.recap", &stored);
+        true
+    }
+
+    /// Atomically update the cached session recap ONLY if it still belongs to `launch_id`.
+    /// Returns `true` if updated, `false` if empty, cleared, or replaced by a newer launch.
     pub fn update_session_recap_for_launch<F>(&self, launch_id: &str, updater: F) -> bool
     where
         F: FnOnce(&mut Value),
@@ -247,14 +338,13 @@ impl SseHub {
             return false;
         }
         let mut guard = self.last_recap.lock();
-        let Some(recap) = guard.as_mut() else {
-            return false;
-        };
-        if recap.get("launch_id").and_then(Value::as_str) != Some(launch_id) {
-            return false;
+        if let Some(recap) = guard.as_mut()
+            && recap.get("launch_id").and_then(Value::as_str) == Some(launch_id)
+        {
+            updater(recap);
+            return true;
         }
-        updater(recap);
-        true
+        false
     }
 
     /// Set a single top-level field on the cached recap for `launch_id`, or stash it

@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from api_errors import BadRequest
+from api_errors import BadRequest, Conflict
 from arcade import import_arcade
 from emulators import install_emulator
 from routes.registry import route
@@ -56,6 +56,27 @@ def _required_folder_path(payload):
     if not folder.strip():
         raise BadRequest("Folder path is required.")
     return folder
+def _extract_import_options(payload, supplied_plan=None, *, invalid_code=None):
+    if "options" in payload and payload["options"] is not None:
+        if not isinstance(payload["options"], dict):
+            raise BadRequest("options must be an object.", code=invalid_code)
+        return payload["options"]
+    if isinstance(supplied_plan, dict) and "options" in supplied_plan and supplied_plan["options"] is not None:
+        if not isinstance(supplied_plan["options"], dict):
+            raise BadRequest("plan.options must be an object.", code=invalid_code)
+        return supplied_plan["options"]
+    return {}
+
+
+def _optional_non_empty_str(payload, key, *, invalid_code=None):
+    if key not in payload:
+        return None
+    val = payload[key]
+    if not isinstance(val, str) or not val.strip():
+        raise BadRequest(f"{key} must be a non-empty string.", code=invalid_code)
+    return val.strip()
+
+
 def _send_import_result(handler, added, found, **extra):
     clear_file_probe_cache()
     payload = {"added": added, "found": found}
@@ -258,21 +279,27 @@ class ImportsHandlers:
 
     @route("POST", "/api/v2/import/launchbox/preview")
     def _api_post_api_v2_import_launchbox_preview(self, payload):
-        from pkg.parity.parity_launchbox_import import preview_import
+        from pkg.parity.parity_launchbox_import import LaunchBoxImportError, preview_import
 
         xml_path = str(payload.get("xml_path", "")).strip()
         if not xml_path:
             raise BadRequest("xml_path is required.")
         if not Path(xml_path).is_file():
             raise BadRequest(f"LaunchBox XML not found: {xml_path}")
+        options = _extract_import_options(payload)
         state = load_state_view()
-        report = preview_import(xml_path, state, options=payload.get("options") or {})
+        try:
+            report = preview_import(xml_path, state, options=options)
+        except LaunchBoxImportError as error:
+            raise BadRequest(str(error)) from None
         self.send_json(200, report)
 
     @route("POST", "/api/v2/import/launchbox/apply")
     def _api_post_api_v2_import_launchbox_apply(self, payload):
         from pkg.parity.parity_launchbox_import import (
+            LaunchBoxImportError,
             StaleImportPlan,
+            apply_compact_import_plan,
             apply_import_plan,
             build_import_plan,
             parse_launchbox_xml,
@@ -283,22 +310,53 @@ class ImportsHandlers:
             raise BadRequest("xml_path is required.")
         if not Path(xml_path).is_file():
             raise BadRequest(f"LaunchBox XML not found: {xml_path}")
-        supplied_plan = payload.get("plan")
-        options = payload.get("options") if "options" in payload else (
-            supplied_plan.get("options") if isinstance(supplied_plan, dict) else {}
-        )
-        options = options or {}
-        if supplied_plan:
+        has_plan_key = "plan" in payload
+        has_review_keys = any(k in payload for k in ("preview_token", "source_digest", "state_revision"))
+        supplied_plan = None
+        if has_plan_key:
+            raw_plan = payload.get("plan")
+            if (
+                not isinstance(raw_plan, dict)
+                or not isinstance(raw_plan.get("preview_token"), str)
+                or not raw_plan["preview_token"].strip()
+            ):
+                raise BadRequest("A valid LaunchBox import plan is required.")
+            supplied_plan = raw_plan
+        options = _extract_import_options(payload, supplied_plan)
+        req_token = _optional_non_empty_str(payload, "preview_token")
+        req_digest = _optional_non_empty_str(payload, "source_digest")
+        req_revision = _optional_non_empty_str(payload, "state_revision")
+        if supplied_plan is None and has_review_keys and (req_token is None or req_digest is None):
+            raise BadRequest("Compact LaunchBox apply requires both preview_token and source_digest.")
+        try:
             parsed = parse_launchbox_xml(xml_path)
-            if str(parsed.get("source_digest")) != str(supplied_plan.get("source_digest")):
-                raise BadRequest("LaunchBox XML changed since the preview; review it again.")
+        except LaunchBoxImportError as error:
+            raise BadRequest(str(error)) from None
+        parsed_digest = str(parsed.get("source_digest") or "")
+        if supplied_plan is not None:
+            if supplied_plan.get("source_digest") is not None and str(supplied_plan.get("source_digest")) != parsed_digest:
+                raise Conflict(
+                    "LaunchBox XML changed since the preview; review it again.",
+                    code="LAUNCHBOX_STALE_PLAN",
+                )
+            if req_digest is not None and req_digest != parsed_digest:
+                raise Conflict(
+                    "LaunchBox XML changed since the preview; review it again.",
+                    code="LAUNCHBOX_STALE_PLAN",
+                )
 
             def mutate(current):
+                if req_revision is not None:
+                    canonical = build_import_plan(parsed, current, options=options)
+                    if str(canonical.get("state_revision") or "") != req_revision:
+                        raise StaleImportPlan(
+                            "OpenBox library or exclusions changed since the LaunchBox preview; review it again."
+                        )
                 result_state = apply_import_plan(
                     supplied_plan,
                     current,
-                    preview_token=payload.get("preview_token") or supplied_plan.get("preview_token"),
-                    source_digest=parsed.get("source_digest"),
+                    preview_token=req_token or supplied_plan.get("preview_token"),
+                    source_digest=req_digest or parsed_digest,
                     source=parsed,
                     options=options,
                 )
@@ -307,18 +365,26 @@ class ImportsHandlers:
                 return result_state.get("import_counts", {})
 
             try:
-                counts = transact_state(mutate)[1]
+                result = transact_state(mutate)[1]
             except StaleImportPlan as error:
+                raise Conflict(str(error), code="LAUNCHBOX_STALE_PLAN") from None
+            except ValueError as error:
                 raise BadRequest(str(error)) from None
-            result = counts
-        else:
-            parsed = parse_launchbox_xml(xml_path)
+        elif has_review_keys:
+            if req_digest != parsed_digest:
+                raise Conflict(
+                    "LaunchBox XML changed since the preview; review it again.",
+                    code="LAUNCHBOX_STALE_PLAN",
+                )
 
             def mutate(current):
-                canonical = build_import_plan(parsed, current, options=options)
-                result_state = apply_import_plan(
-                    canonical, current, preview_token=canonical["preview_token"],
-                    source_digest=parsed.get("source_digest"), source=parsed, options=options,
+                result_state = apply_compact_import_plan(
+                    parsed,
+                    current,
+                    preview_token=req_token,
+                    source_digest=req_digest,
+                    state_revision=req_revision,
+                    options=options,
                 )
                 current["games"] = result_state["games"]
                 current["import_counts"] = result_state.get("import_counts", {})
@@ -327,7 +393,27 @@ class ImportsHandlers:
             try:
                 result = transact_state(mutate)[1]
             except StaleImportPlan as error:
+                raise Conflict(str(error), code="LAUNCHBOX_STALE_PLAN") from None
+            except ValueError as error:
                 raise BadRequest(str(error)) from None
+        else:
+            def mutate(current):
+                canonical = build_import_plan(parsed, current, options=options)
+                result_state = apply_import_plan(
+                    canonical,
+                    current,
+                    preview_token=canonical["preview_token"],
+                    source_digest=parsed_digest,
+                    options=options,
+                )
+                current["games"] = result_state["games"]
+                current["import_counts"] = result_state.get("import_counts", {})
+                return result_state.get("import_counts", {})
+
+            try:
+                result = transact_state(mutate)[1]
+            except StaleImportPlan as error:
+                raise Conflict(str(error), code="LAUNCHBOX_STALE_PLAN") from None
         clear_file_probe_cache()
         broadcast_event("library.imported", {"source": "launchbox", "added": result.get("added", 0)})
         self.send_json(200, result)
@@ -341,9 +427,10 @@ class ImportsHandlers:
             raise BadRequest("xml_path is required.")
         if not Path(xml_path).is_file():
             raise BadRequest(f"ES-DE gamelist not found: {xml_path}")
+        options = _extract_import_options(payload, invalid_code="ESDE_INVALID_PLAN")
         try:
             parsed = parse_gamelist(xml_path)
-            plan = build_import_plan(parsed, load_state_view(), options=payload.get("options") or {})
+            plan = build_import_plan(parsed, load_state_view(), options=options)
         except ESDEImportError as error:
             raise BadRequest(str(error), code="ESDE_INVALID_SOURCE") from error
         self.send_json(200, plan)
@@ -353,6 +440,7 @@ class ImportsHandlers:
         from pkg.parity.parity_esde_import import (
             ESDEImportError,
             StaleESDEPlan,
+            apply_compact_import_plan,
             apply_import_plan,
             build_import_plan,
             parse_gamelist,
@@ -363,25 +451,70 @@ class ImportsHandlers:
             raise BadRequest("xml_path is required.")
         if not Path(xml_path).is_file():
             raise BadRequest(f"ES-DE gamelist not found: {xml_path}")
-        options = payload.get("options") if "options" in payload else (
-            payload.get("plan", {}).get("options") if isinstance(payload.get("plan"), dict) else {}
-        )
-        options = options or {}
+        has_plan_key = "plan" in payload
+        has_review_keys = any(k in payload for k in ("preview_token", "source_digest", "state_revision"))
+        submitted = None
+        if has_plan_key:
+            raw_plan = payload.get("plan")
+            if (
+                not isinstance(raw_plan, dict)
+                or not isinstance(raw_plan.get("preview_token"), str)
+                or not raw_plan["preview_token"].strip()
+            ):
+                raise BadRequest("A valid ES-DE import plan is required.", code="ESDE_INVALID_PLAN")
+            submitted = raw_plan
+        options = _extract_import_options(payload, submitted, invalid_code="ESDE_INVALID_PLAN")
+        req_token = _optional_non_empty_str(payload, "preview_token", invalid_code="ESDE_INVALID_PLAN")
+        req_digest = _optional_non_empty_str(payload, "source_digest", invalid_code="ESDE_INVALID_PLAN")
+        req_revision = _optional_non_empty_str(payload, "state_revision", invalid_code="ESDE_INVALID_PLAN")
+        if submitted is None and has_review_keys and (req_token is None or req_digest is None):
+            raise BadRequest(
+                "Compact ES-DE apply requires both preview_token and source_digest.",
+                code="ESDE_INVALID_PLAN",
+            )
         try:
             parsed = parse_gamelist(xml_path)
         except ESDEImportError as error:
             raise BadRequest(str(error), code="ESDE_INVALID_SOURCE") from error
-        submitted = payload.get("plan")
+        parsed_digest = str(parsed.get("source_digest") or "")
         try:
-            if submitted:
-                if str(submitted.get("source_digest")) != str(parsed.get("source_digest")):
+            if submitted is not None:
+                if submitted.get("source_digest") is not None and str(submitted.get("source_digest")) != parsed_digest:
+                    raise StaleESDEPlan("ES-DE gamelist changed since the preview; review it again.")
+                if req_digest is not None and req_digest != parsed_digest:
                     raise StaleESDEPlan("ES-DE gamelist changed since the preview; review it again.")
 
                 def mutate(current):
+                    if req_revision is not None:
+                        canonical = build_import_plan(parsed, current, options=options)
+                        if str(canonical.get("state_revision") or "") != req_revision:
+                            raise StaleESDEPlan(
+                                "OpenBox library or exclusions changed since the ES-DE preview; review it again."
+                            )
                     result = apply_import_plan(
-                        submitted, current,
-                        preview_token=payload.get("preview_token") or submitted.get("preview_token"),
-                        source_digest=parsed.get("source_digest"), source=parsed, options=options,
+                        submitted,
+                        current,
+                        preview_token=req_token or submitted.get("preview_token"),
+                        source_digest=req_digest or parsed_digest,
+                        source=parsed,
+                        options=options,
+                    )
+                    current["games"] = result["games"]
+                    counts = result.get("counts", result.get("import_counts", {}))
+                    current["import_counts"] = counts
+                    return counts
+            elif has_review_keys:
+                if req_digest != parsed_digest:
+                    raise StaleESDEPlan("ES-DE gamelist changed since the preview; review it again.")
+
+                def mutate(current):
+                    result = apply_compact_import_plan(
+                        parsed,
+                        current,
+                        preview_token=req_token,
+                        source_digest=req_digest,
+                        state_revision=req_revision,
+                        options=options,
                     )
                     current["games"] = result["games"]
                     counts = result.get("counts", result.get("import_counts", {}))
@@ -391,16 +524,21 @@ class ImportsHandlers:
                 def mutate(current):
                     plan = build_import_plan(parsed, current, options=options)
                     result = apply_import_plan(
-                        plan, current, preview_token=plan["preview_token"],
-                        source_digest=parsed.get("source_digest"), source=parsed, options=options,
+                        plan,
+                        current,
+                        preview_token=plan["preview_token"],
+                        source_digest=parsed_digest,
+                        options=options,
                     )
                     current["games"] = result["games"]
                     counts = result.get("counts", result.get("import_counts", {}))
                     current["import_counts"] = counts
                     return counts
             result = transact_state(mutate)[1]
-        except (ESDEImportError, StaleESDEPlan, ValueError) as error:
-            raise BadRequest(str(error), code="ESDE_STALE_PLAN" if isinstance(error, StaleESDEPlan) else "ESDE_INVALID_PLAN") from error
+        except StaleESDEPlan as error:
+            raise Conflict(str(error), code="ESDE_STALE_PLAN") from error
+        except (ESDEImportError, ValueError) as error:
+            raise BadRequest(str(error), code="ESDE_INVALID_PLAN") from error
         clear_file_probe_cache()
         broadcast_event("library.imported", {"source": "esde", "added": result.get("added", 0)})
         self.send_json(200, result)

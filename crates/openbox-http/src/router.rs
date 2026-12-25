@@ -18,9 +18,9 @@ use crate::contracts::is_registered_api_route;
 use crate::handlers::{
     arcade, clips, collections, constellation, data, deals, defs, discovery, emulators, export,
     extensions, faugus, health, household, imports, insights, itinerary, jobs, launch, library,
-    library_health, library_storage, media, metadata, moments, native, party, picker, playerlog,
-    resume, savevault, screenscraper, sessions, settings, setup, shared, steambridge, steamgrid,
-    timemachine, trail, wine,
+    library_health, library_storage, media, metadata, moments, native, party, picker, pins,
+    playerlog, resume, savevault, screenscraper, sessions, settings, setup, shared, steambridge,
+    steamgrid, timemachine, trail, wine,
 };
 use crate::middleware::{
     AuthRateLimiter, MAX_BODY, REQUEST_TIMEOUT, api_error_response, check_host_api_version,
@@ -504,6 +504,9 @@ fn dispatch_sync_post(
     if let Some(resp) = picker::handle_post(ctx, payload) {
         return Some(resp);
     }
+    if let Some(resp) = pins::handle_post(ctx, payload) {
+        return Some(resp);
+    }
     if let Some(resp) = insights::handle_post(ctx, payload) {
         return Some(resp);
     }
@@ -575,6 +578,7 @@ pub(crate) fn sync_handler_match_names(
         check_post!(export);
         check_post!(discovery);
         check_post!(picker);
+        check_post!(pins);
         check_post!(insights);
         check_post!(party);
         check_post!(collections);

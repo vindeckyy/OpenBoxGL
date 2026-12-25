@@ -203,6 +203,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | POST | `/api/v2/library/notes/delete` | `_api_post_api_v2_library_notes_delete` |
 | POST | `/api/v2/library/notes/update` | `_api_post_api_v2_library_notes_update` |
 | POST | `/api/v2/library/pick` | `_api_post_api_v2_library_pick` |
+| POST | `/api/v2/library/pins` | `handlers.pins.library_pins` |
 | POST | `/api/v2/library/playtime/delete` | `_api_post_api_v2_library_playtime_delete` |
 | POST | `/api/v2/library/playtime/log` | `_api_post_api_v2_library_playtime_log` |
 | POST | `/api/v2/library/playtime/update` | `_api_post_api_v2_library_playtime_update` |
@@ -426,7 +427,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | GET | `/api/v2/wine/prefixes` | `_api_get_api_wine_prefixes` |
 | GET | `/api/v2/wine/protons` | `_api_get_api_wine_protons` |
 
-_413 routes._
+_414 routes._
 
 ## API host channel
 

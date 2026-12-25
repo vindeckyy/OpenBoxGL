@@ -79,6 +79,76 @@ class ESDEImportTests(unittest.TestCase):
         with self.assertRaises(StaleESDEPlan):
             apply_import_plan(plan, state, source=changed)
 
+    def test_exclusions_duplicates_merge_and_compact_validation(self):
+        from pkg.parity.parity_esde_import import _find_target, apply_compact_import_plan
+
+        xml = """<?xml version="1.0"?><gameList>
+        <game><path>./roms/quake.zip</path><name>Quake</name><genre>Shooter</genre><id>q1</id></game>
+        <game><path>./roms/quake.zip</path><name>Quake Dup</name><id>q1</id></game>
+        <game><path>./roms/doom.zip</path><name>Doom</name><id>d1</id></game>
+        <game><path>./roms/hexen.zip</path><name>Hexen</name><id>h1</id></game>
+        </gameList>"""
+        source = parse_gamelist(xml)
+        existing = {
+            "games": [{"game_id": "g-q", "name": "Old Quake", "source_identity": "esde:q1", "path": "/roms/quake.zip"}],
+            "settings": {},
+        }
+        opts = {
+            "import_exclusions": [
+                ("esde", "d1"),
+                {"source": "es-de", "external_id": "esde:h1"},
+            ],
+        }
+        plan = build_import_plan(source, existing, options=opts)
+        self.assertEqual(plan["counts"]["merged"], 1)
+        self.assertEqual(plan["counts"]["duplicates"], 1)
+        self.assertEqual(plan["counts"]["skipped"], 1)
+        self.assertEqual(plan["counts"]["excluded"], 2)
+        applied = apply_compact_import_plan(
+            source,
+            existing,
+            preview_token=plan["preview_token"],
+            source_digest=plan["source_digest"],
+            state_revision=plan["state_revision"],
+            options=opts,
+        )
+        self.assertEqual(applied["import_counts"]["merged"], 1)
+        self.assertEqual(applied["import_counts"]["skipped"], 1)
+        self.assertEqual(applied["import_counts"]["excluded"], 2)
+        self.assertEqual(applied["games"][0]["genre"], "Shooter")
+
+        # _find_target fallback branches (source_identity, missing target_game_id, target_index, none)
+        games_list = [{"name": "A", "source_identity": "esde:a"}, {"name": "B"}]
+        self.assertIs(_find_target(games_list, {"source_id": "esde:a"}), games_list[0])
+        self.assertIsNone(_find_target(games_list, {"target_game_id": "missing"}))
+        self.assertIs(_find_target(games_list, {"target_index": 1}), games_list[1])
+        self.assertIsNone(_find_target(games_list, {"target_index": 99}))
+
+        # apply_compact_import_plan error and stale branches
+        with self.assertRaises(ValueError):
+            apply_compact_import_plan(source, existing, preview_token="", source_digest=plan["source_digest"])
+        with self.assertRaises(ValueError):
+            apply_compact_import_plan(source, existing, preview_token=plan["preview_token"], source_digest="")
+        with self.assertRaises(StaleESDEPlan):
+            apply_compact_import_plan(source, existing, preview_token=plan["preview_token"], source_digest="0" * 64)
+        with self.assertRaises(StaleESDEPlan):
+            apply_compact_import_plan(
+                source,
+                existing,
+                preview_token=plan["preview_token"],
+                source_digest=plan["source_digest"],
+                state_revision="0" * 64,
+            )
+        with self.assertRaises(StaleESDEPlan):
+            apply_compact_import_plan(
+                source,
+                existing,
+                preview_token="0" * 64,
+                source_digest=plan["source_digest"],
+                state_revision=plan["state_revision"],
+                options=opts,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

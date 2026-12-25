@@ -309,7 +309,7 @@
     dialog[open]::backdrop { animation:overlay-in var(--dur-base) var(--ease-out) both; }
     dialog[open].closing { animation:dialog-out var(--dur-out) var(--ease-in) both; }
     dialog[open].closing::backdrop { animation:overlay-out var(--dur-out) var(--ease-in) both; }
-    .lifecycle:not([hidden]),.bigbox:not([hidden]),.bigbox-menu:not([hidden]),.bigbox-pause:not([hidden]),.screensaver:not([hidden]),.party-overlay:not([hidden]) { animation:overlay-in var(--dur-slow) var(--ease-out) both; }
+    .lifecycle:not([hidden]),.bigbox:not([hidden]),.bigbox-menu:not([hidden]),.bigbox-continue:not([hidden]),.bigbox-pause:not([hidden]),.screensaver:not([hidden]),.party-overlay:not([hidden]) { animation:overlay-in var(--dur-slow) var(--ease-out) both; }
     .motion-enter { animation:surface-in var(--dur-slow) var(--ease-out) both; }
     .motion-enter[style*="--motion-index"] { animation-delay:calc(var(--motion-index) * var(--stagger)); }
     /* Busy keeps the label readable (buttons are also disabled, so dimmed) and trails a spinner. */
@@ -1403,3 +1403,89 @@
 .migration-gate-facts { display:grid; grid-template-columns:auto 1fr; gap:var(--space-3xs) var(--space-sm); margin:0 0 var(--space-md); }
 .migration-gate-facts dt { color:var(--muted); }
 .migration-gate-facts dd { margin:0; overflow-wrap:anywhere; }
+
+/* Continue shelf, bookmarks, recap outcomes, Big Box Continue, and modal OSK (3.2 Work Package D) */
+.continue-shelf { flex-direction:column; align-items:stretch; gap:var(--space-sm); }
+.continue-shelf-top { position:relative; z-index:var(--z-content); display:flex; align-items:center; justify-content:space-between; gap:var(--space-xs); }
+.continue-shelf-head { display:flex; align-items:center; gap:var(--space-sm); min-width:0; flex-wrap:wrap; }
+.continue-pager { display:inline-flex; align-items:center; gap:var(--space-2xs); }
+.continue-nav-btn { min-width:32px; padding:var(--space-3xs) var(--space-xs); line-height:1; }
+.continue-position { color:var(--card-muted); font-size:var(--font-meta); white-space:nowrap; }
+.continue-active-row { position:relative; z-index:var(--z-content); display:flex; align-items:flex-start; gap:var(--space-md); min-width:0; }
+.continue-active-cover { flex:0 0 64px; width:64px; aspect-ratio:.72; overflow:hidden; border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--surface-field); display:grid; place-items:center; }
+.continue-active-cover img { width:100%; height:100%; object-fit:cover; display:block; }
+.continue-active-copy { flex:1 1 auto; min-width:0; display:grid; gap:var(--space-2xs); }
+.continue-title-line { display:flex; align-items:center; gap:var(--space-xs); flex-wrap:wrap; min-width:0; }
+.continue-title-line h2 { margin:0; min-width:0; overflow-wrap:anywhere; }
+.continue-pin-badge { padding:var(--space-3xs) var(--space-xs); border:1px solid var(--active); border-radius:var(--radius-pill-large); background:var(--surface-field); color:var(--ink-strong); font-size:var(--font-micro); font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+.continue-meta-line { margin:0; color:var(--card-muted); font-size:var(--font-body-small); overflow-wrap:anywhere; }
+.continue-notice { margin:0; color:var(--badge-progress-fg); font-size:var(--font-body-small); overflow-wrap:anywhere; }
+.continue-reminder-box { display:grid; gap:var(--space-3xs); padding:var(--space-xs) var(--space-sm); border-left:2px solid var(--focus); border-radius:var(--radius-cover); background:var(--surface-field); }
+.continue-reminder-text { margin:0; color:var(--text); font-size:var(--font-body-small); overflow-wrap:anywhere; }
+.continue-active-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-xs); margin-top:var(--space-3xs); }
+.continue-action-slot { display:contents; }
+.continue-resume-btn { border-color:var(--focus); color:var(--ink-strong); }
+.continue-bookmark-btn { border-color:var(--active); color:var(--ink-strong); }
+.continue-other-ways { position:relative; }
+.continue-other-ways > summary { list-style:none; cursor:pointer; }
+.continue-other-ways > summary::-webkit-details-marker { display:none; }
+.continue-other-ways-menu { display:flex; flex-wrap:wrap; gap:var(--space-2xs); margin-top:var(--space-2xs); padding:var(--space-xs); border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--panel); box-shadow:var(--elevation-menu); }
+.continue-strip-list { position:relative; z-index:var(--z-content); display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:var(--space-xs); }
+.continue-tile { display:flex; align-items:center; gap:var(--space-xs); min-width:0; padding:var(--space-2xs) var(--space-xs); border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--surface-card); color:var(--text); text-align:left; cursor:pointer; }
+.continue-tile:hover { background:var(--surface-hover); }
+.continue-tile.is-active { border-color:var(--active); background:var(--surface-hover); }
+.continue-tile:focus-visible, .continue-other-ways > summary:focus-visible, .bigbox-continue-card:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.continue-tile-thumb { flex:0 0 32px; width:32px; aspect-ratio:.72; overflow:hidden; border-radius:var(--radius-hairline); background:var(--surface-field); display:grid; place-items:center; }
+.continue-tile-thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+.continue-tile-fallback { padding:var(--space-3xs); font-size:var(--font-micro); color:var(--card-muted); text-align:center; overflow:hidden; }
+.continue-tile-copy { min-width:0; display:grid; gap:var(--space-3xs); }
+.continue-tile-name { font-size:var(--font-body-small); font-weight:700; color:var(--ink-strong); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.continue-tile-meta { font-size:var(--font-micro); color:var(--card-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.continue-shelf--single .continue-active-row { align-items:center; }
+
+/* Recap C2 outcome badges + Leave a bookmark form */
+.recap-outcomes { display:grid; gap:var(--space-xs); }
+.recap-outcome { display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-xs); padding:var(--space-xs) var(--space-sm); border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--surface-field); color:var(--text); font-size:var(--font-body-small); }
+.recap-outcome.is-ok { border-color:var(--toast-success-border); }
+.recap-outcome.is-running { border-color:var(--focus); }
+.recap-outcome.is-warn { border-color:var(--toast-warning-border); }
+.recap-outcome.is-error { border-color:var(--toast-error-border); }
+.recap-outcome-label { font-weight:700; color:var(--ink-strong); }
+.recap-outcome-reason { color:var(--card-muted); font-size:var(--font-meta); overflow-wrap:anywhere; }
+.recap-history-btn { margin-left:auto; }
+.recap-bookmark-section { padding:var(--space-sm); border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--surface-card); }
+.recap-bookmark-checks { display:flex; flex-wrap:wrap; gap:var(--space-sm); }
+
+/* Big Box Continue overlay */
+.bigbox-continue { position:fixed; z-index:var(--z-overlay); inset:0; display:grid; place-items:center; cursor:auto; background:var(--overlay-backdrop-strong); padding:var(--space-lg); }
+.bigbox-continue[hidden] { display:none; }
+.bigbox-continue-panel { width:min(920px,94vw); max-height:90vh; overflow:auto; display:grid; gap:var(--space-md); padding:var(--space-lg); border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--panel); box-shadow:var(--elevation-dialog); }
+.bigbox-continue-head { display:flex; align-items:center; gap:var(--space-sm); flex-wrap:wrap; }
+.bigbox-continue-head h2 { margin:0; font-size:var(--font-panel-title); line-height:1.15; }
+.bigbox-continue-pos { color:var(--bigbox-copy); font-size:var(--font-body); margin-left:auto; }
+.bigbox-continue-strip { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:var(--space-xs); }
+.bigbox-continue-card { display:grid; gap:var(--space-2xs); padding:var(--space-xs); border:1px solid var(--border-card); border-radius:var(--radius-cover); background:var(--surface-card); color:var(--text); text-align:left; cursor:pointer; }
+.bigbox-continue-card.is-active { border-color:var(--active); background:var(--surface-hover); }
+.bigbox-continue-card img { width:100%; aspect-ratio:.72; object-fit:cover; border-radius:var(--radius-hairline); display:block; }
+.bigbox-continue-card span { font-size:var(--font-body-small); font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.bigbox-continue-stage { display:grid; grid-template-columns:minmax(120px,180px) minmax(0,1fr); gap:var(--space-lg); align-items:start; }
+.bigbox-continue-cover { aspect-ratio:.72; overflow:hidden; border:2px solid var(--active); border-radius:var(--radius-cover); background:var(--surface-card); display:grid; place-items:center; }
+.bigbox-continue-cover img { width:100%; height:100%; object-fit:cover; display:block; }
+.bigbox-continue-copy { display:grid; gap:var(--space-sm); min-width:0; }
+.bigbox-continue-copy h3 { margin:0; font-size:var(--font-heading); line-height:1.15; overflow-wrap:anywhere; }
+.bigbox-continue-reminder { margin:var(--space-xs) 0 0; padding:var(--space-sm); border-left:2px solid var(--focus); border-radius:var(--radius-cover); background:var(--surface-field); color:var(--text); font-size:var(--font-body); overflow-wrap:anywhere; }
+.bigbox-continue-actions { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-sm); }
+.bigbox-continue-actions .bigbox-play { margin-top:0; min-width:0; }
+
+/* Modal-mounted OSK (stays inside active <dialog> top layer) */
+.bigbox-osk.bigbox-osk-modal { position:relative; left:auto; bottom:auto; transform:none; width:100%; margin-top:var(--space-md); box-shadow:none; }
+
+@media (max-width:520px) {
+  .continue-strip-list { display:none; }
+  .continue-active-row { flex-direction:column; }
+  .continue-active-cover { width:56px; flex-basis:56px; }
+  .bigbox-continue-stage { grid-template-columns:1fr; }
+}
+@media (pointer:coarse) {
+  .continue-nav-btn, .continue-tile, .continue-other-ways > summary, .home-hero-dismiss, .bigbox-continue-card { min-height:44px; min-width:44px; }
+}

@@ -16,7 +16,10 @@ const ACTIONS = [
   { id: 'household', label: () => t('tools.household'), event: 'open-household' },
   { id: 'whats-new', label: () => t('common.whats_new'), event: 'open-whats-new' },
   { id: 'artwork-doctor', label: () => t('tools.artwork_doctor'), event: 'artwork-doctor' },
+  { id: 'import-launchbox', label: () => t('nav.add_menu_launchbox'), keywords: () => t('metadata.palette_keywords_launchbox'), event: 'import-launchbox' },
+  { id: 'import-esde', label: () => t('nav.add_menu_esde'), keywords: () => t('metadata.palette_keywords_esde'), event: 'import-esde' },
   { id: 'surprise', label: () => t('library.surprise_me'), event: 'surprise' },
+  { id: 'show-continue', label: () => t('continue.show_continue'), event: 'show-continue' },
   { id: 'search', label: () => t('common.search'), event: 'focus-search' },
 ];
 
@@ -88,11 +91,17 @@ async function pluginCommandRows(query) {
       .map(command => ({ type: 'plugin-command', value: command, label: `${command.plugin_id} · ${command.label}` }));
   } catch { return []; }
 }
+function matchesActionQuery(action, actionQuery) {
+  if (!actionQuery) return true;
+  const haystack = `${action.label()} ${action.keywords ? action.keywords() : ''}`.toLowerCase();
+  return actionQuery.split(/\s+/).filter(Boolean).every(term => haystack.includes(term));
+}
+
 function filteredResults(query) {
   const text = String(query || '').trim().toLowerCase();
   if (text.startsWith('>')) {
     const actionQuery = text.slice(1).trim();
-    const builtin = ACTIONS.filter(action => !actionQuery || action.label().toLowerCase().includes(actionQuery)).map(action => ({ type: 'action', value: action, label: action.label() }));
+    const builtin = ACTIONS.filter(action => matchesActionQuery(action, actionQuery)).map(action => ({ type: 'action', value: action, label: action.label() }));
     return pluginCommandRows(actionQuery).then(pluginRows => [...builtin, ...pluginRows]);
   }
   if (text === '?') return shortcutRows();

@@ -32,9 +32,10 @@ pub use defs::{
     scan_folder, valid_core_name,
 };
 pub use launch_engine::{
-    cmd_fingerprint, control_game_session, reap_sessions_for_shutdown,
+    LaunchOptions, cmd_fingerprint, control_game_session, reap_sessions_for_shutdown,
     reconcile_sessions_on_startup, resolve_game_from_payload, spawn_reattached_session_watcher,
-    start_game, start_game_with_extra_args,
+    start_game, start_game_with_extra_args, start_game_with_options,
+    verify_persisted_session_identity,
 };
 
 #[cfg(test)]
@@ -172,16 +173,42 @@ mod tests {
     #[test]
     fn launch_engine_starts_tracks_and_stops_real_process() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready.sig");
+        let go = dir.path().join("go.sig");
+        let argv_file = dir.path().join("argv.txt");
+        let save_file = dir.path().join("save.dat");
+        let state_file = dir.path().join("state.sav");
         #[cfg(windows)]
         let script = {
             let p = dir.path().join("fake_game.cmd");
-            std::fs::write(&p, "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n").unwrap();
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\necho %* > \"{}\"\r\necho ready > \"{}\"\r\n:loop\r\nif exist \"{}\" goto done\r\nping -n 1 127.0.0.1 >nul\r\ngoto loop\r\n:done\r\necho SAVE_OK > \"{}\"\r\n",
+                    argv_file.display(),
+                    ready.display(),
+                    go.display(),
+                    save_file.display(),
+                ),
+            )
+            .unwrap();
             p
         };
         #[cfg(not(windows))]
         let script = {
             let p = dir.path().join("fake_game.sh");
-            std::fs::write(&p, "#!/bin/sh\nsleep 2\n").unwrap();
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf ready > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nprintf SAVE_OK > \"{}\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--arm-state\" ]; then\n    printf STATE_OK > \"{}\"\n  fi\ndone\n",
+                    argv_file.display(),
+                    ready.display(),
+                    go.display(),
+                    save_file.display(),
+                    state_file.display(),
+                ),
+            )
+            .unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -204,21 +231,164 @@ mod tests {
         let loaded = app.load_state().unwrap();
         let gid = loaded["games"][0]["game_id"].as_str().unwrap().to_owned();
 
+        // 1. Signal-killed session MUST NOT map missing exit code to 0.
         let launched = start_game(&app, 0, &gid).unwrap();
         let lid = launched["launch_id"].as_str().unwrap().to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            ready.exists(),
+            "controlled child did not reach ready barrier"
+        );
         assert!(!app.registry.is_empty());
 
         let ctrl = control_game_session(&app, &lid, "kill").unwrap();
         assert_eq!(ctrl["ok"], json!(true));
         for _ in 0..200 {
-            if app.registry.is_empty() {
+            if app.registry.is_empty() && app.is_session_finalized(&lid) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(app.registry.is_empty());
         let after = app.load_state().unwrap();
         assert_eq!(after["history"].as_array().unwrap().len(), 1);
+        assert_ne!(
+            after["history"][0]["exit_code"],
+            json!(0),
+            "killed session must never record clean exit 0"
+        );
+        assert!(
+            !state_file.exists(),
+            "unarmed launch must not produce state"
+        );
+
+        // 2. Clean armed launch synchronized via barrier produces save + state only when armed.
+        let _ = std::fs::remove_file(&ready);
+        let launched2 =
+            start_game_with_extra_args(&app, 0, &gid, &["--arm-state".to_owned()]).unwrap();
+        let lid2 = launched2["launch_id"].as_str().unwrap().to_owned();
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::write(&go, b"go").unwrap();
+        for _ in 0..200 {
+            if app.registry.is_empty() && app.is_session_finalized(&lid2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(app.registry.is_empty());
+        assert!(
+            save_file.is_file(),
+            "controlled child must write known save"
+        );
+        #[cfg(not(windows))]
+        assert!(state_file.is_file(), "armed launch must produce state file");
+        let after2 = app.load_state().unwrap();
+        assert_eq!(after2["history"].as_array().unwrap().len(), 2);
+        assert_eq!(after2["history"][1]["exit_code"], json!(0));
+    }
+
+    #[test]
+    fn tracking_opener_detection_and_mode_resolution() {
+        // Known URI openers and detached clients
+        assert!(tracking::is_opener_or_detached_launch(&[
+            "/usr/bin/xdg-open".into(),
+            "heroic://launch/legendary/123".into(),
+        ]));
+        assert!(tracking::is_opener_or_detached_launch(&[
+            "open".into(),
+            "steam://rungameid/440".into(),
+        ]));
+        assert!(tracking::is_opener_or_detached_launch(&[
+            "cmd.exe".into(),
+            "/c".into(),
+            "start".into(),
+            "".into(),
+            "steam://rungameid/440".into(),
+        ]));
+        assert!(tracking::is_opener_or_detached_launch(&[
+            "gamescope".into(),
+            "-W".into(),
+            "1280".into(),
+            "--".into(),
+            "xdg-open".into(),
+            "heroic://launch/gog/1".into(),
+        ]));
+        assert!(tracking::is_opener_or_detached_launch(&[
+            "/usr/bin/flatpak".into(),
+            "run".into(),
+            "com.valvesoftware.Steam".into(),
+            "steam://rungameid/10".into(),
+        ]));
+        // Ordinary direct executables stay direct child wait
+        assert!(!tracking::is_opener_or_detached_launch(&[
+            "/games/celeste/Celeste".into(),
+            "--fullscreen".into(),
+        ]));
+        assert!(!tracking::is_opener_or_detached_launch(&[
+            "/usr/bin/retroarch".into(),
+            "-L".into(),
+            "snes9x_libretro.so".into(),
+            "/roms/smw.sfc".into(),
+        ]));
+
+        // Mode, delay, frequency, process_name clamping & game override
+        let cfg = tracking::resolve_mode(
+            &json!({
+                "tracking_mode": "process_name",
+                "tracking_delay": 999,
+                "tracking_frequency": 0.1,
+                "tracking_process_name": "  Celeste.bin  "
+            }),
+            &json!({"tracking_mode": "folder", "tracking_delay": 5}),
+        );
+        assert_eq!(cfg.mode, "process_name");
+        assert_eq!(cfg.delay, 600);
+        assert_eq!(cfg.frequency, 0.5);
+        assert_eq!(cfg.process_name, "Celeste.bin");
+
+        // Opener folder resolution never falls back to opener's own directory (/usr/bin)
+        let folders = tracking::resolve_tracking_folders(
+            &json!({"path": "/usr/bin/xdg-open", "install_dir": ""}),
+            true,
+        );
+        assert!(folders.is_empty());
+
+        // Even in explicit `folder` mode, a known opener/detached client with empty install_dir
+        // MUST NOT fall back to watching the opener's own non-system directory.
+        let opener_dir = tempfile::tempdir().unwrap();
+        let fake_heroic = opener_dir.path().join("heroic");
+        std::fs::write(&fake_heroic, b"").unwrap();
+        let baseline = tracking::prepare_tracking(
+            &json!({
+                "path": fake_heroic.to_string_lossy(),
+                "install_dir": "",
+                "tracking_mode": "folder",
+            }),
+            &json!({}),
+            &[fake_heroic.to_string_lossy().into_owned()],
+            &opener_dir.path().to_string_lossy(),
+            None,
+        );
+        assert!(baseline.is_opener_launch());
+        match baseline.effective_mode {
+            tracking::EffectiveTrackingMode::Folder {
+                folders,
+                opener_launch,
+            } => {
+                assert!(opener_launch);
+                assert!(
+                    folders.is_empty(),
+                    "explicit folder mode on an opener must never watch the opener's directory: {folders:?}"
+                );
+            }
+            other => panic!("expected Folder mode, got {other:?}"),
+        }
     }
 
     #[test]
@@ -234,5 +404,48 @@ mod tests {
         assert_eq!(parsed["meta"]["flag"], json!(true));
 
         assert_eq!(audit::public_summary(None, 42), json!({"scanned": false}));
+    }
+
+    #[test]
+    fn start_game_rejects_same_game_during_save_finalization_but_allows_other_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = openbox_runtime::AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("tok-excl".to_owned()),
+        );
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {"game_id": "g-1", "name": "Game One", "platform": "PC", "path": "/bin/true"},
+            {"game_id": "g-2", "name": "Game Two", "platform": "PC", "path": "/nonexistent-bin"}
+        ]);
+        app.store.save(&st).unwrap();
+
+        let guard = app
+            .registry
+            .try_reserve_save_op(
+                "g-1",
+                "finalizing_backup",
+                "lid-prev",
+                "Finishing backup",
+                true,
+                None,
+            )
+            .unwrap();
+        guard.attach_job("job-fin-1");
+
+        // Same game is blocked with 409 SAVE_OPERATION_IN_PROGRESS + job_ids
+        let err = start_game(&app, 0, "g-1").unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "SAVE_OPERATION_IN_PROGRESS");
+        let detail = err.detail.unwrap();
+        assert_eq!(detail["kind"], json!("finalizing_backup"));
+        assert_eq!(detail["job_ids"], json!(["job-fin-1"]));
+
+        // A different game is NOT blocked by g-1's per-game reservation
+        let err_other = start_game(&app, 1, "g-2").unwrap_err();
+        assert_ne!(err_other.code, "SAVE_OPERATION_IN_PROGRESS");
+
+        drop(guard);
     }
 }

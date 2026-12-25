@@ -2,6 +2,7 @@
 //! process registry, webhooks, media probe, and graceful shutdown.
 //! Mirrors `webapp_state.py` + `openbox.py`.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -30,6 +31,265 @@ use crate::webhooks::{WebhookDispatcher, build_event};
 pub type CaptureBeforeHook = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 pub type PostCommitHook = Arc<dyn Fn(&Value, &mut Value) + Send + Sync>;
 
+/// Classification of how a supervised game session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExitKind {
+    /// Direct child process exited cleanly with exit status 0.
+    Clean,
+    /// A newly observed tracked game process (wrapper/opener/folder/name/reattached)
+    /// ran and subsequently closed.
+    TrackedClose,
+    /// Process exited with a non-zero exit code.
+    Failed,
+    /// Process was terminated by an OS signal (e.g. SIGTERM / SIGKILL).
+    Signaled,
+    /// Opener/wrapper exited and no newly spawned game process was observed
+    /// before discovery timeout expired.
+    NotObserved,
+    /// Bounded tracking timeout elapsed while process tracking remained unresolved.
+    TimedOut,
+    /// Ambiguous or unverified exit (missing exit code, opener launch without
+    /// install directory, watcher failure, or unverified identity).
+    Ambiguous,
+    /// Session terminated/reaped during OpenBox server shutdown.
+    Shutdown,
+}
+
+impl SessionExitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::TrackedClose => "tracked_close",
+            Self::Failed => "failed",
+            Self::Signaled => "signaled",
+            Self::NotObserved => "not_observed",
+            Self::TimedOut => "timed_out",
+            Self::Ambiguous => "ambiguous",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Truthful outcome of a finalized game session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionExitOutcome {
+    pub kind: SessionExitKind,
+    /// OS exit code when available from a direct child exit (`None` for signaled,
+    /// missing exit code, detached/reattached close, timeout, or ambiguous exits).
+    pub exit_code: Option<i32>,
+    /// OS signal number on Unix when terminated by a signal.
+    pub signal: Option<i32>,
+    /// True when discovery or bounded tracking timeout fired.
+    pub timed_out: bool,
+    /// True when a real game process was confirmed observed running.
+    pub observed_game: bool,
+    /// Optional human-readable explanation for non-clean / unreliable exits.
+    pub reason: Option<String>,
+}
+
+impl SessionExitOutcome {
+    pub fn clean() -> Self {
+        Self {
+            kind: SessionExitKind::Clean,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            observed_game: true,
+            reason: None,
+        }
+    }
+
+    pub fn tracked_close() -> Self {
+        Self {
+            kind: SessionExitKind::TrackedClose,
+            exit_code: None,
+            signal: None,
+            timed_out: false,
+            observed_game: true,
+            reason: None,
+        }
+    }
+
+    pub fn failed(code: i32) -> Self {
+        let nonzero = if code == 0 { -1 } else { code };
+        Self {
+            kind: SessionExitKind::Failed,
+            exit_code: Some(nonzero),
+            signal: None,
+            timed_out: false,
+            observed_game: true,
+            reason: Some(format!("Process exited with code {nonzero}.")),
+        }
+    }
+
+    pub fn signaled(sig: Option<i32>) -> Self {
+        let reason = match sig {
+            Some(s) => format!("Process was terminated by signal {s}."),
+            None => "Process was terminated by a signal.".to_owned(),
+        };
+        Self {
+            kind: SessionExitKind::Signaled,
+            exit_code: None,
+            signal: sig,
+            timed_out: false,
+            observed_game: true,
+            reason: Some(reason),
+        }
+    }
+
+    pub fn not_observed(reason: impl Into<String>) -> Self {
+        Self {
+            kind: SessionExitKind::NotObserved,
+            exit_code: None,
+            signal: None,
+            timed_out: true,
+            observed_game: false,
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn timed_out(reason: impl Into<String>) -> Self {
+        Self {
+            kind: SessionExitKind::TimedOut,
+            exit_code: None,
+            signal: None,
+            timed_out: true,
+            observed_game: true,
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn ambiguous(reason: impl Into<String>) -> Self {
+        Self {
+            kind: SessionExitKind::Ambiguous,
+            exit_code: None,
+            signal: None,
+            timed_out: false,
+            observed_game: false,
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn shutdown(reason: impl Into<String>) -> Self {
+        Self {
+            kind: SessionExitKind::Shutdown,
+            exit_code: None,
+            signal: None,
+            timed_out: false,
+            observed_game: true,
+            reason: Some(reason.into()),
+        }
+    }
+
+    /// True only when the game closed cleanly (direct exit 0 or confirmed tracked game close).
+    pub fn is_clean(&self) -> bool {
+        matches!(
+            self.kind,
+            SessionExitKind::Clean | SessionExitKind::TrackedClose
+        )
+    }
+
+    /// True when the exit is ambiguous, timed out, not observed, or forced by shutdown.
+    /// Unreliable exits MUST NOT trigger automatic save backups, checkpoint promotion,
+    /// store-client close, or success claims.
+    pub fn is_unreliable(&self) -> bool {
+        matches!(
+            self.kind,
+            SessionExitKind::NotObserved
+                | SessionExitKind::TimedOut
+                | SessionExitKind::Ambiguous
+                | SessionExitKind::Shutdown
+        )
+    }
+
+    /// True when a concrete game process exit was observed (clean, tracked close, failed, or signaled).
+    pub fn is_confirmed_exit(&self) -> bool {
+        !self.is_unreliable()
+    }
+
+    /// Scalar integer exit code for legacy history/event fields.
+    /// Never maps a missing exit code or unreliable exit to 0.
+    pub fn reported_exit_code(&self) -> i32 {
+        match self.kind {
+            SessionExitKind::Clean | SessionExitKind::TrackedClose => 0,
+            SessionExitKind::Failed => self.exit_code.filter(|&c| c != 0).unwrap_or(-1),
+            SessionExitKind::Signaled => self.signal.map(|s| -s).unwrap_or(-1),
+            SessionExitKind::NotObserved
+            | SessionExitKind::TimedOut
+            | SessionExitKind::Ambiguous
+            | SessionExitKind::Shutdown => -1,
+        }
+    }
+}
+
+/// Immutable post-session context delivered to the registered `PostSessionHook`.
+#[derive(Debug, Clone)]
+pub struct PostSessionEvent {
+    pub game_id: String,
+    pub launch_id: String,
+    pub game_name: String,
+    pub platform: String,
+    pub started_at: String,
+    pub stopped_at: String,
+    pub seconds: i64,
+    pub outcome: SessionExitOutcome,
+    pub history_enabled: bool,
+    pub recap_enabled: bool,
+}
+
+/// Narrow post-session callback registered at CLI bootstrap (e.g. for Save Vault / ZIP on-close).
+/// Runs outside all process and state locks after session commit and performance restore,
+/// immediately before `session.recap` is cached/broadcast. Returning `Some(Value::Object(map))`
+/// merges additive outcome fields (e.g. `vault`, `zip_backup`) into the recap payload when
+/// recaps are enabled.
+pub type PostSessionHook =
+    Arc<dyn Fn(&Arc<AppState>, &PostSessionEvent) -> Option<Value> + Send + Sync>;
+
+const FINALIZED_LAUNCH_CAP: usize = 512;
+
+#[derive(Default)]
+struct SessionFinalizerTracker {
+    finalizing: HashSet<String>,
+    finalized: VecDeque<String>,
+    finalized_set: HashSet<String>,
+}
+
+impl SessionFinalizerTracker {
+    fn claim(&mut self, launch_id: &str) -> bool {
+        if launch_id.is_empty()
+            || self.finalizing.contains(launch_id)
+            || self.finalized_set.contains(launch_id)
+        {
+            return false;
+        }
+        self.finalizing.insert(launch_id.to_owned());
+        true
+    }
+
+    fn mark_finalized(&mut self, launch_id: &str) {
+        if launch_id.is_empty() {
+            return;
+        }
+        self.finalizing.remove(launch_id);
+        if self.finalized_set.insert(launch_id.to_owned()) {
+            self.finalized.push_back(launch_id.to_owned());
+            while self.finalized.len() > FINALIZED_LAUNCH_CAP {
+                if let Some(evicted) = self.finalized.pop_front() {
+                    self.finalized_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn is_claimed_or_done(&self, launch_id: &str) -> bool {
+        self.finalizing.contains(launch_id) || self.finalized_set.contains(launch_id)
+    }
+
+    fn is_done(&self, launch_id: &str) -> bool {
+        self.finalized_set.contains(launch_id)
+    }
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub root_dir: PathBuf,
@@ -48,6 +308,8 @@ pub struct AppState {
     pub shutdown_notify: Arc<Notify>,
     capture_before_hook: Mutex<Option<CaptureBeforeHook>>,
     sync_hook: Mutex<Option<PostCommitHook>>,
+    post_session_hook: Mutex<Option<PostSessionHook>>,
+    session_finalizers: Mutex<SessionFinalizerTracker>,
 }
 
 impl AppState {
@@ -88,6 +350,8 @@ impl AppState {
             shutdown_notify: Arc::new(Notify::new()),
             capture_before_hook: Mutex::new(None),
             sync_hook: Mutex::new(None),
+            post_session_hook: Mutex::new(None),
+            session_finalizers: Mutex::new(SessionFinalizerTracker::default()),
         })
     }
 
@@ -98,6 +362,68 @@ impl AppState {
     pub fn set_sync_hooks(&self, capture_before: CaptureBeforeHook, post_commit: PostCommitHook) {
         *self.capture_before_hook.lock() = Some(capture_before);
         *self.sync_hook.lock() = Some(post_commit);
+    }
+
+    pub fn set_post_session_hook(&self, hook: PostSessionHook) {
+        *self.post_session_hook.lock() = Some(hook);
+    }
+
+    pub fn clear_post_session_hook(&self) {
+        *self.post_session_hook.lock() = None;
+    }
+
+    /// Invoke the registered post-session hook outside all locks. Panics inside the
+    /// hook are caught and logged so session finalization always completes cleanly.
+    pub fn invoke_post_session_hook(self: &Arc<Self>, event: &PostSessionEvent) -> Option<Value> {
+        let hook = self.post_session_hook.lock().clone()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(self, event))) {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::error!(
+                    launch_id = %event.launch_id,
+                    game_id = %event.game_id,
+                    "post-session hook panicked; continuing finalization"
+                );
+                None
+            }
+        }
+    }
+
+    /// Atomically claim single-finalizer ownership for `launch_id`.
+    /// Returns `true` for at most one owner per `launch_id`.
+    pub fn claim_session_finalizer(&self, launch_id: &str) -> bool {
+        self.session_finalizers.lock().claim(launch_id)
+    }
+
+    /// Mark `launch_id` as completely finalized.
+    pub fn mark_session_finalized(&self, launch_id: &str) {
+        self.session_finalizers.lock().mark_finalized(launch_id);
+    }
+
+    /// True if `launch_id` is currently being finalized or has already been finalized.
+    pub fn is_session_finalized_or_finalizing(&self, launch_id: &str) -> bool {
+        self.session_finalizers.lock().is_claimed_or_done(launch_id)
+    }
+
+    /// True ONLY after `launch_id` has completed full finalization (state commit, perf restore,
+    /// post-session hook, recap publish, and `stopped` event).
+    pub fn is_session_finalized(&self, launch_id: &str) -> bool {
+        self.session_finalizers.lock().is_done(launch_id)
+    }
+
+    fn maybe_invalidate_recap_for_state(&self, state: &Value) {
+        let settings = state.get("settings");
+        let track = settings
+            .and_then(|s| s.get("track_session_history"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let recap_on = settings
+            .and_then(|s| s.get("session_recap_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !track || !recap_on {
+            self.sse.clear_session_recap();
+        }
     }
 
     pub fn load_state(&self) -> Result<Value, StateError> {
@@ -143,6 +469,7 @@ impl AppState {
             Ok(())
         })?;
         self.invalidate_caches();
+        self.maybe_invalidate_recap_for_state(&state);
         let game_count = state
             .get("games")
             .and_then(Value::as_array)
@@ -167,6 +494,7 @@ impl AppState {
     {
         let (state, out) = self.store.update_with_result(mutator)?;
         self.invalidate_caches();
+        self.maybe_invalidate_recap_for_state(&state);
         let game_count = state
             .get("games")
             .and_then(Value::as_array)

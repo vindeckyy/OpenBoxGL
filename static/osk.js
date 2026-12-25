@@ -1,16 +1,22 @@
-/* Big Box on-screen keyboard (F5c, v1): d-pad-navigable QWERTY + symbols grid.
+/* Big Box & modal on-screen keyboard (F5c + 3.2 D4): d-pad-navigable QWERTY + symbols grid.
  *
- * Big Box-native only: opens when #bigBoxHybridSearch takes focus and emits
- * into it by dispatching 'input' events, so the existing filter handler runs
- * untouched. Registers a gamepad surface at priority 15 — below the pause
- * overlay (10), above the arcade room (20) — via the unified loop in
- * gamepad.js. DOM focus stays in the input (mousedown is swallowed on keys),
- * so physical keyboards keep working and the gamepad cursor is visual only.
+ * Opens for #bigBoxHybridSearch OR any text field inside an active modal
+ * (<dialog open>, e.g., Recap bookmark reminder) by mounting `#bigBoxOsk`
+ * directly inside that modal's top layer and restoring it to `#bigBox` on
+ * close. Registers at priority 5 (innermost layer) via the unified loop in
+ * gamepad.js and consumes held buttons on open/close so Back/Confirm never
+ * fires twice.
  */
-import { $, defaultControllerMap } from './util.js';
+import { $ } from './util.js';
 import { AppState } from './state.js';
 import { t } from './i18n.js';
-import { registerGamepadSurface, ensureGamepadLoop } from './gamepad.js';
+import {
+  registerGamepadSurface,
+  ensureGamepadLoop,
+  firstConnectedGamepad,
+  readGamepadState,
+  consumeGamepadButtons,
+} from './gamepad.js';
 
 const LETTER_ROWS = [
   ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
@@ -30,6 +36,8 @@ let oskCol = 0;
 let oskTarget = null;
 let oskPrev = {};
 let oskButtons = [];
+let oskHomeParent = null;
+let oskMountedModal = null;
 
 function oskRows() {
   const chars = oskPage === 'symbols' ? SYMBOL_ROWS : LETTER_ROWS;
@@ -134,83 +142,110 @@ function moveOsk(rowDelta, colDelta) {
   highlightOsk();
 }
 
-function oskPad() {
-  const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
-  return pads[0];
-}
-
-function oskPadState(pad) {
-  const mapping = { ...defaultControllerMap, ...(AppState.appSettings.controller_map || {}) };
-  const pressed = action => Boolean(pad.buttons[mapping[action]]?.pressed);
-  return {
-    left: Boolean(pad.buttons[14]?.pressed) || pad.axes[0] < -0.6,
-    right: Boolean(pad.buttons[15]?.pressed) || pad.axes[0] > 0.6,
-    up: Boolean(pad.buttons[12]?.pressed) || pad.axes[1] < -0.6,
-    down: Boolean(pad.buttons[13]?.pressed) || pad.axes[1] > 0.6,
-    play: pressed('play'),
-    back: pressed('back'),
-  };
-}
-
 function pollOsk() {
   if (document.hidden || !document.hasFocus()) return;
-  const pad = oskPad();
+  const pad = firstConnectedGamepad();
   if (!pad) return;
-  const current = oskPadState(pad);
-  const edge = action => current[action] && !oskPrev[action];
+  const current = readGamepadState(pad);
+  const edge = action => Boolean(current[action]) && !oskPrev[action];
   if (edge('up')) moveOsk(-1, 0);
   if (edge('down')) moveOsk(1, 0);
   if (edge('left')) moveOsk(0, -1);
   if (edge('right')) moveOsk(0, 1);
   if (edge('play')) activateOskKey(oskRow, oskCol);
-  if (edge('back')) closeOsk(true);
+  if (edge('back')) {
+    closeOsk(true);
+    return;
+  }
   if (Object.keys(current).some(edge)) AppState.bigBoxLastInput = performance.now();
   oskPrev = current;
 }
 
 function oskVisible() {
   const mount = $('bigBoxOsk');
+  if (!mount || mount.hidden) return false;
+  if (oskMountedModal && oskMountedModal.open && oskMountedModal.contains(mount)) return true;
   const box = $('bigBox');
-  return Boolean(mount && box && !mount.hidden && !box.hidden);
+  return Boolean(box && !box.hidden);
 }
 
-/** Open the keyboard feeding `target` (defaults to the Big Box search). */
+function restoreOskHome(mount) {
+  if (oskHomeParent && mount && mount.parentElement !== oskHomeParent) {
+    oskHomeParent.appendChild(mount);
+  }
+  mount?.classList.remove('bigbox-osk-modal');
+  oskMountedModal = null;
+}
+
+/** Open the keyboard feeding `target` (defaults to the Big Box search).
+ *  When `target` lives inside an open `<dialog>`, mounts the keyboard inside
+ *  that modal so it stays interactive in the browser's top layer.
+ */
 export function openOsk(target) {
   oskTarget = target || $('bigBoxHybridSearch');
   if (!oskTarget) return;
+  const mount = $('bigBoxOsk');
+  if (!mount) return;
+  if (!oskHomeParent) oskHomeParent = mount.parentElement;
+  const activeModal = oskTarget.closest?.('dialog[open]') || null;
+  if (activeModal) {
+    oskMountedModal = activeModal;
+    mount.classList.add('bigbox-osk-modal');
+    if (mount.parentElement !== activeModal) activeModal.appendChild(mount);
+    activeModal.addEventListener('close', () => {
+      if (oskMountedModal === activeModal) closeOsk(false);
+    }, { once: true });
+  } else {
+    restoreOskHome(mount);
+  }
   oskPage = 'letters';
   oskRow = 0;
   oskCol = 0;
-  oskPrev = {};
+  oskPrev = readGamepadState(firstConnectedGamepad());
   renderOsk();
-  const mount = $('bigBoxOsk');
-  if (!mount) return;
   mount.hidden = false;
+  AppState.bigBoxLastInput = performance.now();
+  consumeGamepadButtons();
   ensureGamepadLoop();
 }
 
-/** Close the keyboard; when `toBigBox` is true, return focus to Big Box itself. */
-export function closeOsk(toBigBox) {
+/** Close the keyboard; when `returnFocus` is true, return focus cleanly. */
+export function closeOsk(returnFocus) {
   const mount = $('bigBoxOsk');
-  if (mount) mount.hidden = true;
-  if (toBigBox) {
-    try { oskTarget?.blur(); } catch { /* already detached */ }
-    $('bigBox')?.focus();
+  const prevModal = oskMountedModal;
+  const prevTarget = oskTarget;
+  if (mount) {
+    mount.hidden = true;
+    restoreOskHome(mount);
+  }
+  if (returnFocus) {
+    if (prevModal && prevModal.open) {
+      try { prevTarget?.focus?.(); } catch { /* detached */ }
+    } else {
+      try { prevTarget?.blur(); } catch { /* already detached */ }
+      $('bigBox')?.focus();
+    }
   }
   oskTarget = null;
   oskPrev = {};
+  AppState.bigBoxLastInput = performance.now();
+  consumeGamepadButtons();
 }
 
 export function oskIsOpen() {
   return oskVisible();
 }
 
-registerGamepadSurface({ priority: 15, isActive: oskVisible, tick: pollOsk });
+registerGamepadSurface({ priority: 5, isActive: oskVisible, tick: pollOsk });
 
 if (typeof document !== 'undefined') {
   const search = $('bigBoxHybridSearch');
   search?.addEventListener('focus', () => openOsk(search));
   search?.addEventListener('blur', event => {
     if (!event.relatedTarget?.closest?.('#bigBoxOsk')) closeOsk(false);
+  });
+  document.addEventListener('openbox:open-osk', event => {
+    const target = event?.detail?.target;
+    if (target instanceof HTMLElement) openOsk(target);
   });
 }

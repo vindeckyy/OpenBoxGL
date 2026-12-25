@@ -25,8 +25,10 @@ pub use paths::{
     windows_install_dir,
 };
 pub use process::{
-    child_pids, find_pids_by_name, find_pids_in_folder, process_alive, process_command_argv,
-    process_command_line, process_cwd, process_group_id, process_name, process_start_token,
+    ProcessIdentity, child_pids, find_identities_by_name, find_identities_in_folder,
+    find_pids_by_name, find_pids_in_folder, process_alive, process_command_argv,
+    process_command_line, process_cwd, process_exe, process_group_id, process_identity,
+    process_identity_alive, process_is_zombie, process_name, process_start_token,
     resume_process_tree, suspend_process_tree, terminate_process, terminate_process_tree,
 };
 pub use shell::{
@@ -126,9 +128,21 @@ mod tests {
     fn current_process_introspection_works() {
         let pid = std::process::id() as i32;
         assert!(process_alive(pid));
+        assert!(!process_is_zombie(pid));
         assert!(process_start_token(pid).is_some());
         assert!(!process_command_line(pid).is_empty());
         assert!(!process_name(pid).is_empty());
+        assert!(!process_exe(pid).is_empty());
+        let ident = process_identity(pid).expect("current process has verified identity");
+        assert!(process_identity_alive(&ident));
+        let reused_pid_ident = ProcessIdentity {
+            pid,
+            start_token: "forged-different-start-token".to_owned(),
+        };
+        assert!(
+            !process_identity_alive(&reused_pid_ident),
+            "reused PID with mismatched start token must be rejected"
+        );
         #[cfg(target_os = "linux")]
         assert!(!process_command_argv(pid).is_empty());
         assert!(!terminate_process(1, true));

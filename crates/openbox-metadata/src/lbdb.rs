@@ -40,6 +40,79 @@ pub const MAX_MATCH_DECISION_BATCH: usize = 200;
 pub const DEFAULT_MATCH_ITEMS_LIMIT: usize = 50;
 pub const MAX_MATCH_ITEMS_LIMIT: usize = 200;
 pub const MAX_REJECTED_IDS: usize = 20;
+pub const MATCH_COMMIT_BATCH_SIZE: usize = 250;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedAutoMatch {
+    pub game_id: String,
+    pub expected_title: String,
+    pub expected_platform: String,
+    pub database_id: String,
+}
+
+/// Revalidate identity, title, platform, rejected IDs, and existing bindings for a batch of
+/// staged exact matches inside a single state transaction, returning only the `game_id`s
+/// actually committed.
+pub fn commit_staged_auto_matches(state: &mut Value, batch: &[StagedAutoMatch]) -> Vec<String> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let Some(games) = state.get_mut("games").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(games.len());
+    for (idx, g) in games.iter().enumerate() {
+        if let Some(gid) = g
+            .get("game_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            index_by_id.entry(gid.to_owned()).or_insert(idx);
+        }
+    }
+    let mut committed = Vec::new();
+    for entry in batch {
+        let Some(&idx) = index_by_id.get(&entry.game_id) else {
+            continue;
+        };
+        let Some(gm) = games[idx].as_object_mut() else {
+            continue;
+        };
+        let has_existing_binding = gm
+            .get("launchbox_db_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if has_existing_binding {
+            continue;
+        }
+        let cur_title = gm.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if cur_title != entry.expected_title {
+            continue;
+        }
+        let cur_platform = gm.get("platform").and_then(Value::as_str).unwrap_or("");
+        if cur_platform != entry.expected_platform {
+            continue;
+        }
+        let is_rejected = gm
+            .get("rejected_launchbox_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|v| match v {
+                    Value::String(s) => s == &entry.database_id,
+                    Value::Number(n) => n.to_string() == entry.database_id,
+                    _ => false,
+                })
+            });
+        if is_rejected {
+            continue;
+        }
+        gm.insert(
+            "launchbox_db_id".into(),
+            Value::String(entry.database_id.clone()),
+        );
+        committed.push(entry.game_id.clone());
+    }
+    committed
+}
 
 pub const ESRB_VALUES: &[&str] = &[
     "", "E", "E10+", "T", "M", "AO", "RP", "EC", "K-A", "Unrated",
@@ -398,13 +471,12 @@ fn game_row_to_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-pub fn search_games(
-    database_path: &Path,
+fn search_games_with_conn(
+    conn: &Connection,
     title: &str,
     platform: &str,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
-    let conn = open_db(database_path)?;
     let query = normalized(title);
     let like_q = format!("%{query}%");
     let lbdb_platform = platform_alias(platform);
@@ -428,6 +500,16 @@ pub fn search_games(
         out.push(row);
     }
     Ok(out)
+}
+
+pub fn search_games(
+    database_path: &Path,
+    title: &str,
+    platform: &str,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let conn = open_db(database_path)?;
+    search_games_with_conn(&conn, title, platform, limit)
 }
 
 pub fn batch_match(
@@ -655,8 +737,7 @@ fn current_snapshot(game: &Value) -> Value {
     })
 }
 
-pub fn load_metadata_record(database_path: &Path, database_id: i64) -> Result<Value, String> {
-    let conn = open_db(database_path)?;
+fn load_metadata_record_with_conn(conn: &Connection, database_id: i64) -> Result<Value, String> {
     conn.query_row(
         "SELECT database_id, name, normalized, platform, release_date, developer, publisher, \
          genre, overview, series, esrb, max_players, cooperative FROM games WHERE database_id = ?1",
@@ -666,9 +747,13 @@ pub fn load_metadata_record(database_path: &Path, database_id: i64) -> Result<Va
     .map_err(|_| "Metadata game not found.".to_owned())
 }
 
-fn proposed_snapshot(database_path: &Path, database_id: i64) -> Result<Value, String> {
+pub fn load_metadata_record(database_path: &Path, database_id: i64) -> Result<Value, String> {
     let conn = open_db(database_path)?;
-    let record = load_metadata_record(database_path, database_id)?;
+    load_metadata_record_with_conn(&conn, database_id)
+}
+
+fn proposed_snapshot_with_conn(conn: &Connection, database_id: i64) -> Result<Value, String> {
+    let record = load_metadata_record_with_conn(conn, database_id)?;
     Ok(json!({
         "database_id": database_id.to_string(),
         "title": record.get("name").and_then(Value::as_str).unwrap_or(""),
@@ -679,7 +764,7 @@ fn proposed_snapshot(database_path: &Path, database_id: i64) -> Result<Value, St
         "genre": record.get("genre").cloned().unwrap_or(Value::Null),
         "esrb": record.get("esrb").cloned().unwrap_or(Value::Null),
         "description": record.get("overview").cloned().unwrap_or(Value::Null),
-        "media_categories": media_categories_for_record(&conn, database_id),
+        "media_categories": media_categories_for_record(conn, database_id),
     }))
 }
 
@@ -695,9 +780,8 @@ fn alternative_entry(candidate: &Value, title: &str, platform: &str) -> Value {
     })
 }
 
-/// Returns `(match_class, Option<review_item>, Option<auto_database_id>)`.
-pub fn classify_game_match(
-    database_path: &Path,
+fn classify_game_match_with_conn(
+    conn: &Connection,
     game: &Value,
     rejected_ids: &[String],
 ) -> Result<(String, Option<Value>, Option<String>), String> {
@@ -730,7 +814,6 @@ pub fn classify_game_match(
     }
 
     let query = normalized(title);
-    let conn = open_db(database_path)?;
     let mut stmt = conn
         .prepare("SELECT database_id, name, platform, normalized FROM games WHERE normalized = ?1")
         .map_err(|e| e.to_string())?;
@@ -781,14 +864,14 @@ pub fn classify_game_match(
                 "class": "exact_review",
                 "score": match_score(title, platform, proposed),
                 "current": current_snapshot(game),
-                "proposed": proposed_snapshot(database_path, pid)?,
+                "proposed": proposed_snapshot_with_conn(conn, pid)?,
                 "alternatives": alternatives,
             })),
             None,
         ));
     }
 
-    let candidates = search_games(database_path, title, platform, 12)?;
+    let candidates = search_games_with_conn(conn, title, platform, 12)?;
     let mut ranked: Vec<(f64, f64, Value, Value)> = Vec::new();
     for cand in candidates {
         let id_s = cand["database_id"].to_string();
@@ -841,7 +924,7 @@ pub fn classify_game_match(
     };
     let proposed = if match_class != "unmatched" {
         let pid = best["database_id"].as_i64().unwrap_or(0);
-        proposed_snapshot(database_path, pid)?
+        proposed_snapshot_with_conn(conn, pid)?
     } else {
         Value::Null
     };
@@ -857,6 +940,16 @@ pub fn classify_game_match(
         })),
         None,
     ))
+}
+
+/// Returns `(match_class, Option<review_item>, Option<auto_database_id>)`.
+pub fn classify_game_match(
+    database_path: &Path,
+    game: &Value,
+    rejected_ids: &[String],
+) -> Result<(String, Option<Value>, Option<String>), String> {
+    let conn = open_db(database_path)?;
+    classify_game_match_with_conn(&conn, game, rejected_ids)
 }
 
 pub fn match_previews_dir(data_dir: &Path) -> PathBuf {
@@ -933,22 +1026,41 @@ pub fn create_match_preview_record(
     data_dir: &Path,
     game_ids: Option<Vec<String>>,
     import_batch_id: Option<&str>,
+    scope: Option<&str>,
+    target_count: Option<usize>,
 ) -> Result<Value, ApiError> {
-    let has_games = game_ids.as_ref().is_some_and(|v| !v.is_empty());
-    let batch = import_batch_id.unwrap_or("").trim();
-    let has_batch = !batch.is_empty();
-    if has_games == has_batch {
-        return Err(ApiError::bad_request(
-            "Provide either game_ids or import_batch_id.",
-        ));
+    let scope_clean = scope.map(str::trim);
+    if let Some(s) = scope_clean {
+        if s != "library" {
+            return Err(ApiError::bad_request("scope must be 'library'."));
+        }
+        if game_ids.is_some() || import_batch_id.is_some_and(|b| !b.trim().is_empty()) {
+            return Err(ApiError::bad_request(
+                "scope='library' is mutually exclusive with game_ids and import_batch_id.",
+            ));
+        }
+    } else {
+        let has_games = game_ids.as_ref().is_some_and(|v| !v.is_empty());
+        let batch = import_batch_id.unwrap_or("").trim();
+        let has_batch = !batch.is_empty();
+        if has_games == has_batch {
+            return Err(ApiError::bad_request(
+                "Provide either game_ids, import_batch_id, or scope='library'.",
+            ));
+        }
     }
+    let batch = import_batch_id.unwrap_or("").trim();
     let preview_id = Uuid::new_v4().simple().to_string();
+    let count_hint = target_count.unwrap_or_else(|| game_ids.as_ref().map_or(0, Vec::len));
     let preview = json!({
         "preview_id": preview_id,
         "revision": 1,
         "expires_at": match_expires_at(MATCH_PREVIEW_TTL_HOURS),
         "state": "queued",
+        "cancelled": false,
         "job_id": Value::Null,
+        "scope": scope_clean,
+        "target_count": count_hint,
         "game_ids": game_ids.unwrap_or_default(),
         "import_batch_id": batch,
         "counts": {
@@ -957,6 +1069,11 @@ pub fn create_match_preview_record(
             "likely": 0,
             "possible": 0,
             "unmatched": 0,
+            "already_matched": 0,
+            "skipped_stale": 0,
+            "processed": 0,
+            "pending": count_hint,
+            "total": count_hint,
         },
         "items": {},
         "decisions": {},
@@ -966,13 +1083,47 @@ pub fn create_match_preview_record(
     Ok(preview)
 }
 
+pub fn undecided_counts_for_preview(preview: &Value) -> Value {
+    let mut undecided = BTreeMap::from([
+        ("exact_review".to_owned(), 0usize),
+        ("likely".to_owned(), 0usize),
+        ("possible".to_owned(), 0usize),
+        ("unmatched".to_owned(), 0usize),
+    ]);
+    let decisions = preview.get("decisions").and_then(Value::as_object);
+    if let Some(items) = preview.get("items").and_then(Value::as_object) {
+        for (gid, item) in items {
+            if decisions.is_some_and(|d| d.contains_key(gid)) {
+                continue;
+            }
+            let cls = item
+                .get("class")
+                .and_then(Value::as_str)
+                .unwrap_or("unmatched");
+            if let Some(slot) = undecided.get_mut(cls) {
+                *slot += 1;
+            }
+        }
+    }
+    json!(undecided)
+}
+
 pub fn match_preview_document(preview: &Value) -> Value {
+    let decided_count = preview
+        .get("decisions")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
     json!({
         "preview_id": preview["preview_id"],
         "revision": preview["revision"],
         "state": preview.get("state").cloned().unwrap_or_else(|| json!("ready")),
+        "cancelled": preview.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
         "job_id": preview.get("job_id").cloned().unwrap_or(Value::Null),
+        "scope": preview.get("scope").cloned().unwrap_or(Value::Null),
+        "target_count": preview.get("target_count").cloned().unwrap_or_else(|| json!(0)),
         "counts": preview.get("counts").cloned().unwrap_or_else(|| json!({})),
+        "undecided_counts": undecided_counts_for_preview(preview),
+        "decided_count": decided_count,
     })
 }
 
@@ -1009,14 +1160,33 @@ pub fn list_match_preview_items(
     cursor: Option<&str>,
     limit: usize,
     match_class: Option<&str>,
+    undecided_only: bool,
 ) -> Result<Value, ApiError> {
     let preview = load_match_preview(data_dir, preview_id, false)?;
     let revision = preview.get("revision").and_then(Value::as_i64).unwrap_or(1);
     let offset = decode_match_cursor(cursor.unwrap_or(""), preview_id, revision)?;
+    let decisions = preview.get("decisions").and_then(Value::as_object);
     let mut items: Vec<Value> = preview
         .get("items")
         .and_then(Value::as_object)
-        .map(|m| m.values().cloned().collect())
+        .map(|m| {
+            m.iter()
+                .filter(|(gid, _)| {
+                    !undecided_only || !decisions.is_some_and(|d| d.contains_key(*gid))
+                })
+                .map(|(gid, it)| {
+                    let mut cloned = it.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        let dec = decisions
+                            .and_then(|d| d.get(gid))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        obj.insert("decision".into(), dec);
+                    }
+                    cloned
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(mc) = match_class.filter(|s| !s.is_empty()) {
         items.retain(|it| it.get("class").and_then(Value::as_str) == Some(mc));
@@ -1036,6 +1206,7 @@ pub fn list_match_preview_items(
         "revision": revision,
         "cursor": cursor.map(|s| Value::String(s.to_owned())).unwrap_or(Value::Null),
         "next_cursor": next_cursor,
+        "total": total,
         "items": page,
     }))
 }
@@ -1046,6 +1217,17 @@ pub fn selected_games_for_preview(state: &Value, preview: &Value) -> Vec<Value> 
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if preview.get("scope").and_then(Value::as_str) == Some("library") {
+        return games
+            .iter()
+            .filter(|g| {
+                g.get("game_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            })
+            .cloned()
+            .collect();
+    }
     if let Some(ids) = preview
         .get("game_ids")
         .and_then(Value::as_array)
@@ -1076,25 +1258,69 @@ pub fn selected_games_for_preview(state: &Value, preview: &Value) -> Vec<Value> 
         .collect()
 }
 
-pub fn run_match_preview_job<F>(
+pub struct MatchPreviewJobOptions<'a> {
+    pub resolved_game_ids: Option<&'a [String]>,
+    pub cancel: Option<&'a AtomicBool>,
+    pub batch_size: usize,
+}
+
+impl Default for MatchPreviewJobOptions<'_> {
+    fn default() -> Self {
+        Self {
+            resolved_game_ids: None,
+            cancel: None,
+            batch_size: MATCH_COMMIT_BATCH_SIZE,
+        }
+    }
+}
+
+pub fn run_match_preview_job_batched<F>(
     data_dir: &Path,
     database_path: &Path,
     preview_id: &str,
     state: &Value,
-    cancel: Option<&AtomicBool>,
-    mut set_auto_id: F,
+    opts: MatchPreviewJobOptions<'_>,
+    mut commit_batch: F,
 ) -> Result<Value, ApiError>
 where
-    F: FnMut(&str, &str),
+    F: FnMut(&[StagedAutoMatch]) -> Result<Vec<String>, String>,
 {
     let mut preview = load_match_preview(data_dir, preview_id, true)?;
-    let games = selected_games_for_preview(state, &preview);
+    let games: Vec<Value> = if let Some(ids) = opts.resolved_game_ids {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        state
+            .get("games")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|g| {
+                        g.get("game_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| wanted.contains(id))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        selected_games_for_preview(state, &preview)
+    };
+    let total_targets = games.len();
+    let effective_batch = opts.batch_size.max(1);
+    let cancel = opts.cancel;
+    let conn = open_db(database_path).map_err(ApiError::internal)?;
+
     let mut counts = BTreeMap::from([
         ("auto_applied".to_owned(), 0usize),
         ("exact_review".to_owned(), 0usize),
         ("likely".to_owned(), 0usize),
         ("possible".to_owned(), 0usize),
         ("unmatched".to_owned(), 0usize),
+        ("already_matched".to_owned(), 0usize),
+        ("skipped_stale".to_owned(), 0usize),
+        ("processed".to_owned(), 0usize),
+        ("pending".to_owned(), total_targets),
+        ("total".to_owned(), total_targets),
     ]);
     let mut items = preview
         .get("items")
@@ -1106,10 +1332,43 @@ where
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut staged: Vec<StagedAutoMatch> = Vec::new();
+    let mut processed = 0usize;
+    let mut cancelled = false;
+
+    let flush_staged = |staged: &mut Vec<StagedAutoMatch>,
+                        counts: &mut BTreeMap<String, usize>,
+                        auto_applied: &mut Vec<Value>,
+                        commit_batch: &mut F|
+     -> Result<(), ApiError> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let attempted = staged.len();
+        let committed = commit_batch(staged).map_err(ApiError::internal)?;
+        let committed_len = committed.len();
+        *counts.entry("auto_applied".to_owned()).or_insert(0) += committed_len;
+        *counts.entry("skipped_stale".to_owned()).or_insert(0) +=
+            attempted.saturating_sub(committed_len);
+        for gid in committed {
+            auto_applied.push(Value::String(gid));
+        }
+        staged.clear();
+        Ok(())
+    };
 
     for game in &games {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
             break;
+        }
+        processed += 1;
+        let already_bound = game
+            .get("launchbox_db_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if already_bound {
+            *counts.entry("already_matched".to_owned()).or_insert(0) += 1;
+            continue;
         }
         let rejected: Vec<String> = game
             .get("rejected_launchbox_ids")
@@ -1121,14 +1380,34 @@ where
             })
             .unwrap_or_default();
         let (match_class, item, auto_id) =
-            classify_game_match(database_path, game, &rejected).map_err(ApiError::internal)?;
+            classify_game_match_with_conn(&conn, game, &rejected).map_err(ApiError::internal)?;
         let gid = game.get("game_id").and_then(Value::as_str).unwrap_or("");
         if match_class == "auto"
             && let Some(aid) = auto_id
         {
-            set_auto_id(gid, &aid);
-            *counts.entry("auto_applied".to_owned()).or_insert(0) += 1;
-            auto_applied.push(Value::String(gid.to_owned()));
+            staged.push(StagedAutoMatch {
+                game_id: gid.to_owned(),
+                expected_title: game
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                expected_platform: game
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                database_id: aid,
+            });
+            if staged.len() >= effective_batch {
+                flush_staged(
+                    &mut staged,
+                    &mut counts,
+                    &mut auto_applied,
+                    &mut commit_batch,
+                )?;
+            }
         } else if let Some(it) = item {
             let cls = it
                 .get("class")
@@ -1140,20 +1419,80 @@ where
         }
     }
 
+    if !cancelled {
+        flush_staged(
+            &mut staged,
+            &mut counts,
+            &mut auto_applied,
+            &mut commit_batch,
+        )?;
+    } else if !staged.is_empty() {
+        // Any staged exact matches in the interrupted partial batch were NOT committed;
+        // roll processed back by their count so committed + pending accurately reflect disk state.
+        processed = processed.saturating_sub(staged.len());
+        staged.clear();
+    }
+
+    let pending = total_targets.saturating_sub(processed);
+    counts.insert("processed".to_owned(), processed);
+    counts.insert("pending".to_owned(), pending);
+    counts.insert("total".to_owned(), total_targets);
+
+    preview["target_count"] = json!(total_targets);
     preview["counts"] = json!(counts);
     preview["items"] = Value::Object(items);
     preview["auto_applied"] = Value::Array(auto_applied);
-    preview["state"] = Value::String("ready".to_owned());
+    preview["cancelled"] = Value::Bool(cancelled);
+    preview["state"] = Value::String(if cancelled { "cancelled" } else { "ready" }.to_owned());
     save_match_preview(data_dir, &preview)?;
     Ok(preview)
+}
+
+pub fn run_match_preview_job<F>(
+    data_dir: &Path,
+    database_path: &Path,
+    preview_id: &str,
+    state: &Value,
+    cancel: Option<&AtomicBool>,
+    mut set_auto_id: F,
+) -> Result<Value, ApiError>
+where
+    F: FnMut(&str, &str),
+{
+    run_match_preview_job_batched(
+        data_dir,
+        database_path,
+        preview_id,
+        state,
+        MatchPreviewJobOptions {
+            resolved_game_ids: None,
+            cancel,
+            batch_size: MATCH_COMMIT_BATCH_SIZE,
+        },
+        |batch| {
+            let mut committed = Vec::with_capacity(batch.len());
+            for entry in batch {
+                set_auto_id(&entry.game_id, &entry.database_id);
+                committed.push(entry.game_id.clone());
+            }
+            Ok(committed)
+        },
+    )
 }
 
 pub fn apply_match_decisions(
     data_dir: &Path,
     preview_id: &str,
     decision_items: &[Value],
+    expected_revision: Option<i64>,
 ) -> Result<(Value, Vec<(String, String)>), ApiError> {
     let mut preview = load_match_preview(data_dir, preview_id, false)?;
+    let cur_rev = preview.get("revision").and_then(Value::as_i64).unwrap_or(1);
+    if let Some(exp) = expected_revision
+        && exp != cur_rev
+    {
+        return Err(ApiError::preview_stale("Preview revision is stale."));
+    }
     if decision_items.is_empty() {
         return Err(ApiError::bad_request("items must be a non-empty array."));
     }
@@ -1240,9 +1579,10 @@ pub fn apply_match_decisions(
             _ => skipped += 1,
         }
     }
-    let next_rev = preview.get("revision").and_then(Value::as_i64).unwrap_or(1) + 1;
+    let next_rev = cur_rev + 1;
     preview["decisions"] = Value::Object(decisions);
     preview["revision"] = json!(next_rev);
+    let undecided = undecided_counts_for_preview(&preview);
     save_match_preview(data_dir, &preview)?;
     Ok((
         json!({
@@ -1250,6 +1590,8 @@ pub fn apply_match_decisions(
             "chosen": chosen,
             "skipped": skipped,
             "never": never,
+            "revision": next_rev,
+            "undecided_counts": undecided,
         }),
         never_rejections,
     ))
@@ -1693,4 +2035,296 @@ pub fn lbdb_media_candidates(database_path: &Path, database_id: i64) -> Result<V
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn make_test_db(dir: &Path, games_xml: &str) -> PathBuf {
+        let zip_path = dir.join("meta.zip");
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("Metadata.xml", opts).unwrap();
+        zip.write_all(format!("<LaunchBox>{games_xml}</LaunchBox>").as_bytes())
+            .unwrap();
+        zip.finish().unwrap();
+        let db_path = dir.join("launchbox.db");
+        build_database(&zip_path, &db_path).unwrap();
+        db_path
+    }
+
+    #[test]
+    fn match_preview_scope_mutual_exclusivity_and_validation() {
+        let dir = tempdir().unwrap();
+        // Empty selection without scope -> 400
+        assert_eq!(
+            create_match_preview_record(dir.path(), None, None, None, None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            create_match_preview_record(dir.path(), Some(vec![]), None, None, None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        // Invalid scope -> 400
+        assert_eq!(
+            create_match_preview_record(dir.path(), None, None, Some("filtered"), None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        // scope='library' mutually exclusive with game_ids and import_batch_id
+        assert_eq!(
+            create_match_preview_record(
+                dir.path(),
+                Some(vec!["g1".into()]),
+                None,
+                Some("library"),
+                None
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            create_match_preview_record(dir.path(), None, Some("b1"), Some("library"), None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        // Valid scope='library'
+        let rec =
+            create_match_preview_record(dir.path(), None, None, Some("library"), Some(12)).unwrap();
+        assert_eq!(rec["scope"], json!("library"));
+        assert_eq!(rec["target_count"], json!(12));
+    }
+
+    #[test]
+    fn batched_auto_match_revalidates_and_preserves_batches_on_cancel() {
+        let dir = tempdir().unwrap();
+        let xml = r#"
+            <Game><DatabaseID>101</DatabaseID><Name>Alpha</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>102</DatabaseID><Name>Beta</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>103</DatabaseID><Name>Gamma</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>104</DatabaseID><Name>Delta</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>105</DatabaseID><Name>Epsilon</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>201</DatabaseID><Name>Ambig</Name><Platform>Nintendo Entertainment System</Platform></Game>
+            <Game><DatabaseID>202</DatabaseID><Name>Ambig (USA)</Name><Platform>Nintendo Entertainment System</Platform></Game>
+        "#;
+        let db_path = make_test_db(dir.path(), xml);
+
+        // 1. Revalidation test: identity deleted, title changed, platform changed, rejected ID,
+        // existing binding, plus ambiguous match kept for explicit review.
+        let snapshot_state = json!({
+            "games": [
+                {"game_id": "g-ok", "name": "Alpha", "platform": "NES"},
+                {"game_id": "g-deleted", "name": "Beta", "platform": "NES"},
+                {"game_id": "g-renamed", "name": "Gamma", "platform": "NES"},
+                {"game_id": "g-replat", "name": "Delta", "platform": "NES"},
+                {"game_id": "g-rejected", "name": "Epsilon", "platform": "NES"},
+                {"game_id": "g-bound", "name": "Alpha", "platform": "NES", "launchbox_db_id": "999"},
+                {"game_id": "g-ambig", "name": "Ambig", "platform": "NES"},
+            ]
+        });
+        // Live state mutates concurrently before commit!
+        let mut live_state = json!({
+            "games": [
+                {"game_id": "g-ok", "name": "Alpha", "platform": "NES"},
+                {"game_id": "g-renamed", "name": "Gamma Renamed", "platform": "NES"},
+                {"game_id": "g-replat", "name": "Delta", "platform": "SNES"},
+                {"game_id": "g-rejected", "name": "Epsilon", "platform": "NES", "rejected_launchbox_ids": ["105"]},
+                {"game_id": "g-bound", "name": "Alpha", "platform": "NES", "launchbox_db_id": "999"},
+                {"game_id": "g-ambig", "name": "Ambig", "platform": "NES"},
+            ]
+        });
+
+        let preview =
+            create_match_preview_record(dir.path(), None, None, Some("library"), Some(7)).unwrap();
+        let pid = preview["preview_id"].as_str().unwrap();
+        let mut commit_calls = 0usize;
+        let result = run_match_preview_job_batched(
+            dir.path(),
+            &db_path,
+            pid,
+            &snapshot_state,
+            MatchPreviewJobOptions {
+                batch_size: 10,
+                ..Default::default()
+            },
+            |batch| {
+                commit_calls += 1;
+                Ok(commit_staged_auto_matches(&mut live_state, batch))
+            },
+        )
+        .unwrap();
+
+        // One single batch commit (not 1 per game!)
+        assert_eq!(commit_calls, 1);
+        // Only g-ok actually committed; 4 stale/mutated were rejected; g-bound untouched; g-ambig queued.
+        assert_eq!(result["counts"]["auto_applied"], json!(1));
+        assert_eq!(result["counts"]["skipped_stale"], json!(4));
+        assert_eq!(result["counts"]["already_matched"], json!(1));
+        assert_eq!(result["counts"]["exact_review"], json!(1));
+        assert_eq!(result["counts"]["pending"], json!(0));
+        assert_eq!(result["auto_applied"], json!(["g-ok"]));
+        assert_eq!(live_state["games"][0]["launchbox_db_id"], json!("101"));
+        assert!(live_state["games"][1].get("launchbox_db_id").is_none());
+        assert!(live_state["games"][2].get("launchbox_db_id").is_none());
+        assert!(live_state["games"][3].get("launchbox_db_id").is_none());
+        assert_eq!(live_state["games"][4]["launchbox_db_id"], json!("999"));
+        assert!(live_state["games"][5].get("launchbox_db_id").is_none());
+
+        // 2. Cancellation test: 5 exact games with batch_size=2; cancel right after batch 1 commits.
+        let mut cancel_state = json!({
+            "games": [
+                {"game_id": "c1", "name": "Alpha", "platform": "NES"},
+                {"game_id": "c2", "name": "Beta", "platform": "NES"},
+                {"game_id": "c3", "name": "Gamma", "platform": "NES"},
+                {"game_id": "c4", "name": "Delta", "platform": "NES"},
+                {"game_id": "c5", "name": "Epsilon", "platform": "NES"},
+            ]
+        });
+        let snap2 = cancel_state.clone();
+        let prev2 =
+            create_match_preview_record(dir.path(), None, None, Some("library"), Some(5)).unwrap();
+        let pid2 = prev2["preview_id"].as_str().unwrap();
+        let cancel_flag = AtomicBool::new(false);
+        let mut batch_commits = 0usize;
+        let cancelled_res = run_match_preview_job_batched(
+            dir.path(),
+            &db_path,
+            pid2,
+            &snap2,
+            MatchPreviewJobOptions {
+                cancel: Some(&cancel_flag),
+                batch_size: 2,
+                ..Default::default()
+            },
+            |batch| {
+                batch_commits += 1;
+                let committed = commit_staged_auto_matches(&mut cancel_state, batch);
+                // Trigger cancel as soon as batch 1 finishes committing!
+                cancel_flag.store(true, Ordering::Release);
+                Ok(committed)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(batch_commits, 1);
+        assert_eq!(cancelled_res["state"], json!("cancelled"));
+        assert_eq!(cancelled_res["cancelled"], json!(true));
+        assert_eq!(cancelled_res["counts"]["auto_applied"], json!(2));
+        assert_eq!(cancelled_res["counts"]["processed"], json!(2));
+        assert_eq!(cancelled_res["counts"]["pending"], json!(3));
+        assert_eq!(cancel_state["games"][0]["launchbox_db_id"], json!("101"));
+        assert_eq!(cancel_state["games"][1]["launchbox_db_id"], json!("102"));
+        assert!(cancel_state["games"][2].get("launchbox_db_id").is_none());
+        assert!(cancel_state["games"][3].get("launchbox_db_id").is_none());
+        assert!(cancel_state["games"][4].get("launchbox_db_id").is_none());
+    }
+
+    #[test]
+    fn bulk_accept_201_items_leaves_exact_one_undecided_and_advances() {
+        let dir = tempdir().unwrap();
+        let mut items = Map::new();
+        for i in 1..=201 {
+            let gid = format!("g-{i:03}");
+            items.insert(
+                gid.clone(),
+                json!({
+                    "game_id": gid,
+                    "class": "likely",
+                    "score": {"title_similarity": 0.95, "token_overlap": 0.9, "platform_exact": true, "reasons": []},
+                    "current": {"title": format!("Game {i}"), "platform": "NES"},
+                    "proposed": {"database_id": format!("{}", 1000 + i), "title": format!("Game {i}"), "platform": "NES"},
+                    "alternatives": [],
+                }),
+            );
+        }
+        let preview = json!({
+            "preview_id": "p-201",
+            "revision": 1,
+            "expires_at": match_expires_at(24),
+            "state": "ready",
+            "cancelled": false,
+            "job_id": Value::Null,
+            "scope": "library",
+            "target_count": 201,
+            "game_ids": [],
+            "import_batch_id": "",
+            "counts": {"auto_applied": 0, "exact_review": 0, "likely": 201, "possible": 0, "unmatched": 0},
+            "items": Value::Object(items),
+            "decisions": {},
+            "auto_applied": [],
+        });
+        save_match_preview(dir.path(), &preview).unwrap();
+
+        // First undecided page: 200 items, next_cursor present
+        let page1 =
+            list_match_preview_items(dir.path(), "p-201", None, 200, Some("likely"), true).unwrap();
+        assert_eq!(page1["items"].as_array().unwrap().len(), 200);
+        assert_eq!(page1["total"], json!(201));
+        assert!(page1["next_cursor"].is_string());
+
+        // Attempting 201 in one batch fails (> MAX_MATCH_DECISION_BATCH)
+        let too_many: Vec<Value> = (1..=201)
+            .map(|i| json!({"game_id": format!("g-{i:03}"), "action": "accept", "database_id": null}))
+            .collect();
+        assert_eq!(
+            apply_match_decisions(dir.path(), "p-201", &too_many, Some(1))
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        // Accept first 200 undecided items at revision 1
+        let batch1: Vec<Value> = page1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| json!({"game_id": it["game_id"], "action": "accept", "database_id": null}))
+            .collect();
+        let (res1, _) = apply_match_decisions(dir.path(), "p-201", &batch1, Some(1)).unwrap();
+        assert_eq!(res1["accepted"], json!(200));
+        assert_eq!(res1["revision"], json!(2));
+        assert_eq!(res1["undecided_counts"]["likely"], json!(1));
+
+        // Stale revision 1 is rejected with 409 PREVIEW_STALE
+        let stale_err =
+            apply_match_decisions(dir.path(), "p-201", &batch1[..1], Some(1)).unwrap_err();
+        assert_eq!(stale_err.status, 409);
+        assert_eq!(stale_err.code, "PREVIEW_STALE");
+
+        // Next undecided fetch returns ONLY the 1 remaining undecided item!
+        let page2 =
+            list_match_preview_items(dir.path(), "p-201", None, 200, Some("likely"), true).unwrap();
+        assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["total"], json!(1));
+        assert!(page2["next_cursor"].is_null());
+        let last_gid = page2["items"][0]["game_id"].as_str().unwrap().to_owned();
+        assert!(
+            !batch1
+                .iter()
+                .any(|d| d["game_id"].as_str() == Some(last_gid.as_str()))
+        );
+
+        // Accept the final 1 undecided item at revision 2
+        let (res2, _) = apply_match_decisions(
+            dir.path(),
+            "p-201",
+            &[json!({"game_id": last_gid, "action": "accept", "database_id": null})],
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(res2["accepted"], json!(1));
+        assert_eq!(res2["revision"], json!(3));
+        assert_eq!(res2["undecided_counts"]["likely"], json!(0));
+    }
 }

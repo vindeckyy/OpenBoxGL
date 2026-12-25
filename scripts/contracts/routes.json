@@ -1137,6 +1137,12 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/v2/library/pins"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
       "path": "/api/v2/library/playtime/delete"
     },
     {

@@ -290,6 +290,22 @@ fn main() {
             }
         }
 
+        // Register post-session save-protection coordinator BEFORE reattached watchers start
+        // (avoids reverse dependency from openbox-emulators to openbox-sync; ADR 0115 / Package C1).
+        app.set_post_session_hook(Arc::new(|hook_app, ev| {
+            let res = openbox_sync::post_session::coordinate_post_session_saves(
+                hook_app,
+                openbox_sync::post_session::PostSessionSaveInput {
+                    game_id: ev.game_id.clone(),
+                    launch_id: ev.launch_id.clone(),
+                    reliable_exit: ev.outcome.is_confirmed_exit(),
+                    unreliable_reason: ev.outcome.reason.clone().unwrap_or_default(),
+                    expected_save_paths_fingerprint: None,
+                },
+            );
+            Some(res.to_recap_patch())
+        }));
+
         // Reconcile persisted active_sessions from previous run and refresh tray recent + theme bg
         let reconciled = if let Ok(state) = app.load_state_view() {
             let theme = state

@@ -991,6 +991,7 @@ struct StreamingPublicState<'a> {
     ra_configured: bool,
     ra_hardcore: bool,
     settings: Value,
+    continue_shelf: Value,
     discovery: Value,
     media_epoch: u64,
     startup_errors: Vec<Value>,
@@ -1000,7 +1001,8 @@ struct StreamingPublicState<'a> {
 impl Serialize for StreamingPublicState<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Emit keys in sorted order matching serde_json::Map / json! output.
-        let mut map = serializer.serialize_map(Some(11))?;
+        let mut map = serializer.serialize_map(Some(12))?;
+        map.serialize_entry("continue_shelf", &self.continue_shelf)?;
         map.serialize_entry("discovery", &self.discovery)?;
         map.serialize_entry("filter_presets", &self.filter_presets)?;
         map.serialize_entry("games", &self.games)?;
@@ -1095,6 +1097,7 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
         Some(&app.root_dir),
     );
     let playlists = state.get("playlists").unwrap_or(&empty_arr);
+    let continue_shelf = crate::handlers::pins::sanitize_continue_shelf(&state);
     let streaming = StreamingPublicState {
         games: StreamingGames {
             app,
@@ -1109,6 +1112,7 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
         ra_configured,
         ra_hardcore,
         settings: pub_set,
+        continue_shelf,
         discovery,
         media_epoch: app.cache.media_epoch(),
         startup_errors,

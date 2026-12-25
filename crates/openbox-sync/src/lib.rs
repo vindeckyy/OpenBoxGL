@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(ev_op["result"]["no_saves"], json!(true));
 
         // 7. Scheduled auto vault pass skips game with active save reservation
-        let _active_guard = app
+        let active_guard = app
             .registry
             .try_reserve_save_op("g-pc", "restoring_saves", "", "Restoring saves", true, None)
             .unwrap();
@@ -775,5 +775,54 @@ mod tests {
         );
         assert_eq!(pass["snapshotted"], json!(0));
         assert_eq!(pass["skipped"], json!(2));
+        drop(active_guard);
+
+        // 8. Fast-job-before-recap-publish race: patching before publish_session_recap_once
+        //    is atomically drained into the stored & broadcast recap.
+        app.sse.clear_session_recap();
+        app.sse.patch_session_recap_field(
+            "lid-race",
+            "vault",
+            json!({"status": "saved", "snapshot_id": "snap-early", "from_this_launch": true}),
+        );
+        assert!(app.sse.publish_session_recap_once(json!({
+            "launch_id": "lid-race",
+            "game_id": "g-pc",
+            "vault": {"status": "running", "job_id": "j-early"},
+        })));
+        let merged = app.sse.last_session_recap().unwrap();
+        assert_eq!(merged["vault"]["status"], json!("saved"));
+        assert_eq!(merged["vault"]["snapshot_id"], json!("snap-early"));
+
+        // 9. Registered AppState::set_post_session_hook fires cleanly with SessionExitOutcome
+        app.set_post_session_hook(std::sync::Arc::new(|hook_app, ev| {
+            let res = post_session::coordinate_post_session_saves(
+                hook_app,
+                post_session::PostSessionSaveInput {
+                    game_id: ev.game_id.clone(),
+                    launch_id: ev.launch_id.clone(),
+                    reliable_exit: ev.outcome.is_confirmed_exit(),
+                    unreliable_reason: ev.outcome.reason.clone().unwrap_or_default(),
+                    expected_save_paths_fingerprint: None,
+                },
+            );
+            Some(res.to_recap_patch())
+        }));
+        let patch_unrel = app
+            .invoke_post_session_hook(&openbox_runtime::PostSessionEvent {
+                game_id: "g-pc".to_owned(),
+                launch_id: "lid-hook-unrel".to_owned(),
+                game_name: "PC RPG".to_owned(),
+                platform: "PC".to_owned(),
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                stopped_at: "2026-01-01T00:01:00Z".to_owned(),
+                seconds: 60,
+                outcome: openbox_runtime::SessionExitOutcome::timed_out("Bounded timeout"),
+                history_enabled: true,
+                recap_enabled: true,
+            })
+            .unwrap();
+        assert_eq!(patch_unrel["vault"]["status"], json!("skipped"));
+        assert_eq!(patch_unrel["zip_backup"]["status"], json!("skipped"));
     }
 }

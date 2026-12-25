@@ -124,6 +124,7 @@ pkg/parity/parity_trophies.py
 pkg/parity/parity_resume.py
 handlers/resume.py
 handlers/moments.py
+handlers/pins.py
 pkg/parity/parity_steamgrid.py
 handlers/steamgrid.py
 pkg/parity/parity_radio.py
