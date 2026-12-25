@@ -1335,6 +1335,63 @@ def test_help_surface():
     assert "import { openHelp } from './help.js';" in app
     assert "export function openHelp" in help_js
     assert "open-help" in palette
+    for action in ("continue", "bookmarks", "save_history", "launchbox", "esde"):
+        assert f"action: '{action}'" in help_js, f"help.js missing 3.2 start action {action}"
+        assert f"action === '{action}'" in help_js, f"help.js missing destination handler for {action}"
+    for term in ("continue_shelf", "bookmark", "resume", "save_history", "migration"):
+        assert f"'{term}'" in help_js, f"help.js missing 3.2 glossary term {term}"
+    assert "help.shortcut_palette_actions" in help_js
+    help_keys = set(re.findall(r"'(help\.[a-z0-9_]+)'", help_js))
+    terms_block = re.search(r"const GLOSSARY_TERMS = \[([^\]]+)\]", help_js, re.S)
+    assert terms_block, "help.js missing GLOSSARY_TERMS"
+    for term in re.findall(r"'([^']+)'", terms_block.group(1)):
+        help_keys.add(f"help.g_{term}_term")
+        help_keys.add(f"help.g_{term}_body")
+    for locale_path in sorted((ROOT / "locales").glob("*.json")):
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        section = data.get("help", {})
+        for key in sorted(help_keys):
+            leaf = key.split(".", 1)[1]
+            assert leaf in section and str(section[leaf]).strip(), (
+                f"{locale_path.name} missing or empty {key}"
+            )
+
+
+def test_whatsnew_32_highlights_and_actions():
+    whatsnew_js = (ROOT / "static" / "whatsnew.js").read_text(encoding="utf-8")
+    match = re.search(r"const HIGHLIGHTS = \[([^\]]+)\]", whatsnew_js)
+    assert match, "whatsnew.js missing HIGHLIGHTS array"
+    highlights = re.findall(r"'([^']+)'", match.group(1))
+    assert highlights == [
+        "continue_shelf",
+        "bookmarks_resume",
+        "save_history",
+        "direct_imports",
+        "library_matching",
+    ], f"unexpected HIGHLIGHTS list: {highlights!r}"
+    for stale in ("save_vault", "achievement_trail", "deal_radar", "players_log", "backlog_itinerary"):
+        assert stale not in highlights, f"stale 3.0 highlight still advertised: {stale}"
+    assert "data-whats-new-action=" in whatsnew_js
+    for action in ("continue", "moments", "save_history", "launchbox", "esde", "library_matching"):
+        assert f"action: '{action}'" in whatsnew_js, f"whatsnew.js missing action button {action}"
+        assert f"action === '{action}'" in whatsnew_js, f"whatsnew.js missing handler for {action}"
+    action_keys = set(re.findall(r"labelKey:\s*'(whats_new\.[a-z0-9_]+)'", whatsnew_js))
+    assert len(action_keys) == 6, f"expected 6 highlight action label keys, found {sorted(action_keys)}"
+    for locale_path in sorted((ROOT / "locales").glob("*.json")):
+        raw = locale_path.read_text(encoding="utf-8")
+        assert not re.search(r"OpenBox\s+1\.\d+", raw), f"{locale_path.name} has hardcoded OpenBox 1.x"
+        data = json.loads(raw)
+        section = data.get("whats_new", {})
+        assert "Game Night" not in section.get("intro", ""), (
+            f"{locale_path.name} whats_new.intro still has stale 1.17 copy"
+        )
+        assert "{version}" in section.get("title", ""), f"{locale_path.name} whats_new.title missing {{version}}"
+        for name in highlights:
+            assert section.get(f"{name}_title"), f"{locale_path.name} missing whats_new.{name}_title"
+            assert section.get(f"{name}_body"), f"{locale_path.name} missing whats_new.{name}_body"
+        for key in sorted(action_keys):
+            leaf = key.split(".", 1)[1]
+            assert section.get(leaf), f"{locale_path.name} missing {key}"
 
 def test_add_menu_surface():
     html = INDEX.read_text(encoding="utf-8")

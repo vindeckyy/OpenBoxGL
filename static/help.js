@@ -1,6 +1,7 @@
 import { $, escapeHtml } from './util.js';
 import { t } from './i18n.js';
 import { openDialog, closeDialog } from './dialogs.js';
+import { AppState } from './state.js';
 
 const HELP_TABS = [
   { id: 'start', tabId: 'helpTabStart', panelId: 'helpPanelStart', labelKey: 'help.tab_start' },
@@ -10,16 +11,37 @@ const HELP_TABS = [
 
 const HELP_START = [
   { action: 'add', titleKey: 'help.start_add', bodyKey: 'help.start_add_body' },
+  { action: 'launchbox', titleKey: 'help.start_launchbox', bodyKey: 'help.start_launchbox_body' },
+  { action: 'esde', titleKey: 'help.start_esde', bodyKey: 'help.start_esde_body' },
   { action: 'emulators', titleKey: 'help.start_emulators', bodyKey: 'help.start_emulators_body' },
   { action: 'artwork', titleKey: 'help.start_artwork', bodyKey: 'help.start_artwork_body' },
-  { action: 'play', titleKey: 'help.start_play', bodyKey: 'help.start_play_body' },
+  { action: 'continue', titleKey: 'help.start_continue', bodyKey: 'help.start_continue_body' },
+  { action: 'bookmarks', titleKey: 'help.start_bookmarks', bodyKey: 'help.start_bookmarks_body' },
+  { action: 'save_history', titleKey: 'help.start_save_history', bodyKey: 'help.start_save_history_body' },
 ];
 
-const GLOSSARY_TERMS = ['shelf', 'emulator', 'rom', 'bios', 'metadata', 'artwork', 'profile', 'playlist', 'collection', 'bigbox', 'resume'];
+const GLOSSARY_TERMS = [
+  'continue_shelf',
+  'bookmark',
+  'resume',
+  'save_history',
+  'migration',
+  'shelf',
+  'emulator',
+  'rom',
+  'bios',
+  'metadata',
+  'artwork',
+  'profile',
+  'playlist',
+  'collection',
+  'bigbox',
+];
 
 // Keep this table in step with static/navigation.js when a shortcut changes.
 const SHORTCUTS = Object.freeze([
   { key: 'Ctrl/Cmd+K', labelKey: 'shortcuts.command_palette' },
+  { key: 'Ctrl/Cmd+K → >', labelKey: 'help.shortcut_palette_actions' },
   { key: '/', labelKey: 'help.shortcut_search' },
   { key: 'Enter', labelKey: 'help.shortcut_play' },
   { key: '↑ ↓ ← →', labelKey: 'help.shortcut_navigate' },
@@ -68,6 +90,49 @@ export function openHelp(tab = 'start') {
 
 export function closeHelp() {
   closeDialog($('helpDialog'));
+}
+
+function closeHelpAndRun(fn) {
+  const dialog = $('helpDialog');
+  if (!dialog) { fn(); return; }
+  if (dialog.open && typeof dialog.close === 'function') {
+    dialog.addEventListener('close', () => fn(), { once: true });
+    dialog.close();
+  } else {
+    dialog.removeAttribute('open');
+    fn();
+  }
+}
+
+function firstVisibleGame() {
+  const games = Array.isArray(AppState?.games) ? AppState.games : [];
+  return games.find(game => game.id === AppState.selectedId && !game.hidden)
+    || games.find(game => !game.hidden)
+    || null;
+}
+
+function openSessionsSettingsFallback() {
+  $('toolsButton')?.focus?.();
+  $('settingsButton')?.click();
+  const settingsDialog = $('settingsDialog');
+  const selectSessions = () => {
+    const nav = settingsDialog?.querySelector('[data-settings-category="sessions"]');
+    if (nav instanceof HTMLElement) {
+      nav.click();
+      nav.focus({ preventScroll: true });
+    }
+  };
+  if (settingsDialog?.open) {
+    selectSessions();
+  } else if (settingsDialog && typeof MutationObserver === 'function') {
+    const observer = new MutationObserver(() => {
+      if (!settingsDialog.open) return;
+      observer.disconnect();
+      selectSessions();
+    });
+    observer.observe(settingsDialog, { attributes: true, attributeFilter: ['open'] });
+    setTimeout(() => observer.disconnect(), 2000);
+  }
 }
 
 function renderHelpTabs() {
@@ -129,16 +194,59 @@ function bindHelpActions() {
 }
 
 function runHelpAction(action) {
-  closeHelp();
-  if (action === 'add') {
-    const target = $('emptyScanFolder') || $('importButton');
-    target?.click();
-  } else if (action === 'emulators') $('emulatorsButton')?.click();
-  else if (action === 'artwork') $('metadataButton')?.click();
-  else if (action === 'play') $('libraryButton')?.click();
-  else if (action === 'setup') $('setupLibraryButton')?.click();
-  else if (action === 'health') $('healthButton')?.click();
-  else if (action === 'issue') $('reportIssueButton')?.click();
+  closeHelpAndRun(() => {
+    if (action === 'add') {
+      const target = $('emptyScanFolder') || $('importButton');
+      target?.click();
+    } else if (action === 'launchbox') {
+      $('addMenuButton')?.focus?.();
+      document.dispatchEvent(new CustomEvent('app:palette-import-launchbox'));
+    } else if (action === 'esde') {
+      $('addMenuButton')?.focus?.();
+      document.dispatchEvent(new CustomEvent('app:palette-import-esde'));
+    } else if (action === 'emulators') {
+      $('emulatorsButton')?.click();
+    } else if (action === 'artwork') {
+      $('metadataButton')?.click();
+      const target = $('matchReviewStartLibrary') || $('matchReviewDownloadDb');
+      if (target instanceof HTMLElement && !target.hidden) target.focus();
+    } else if (action === 'continue') {
+      document.dispatchEvent(new CustomEvent('app:palette-show-continue'));
+      const target = $('homeHeroPlay')
+        || document.querySelector('#homeHero button:not([disabled])')
+        || $('emptyScanFolder')
+        || document.querySelector('#grid [data-game]')
+        || $('libraryButton');
+      if (target instanceof HTMLElement) target.focus();
+    } else if (action === 'bookmarks') {
+      const game = firstVisibleGame();
+      if (!game) { openSessionsSettingsFallback(); return; }
+      document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: game.game_id || game.id } }));
+      const momentsTab = $('momentsTab');
+      if (momentsTab) {
+        momentsTab.click();
+        momentsTab.focus();
+        $('detailsMoments')?.scrollIntoView?.({ block: 'nearest' });
+      } else {
+        openSessionsSettingsFallback();
+      }
+    } else if (action === 'save_history') {
+      const game = firstVisibleGame();
+      if (!game) { openSessionsSettingsFallback(); return; }
+      document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: game.game_id || game.id } }));
+      const historyButton = $('saveHistory');
+      if (historyButton) historyButton.click();
+      else openSessionsSettingsFallback();
+    } else if (action === 'play') {
+      $('libraryButton')?.click();
+    } else if (action === 'setup') {
+      $('setupLibraryButton')?.click();
+    } else if (action === 'health') {
+      $('healthButton')?.click();
+    } else if (action === 'issue') {
+      $('reportIssueButton')?.click();
+    }
+  });
 }
 
 document.addEventListener('app:palette-open-help', () => openHelp());

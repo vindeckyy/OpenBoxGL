@@ -1252,11 +1252,14 @@
     .whats-new-dialog { width:min(720px,92vw); }
     .whats-new-content { display:grid; gap:var(--space-md); }
     .whats-new-highlights { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-sm); }
-    .whats-new-highlights .detail-card { min-width:0; }
+    .whats-new-highlights .detail-card { min-width:0; display:flex; flex-direction:column; gap:var(--space-xs); }
+    .whats-new-highlights .detail-card:last-child:nth-child(odd) { grid-column:1 / -1; }
+    .whats-new-card-actions { display:flex; flex-wrap:wrap; gap:var(--space-xs); margin-top:auto; padding-top:var(--space-xs); }
+    .whats-new-card-actions .icon-button { min-height:44px; }
     .whats-new-highlights h3, .whats-new-tip h3 { margin:0; color:var(--detail-head); font-size:var(--font-title-large); line-height:1.25; }
     .whats-new-highlights p, .whats-new-tip p { margin:var(--space-xs) 0 0; color:var(--text-soft); line-height:var(--leading-relaxed); }
     .whats-new-tip .dialog-head { padding:0; border:0; }
-    @media(max-width:620px) { .whats-new-highlights { grid-template-columns:1fr; } }
+    @media(max-width:620px) { .whats-new-highlights { grid-template-columns:1fr; } .whats-new-highlights .detail-card:last-child:nth-child(odd) { grid-column:auto; } }
 
     /* Player's Log & Achievement Trail (2.2.0) */
     .playerlog-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(14rem, 1fr)); gap:var(--space-sm); }
