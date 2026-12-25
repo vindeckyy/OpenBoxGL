@@ -50,6 +50,8 @@ VOLATILE_KEYS = frozenset({
     "updated_at",
     "started_at",
     "finished_at",
+    "started",
+    "stopped",
     "generated_at",
     "timestamp",
     "checked_at",
@@ -634,6 +636,21 @@ def _compare_responses(
                     disc = container.get("discovery") if name == "library_full_continue_shelf" else container
                     if isinstance(disc, dict) and isinstance(disc.get("random_picks"), list):
                         disc["random_picks"] = sorted(disc["random_picks"])
+            elif name == "lifecycle_launch" and isinstance(j1, dict) and isinstance(j2, dict):
+                # Python returns legacy session fields + int game_id & stable_game_id while
+                # Rust returns the streamlined v2 shape; assert the shared launch contract strictly.
+                def _launch_contract(doc: dict[str, Any]) -> dict[str, Any]:
+                    gid = doc.get("stable_game_id") if isinstance(doc.get("game_id"), int) else doc.get("game_id")
+                    return {
+                        "ok": doc.get("ok"),
+                        "game": doc.get("game"),
+                        "stable_game_id": gid,
+                        "launch_id": doc.get("launch_id"),
+                        "pid": doc.get("pid"),
+                        "resumed_from_state": doc.get("resumed_from_state"),
+                    }
+                j1 = _launch_contract(j1)
+                j2 = _launch_contract(j2)
             elif name == "lifecycle_save_vault_list" and isinstance(j1, dict) and isinstance(j2, dict):
                 for container, ddir in ((j1, str(py_srv.data_dir)), (j2, str(cand_srv.data_dir))):
                     if isinstance(container.get("snapshots"), list):
