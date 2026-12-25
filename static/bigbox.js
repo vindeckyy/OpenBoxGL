@@ -1236,8 +1236,9 @@ function releaseBigBoxBack() {
           closeBigBoxContinue({ restoreFocus: true });
           return;
         }
-        if ((event.key === 'c' || event.key === 'C') && !event.ctrlKey && !event.metaKey && !event.altKey
-          && !bigBoxTypingActive() && $('bigBoxMenu')?.hidden && $('bigBoxPause')?.hidden
+        if (!event.defaultPrevented && (event.key === 'c' || event.key === 'C') && !event.ctrlKey && !event.metaKey && !event.altKey
+          && !bigBoxTypingActive() && $('screenSaver')?.hidden !== false
+          && $('bigBoxMenu')?.hidden && $('bigBoxPause')?.hidden
           && !bigBoxContinueOpen() && !partyOverlayOpen() && !document.querySelector('dialog[open]')) {
           const derived = syncBigBoxContinueVisibility();
           if (!derived.restricted && derived.items.length) {
@@ -1293,6 +1294,7 @@ function releaseBigBoxBack() {
 if (typeof document !== 'undefined') {
   document.addEventListener('localechange', () => {
     if ($('bigBox') && !$('bigBox').hidden) renderBigBox();
+    if (bigBoxContinueOpen()) renderBigBoxContinue();
   });
 }
 
