@@ -1498,6 +1498,10 @@ class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):
             parity_resume.streaming_sha256_bounded(self.sdir)  # directory is not regular file
         with self.assertRaises(ValueError):
             parity_resume._atomic_copy_state_file(self.sdir / "zero.state", self.sdir / "out.state")
+        with patch.object(parity_resume.subprocess, "run", side_effect=ValueError("mocked Popen")):
+            self.assertIsNone(parity_resume._flatpak_version("org.libretro.RetroArch"))
+        with patch.object(parity_resume.subprocess, "run", return_value=unittest.mock.Mock(stdout=None)):
+            self.assertIsNone(parity_resume._flatpak_version("org.libretro.RetroArch"))
         with patch.object(parity_resume, "_write_state_text", side_effect=OSError("fail")):
             with self.assertRaises(OSError):
                 parity_resume._atomic_write_state_text(self.sdir / "tmp_fail.json", "{}")
