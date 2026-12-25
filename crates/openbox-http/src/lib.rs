@@ -1268,4 +1268,106 @@ mod tests {
         assert_eq!(ipage2["total"], json!(1));
         assert!(ipage2["next_cursor"].is_null());
     }
+
+    #[tokio::test]
+    async fn progress_set_invalidates_discovery_cache_and_omits_empty_discovery_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {
+                "game_id": "g-prog-0",
+                "name": "Chrono Trigger",
+                "platform": "SNES",
+                "path": "/roms/ct.sfc",
+                "progress": "Playing",
+                "rating": 5,
+                "favorite": false
+            },
+            {
+                "game_id": "g-prog-1",
+                "name": "EarthBound",
+                "platform": "SNES",
+                "path": "/roms/eb.sfc",
+                "progress": "Backlog",
+                "rating": 4,
+                "favorite": false
+            },
+            {
+                "game_id": "g-prog-2",
+                "name": "Hollow Knight",
+                "platform": "PC",
+                "path": "/games/hk",
+                "progress": "Playing",
+                "rating": 5,
+                "favorite": false
+            },
+            {
+                "game_id": "g-prog-3",
+                "name": "Celeste",
+                "platform": "PC",
+                "path": "/games/celeste",
+                "progress": "Backlog",
+                "rating": 4,
+                "favorite": false
+            }
+        ]);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        // Initial GET /api/v2/library warms DISCOVERY_CACHE; discovery_names must be omitted when empty.
+        let (st1, lib1) = get_json(&router, tok, "/api/v2/library").await;
+        assert_eq!(st1, StatusCode::OK);
+        let cp1: Vec<u64> = lib1["discovery"]["continue_playing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        assert_eq!(cp1, vec![0, 2]);
+        assert!(
+            lib1["discovery"].get("discovery_names").is_none(),
+            "empty discovery_names must be omitted to match Python parity"
+        );
+
+        // Mutate games[2] progress from Playing -> Beaten (index 2 is not in [0, len/2, len-1] for 4 games? idx 2 IS len/2, still same game_id/rating/favorite!).
+        let (pst, pbody) = post_json(
+            &router,
+            tok,
+            "/api/v2/library/progress/set",
+            &json!({"game_id": "g-prog-2", "progress": "Beaten"}),
+        )
+        .await;
+        assert_eq!(pst, StatusCode::OK, "progress/set failed: {pbody}");
+
+        // Immediate GET /api/v2/library must reflect updated continue_playing without waiting 30s TTL.
+        let (st2, lib2) = get_json(&router, tok, "/api/v2/library").await;
+        assert_eq!(st2, StatusCode::OK);
+        let cp2: Vec<u64> = lib2["discovery"]["continue_playing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        assert_eq!(
+            cp2,
+            vec![0],
+            "DISCOVERY_CACHE must be invalidated immediately on progress/set"
+        );
+        assert!(lib2["discovery"].get("discovery_names").is_none());
+
+        // Direct GET /api/v2/discovery must also omit empty discovery_names and stay fresh.
+        let (dst, dbody) = get_json(&router, tok, "/api/v2/discovery").await;
+        assert_eq!(dst, StatusCode::OK);
+        let dcp: Vec<u64> = dbody["continue_playing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        assert_eq!(dcp, vec![0]);
+        assert!(dbody.get("discovery_names").is_none());
+    }
 }

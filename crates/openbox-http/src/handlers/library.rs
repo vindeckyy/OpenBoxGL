@@ -605,11 +605,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         ctx.instance,
                     ));
                 }
-                let rm = Arc::clone(&ctx.app.read_model);
-                let st_bg = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    let _ = rm.rebuild(&st_bg, sig);
-                });
+                ctx.app
+                    .read_model
+                    .schedule_rebuild_from_store(Arc::clone(&ctx.app.store));
             }
             let q_lower = query.to_lowercase();
             let mut results = Vec::new();

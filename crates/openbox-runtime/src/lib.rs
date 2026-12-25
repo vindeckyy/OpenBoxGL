@@ -13,8 +13,8 @@ pub mod sse;
 pub mod webhooks;
 
 pub use app_state::{
-    AppState, CaptureBeforeHook, PostCommitHook, PostSessionEvent, PostSessionHook,
-    SessionExitKind, SessionExitOutcome, save_paths_fingerprint,
+    AppState, CacheInvalidateHook, CaptureBeforeHook, PostCommitHook, PostSessionEvent,
+    PostSessionHook, SessionExitKind, SessionExitOutcome, save_paths_fingerprint,
 };
 pub use cache::{CacheCoordinator, CachedPayload, FACET_DEGRADED, FacetCache, GZIP_THRESHOLD};
 pub use commands::{clean_commands, run_configured_commands};

@@ -216,6 +216,10 @@ fn main() {
 
     rt.block_on(async move {
         let app = AppState::new(Some(data_dir.clone()), root_dir, None);
+        app.register_cache_invalidate_hook(
+            "discovery",
+            Arc::new(openbox_discovery::discovery::clear_discovery_cache),
+        );
         app.set_sync_hooks(
             Arc::new(openbox_sync::time_machine::capture_transaction_snapshot),
             Arc::new(openbox_sync::time_machine::record_transaction_hook),
