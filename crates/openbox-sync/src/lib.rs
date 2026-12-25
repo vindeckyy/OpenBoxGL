@@ -795,6 +795,7 @@ mod tests {
         assert_eq!(merged["vault"]["snapshot_id"], json!("snap-early"));
 
         // 9. Registered AppState::set_post_session_hook fires cleanly with SessionExitOutcome
+        //    and detects mid-session save_paths changes via PostSessionEvent::save_paths_fingerprint.
         app.set_post_session_hook(std::sync::Arc::new(|hook_app, ev| {
             let res = post_session::coordinate_post_session_saves(
                 hook_app,
@@ -803,7 +804,7 @@ mod tests {
                     launch_id: ev.launch_id.clone(),
                     reliable_exit: ev.outcome.is_confirmed_exit(),
                     unreliable_reason: ev.outcome.reason.clone().unwrap_or_default(),
-                    expected_save_paths_fingerprint: None,
+                    expected_save_paths_fingerprint: ev.save_paths_fingerprint.clone(),
                 },
             );
             Some(res.to_recap_patch())
@@ -820,9 +821,41 @@ mod tests {
                 outcome: openbox_runtime::SessionExitOutcome::timed_out("Bounded timeout"),
                 history_enabled: true,
                 recap_enabled: true,
+                save_paths_fingerprint: Some(openbox_runtime::save_paths_fingerprint(
+                    &state["games"][0],
+                )),
             })
             .unwrap();
         assert_eq!(patch_unrel["vault"]["status"], json!("skipped"));
         assert_eq!(patch_unrel["zip_backup"]["status"], json!("skipped"));
+
+        // Mid-session save_paths edit passed via PostSessionEvent::save_paths_fingerprint skips
+        // automatic close-time copies even on a clean exit.
+        let mut edited_game = state["games"][0].clone();
+        edited_game["save_paths"] = json!([dir.path().join("different_saves").to_string_lossy()]);
+        let stale_launch_fp = openbox_runtime::save_paths_fingerprint(&edited_game);
+        let patch_changed = app
+            .invoke_post_session_hook(&openbox_runtime::PostSessionEvent {
+                game_id: "g-pc".to_owned(),
+                launch_id: "lid-hook-changed".to_owned(),
+                game_name: "PC RPG".to_owned(),
+                platform: "PC".to_owned(),
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                stopped_at: "2026-01-01T00:01:00Z".to_owned(),
+                seconds: 60,
+                outcome: openbox_runtime::SessionExitOutcome::clean(),
+                history_enabled: true,
+                recap_enabled: true,
+                save_paths_fingerprint: Some(stale_launch_fp),
+            })
+            .unwrap();
+        assert_eq!(patch_changed["vault"]["status"], json!("skipped"));
+        assert_eq!(patch_changed["zip_backup"]["status"], json!("skipped"));
+        assert!(
+            patch_changed["vault"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("save paths changed")
+        );
     }
 }

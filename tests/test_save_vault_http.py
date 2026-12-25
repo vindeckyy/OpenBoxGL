@@ -331,6 +331,36 @@ class SaveVaultHttpTests(unittest.TestCase):
         self.assertEqual(op["result"]["safety_snapshot_id"], "snap-safe-1")
         self.assertTrue(op["result"]["truncated"])
 
+        # Cancelled mid-write restore preserves safety_snapshot_id, counts, failure_sample, cancelled=True
+        import threading
+        started = threading.Event()
+
+        def _cancelled_restore(ctx):
+            started.set()
+            deadline = time.monotonic() + 3.0
+            while not ctx.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return {
+                "snapshot_id": "snap-1",
+                "safety_snapshot_id": "snap-safe-cancel",
+                "cancelled": True,
+                "counts": {"restored": 2, "unchanged": 0, "removed": 0, "error": 1},
+                "failure_sample": [{"relpath": "slot2.sav", "error": "interrupted"}],
+            }
+
+        sub_cancel = self.jm.submit("save-vault-restore:g-cancel-mid", _cancelled_restore)
+        self.assertTrue(started.wait(2.0))
+        self.jm.cancel_by_id(sub_cancel["job_id"])
+        fin_cancel = self._wait_job("save-vault-restore:g-cancel-mid")
+        self.assertEqual(fin_cancel["state"], "cancelled")
+        op_cancel = get_operation_service().get(sub_cancel["job_id"])
+        self.assertEqual(op_cancel["state"], "cancelled")
+        self.assertTrue(op_cancel["result"]["cancelled"])
+        self.assertEqual(op_cancel["result"]["safety_snapshot_id"], "snap-safe-cancel")
+        self.assertEqual(op_cancel["result"]["counts"]["restored"], 2)
+        self.assertEqual(op_cancel["result"]["counts"]["error"], 1)
+        self.assertEqual(op_cancel["result"]["failure_sample"][0]["relpath"], "slot2.sav")
+
     def test_bounded_result_operations_registry_and_data_handler_edge_cases(self):
         from handlers.data import DataHandlers
         from pkg.state.operations import _normalize_result

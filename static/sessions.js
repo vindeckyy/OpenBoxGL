@@ -388,10 +388,20 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
           if (queued.job_id) {
             dialog.querySelector('#saveManifestStatus').textContent = 'Restoring saves…';
             const job = await waitForJob(queued.job_id);
-            if (!job || job.state !== 'done') {
-              const reason = job?.error?.message || String(job?.error || (job?.state === 'cancelled' ? 'Restore was cancelled.' : 'Restore did not complete cleanly.'));
+            const res = job?.result && typeof job.result === 'object' ? job.result : (job || {});
+            const rawCounts = res.counts && typeof res.counts === 'object' ? res.counts : null;
+            const hasCounts = Boolean(rawCounts && Object.keys(rawCounts).length > 0);
+            const errorCount = hasCounts ? Number(rawCounts.error || 0) : 0;
+            const truncatedNoCounts = Boolean((res.truncated || res.result_truncated || job?.truncated || job?.result_truncated) && !hasCounts);
+            const partialFailure = Boolean(res.partial_failure || errorCount > 0 || job?.state === 'partial');
+            if (!job || job.state !== 'done' || partialFailure || truncatedNoCounts) {
+              const reason = job?.error?.message
+                || (typeof job?.error === 'string' && job.error)
+                || (truncatedNoCounts ? 'Restore result exceeded the size limit without file counts. Verify your saves.'
+                  : partialFailure ? `Partial restore: ${errorCount || 'some'} file(s) failed.`
+                  : job?.state === 'cancelled' ? 'Restore was cancelled.' : 'Restore did not complete cleanly.');
               dialog.querySelector('#saveManifestStatus').textContent = reason;
-              notify(job?.state === 'cancelled' || job?.state === 'partial' ? 'warning' : 'error', reason);
+              notify(job?.state === 'cancelled' || partialFailure || truncatedNoCounts ? 'warning' : 'error', reason);
               return;
             }
           }

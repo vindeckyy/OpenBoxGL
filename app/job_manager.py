@@ -611,6 +611,7 @@ class JobManager:
         backoff_seconds=1.0,
         operation_type: str | None = None,
         input_data: dict | None = None,
+        on_unscheduled: Callable[[], None] | None = None,
     ):
         name = str(name).strip()
         if not name:
@@ -628,63 +629,70 @@ class JobManager:
             raise ValueError("Job backoff must be finite and non-negative.")
         backoff_seconds = min(backoff_seconds, MAX_BACKOFF_SECONDS)
         superseded = None
+        reused = None
         with self._lock:
             current = self._jobs.get(name, {})
             if current.get("state") in {"queued", "running"} and not replace:
-                return dict(current)
-            if replace and current.get("job_id"):
-                if current["job_id"] in self._inflight and len(self._inflight) >= self._max_jobs:
-                    raise RuntimeError("The background job queue is full.")
-                old_event = self._cancel_events.get(current["job_id"])
-                if old_event:
-                    old_event.set()
-                if current.get("state") in {"queued", "running"}:
-                    # Close the operation this job owns *here*. The job is
-                    # dropped from _jobs on the next line, so the worker's
-                    # `current.get("job_id") != job_id` check makes _run_job
-                    # return immediately -- before the notification that marks
-                    # the operation terminal. Without this, a superseded job's
-                    # operation row stays queued/running forever, spinner
-                    # included. The health rescan submits with replace=True, so
-                    # a user-initiated library scan could strand one.
-                    superseded = dict(current)
-                    superseded.update({"state": "cancelled", "finished_at": _now()})
-                    self._archive(superseded)
-            self._jobs.pop(name, None)
-            self._prune_finished_locked()
-            if len(self._inflight) >= self._max_jobs:
-                raise RuntimeError("The background job queue is full.")
-            if operation_type or input_data:
-                service = _get_operation_service()
-                operation = service.create(
-                    operation_type=operation_type or operation_type_for_name(name),
-                    title=operation_title_for_name(name),
-                    input_data=input_data or {},
-                )
+                reused = dict(current)
             else:
-                operation = self._create_operation(name)
-            job_id = operation["job_id"]
-            job = {
-                "job_id": job_id,
-                "name": name,
-                "state": "queued",
-                "type": operation.get("type", operation_type_for_name(name)),
-                "started_at": "",
-                "finished_at": "",
-                "created_at": _now(),
-                "error": "",
-                "attempt": 0,
-                "max_attempts": max_attempts,
-                "duration_seconds": 0,
-                "can_cancel": operation.get("can_cancel", True),
-                "can_retry": operation.get("can_retry", False),
-                "can_resume": operation.get("can_resume", False),
-            }
-            cancel_event = JobContext(self, name, job_id)
-            self._jobs[name] = job
-            self._names_by_id[job_id] = name
-            self._cancel_events[job_id] = cancel_event
-            self._inflight.add(job_id)
+                if replace and current.get("job_id"):
+                    if current["job_id"] in self._inflight and len(self._inflight) >= self._max_jobs:
+                        raise RuntimeError("The background job queue is full.")
+                    old_event = self._cancel_events.get(current["job_id"])
+                    if old_event:
+                        old_event.set()
+                    if current.get("state") in {"queued", "running"}:
+                        # Close the operation this job owns *here*. The job is
+                        # dropped from _jobs on the next line, so the worker's
+                        # `current.get("job_id") != job_id` check makes _run_job
+                        # return immediately -- before the notification that marks
+                        # the operation terminal. Without this, a superseded job's
+                        # operation row stays queued/running forever, spinner
+                        # included. The health rescan submits with replace=True, so
+                        # a user-initiated library scan could strand one.
+                        superseded = dict(current)
+                        superseded.update({"state": "cancelled", "finished_at": _now()})
+                        self._archive(superseded)
+                self._jobs.pop(name, None)
+                self._prune_finished_locked()
+                if len(self._inflight) >= self._max_jobs:
+                    raise RuntimeError("The background job queue is full.")
+                if operation_type or input_data:
+                    service = _get_operation_service()
+                    operation = service.create(
+                        operation_type=operation_type or operation_type_for_name(name),
+                        title=operation_title_for_name(name),
+                        input_data=input_data or {},
+                    )
+                else:
+                    operation = self._create_operation(name)
+                job_id = operation["job_id"]
+                job = {
+                    "job_id": job_id,
+                    "name": name,
+                    "state": "queued",
+                    "type": operation.get("type", operation_type_for_name(name)),
+                    "started_at": "",
+                    "finished_at": "",
+                    "created_at": _now(),
+                    "error": "",
+                    "attempt": 0,
+                    "max_attempts": max_attempts,
+                    "duration_seconds": 0,
+                    "can_cancel": operation.get("can_cancel", True),
+                    "can_retry": operation.get("can_retry", False),
+                    "can_resume": operation.get("can_resume", False),
+                }
+                cancel_event = JobContext(self, name, job_id)
+                self._jobs[name] = job
+                self._names_by_id[job_id] = name
+                self._cancel_events[job_id] = cancel_event
+                self._inflight.add(job_id)
+
+        if reused is not None:
+            if on_unscheduled is not None:
+                on_unscheduled()
+            return reused
 
         if superseded is not None:
             # Outside the lock: _notify syncs the operation row and calls the
@@ -740,7 +748,11 @@ class JobManager:
                     result = worker(cancel_event) if accepts_context else worker()
                     if cancel_event.is_set():
                         state = "cancelled"
-                        result = {}
+                        if isinstance(result, dict):
+                            result = dict(result)
+                            result.setdefault("cancelled", True)
+                        else:
+                            result = {}
                     else:
                         state = "done"
                     notification = None

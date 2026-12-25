@@ -500,6 +500,7 @@ pub fn start_game_with_options(
 
     let launch_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let shots_before = game_screenshots_set(&game);
+    let launch_save_paths_fp = openbox_runtime::save_paths_fingerprint(&game);
 
     // Phase 2: Atomically reserve the stable game ID before launch preparation.
     // Released automatically by `pending_guard` on any failure path.
@@ -638,6 +639,7 @@ pub fn start_game_with_options(
     let started_sup = started_iso.clone();
     let start_tok_sup = start_tok.clone();
     let shots_sup = shots_before;
+    let save_fp_sup = launch_save_paths_fp.clone();
     let lease_sup = Arc::clone(&lease);
     let gate_sup = Arc::clone(&start_gate);
     let control_sup = Arc::clone(&control);
@@ -682,6 +684,7 @@ pub fn start_game_with_options(
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &shots_sup,
+                save_paths_fingerprint: Some(&save_fp_sup),
             });
             mark_done(&done_sup);
         })
@@ -716,6 +719,7 @@ pub fn start_game_with_options(
         "status": SESSION_ACTIVE,
         "paused": false,
         "precedence": plan.precedence,
+        "save_paths_fingerprint": launch_save_paths_fp,
     });
 
     // Phase 6: Persist active session & first-play updates BEFORE registering `running`
@@ -837,6 +841,7 @@ struct FinalizeArgs<'a> {
     seconds: i64,
     lease: Option<&'a PerfLease>,
     shots_before: &'a HashSet<String>,
+    save_paths_fingerprint: Option<&'a str>,
 }
 
 /// Single-owner finalization path per `launch_id` shared by live supervisors,
@@ -853,6 +858,7 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         seconds,
         lease,
         shots_before,
+        save_paths_fingerprint,
     } = args;
 
     if !app.claim_session_finalizer(launch_id) {
@@ -1056,6 +1062,10 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         outcome: outcome.clone(),
         history_enabled,
         recap_enabled,
+        save_paths_fingerprint: save_paths_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
     let hook_extras = app.invoke_post_session_hook(&post_event);
 
@@ -1426,6 +1436,12 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
         perf_profile.clone(),
         !perf_profile.is_empty(),
     ));
+    let saved_fp = obj
+        .get("save_paths_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let identity_map = obj.clone();
 
     let control = WaitControl::new();
@@ -1437,6 +1453,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
     let gname_sup = gname.clone();
     let plat_sup = plat.clone();
     let started_sup = started_at.clone();
+    let saved_fp_sup = saved_fp.clone();
     let lease_sup = Arc::clone(&lease);
     let control_sup = Arc::clone(&control);
     let done_sup = Arc::clone(&done);
@@ -1481,6 +1498,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &empty_shots,
+                save_paths_fingerprint: saved_fp_sup.as_deref(),
             });
             mark_done(&done_sup);
         })
@@ -1506,6 +1524,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
             seconds: 0,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            save_paths_fingerprint: saved_fp.as_deref(),
         });
     }
 }
@@ -1657,6 +1676,11 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let saved_fp = s
+            .get("save_paths_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         let lease = PerfLease::new(perf_profile.clone(), !perf_profile.is_empty());
         let seconds = (jiff::Timestamp::now().as_second() - started_secs).max(0);
         finalize_session_once(FinalizeArgs {
@@ -1670,6 +1694,7 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
             seconds,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            save_paths_fingerprint: saved_fp,
         });
     }
 
@@ -1836,6 +1861,7 @@ mod tests {
             seconds: 45,
             lease: None,
             shots_before: &empty_shots,
+            save_paths_fingerprint: None,
         });
         let after = app.load_state().unwrap();
         assert_eq!(

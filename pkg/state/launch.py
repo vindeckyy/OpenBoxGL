@@ -1120,6 +1120,27 @@ def finish_session(launch_id, game_index, started, process, lease):
                             keep_vault = settings.get("save_vault_keep", 5)
                             vault_lid = launch_id if history_on else None
                             if jm is not None:
+                                job_name = f"save-vault-snapshot:{gid_close or 'game'}"
+                                prev_snap = jm.snapshot(job_name) if hasattr(jm, "snapshot") else {}
+                                prev_active_jid = (
+                                    str(prev_snap.get("job_id") or "")
+                                    if isinstance(prev_snap, dict) and prev_snap.get("state") in {"queued", "running"}
+                                    else ""
+                                )
+                                vault_worker_released = {"done": False}
+                                vault_unscheduled = {"flag": False}
+
+                                def _release_vault_worker():
+                                    with worker_lock:
+                                        if vault_worker_released["done"]:
+                                            return
+                                        vault_worker_released["done"] = True
+                                    _release_once()
+
+                                def _mark_unscheduled():
+                                    vault_unscheduled["flag"] = True
+                                    _release_vault_worker()
+
                                 active_workers["n"] += 1
                                 vault_game_copy = copy.deepcopy(fresh_game)
 
@@ -1173,20 +1194,38 @@ def finish_session(launch_id, game_index, started, process, lease):
                                         )
                                         raise
                                     finally:
-                                        _release_once()
+                                        _release_vault_worker()
 
-                                submitted = jm.submit(f"save-vault-snapshot:{gid_close or 'game'}", _vault_worker)
-                                jid_v = str(submitted.get("job_id") or "")
-                                if gid_close and token_id is not None and jid_v:
-                                    attach_save_op_job(gid_close, token_id, jid_v)
-                                vault_outcome = {
-                                    "status": "running",
-                                    "job_id": jid_v or None,
-                                    "snapshot_id": None,
-                                    "reason": "Backing up saves",
-                                    "captured_at": None,
-                                    "from_this_launch": True,
-                                }
+                                try:
+                                    try:
+                                        submitted = jm.submit(job_name, _vault_worker, on_unscheduled=_mark_unscheduled)
+                                    except TypeError:
+                                        submitted = jm.submit(job_name, _vault_worker)
+                                except Exception:
+                                    _release_vault_worker()
+                                    raise
+                                jid_v = str((submitted or {}).get("job_id") or "")
+                                if vault_unscheduled["flag"] or not jid_v or (prev_active_jid and jid_v == prev_active_jid):
+                                    _release_vault_worker()
+                                    vault_outcome = {
+                                        "status": "skipped",
+                                        "job_id": None,
+                                        "snapshot_id": None,
+                                        "reason": "Skipped because another Save Vault snapshot job is already running for this game.",
+                                        "captured_at": None,
+                                        "from_this_launch": False,
+                                    }
+                                else:
+                                    if gid_close and token_id is not None and jid_v:
+                                        attach_save_op_job(gid_close, token_id, jid_v)
+                                    vault_outcome = {
+                                        "status": "running",
+                                        "job_id": jid_v or None,
+                                        "snapshot_id": None,
+                                        "reason": "Backing up saves",
+                                        "captured_at": None,
+                                        "from_this_launch": True,
+                                    }
                             else:
                                 try:
                                     snap = vault_create_snapshot(

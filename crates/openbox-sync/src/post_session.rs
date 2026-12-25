@@ -20,7 +20,6 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use openbox_runtime::{AppState, SaveOperationConflict};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::save_vault::{
     CreateSnapshotOptions, DEFAULT_KEEP, clamp_keep, create_snapshot_with_options,
@@ -59,26 +58,7 @@ impl PostSessionSaveResult {
 /// Deterministic SHA-256 fingerprint of a game's configured `save_paths`.
 /// Used to detect changed save mappings between launch/enqueue and worker execution.
 pub fn save_paths_fingerprint(game: &Value) -> String {
-    let mut paths: Vec<String> = game
-        .get("save_paths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    paths.sort();
-    paths.dedup();
-    let mut hasher = Sha256::new();
-    for p in paths {
-        hasher.update(p.as_bytes());
-        hasher.update(b"\0");
-    }
-    hex::encode(hasher.finalize())
+    openbox_runtime::save_paths_fingerprint(game)
 }
 
 fn has_explicit_save_paths(game: &Value) -> bool {

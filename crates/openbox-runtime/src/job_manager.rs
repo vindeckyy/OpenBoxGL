@@ -868,12 +868,13 @@ impl JobManager {
             {
                 match run_res {
                     Ok(Ok(val)) => {
+                        for (k, v) in bounded_result(val) {
+                            cur.insert(k, v);
+                        }
                         if cancel_flag.load(Ordering::Acquire) {
+                            cur.insert("cancelled".into(), Value::Bool(true));
                             cur.insert("state".into(), Value::String("cancelled".to_owned()));
                         } else {
-                            for (k, v) in bounded_result(val) {
-                                cur.insert(k, v);
-                            }
                             cur.insert("state".into(), Value::String("done".to_owned()));
                         }
                     }
@@ -1221,5 +1222,63 @@ mod tests {
         let _g1_again = reg
             .try_reserve_save_op("g-1", "restoring_saves", "", "Restoring saves", true, None)
             .expect("g-1 released after drop");
+    }
+
+    #[tokio::test]
+    async fn cancelled_mid_write_restore_preserves_safety_snapshot_counts_and_failure_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(OperationService::new(dir.path()));
+        let jm = JobManager::new(Arc::clone(&ops));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_w = Arc::clone(&started);
+
+        let submitted = jm
+            .submit(
+                "save-vault-restore:g-cancel-mid",
+                false,
+                Some("saves.restore"),
+                None,
+                move |ctx| {
+                    started_w.notify_one();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while !ctx.is_cancelled() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(json!({
+                        "snapshot_id": "snap-1",
+                        "safety_snapshot_id": "snap-safe-cancel",
+                        "cancelled": true,
+                        "counts": {"restored": 2, "unchanged": 0, "removed": 0, "error": 1},
+                        "failure_sample": [{"relpath": "slot2.sav", "error": "write interrupted"}],
+                    }))
+                },
+            )
+            .unwrap();
+        let jid = submitted["job_id"].as_str().unwrap().to_owned();
+        started.notified().await;
+        assert!(jm.cancel_by_id(&jid));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let op = loop {
+            if let Some(op) = ops.get(&jid)
+                && op["state"] == "cancelled"
+            {
+                break op;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(op["state"], json!("cancelled"));
+        assert_eq!(op["result"]["cancelled"], json!(true));
+        assert_eq!(
+            op["result"]["safety_snapshot_id"],
+            json!("snap-safe-cancel")
+        );
+        assert_eq!(op["result"]["counts"]["restored"], json!(2));
+        assert_eq!(op["result"]["counts"]["error"], json!(1));
+        assert_eq!(
+            op["result"]["failure_sample"][0]["relpath"],
+            json!("slot2.sav")
+        );
     }
 }

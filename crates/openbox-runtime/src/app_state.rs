@@ -12,6 +12,7 @@ use openbox_store::{JsonStateStore, OperationService, PRIMARY_NAME, SqliteReadMo
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 fn generate_token_hex() -> String {
@@ -235,6 +236,34 @@ pub struct PostSessionEvent {
     pub outcome: SessionExitOutcome,
     pub history_enabled: bool,
     pub recap_enabled: bool,
+    /// Deterministic SHA-256 fingerprint of the game's `save_paths` captured at launch time.
+    pub save_paths_fingerprint: Option<String>,
+}
+
+/// Deterministic SHA-256 fingerprint of a game's configured `save_paths`.
+/// Shared between session launch (`openbox-emulators`) and post-session backups (`openbox-sync`)
+/// to detect save-mapping edits made while a session is running.
+pub fn save_paths_fingerprint(game: &Value) -> String {
+    let mut paths: Vec<String> = game
+        .get("save_paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths.dedup();
+    let mut hasher = Sha256::new();
+    for p in paths {
+        hasher.update(p.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Narrow post-session callback registered at CLI bootstrap (e.g. for Save Vault / ZIP on-close).

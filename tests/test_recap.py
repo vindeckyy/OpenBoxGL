@@ -844,6 +844,40 @@ class RecapStoreTest(RecapBase):
         _wait_all(self.sse.last_session_recap()["vault"]["job_id"])
         self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "failed")
 
+        # 9. Reservation MUST be released when jm.submit raises OR reuses an already-running job
+        from pkg.state.registry import active_save_op
+
+        self._seed_running(launch_id="lid-jm-suberr", game_name="Edge Game")
+        with (
+            mock.patch("webapp_state.JOB_MANAGER", jm),
+            mock.patch.object(jm, "submit", side_effect=RuntimeError("queue full")),
+        ):
+            self._finish(launch_id="lid-jm-suberr")
+        self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "failed")
+        self.assertIsNone(active_save_op(gid))
+
+        import threading
+        hold_ev = threading.Event()
+        entered_ev = threading.Event()
+
+        def _hold_job(_ctx):
+            entered_ev.set()
+            hold_ev.wait(3.0)
+            return {"snapshot_id": "pre-existing"}
+
+        existing = jm.submit(f"save-vault-snapshot:{gid}", _hold_job)
+        self.assertTrue(entered_ev.wait(2.0))
+        try:
+            self._seed_running(launch_id="lid-jm-reused", game_name="Edge Game")
+            with mock.patch("webapp_state.JOB_MANAGER", jm):
+                self._finish(launch_id="lid-jm-reused")
+            # Reused pre-existing job MUST NOT leak SAVE_OPERATIONS[gid]
+            self.assertIsNone(active_save_op(gid))
+            self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "skipped")
+        finally:
+            hold_ev.set()
+            _wait_all(existing["job_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

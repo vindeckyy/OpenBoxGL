@@ -447,5 +447,28 @@ mod tests {
         assert_ne!(err_other.code, "SAVE_OPERATION_IN_PROGRESS");
 
         drop(guard);
+
+        // Verify start_game captures launch-time save_paths_fingerprint onto PostSessionEvent
+        let save_dir = dir.path().join("saves_orig");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        st["games"][0]["save_paths"] = json!([save_dir.to_string_lossy()]);
+        app.store.save(&st).unwrap();
+        let expected_fp = openbox_runtime::save_paths_fingerprint(&st["games"][0]);
+        let seen_fp = std::sync::Arc::new(parking_lot::Mutex::new(None::<Option<String>>));
+        let seen_fp_w = std::sync::Arc::clone(&seen_fp);
+        app.set_post_session_hook(std::sync::Arc::new(move |_app, ev| {
+            *seen_fp_w.lock() = Some(ev.save_paths_fingerprint.clone());
+            None
+        }));
+        let _started = start_game(&app, 0, "g-1").expect("launch /bin/true");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let captured = loop {
+            if let Some(fp) = seen_fp.lock().clone() {
+                break fp;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(captured.as_deref(), Some(expected_fp.as_str()));
     }
 }

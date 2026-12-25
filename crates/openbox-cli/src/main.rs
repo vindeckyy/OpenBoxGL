@@ -300,7 +300,7 @@ fn main() {
                     launch_id: ev.launch_id.clone(),
                     reliable_exit: ev.outcome.is_confirmed_exit(),
                     unreliable_reason: ev.outcome.reason.clone().unwrap_or_default(),
-                    expected_save_paths_fingerprint: None,
+                    expected_save_paths_fingerprint: ev.save_paths_fingerprint.clone(),
                 },
             );
             Some(res.to_recap_patch())
