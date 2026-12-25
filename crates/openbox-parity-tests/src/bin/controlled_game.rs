@@ -177,7 +177,22 @@ fn main() {
             // Put detached game in its own process group so it outlives the wrapper cleanly.
             cmd.process_group(0);
         }
-        if let Ok(child) = cmd.spawn()
+        let mut spawned = None;
+        for attempt in 0..20 {
+            match cmd.spawn() {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(child) = spawned
             && let Some(ref pid_file) = wrapper_child_pid_file
         {
             let body = format!(r#"{{"pid":{}}}"#, child.id());
