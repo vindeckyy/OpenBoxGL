@@ -4,14 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 
 use jiff::Timestamp;
 use openbox_core::ApiError;
 use openbox_io::{atomic_write_text, fsync_directory};
 use openbox_platform::user_symlink_component;
+use openbox_runtime::ProcessRegistry;
 use parking_lot::ReentrantMutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -34,6 +35,43 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_SNAPSHOT_FILES: usize = 5_000;
 pub const SIZE_WARNING_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const PREVIEW_BUCKET_LIMIT: usize = 200;
+pub const FAILURE_SAMPLE_LIMIT: usize = 25;
+
+pub struct CreateSnapshotOptions<'a, 'b> {
+    pub trigger: &'a str,
+    pub include_shared: Option<bool>,
+    pub home: Option<&'a Path>,
+    pub keep: Option<usize>,
+    /// Server-issued launch_id carried ONLY on close-triggered snapshots when history is enabled.
+    pub launch_id: Option<&'a str>,
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub progress_cb: Option<&'b mut dyn FnMut(usize, usize)>,
+}
+
+impl Default for CreateSnapshotOptions<'_, '_> {
+    fn default() -> Self {
+        Self {
+            trigger: "manual",
+            include_shared: None,
+            home: None,
+            keep: Some(DEFAULT_KEEP),
+            launch_id: None,
+            cancel_flag: None,
+            progress_cb: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct RestoreSnapshotOptions<'a, 'b> {
+    pub dry_run: bool,
+    pub skip_safety: bool,
+    pub include_removals: bool,
+    pub expected_preview_digest: Option<&'a str>,
+    pub home: Option<&'a Path>,
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub progress_cb: Option<&'b mut dyn FnMut(usize, usize)>,
+}
 
 static VAULT_LOCK: LazyLock<ReentrantMutex<()>> = LazyLock::new(|| ReentrantMutex::new(()));
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -521,7 +559,7 @@ pub fn rebuild_index(data_dir: &Path, last_auto_at: &str) -> Value {
                     .get("trigger")
                     .and_then(Value::as_str)
                     .unwrap_or("manual");
-                entries.push(json!({
+                let mut entry = json!({
                     "id": id,
                     "game_id": raw.get("game_id").and_then(Value::as_str).unwrap_or(""),
                     "game_key": gname,
@@ -533,7 +571,17 @@ pub fn rebuild_index(data_dir: &Path, last_auto_at: &str) -> Value {
                     "bytes": raw.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                     "sha256": digest,
                     "exempt_from_prune": trigger == "pre-restore",
-                }));
+                });
+                if let Some(lid) = raw
+                    .get("launch_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert("launch_id".into(), Value::String(lid.to_owned()));
+                }
+                entries.push(entry);
             }
         }
     }
@@ -713,13 +761,43 @@ pub fn create_snapshot(
     include_shared: Option<bool>,
     home: Option<&Path>,
     keep: Option<usize>,
-    mut progress_cb: Option<&mut dyn FnMut(usize, usize)>,
+    progress_cb: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Value, ApiError> {
-    let trig = match trigger {
-        "manual" | "session_close" | "auto" | "pre-restore" => trigger,
+    create_snapshot_with_options(
+        data_dir,
+        game,
+        CreateSnapshotOptions {
+            trigger,
+            include_shared,
+            home,
+            keep,
+            launch_id: None,
+            cancel_flag: None,
+            progress_cb,
+        },
+    )
+}
+
+pub fn create_snapshot_with_options(
+    data_dir: &Path,
+    game: &Value,
+    mut opts: CreateSnapshotOptions<'_, '_>,
+) -> Result<Value, ApiError> {
+    if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ApiError::new(
+            409,
+            "JOB_CANCELLED",
+            "Save Vault snapshot was cancelled.",
+        ));
+    }
+    let trig = match opts.trigger {
+        "manual" | "session_close" | "auto" | "pre-restore" => opts.trigger,
         _ => "manual",
     };
-    let inc_shared = include_shared.unwrap_or(matches!(trig, "manual" | "pre-restore"));
+    let inc_shared = opts
+        .include_shared
+        .unwrap_or(matches!(trig, "manual" | "pre-restore"));
+    let clean_launch_id = opts.launch_id.map(str::trim).filter(|s| !s.is_empty());
     let vault_dir = vault_dir_for(data_dir);
     let game_key = game_vault_key(game);
     let snap_id = new_snapshot_id();
@@ -729,7 +807,7 @@ pub fn create_snapshot(
     let _sync_guard = SAVE_SYNC_LOCK.lock();
     let _vault_guard = VAULT_LOCK.lock();
 
-    let roots = resolve_game_save_roots(game, inc_shared, home)?;
+    let roots = resolve_game_save_roots(game, inc_shared, opts.home)?;
     let items = collect_root_files(&roots)?;
     let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let suffix = &snap_id[snap_id.len().saturating_sub(4)..];
@@ -747,6 +825,13 @@ pub fn create_snapshot(
         let mut total_bytes: u64 = 0;
         let total_items = items.len();
         for (idx, item) in items.iter().enumerate() {
+            if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(ApiError::new(
+                    409,
+                    "JOB_CANCELLED",
+                    "Save Vault snapshot was cancelled before commit.",
+                ));
+            }
             let dest = staging_dir.join(&item.archive_rel);
             let digest = copy_with_sha256(&item.source_path, &dest)?;
             total_bytes = total_bytes.saturating_add(item.size);
@@ -759,9 +844,17 @@ pub fn create_snapshot(
                 "mode": item.mode,
                 "sha256": digest,
             }));
-            if let Some(cb) = progress_cb.as_deref_mut() {
+            if let Some(cb) = opts.progress_cb.as_deref_mut() {
                 cb(idx + 1, total_items);
             }
+        }
+
+        if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ApiError::new(
+                409,
+                "JOB_CANCELLED",
+                "Save Vault snapshot was cancelled before commit.",
+            ));
         }
 
         let game_id = game.get("game_id").and_then(Value::as_str).unwrap_or("");
@@ -770,7 +863,7 @@ pub fn create_snapshot(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("Untitled");
-        let manifest = json!({
+        let mut manifest = json!({
             "format": SNAPSHOT_FORMAT,
             "id": snap_id,
             "game_id": game_id,
@@ -781,6 +874,11 @@ pub fn create_snapshot(
             "files": manifest_files,
             "bytes": total_bytes,
         });
+        if let Some(lid) = clean_launch_id
+            && let Some(obj) = manifest.as_object_mut()
+        {
+            obj.insert("launch_id".into(), Value::String(lid.to_owned()));
+        }
         let manifest_text = serde_json::to_string_pretty(&manifest)
             .map_err(|e| ApiError::internal(e.to_string()))?
             + "\n";
@@ -790,11 +888,18 @@ pub fn create_snapshot(
         atomic_write_text(&staging_dir.join(SNAPSHOT_FILE_NAME), &manifest_text, 0o600)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         fsync_directory(&staging_dir);
+        if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ApiError::new(
+                409,
+                "JOB_CANCELLED",
+                "Save Vault snapshot was cancelled before commit.",
+            ));
+        }
         fs::rename(&staging_dir, &final_dir).map_err(|e| ApiError::internal(e.to_string()))?;
         fsync_directory(&game_dir);
 
         let mut index = load_index(data_dir);
-        let entry = json!({
+        let mut entry = json!({
             "id": snap_id,
             "game_id": game_id,
             "game_key": game_key,
@@ -807,6 +912,11 @@ pub fn create_snapshot(
             "sha256": manifest_sha,
             "exempt_from_prune": trig == "pre-restore",
         });
+        if let Some(lid) = clean_launch_id
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("launch_id".into(), Value::String(lid.to_owned()));
+        }
         let mut snaps = vec![entry.clone()];
         if let Some(existing) = index.get("snapshots").and_then(Value::as_array) {
             for row in existing {
@@ -818,7 +928,7 @@ pub fn create_snapshot(
         if let Some(obj) = index.as_object_mut() {
             obj.insert("snapshots".into(), Value::Array(snaps));
         }
-        let pruned = if let Some(k) = keep
+        let pruned = if let Some(k) = opts.keep
             && trig != "pre-restore"
         {
             prune_game_snapshots_locked(&vault_dir, &mut index, &game_key, k)
@@ -826,7 +936,7 @@ pub fn create_snapshot(
             0
         };
         write_index_locked(&vault_dir, &index)?;
-        Ok(json!({
+        let mut result = json!({
             "snapshot_id": snap_id,
             "game_id": game_id,
             "game_key": game_key,
@@ -836,7 +946,13 @@ pub fn create_snapshot(
             "bytes": total_bytes,
             "pruned": pruned,
             "snapshot": entry,
-        }))
+        });
+        if let Some(lid) = clean_launch_id
+            && let Some(obj) = result.as_object_mut()
+        {
+            obj.insert("launch_id".into(), Value::String(lid.to_owned()));
+        }
+        Ok(result)
     })();
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -845,18 +961,50 @@ pub fn create_snapshot(
 }
 
 pub fn list_snapshots(data_dir: &Path, game_id: &str) -> Vec<Value> {
+    list_snapshots_filtered(data_dir, game_id, None)
+}
+
+/// List snapshots optionally filtered by `game_id` and/or exact `launch_id`.
+/// When `launch_id` is supplied, requires BOTH non-empty `game_id` and exact `launch_id` match
+/// (a manual, pruned, or older snapshot without that link is never a match).
+pub fn list_snapshots_filtered(
+    data_dir: &Path,
+    game_id: &str,
+    launch_id: Option<&str>,
+) -> Vec<Value> {
     let index = load_index(data_dir);
     let mut rows = index
         .get("snapshots")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let wanted = game_id.trim();
-    if !wanted.is_empty() {
-        rows.retain(|r| r.get("game_id").and_then(Value::as_str) == Some(wanted));
+    let wanted_game = game_id.trim();
+    if let Some(lid) = launch_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if wanted_game.is_empty() {
+            return Vec::new();
+        }
+        rows.retain(|r| {
+            r.get("game_id").and_then(Value::as_str) == Some(wanted_game)
+                && r.get("launch_id").and_then(Value::as_str) == Some(lid)
+        });
+    } else if !wanted_game.is_empty() {
+        rows.retain(|r| r.get("game_id").and_then(Value::as_str) == Some(wanted_game));
     }
     sort_entries_desc(&mut rows);
     rows
+}
+
+/// Strictly join a Moment/session to a Vault snapshot by BOTH stable `game_id` AND `launch_id`.
+/// A manual, pruned, or older snapshot without that exact link never matches.
+pub fn find_snapshot_for_launch(data_dir: &Path, game_id: &str, launch_id: &str) -> Option<Value> {
+    let gid = game_id.trim();
+    let lid = launch_id.trim();
+    if gid.is_empty() || lid.is_empty() {
+        return None;
+    }
+    list_snapshots_filtered(data_dir, gid, Some(lid))
+        .into_iter()
+        .next()
 }
 
 pub fn vault_summary_readonly(data_dir: &Path) -> Value {
@@ -1004,8 +1152,134 @@ fn locate_snapshot(
     Ok((entry, snap_dir, manifest))
 }
 
+fn current_allowed_save_roots(
+    game: &Value,
+    home: Option<&Path>,
+) -> Result<HashSet<PathBuf>, ApiError> {
+    let mut allowed = HashSet::new();
+    if let Some(configured) = game.get("save_paths").and_then(Value::as_array) {
+        for raw in configured {
+            if let Some(text) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let expanded = expand_user_path(text);
+                reject_symlinks(&expanded)?;
+                allowed.insert(resolve_non_strict(&expanded));
+            }
+        }
+    }
+    let mut discovered = discover_save_paths(game, home);
+    discovered.extend(extra_save_candidates(game, home));
+    for item in discovered {
+        if let Some(text) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_user_path(text);
+            if reject_symlinks(&expanded).is_ok() {
+                allowed.insert(resolve_non_strict(&expanded));
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+fn verify_manifest_roots_match_game(
+    game: &Value,
+    manifest: &Value,
+    home: Option<&Path>,
+) -> Result<(), ApiError> {
+    let allowed = current_allowed_save_roots(game, home)?;
+    let Some(m_roots) = manifest.get("roots").and_then(Value::as_array) else {
+        return Err(ApiError::vault_path_escape(
+            "Snapshot manifest has no save roots.",
+        ));
+    };
+    if m_roots.is_empty() {
+        return Err(ApiError::vault_path_escape(
+            "Snapshot manifest has no save roots.",
+        ));
+    }
+    for r in m_roots {
+        let raw_str = r.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        if raw_str.is_empty() {
+            return Err(ApiError::vault_path_escape(
+                "Snapshot contains an empty save root.",
+            ));
+        }
+        let raw_path = expand_user_path(raw_str);
+        reject_symlinks(&raw_path)?;
+        let resolved = resolve_non_strict(&raw_path);
+        if !allowed.contains(&resolved) {
+            return Err(ApiError::vault_path_escape(
+                "Snapshot save root no longer matches this game's current save locations.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_snapshot_on_disk(
+    data_dir: &Path,
+    game: &Value,
+    snapshot_id: &str,
+) -> Result<(), ApiError> {
+    let (_entry, snap_dir, manifest) = locate_snapshot(data_dir, Some(game), snapshot_id)?;
+    let snap_dir_res = resolve_non_strict(&snap_dir);
+    let Some(files) = manifest.get("files").and_then(Value::as_array) else {
+        return Err(ApiError::vault_safety_snapshot_failed(
+            "Safety snapshot manifest is missing file entries.",
+        ));
+    };
+    for item in files {
+        let archive_rel = item
+            .get("archive_rel")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        validate_relpath(archive_rel)?;
+        let src = resolve_non_strict(&snap_dir.join(archive_rel));
+        if !src.starts_with(&snap_dir_res) {
+            return Err(ApiError::vault_safety_snapshot_failed(
+                "Safety snapshot path escaped vault directory.",
+            ));
+        }
+        let meta = fs::symlink_metadata(&src).map_err(|_| {
+            ApiError::vault_safety_snapshot_failed("Safety snapshot file is missing on disk.")
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ApiError::vault_safety_snapshot_failed(
+                "Safety snapshot file is not a regular file.",
+            ));
+        }
+        if let Some(expected_sha) = item.get("sha256").and_then(Value::as_str) {
+            let actual_sha = file_sha256(&src).map_err(|_| {
+                ApiError::vault_safety_snapshot_failed(
+                    "Safety snapshot file could not be verified.",
+                )
+            })?;
+            if actual_sha != expected_sha {
+                return Err(ApiError::vault_safety_snapshot_failed(
+                    "Safety snapshot file checksum verification failed.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result<Value, ApiError> {
+    diff_snapshot_with_options(data_dir, game, snapshot_id, false, None)
+}
+
+pub fn diff_snapshot_with_options(
+    data_dir: &Path,
+    game: &Value,
+    snapshot_id: &str,
+    include_removals: bool,
+    home: Option<&Path>,
+) -> Result<Value, ApiError> {
     let (_entry, _snap_dir, manifest) = locate_snapshot(data_dir, Some(game), snapshot_id)?;
+    verify_manifest_roots_match_game(game, &manifest, home)?;
     let mut roots: HashMap<i64, &Value> = HashMap::new();
     if let Some(arr) = manifest.get("roots").and_then(Value::as_array) {
         for r in arr {
@@ -1020,6 +1294,7 @@ pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result
     let mut unchanged = Vec::new();
     let mut removed = Vec::new();
     let mut expected_targets: HashSet<PathBuf> = HashSet::new();
+    let mut digest_rows: Vec<String> = Vec::new();
 
     if let Some(files) = manifest.get("files").and_then(Value::as_array) {
         for item in files {
@@ -1036,6 +1311,7 @@ pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result
                 .unwrap_or(false);
             let target = resolve_contained_target(&root_path, relpath, is_file)?;
             expected_targets.insert(target.clone());
+            let snap_sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
             let row_info = json!({
                 "path": target.to_string_lossy(),
                 "relpath": relpath,
@@ -1043,19 +1319,22 @@ pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result
             });
             if !target.exists() {
                 added.push(row_info);
+                digest_rows.push(format!("A|{root_idx}|{relpath}|{snap_sha}|missing"));
                 continue;
             }
             let live_hash =
                 file_sha256(&target).map_err(|e| ApiError::vault_path_escape(e.to_string()))?;
             if item.get("sha256").and_then(Value::as_str) == Some(live_hash.as_str()) {
                 unchanged.push(row_info);
+                digest_rows.push(format!("U|{root_idx}|{relpath}|{snap_sha}|{live_hash}"));
             } else {
                 changed.push(row_info);
+                digest_rows.push(format!("C|{root_idx}|{relpath}|{snap_sha}|{live_hash}"));
             }
         }
     }
 
-    for root_info in roots.values() {
+    for (root_idx, root_info) in &roots {
         let root_path = PathBuf::from(root_info.get("path").and_then(Value::as_str).unwrap_or(""));
         if !root_path.exists() {
             continue;
@@ -1069,11 +1348,14 @@ pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result
             let res = resolve_non_strict(&root_path);
             if !expected_targets.contains(&res) && root_path.is_file() {
                 let sz = fs::metadata(&root_path).map(|m| m.len()).unwrap_or(0);
+                let live_hash = file_sha256(&root_path).unwrap_or_default();
+                let rel = root_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 removed.push(json!({
                     "path": root_path.to_string_lossy(),
-                    "relpath": root_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    "relpath": rel,
                     "size": sz,
                 }));
+                digest_rows.push(format!("R|{root_idx}|{rel}|{sz}|{live_hash}"));
             }
         } else {
             let mut stack = vec![root_path.clone()];
@@ -1108,18 +1390,38 @@ pub fn diff_snapshot(data_dir: &Path, game: &Value, snapshot_id: &str) -> Result
                         .ok()
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_default();
+                    let live_hash = file_sha256(&live).unwrap_or_default();
                     removed.push(json!({
                         "path": live.to_string_lossy(),
                         "relpath": rel,
                         "size": sz,
                     }));
+                    digest_rows.push(format!("R|{root_idx}|{rel}|{sz}|{live_hash}"));
                 }
             }
         }
     }
 
+    digest_rows.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(snapshot_id.as_bytes());
+    hasher.update(if include_removals {
+        b"|rem=1|"
+    } else {
+        b"|rem=0|"
+    });
+    for row in &digest_rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    let preview_digest = hex::encode(hasher.finalize());
+    let would_change =
+        !added.is_empty() || !changed.is_empty() || (include_removals && !removed.is_empty());
+
     Ok(json!({
         "snapshot_id": snapshot_id,
+        "preview_digest": preview_digest,
+        "would_change": would_change,
         "counts": {
             "added": added.len(),
             "changed": changed.len(),
@@ -1174,12 +1476,35 @@ pub fn restore_snapshot(
     dry_run: bool,
     skip_safety: bool,
     include_removals: bool,
-    mut progress_cb: Option<&mut dyn FnMut(usize, usize)>,
+    progress_cb: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Value, ApiError> {
+    restore_snapshot_with_options(
+        data_dir,
+        game,
+        snapshot_id,
+        RestoreSnapshotOptions {
+            dry_run,
+            skip_safety,
+            include_removals,
+            expected_preview_digest: None,
+            home: None,
+            cancel_flag: None,
+            progress_cb,
+        },
+    )
+}
+
+pub fn restore_snapshot_with_options(
+    data_dir: &Path,
+    game: &Value,
+    snapshot_id: &str,
+    mut opts: RestoreSnapshotOptions<'_, '_>,
 ) -> Result<Value, ApiError> {
     let _sync_guard = SAVE_SYNC_LOCK.lock();
     let _vault_guard = VAULT_LOCK.lock();
 
     let (_entry, snap_dir, manifest) = locate_snapshot(data_dir, Some(game), snapshot_id)?;
+    verify_manifest_roots_match_game(game, &manifest, opts.home)?;
     let mut roots: HashMap<i64, &Value> = HashMap::new();
     if let Some(arr) = manifest.get("roots").and_then(Value::as_array) {
         for r in arr {
@@ -1190,7 +1515,7 @@ pub fn restore_snapshot(
     }
 
     let snap_dir_res = resolve_non_strict(&snap_dir);
-    let mut planned: Vec<(&Value, PathBuf, PathBuf)> = Vec::new();
+    let mut planned: Vec<(&Value, PathBuf, PathBuf, String)> = Vec::new();
     if let Some(files) = manifest.get("files").and_then(Value::as_array) {
         for item in files {
             let root_idx = item.get("root").and_then(Value::as_i64).unwrap_or(0);
@@ -1218,12 +1543,27 @@ pub fn restore_snapshot(
                     "Snapshot source path escapes vault: {archive_rel}"
                 )));
             }
-            planned.push((item, src, dest));
+            planned.push((item, src, dest, relpath.to_owned()));
         }
     }
 
-    let diff = diff_snapshot(data_dir, game, snapshot_id)?;
-    if dry_run {
+    let diff = diff_snapshot_with_options(
+        data_dir,
+        game,
+        snapshot_id,
+        opts.include_removals,
+        opts.home,
+    )?;
+    let preview_digest = diff
+        .get("preview_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let would_change = diff
+        .get("would_change")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if opts.dry_run {
         let unch = diff
             .get("counts")
             .and_then(|c| c.get("unchanged"))
@@ -1233,22 +1573,136 @@ pub fn restore_snapshot(
             "snapshot_id": snapshot_id,
             "safety_snapshot_id": Value::Null,
             "dry_run": true,
+            "preview_digest": preview_digest,
+            "would_change": would_change,
             "diff": diff,
             "files": [],
             "counts": {"restored": 0, "unchanged": unch, "removed": 0, "error": 0},
         }));
     }
 
+    if let Some(expected) = opts
+        .expected_preview_digest
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && expected != preview_digest
+    {
+        return Err(ApiError::preview_stale(
+            "Live saves changed since preview. Review the updated diff before restoring.",
+        ));
+    }
+
+    if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ApiError::new(
+            409,
+            "JOB_CANCELLED",
+            "Restore was cancelled before modifying any live files.",
+        ));
+    }
+
+    // Precheck ALL snapshot source files and SHA-256 hashes BEFORE replacing ANY live file.
+    let mut precheck_errors: Vec<Value> = Vec::new();
+    let mut verified_planned: Vec<(&Value, PathBuf, PathBuf, String, String)> =
+        Vec::with_capacity(planned.len());
+    for (item, src, dest, relpath) in &planned {
+        let is_sym = src
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if !src.is_file() || is_sym {
+            precheck_errors.push(json!({
+                "path": dest.to_string_lossy(),
+                "relpath": relpath,
+                "status": "error",
+                "error": "Snapshot file missing or invalid.",
+            }));
+            continue;
+        }
+        match file_sha256(src) {
+            Ok(src_sha) => {
+                if item.get("sha256").and_then(Value::as_str) != Some(src_sha.as_str()) {
+                    precheck_errors.push(json!({
+                        "path": dest.to_string_lossy(),
+                        "relpath": relpath,
+                        "status": "error",
+                        "error": "Snapshot file checksum mismatch.",
+                    }));
+                } else {
+                    verified_planned.push((
+                        *item,
+                        src.clone(),
+                        dest.clone(),
+                        relpath.clone(),
+                        src_sha,
+                    ));
+                }
+            }
+            Err(e) => {
+                precheck_errors.push(json!({
+                    "path": dest.to_string_lossy(),
+                    "relpath": relpath,
+                    "status": "error",
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    if !precheck_errors.is_empty() {
+        let failure_sample: Vec<Value> = precheck_errors
+            .iter()
+            .take(FAILURE_SAMPLE_LIMIT)
+            .cloned()
+            .collect();
+        let error_cnt = precheck_errors.len();
+        return Ok(json!({
+            "snapshot_id": snapshot_id,
+            "safety_snapshot_id": Value::Null,
+            "dry_run": false,
+            "precheck_failed": true,
+            "partial_failure": false,
+            "cancelled": false,
+            "files": precheck_errors,
+            "failure_sample": failure_sample,
+            "counts": {
+                "restored": 0,
+                "unchanged": 0,
+                "removed": 0,
+                "error": error_cnt,
+            },
+        }));
+    }
+
+    // Verified mandatory safety snapshot before touching any live file when live files would change.
     let mut safety_snapshot_id: Option<String> = None;
-    if !skip_safety && any_live_files(&roots) {
-        match create_snapshot(data_dir, game, "pre-restore", Some(true), None, None, None) {
+    if !opts.skip_safety && would_change && any_live_files(&roots) {
+        match create_snapshot_with_options(
+            data_dir,
+            game,
+            CreateSnapshotOptions {
+                trigger: "pre-restore",
+                include_shared: Some(true),
+                home: opts.home,
+                keep: None,
+                launch_id: None,
+                cancel_flag: opts.cancel_flag,
+                progress_cb: None,
+            },
+        ) {
             Ok(safety) => {
-                safety_snapshot_id = safety
+                let sid = safety
                     .get("snapshot_id")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        ApiError::vault_safety_snapshot_failed(
+                            "Pre-restore safety snapshot returned no snapshot ID; live saves were left untouched.",
+                        )
+                    })?;
+                verify_snapshot_on_disk(data_dir, game, &sid)?;
+                safety_snapshot_id = Some(sid);
             }
-            Err(err) if err.code == "VAULT_NO_SAVES" => {
+            Err(err) if err.code == "NO_SAVES" || err.code == "VAULT_NO_SAVES" => {
                 safety_snapshot_id = None;
             }
             Err(err) => {
@@ -1261,40 +1715,31 @@ pub fn restore_snapshot(
     }
 
     let mut results = Vec::new();
+    let mut failure_sample = Vec::new();
     let mut restored_cnt = 0usize;
     let mut unchanged_cnt = 0usize;
     let mut removed_cnt = 0usize;
     let mut error_cnt = 0usize;
-    let total = planned.len();
+    let mut cancelled = false;
+    let total = verified_planned.len();
 
-    for (idx, (item, src, dest)) in planned.iter().enumerate() {
-        if let Some(cb) = progress_cb.as_deref_mut() {
+    for (idx, (item, src, dest, relpath, src_sha)) in verified_planned.iter().enumerate() {
+        if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
+            break;
+        }
+        if let Some(cb) = opts.progress_cb.as_deref_mut() {
             cb(idx + 1, total);
         }
-        let is_sym = src
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true);
-        if !src.is_file() || is_sym {
-            error_cnt += 1;
-            results.push(json!({
-                "path": dest.to_string_lossy(),
-                "status": "error",
-                "error": "Snapshot file missing or invalid.",
-            }));
-            continue;
-        }
         let res = (|| -> Result<bool, String> {
-            let src_sha = file_sha256(src).map_err(|e| e.to_string())?;
-            if item.get("sha256").and_then(Value::as_str) != Some(src_sha.as_str()) {
-                return Err("Snapshot file checksum mismatch.".to_owned());
-            }
             let dest_is_sym = dest
                 .symlink_metadata()
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
+            if dest_is_sym {
+                return Err("Destination path is a symlink.".to_owned());
+            }
             if dest.exists()
-                && !dest_is_sym
                 && dest.is_file()
                 && file_sha256(dest).ok().as_deref() == Some(src_sha.as_str())
             {
@@ -1311,7 +1756,6 @@ pub fn restore_snapshot(
                 .map_err(|e| e.to_string())?;
             let tmp_path = tmp.into_temp_path();
             let tmp_buf = tmp_path.to_path_buf();
-            // Keep so we can overwrite & rename
             let kept = tmp_path.keep().map_err(|e| e.to_string())?;
             let copy_res = copy_with_sha256(src, &kept).map_err(|e| e.message);
             if let Err(e) = copy_res {
@@ -1334,23 +1778,34 @@ pub fn restore_snapshot(
         match res {
             Ok(true) => {
                 restored_cnt += 1;
-                results.push(json!({"path": dest.to_string_lossy(), "status": "restored"}));
+                results.push(json!({"path": dest.to_string_lossy(), "relpath": relpath, "status": "restored"}));
             }
             Ok(false) => {
                 unchanged_cnt += 1;
-                results.push(json!({"path": dest.to_string_lossy(), "status": "unchanged"}));
+                results.push(json!({"path": dest.to_string_lossy(), "relpath": relpath, "status": "unchanged"}));
             }
             Err(err) => {
                 error_cnt += 1;
-                results
-                    .push(json!({"path": dest.to_string_lossy(), "status": "error", "error": err}));
+                let row = json!({"path": dest.to_string_lossy(), "relpath": relpath, "status": "error", "error": err});
+                if failure_sample.len() < FAILURE_SAMPLE_LIMIT {
+                    failure_sample.push(row.clone());
+                }
+                results.push(row);
             }
         }
     }
 
-    if include_removals && let Some(rem) = diff.get("removed").and_then(Value::as_array) {
+    if !cancelled
+        && opts.include_removals
+        && let Some(rem) = diff.get("removed").and_then(Value::as_array)
+    {
         for item in rem {
+            if opts.cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled = true;
+                break;
+            }
             let p = PathBuf::from(item.get("path").and_then(Value::as_str).unwrap_or(""));
+            let relpath = item.get("relpath").and_then(Value::as_str).unwrap_or("");
             let is_sym = p
                 .symlink_metadata()
                 .map(|m| m.file_type().is_symlink())
@@ -1359,22 +1814,31 @@ pub fn restore_snapshot(
                 match fs::remove_file(&p) {
                     Ok(()) => {
                         removed_cnt += 1;
-                        results.push(json!({"path": p.to_string_lossy(), "status": "removed"}));
+                        results.push(json!({"path": p.to_string_lossy(), "relpath": relpath, "status": "removed"}));
                     }
                     Err(e) => {
                         error_cnt += 1;
-                        results.push(json!({"path": p.to_string_lossy(), "status": "error", "error": e.to_string()}));
+                        let row = json!({"path": p.to_string_lossy(), "relpath": relpath, "status": "error", "error": e.to_string()});
+                        if failure_sample.len() < FAILURE_SAMPLE_LIMIT {
+                            failure_sample.push(row.clone());
+                        }
+                        results.push(row);
                     }
                 }
             }
         }
     }
 
+    let partial_failure = error_cnt > 0 && (restored_cnt > 0 || removed_cnt > 0);
     Ok(json!({
         "snapshot_id": snapshot_id,
         "safety_snapshot_id": safety_snapshot_id,
         "dry_run": false,
+        "precheck_failed": false,
+        "partial_failure": partial_failure,
+        "cancelled": cancelled,
         "files": results,
+        "failure_sample": failure_sample,
         "counts": {
             "restored": restored_cnt,
             "unchanged": unchanged_cnt,
@@ -1448,6 +1912,15 @@ pub fn run_auto_vault_pass(
     state: &Value,
     cancel_flag: Option<&AtomicBool>,
 ) -> Value {
+    run_auto_vault_pass_with_registry(data_dir, state, cancel_flag, None)
+}
+
+pub fn run_auto_vault_pass_with_registry(
+    data_dir: &Path,
+    state: &Value,
+    cancel_flag: Option<&AtomicBool>,
+    registry: Option<&Arc<ProcessRegistry>>,
+) -> Value {
     let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
     let keep = clamp_keep(
         settings.get("save_vault_keep").and_then(Value::as_i64),
@@ -1463,15 +1936,53 @@ pub fn run_auto_vault_pass(
     let mut errors: Vec<String> = Vec::new();
 
     for game in games {
-        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
             break;
         }
         if !game.is_object() || game.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
             continue;
         }
-        match create_snapshot(data_dir, game, "auto", Some(false), None, Some(keep), None) {
+        let gid = game
+            .get("game_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let _guard = if let Some(reg) = registry
+            && !gid.is_empty()
+        {
+            match reg.try_reserve_save_op(
+                gid,
+                "scheduled_vault",
+                "",
+                "Scheduled Save Vault snapshot",
+                true,
+                None,
+            ) {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        match create_snapshot_with_options(
+            data_dir,
+            game,
+            CreateSnapshotOptions {
+                trigger: "auto",
+                include_shared: Some(false),
+                home: None,
+                keep: Some(keep),
+                launch_id: None,
+                cancel_flag,
+                progress_cb: None,
+            },
+        ) {
             Ok(_) => snapshotted += 1,
-            Err(err) if err.code == "VAULT_NO_SAVES" => skipped += 1,
+            Err(err) if err.code == "NO_SAVES" || err.code == "VAULT_NO_SAVES" => skipped += 1,
+            Err(err) if err.code == "JOB_CANCELLED" => break,
             Err(err) => {
                 let name = game.get("name").and_then(Value::as_str).unwrap_or("game");
                 errors.push(format!("{name}: {}", err.message));

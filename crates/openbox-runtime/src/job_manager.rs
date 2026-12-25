@@ -145,21 +145,234 @@ fn now_iso() -> String {
     jiff::Timestamp::now().to_string()
 }
 
-fn bounded_result(result: Value) -> Map<String, Value> {
+pub const MAX_FAILURE_SAMPLE_ITEMS: usize = 25;
+pub const MAX_FAILURE_SAMPLE_STR_LEN: usize = 240;
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn compact_counts(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    let mut cleaned = Map::new();
+    for (k, v) in obj {
+        if let Some(n) = v.as_i64() {
+            cleaned.insert(k.clone(), Value::from(n));
+        } else if let Some(u) = v.as_u64() {
+            cleaned.insert(k.clone(), Value::from(u));
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(Value::Object(cleaned))
+    }
+}
+
+fn extract_failure_sample(obj: &Map<String, Value>) -> Vec<Value> {
+    let mut sample = Vec::new();
+    if let Some(existing) = obj.get("failure_sample").and_then(Value::as_array) {
+        for item in existing.iter().take(MAX_FAILURE_SAMPLE_ITEMS) {
+            match item {
+                Value::Object(m) => {
+                    let mut clean = Map::new();
+                    for k in ["path", "relpath", "error", "status"] {
+                        if let Some(s) = m.get(k).and_then(Value::as_str) {
+                            clean.insert(
+                                k.into(),
+                                Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+                            );
+                        }
+                    }
+                    if !clean.is_empty() {
+                        sample.push(Value::Object(clean));
+                    }
+                }
+                Value::String(s) => {
+                    sample.push(Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)));
+                }
+                _ => {}
+            }
+        }
+        if !sample.is_empty() {
+            return sample;
+        }
+    }
+    if let Some(files) = obj.get("files").and_then(Value::as_array) {
+        for item in files {
+            if sample.len() >= MAX_FAILURE_SAMPLE_ITEMS {
+                break;
+            }
+            if item.get("status").and_then(Value::as_str) == Some("error") {
+                let mut clean = Map::new();
+                for k in ["path", "relpath", "error"] {
+                    if let Some(s) = item.get(k).and_then(Value::as_str) {
+                        clean.insert(
+                            k.into(),
+                            Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+                        );
+                    }
+                }
+                if !clean.is_empty() {
+                    sample.push(Value::Object(clean));
+                }
+            }
+        }
+        if !sample.is_empty() {
+            return sample;
+        }
+    }
+    if let Some(errors) = obj.get("errors").and_then(Value::as_array) {
+        for err in errors.iter().take(MAX_FAILURE_SAMPLE_ITEMS) {
+            if let Some(s) = err.as_str() {
+                sample.push(Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)));
+            } else if let Some(m) = err.as_object() {
+                let mut clean = Map::new();
+                for k in ["path", "relpath", "code", "message", "error"] {
+                    if let Some(s) = m.get(k).and_then(Value::as_str) {
+                        clean.insert(
+                            k.into(),
+                            Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+                        );
+                    }
+                }
+                if !clean.is_empty() {
+                    sample.push(Value::Object(clean));
+                }
+            }
+        }
+    }
+    sample
+}
+
+pub fn bounded_result(result: Value) -> Map<String, Value> {
     let Some(obj) = result.as_object() else {
         return Map::new();
     };
     let size = serde_json::to_vec(obj).map(|b| b.len()).unwrap_or(0);
-    if size > MAX_JOB_RESULT_BYTES {
-        let mut out = Map::new();
+    if size <= MAX_JOB_RESULT_BYTES {
+        return obj.clone();
+    }
+
+    let mut out = Map::new();
+    out.insert("truncated".into(), Value::Bool(true));
+    out.insert("result_truncated".into(), Value::Bool(true));
+
+    let has_counts = if let Some(c) = obj.get("counts").and_then(compact_counts) {
+        out.insert("counts".into(), c);
+        true
+    } else {
+        false
+    };
+
+    if let Some(safety) = obj.get("safety_snapshot_id") {
+        match safety {
+            Value::Null => {
+                out.insert("safety_snapshot_id".into(), Value::Null);
+            }
+            Value::String(s) => {
+                out.insert(
+                    "safety_snapshot_id".into(),
+                    Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for key in [
+        "snapshot_id",
+        "game_id",
+        "launch_id",
+        "created_at",
+        "trigger",
+        "backup",
+        "reason",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            out.insert(
+                key.into(),
+                Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+            );
+        }
+    }
+    for key in [
+        "dry_run",
+        "no_saves",
+        "precheck_failed",
+        "partial_failure",
+        "cancelled",
+    ] {
+        if let Some(b) = obj.get(key).and_then(Value::as_bool) {
+            out.insert(key.into(), Value::Bool(b));
+        }
+    }
+    for key in [
+        "added",
+        "merged",
+        "skipped",
+        "excluded",
+        "failed",
+        "completed",
+        "downloaded",
+        "updated",
+        "bytes",
+        "pruned",
+        "trimmed",
+    ] {
+        if let Some(n) = obj.get(key).and_then(Value::as_i64) {
+            out.insert(key.into(), Value::from(n));
+        } else if let Some(u) = obj.get(key).and_then(Value::as_u64) {
+            out.insert(key.into(), Value::from(u));
+        }
+    }
+    if let Some(n) = obj.get("files").and_then(Value::as_u64) {
+        out.insert("files".into(), Value::from(n));
+    }
+
+    if let Some(err) = obj.get("error") {
+        if let Some(s) = err.as_str().filter(|s| !s.is_empty()) {
+            out.insert(
+                "error".into(),
+                Value::String(truncate_str(s, MAX_ERROR_LENGTH)),
+            );
+        } else if err.is_object() {
+            out.insert("error".into(), err.clone());
+        }
+    } else if !has_counts {
         out.insert(
             "error".into(),
             Value::String("Job result exceeded the size limit.".to_owned()),
         );
-        out.insert("result_truncated".into(), Value::Bool(true));
-        return out;
     }
-    obj.clone()
+
+    let mut sample = extract_failure_sample(obj);
+    if !sample.is_empty() {
+        out.insert("failure_sample".into(), Value::Array(sample.clone()));
+    }
+
+    // Guarantee final serialized payload strictly fits inside MAX_JOB_RESULT_BYTES
+    while serde_json::to_vec(&out).map(|b| b.len()).unwrap_or(0) > MAX_JOB_RESULT_BYTES {
+        if !sample.is_empty() {
+            sample.pop();
+            if sample.is_empty() {
+                out.remove("failure_sample");
+            } else {
+                out.insert("failure_sample".into(), Value::Array(sample.clone()));
+            }
+        } else {
+            out.remove("error");
+            out.remove("reason");
+            break;
+        }
+    }
+    out
 }
 
 pub fn legacy_snapshot_fields(job: &Value, operation: Option<&Value>) -> Value {
@@ -711,16 +924,25 @@ impl JobManager {
             return;
         };
         let state = job.get("state").and_then(Value::as_str).unwrap_or("done");
-        let op_state = if state == "done"
-            && job
-                .get("errors")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-        {
-            "partial"
-        } else {
-            state
-        };
+        let count_errors = job
+            .get("counts")
+            .and_then(|c| c.get("error"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
+            .unwrap_or(0);
+        let has_errors_array = job
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let is_partial_flag = job
+            .get("partial_failure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let op_state =
+            if state == "done" && (has_errors_array || count_errors > 0 || is_partial_flag) {
+                "partial"
+            } else {
+                state
+            };
         let mut res_map = Map::new();
         for key in [
             "added",
@@ -731,15 +953,71 @@ impl JobManager {
             "completed",
             "downloaded",
             "updated",
+            "bytes",
+            "pruned",
+            "trimmed",
         ] {
             if let Some(n) = job.get(key).and_then(Value::as_i64) {
                 res_map.insert(key.into(), Value::from(n));
+            } else if let Some(u) = job.get(key).and_then(Value::as_u64) {
+                res_map.insert(key.into(), Value::from(u));
+            }
+        }
+        if let Some(n) = job.get("files").and_then(Value::as_u64) {
+            res_map.insert("files".into(), Value::from(n));
+        }
+        if let Some(counts) = job.get("counts").and_then(compact_counts) {
+            res_map.insert("counts".into(), counts);
+        }
+        if let Some(safety) = job.get("safety_snapshot_id")
+            && (safety.is_string() || safety.is_null())
+        {
+            res_map.insert("safety_snapshot_id".into(), safety.clone());
+        }
+        for key in [
+            "snapshot_id",
+            "game_id",
+            "launch_id",
+            "created_at",
+            "trigger",
+            "backup",
+            "reason",
+        ] {
+            if let Some(s) = job.get(key).and_then(Value::as_str) {
+                res_map.insert(
+                    key.into(),
+                    Value::String(truncate_str(s, MAX_FAILURE_SAMPLE_STR_LEN)),
+                );
+            }
+        }
+        for key in [
+            "dry_run",
+            "no_saves",
+            "precheck_failed",
+            "partial_failure",
+            "cancelled",
+            "truncated",
+            "result_truncated",
+        ] {
+            if let Some(b) = job.get(key).and_then(Value::as_bool) {
+                res_map.insert(key.into(), Value::Bool(b));
+            }
+        }
+        if let Some(obj) = job.as_object() {
+            let sample = extract_failure_sample(obj);
+            if !sample.is_empty() {
+                res_map.insert("failure_sample".into(), Value::Array(sample));
             }
         }
         let result = if res_map.is_empty() {
             None
         } else {
-            Some(Value::Object(res_map))
+            let bounded = bounded_result(Value::Object(res_map));
+            if bounded.is_empty() {
+                None
+            } else {
+                Some(Value::Object(bounded))
+            }
         };
         let error = if op_state == "error" {
             let raw = job.get("error").cloned().unwrap_or(Value::Null);
@@ -763,5 +1041,185 @@ impl JobManager {
         for flag in flags {
             flag.store(true, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::ProcessRegistry;
+
+    #[test]
+    fn bounded_result_over_64kib_preserves_counts_failure_sample_safety_id_and_truncated() {
+        let mut files = Vec::new();
+        for i in 0..1500 {
+            if i % 50 == 0 {
+                files.push(json!({
+                    "path": format!("/saves/very/long/path/slot_{i:04}.sav"),
+                    "relpath": format!("slot_{i:04}.sav"),
+                    "status": "error",
+                    "error": format!("No space left on device writing file {i}"),
+                }));
+            } else {
+                files.push(json!({
+                    "path": format!("/saves/very/long/path/slot_{i:04}.sav"),
+                    "relpath": format!("slot_{i:04}.sav"),
+                    "status": "restored",
+                }));
+            }
+        }
+        let raw = json!({
+            "snapshot_id": "snap-1234",
+            "safety_snapshot_id": "snap-safety-9999",
+            "dry_run": false,
+            "partial_failure": true,
+            "files": files,
+            "counts": {"restored": 1470, "unchanged": 0, "removed": 0, "error": 30},
+        });
+        assert!(serde_json::to_vec(&raw).unwrap().len() > MAX_JOB_RESULT_BYTES);
+
+        let bounded = bounded_result(raw);
+        let serialized_len = serde_json::to_vec(&bounded).unwrap().len();
+        assert!(
+            serialized_len <= MAX_JOB_RESULT_BYTES,
+            "bounded result must fit in 64 KiB, got {serialized_len}"
+        );
+        assert_eq!(bounded.get("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(bounded.get("result_truncated"), Some(&Value::Bool(true)));
+        assert_eq!(
+            bounded.get("safety_snapshot_id"),
+            Some(&json!("snap-safety-9999"))
+        );
+        assert_eq!(bounded.get("snapshot_id"), Some(&json!("snap-1234")));
+        assert_eq!(
+            bounded.get("counts"),
+            Some(&json!({"restored": 1470, "unchanged": 0, "removed": 0, "error": 30}))
+        );
+        let sample = bounded
+            .get("failure_sample")
+            .and_then(Value::as_array)
+            .expect("failure_sample preserved");
+        assert_eq!(sample.len(), MAX_FAILURE_SAMPLE_ITEMS);
+        assert!(bounded.get("files").is_none());
+    }
+
+    #[test]
+    fn bounded_result_unstructured_huge_payload_has_no_counts() {
+        let huge = json!({"blob": "x".repeat(70 * 1024)});
+        let bounded = bounded_result(huge);
+        assert_eq!(bounded.get("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(bounded.get("result_truncated"), Some(&Value::Bool(true)));
+        assert!(bounded.get("counts").is_none());
+        assert!(bounded.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn job_manager_marks_counts_error_partial_and_preserves_operation_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(OperationService::new(dir.path()));
+        let jm = JobManager::new(Arc::clone(&ops));
+
+        let submitted = jm
+            .submit("save-vault-restore:g-1", false, None, None, |_ctx| {
+                let mut files = Vec::new();
+                for i in 0..1200 {
+                    files.push(json!({
+                        "path": format!("/saves/dir/file_{i:04}.sav"),
+                        "relpath": format!("file_{i:04}.sav"),
+                        "status": if i == 1199 { "error" } else { "restored" },
+                        "error": if i == 1199 { "ENOSPC" } else { "" },
+                    }));
+                }
+                Ok(json!({
+                    "snapshot_id": "snap-orig",
+                    "safety_snapshot_id": "snap-safe",
+                    "partial_failure": true,
+                    "files": files,
+                    "counts": {"restored": 1199, "unchanged": 0, "removed": 0, "error": 1},
+                }))
+            })
+            .unwrap();
+        let jid = submitted["job_id"].as_str().unwrap().to_owned();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let op = loop {
+            let op = ops.get(&jid).unwrap();
+            if !matches!(
+                op["state"].as_str().unwrap_or(""),
+                "queued" | "running" | "cancelling"
+            ) {
+                break op;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(op["state"], json!("partial"));
+        assert_eq!(op["result"]["counts"]["error"], json!(1));
+        assert_eq!(op["result"]["counts"]["restored"], json!(1199));
+        assert_eq!(op["result"]["safety_snapshot_id"], json!("snap-safe"));
+        assert_eq!(op["result"]["truncated"], json!(true));
+        assert_eq!(
+            op["result"]["failure_sample"][0]["relpath"],
+            json!("file_1199.sav")
+        );
+    }
+
+    #[test]
+    fn interrupted_save_backup_and_restore_cannot_resume_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = OperationService::new(dir.path());
+        let backup = ops.create("saves.backup", "Save Vault snapshot", None);
+        let restore = ops.create("saves.restore", "Save Vault restore", None);
+        let b_id = backup["job_id"].as_str().unwrap().to_owned();
+        let r_id = restore["job_id"].as_str().unwrap().to_owned();
+        ops.mark_running(&b_id, "Backing up").unwrap();
+        ops.mark_running(&r_id, "Restoring").unwrap();
+        drop(ops);
+
+        // Reload simulates server restart while jobs were active.
+        let reloaded = OperationService::new(dir.path());
+        let b_after = reloaded.get(&b_id).unwrap();
+        let r_after = reloaded.get(&r_id).unwrap();
+        assert_eq!(b_after["state"], json!("interrupted"));
+        assert_eq!(b_after["can_resume"], json!(false));
+        assert_eq!(r_after["state"], json!("interrupted"));
+        assert_eq!(r_after["can_resume"], json!(false));
+    }
+
+    #[test]
+    fn per_game_save_reservation_isolates_games_and_releases_on_drop() {
+        let reg = Arc::new(ProcessRegistry::new());
+        let g1 = reg
+            .try_reserve_save_op(
+                "g-1",
+                "finalizing_backup",
+                "lid-1",
+                "Finishing backup",
+                true,
+                None,
+            )
+            .expect("reserve g-1");
+        g1.attach_job("job-1");
+        assert!(reg.active_save_op("g-1").is_some());
+        assert_eq!(reg.active_save_op("g-1").unwrap().job_ids, vec!["job-1"]);
+
+        // Same game blocked
+        assert!(
+            reg.try_reserve_save_op("g-1", "restoring_saves", "", "Restoring saves", true, None)
+                .is_err()
+        );
+        // Different game allowed freely
+        let g2 = reg
+            .try_reserve_save_op("g-2", "restoring_saves", "", "Restoring saves", true, None)
+            .expect("g-2 must not be blocked by g-1");
+        drop(g2);
+        assert!(reg.active_save_op("g-2").is_none());
+
+        drop(g1);
+        assert!(reg.active_save_op("g-1").is_none());
+        // Now g-1 can be reserved again
+        let _g1_again = reg
+            .try_reserve_save_op("g-1", "restoring_saves", "", "Restoring saves", true, None)
+            .expect("g-1 released after drop");
     }
 }

@@ -16,13 +16,17 @@ sys.path.insert(0, str(ROOT / "app"))
 
 from api_errors import (  # noqa: E402
     BadRequest,
+    Conflict,
     GameNotFound,
+    PreviewStale,
     VaultGameMismatch,
     VaultNoSaves,
     VaultSnapshotMissing,
 )
 from handlers import savevault  # noqa: E402
 import job_manager  # noqa: E402
+from pkg.state.operations import get_operation_service  # noqa: E402
+from pkg.state.registry import PROCESS_LOCK, RUNNING, clear_save_ops, release_save_op, try_reserve_save_op  # noqa: E402
 
 
 class MockHandler:
@@ -59,7 +63,7 @@ class SaveVaultHttpTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             snap = self.jm.snapshot(name)
-            if snap.get("state") in {"done", "error", "cancelled"}:
+            if snap.get("state") in {"done", "partial", "error", "cancelled"}:
                 return snap
             time.sleep(0.01)
         self.fail(f"Timed out waiting for job {name}")
@@ -166,6 +170,327 @@ class SaveVaultHttpTests(unittest.TestCase):
                 savevault.vault_delete(MockHandler(), "bad")  # type: ignore[arg-type]
             with self.assertRaises(BadRequest):
                 savevault.vault_delete(MockHandler(), {})
+
+    def test_launch_id_filter_skip_safety_stale_preview_and_active_exclusion(self):
+        clear_save_ops()
+        self.addCleanup(clear_save_ops)
+        p1, p2, p3 = self._run_patches()
+        with p1, p2, p3:
+            # Manual snapshot has no launch_id
+            h_man = MockHandler()
+            savevault.vault_snapshot(h_man, {"game_id": "g-1", "trigger": "manual"})
+            self._wait_job("save-vault-snapshot:g-1")
+
+            # Close-triggered snapshot records launch_id when history is enabled
+            h_close = MockHandler()
+            savevault.vault_snapshot(
+                h_close,
+                {"game_id": "g-1", "trigger": "session_close", "launch_id": "lid-exact-9"},
+            )
+            c_job = self._wait_job("save-vault-snapshot:g-1")
+            snap_id = c_job["snapshot_id"]
+            self.assertEqual(c_job.get("launch_id"), "lid-exact-9")
+
+            # Strict launch_id query matches ONLY the exact (game_id, launch_id) pair
+            h_match = MockHandler()
+            savevault.vault_list(h_match, SimpleNamespace(query="game_id=g-1&launch_id=lid-exact-9"))
+            self.assertEqual([s["id"] for s in h_match.responses[0][1]["snapshots"]], [snap_id])
+
+            h_miss = MockHandler()
+            savevault.vault_list(h_miss, SimpleNamespace(query="game_id=g-1&launch_id=lid-other"))
+            self.assertEqual(h_miss.responses[0][1]["snapshots"], [])
+
+            # Mutate live file and dry-run preview
+            (self.save_dir / "save.dat").write_bytes(b"MUTATED-LIVE")
+            h_dry = MockHandler()
+            savevault.vault_restore(h_dry, {"game_id": "g-1", "snapshot_id": snap_id, "dry_run": True})
+            dry = h_dry.responses[0][1]
+            self.assertTrue(dry["would_change"])
+            digest = dry["preview_digest"]
+            self.assertTrue(digest)
+
+            # skip_safety=True rejected when live files would change
+            with self.assertRaises(BadRequest):
+                savevault.vault_restore(
+                    MockHandler(),
+                    {
+                        "game_id": "g-1",
+                        "snapshot_id": snap_id,
+                        "dry_run": False,
+                        "skip_safety": True,
+                        "expected_preview_digest": digest,
+                    },
+                )
+
+            # Stale preview_digest rejected with PreviewStale (409)
+            with self.assertRaises(PreviewStale) as err_stale:
+                savevault.vault_restore(
+                    MockHandler(),
+                    {
+                        "game_id": "g-1",
+                        "snapshot_id": snap_id,
+                        "dry_run": False,
+                        "expected_preview_digest": "wrong-digest",
+                    },
+                )
+            self.assertEqual(err_stale.exception.code, "PREVIEW_STALE")
+
+            # Active running session blocks real restore (409) while dry-run stays read-only
+            with PROCESS_LOCK:
+                RUNNING["lid-live"] = {"stable_game_id": "g-1"}
+            try:
+                with self.assertRaises(Conflict) as err_run:
+                    savevault.vault_restore(
+                        MockHandler(),
+                        {
+                            "game_id": "g-1",
+                            "snapshot_id": snap_id,
+                            "dry_run": False,
+                            "expected_preview_digest": digest,
+                        },
+                    )
+                self.assertEqual(err_run.exception.code, "SAVE_OPERATION_CONFLICT")
+                h_dry2 = MockHandler()
+                savevault.vault_restore(h_dry2, {"game_id": "g-1", "snapshot_id": snap_id, "dry_run": True})
+                self.assertEqual(h_dry2.responses[0][0], 200)
+            finally:
+                with PROCESS_LOCK:
+                    RUNNING.pop("lid-live", None)
+
+            # Competing finalization blocks restore while reservation is held
+            tok, conflict = try_reserve_save_op("g-1", "finalizing_backup", launch_id="lid-fin", label="Finishing backup")
+            self.assertIsNone(conflict)
+            try:
+                with self.assertRaises(Conflict) as err_fin:
+                    savevault.vault_restore(
+                        MockHandler(),
+                        {
+                            "game_id": "g-1",
+                            "snapshot_id": snap_id,
+                            "dry_run": False,
+                            "expected_preview_digest": digest,
+                        },
+                    )
+                self.assertEqual(err_fin.exception.code, "SAVE_OPERATION_IN_PROGRESS")
+            finally:
+                release_save_op("g-1", tok)
+
+            # Real restore succeeds after reservation released, restoring exact bytes & preserving safety snapshot
+            h_res = MockHandler()
+            savevault.vault_restore(
+                h_res,
+                {
+                    "game_id": "g-1",
+                    "snapshot_id": snap_id,
+                    "dry_run": False,
+                    "expected_preview_digest": digest,
+                },
+            )
+            self.assertEqual(h_res.responses[0][0], 202)
+            r_job = self._wait_job("save-vault-restore:g-1")
+            self.assertEqual(r_job["state"], "done")
+            self.assertEqual(r_job["counts"]["restored"], 1)
+            self.assertEqual(r_job["counts"]["error"], 0)
+            self.assertIsNotNone(r_job["safety_snapshot_id"])
+            self.assertEqual((self.save_dir / "save.dat").read_bytes(), b"SAVE-STATE-1")
+
+    def test_large_restore_result_over_64kib_preserves_counts_failure_sample_and_partial_state(self):
+        import json as _json
+
+        files = [
+            {
+                "path": f"/saves/long/dir/slot_{i:04d}.sav",
+                "relpath": f"slot_{i:04d}.sav",
+                "status": "error" if i % 60 == 0 else "restored",
+                "error": f"Disk full writing slot_{i:04d}.sav" if i % 60 == 0 else "",
+            }
+            for i in range(1400)
+        ]
+        raw = {
+            "snapshot_id": "snap-big",
+            "safety_snapshot_id": "snap-safe-1",
+            "partial_failure": True,
+            "files": files,
+            "counts": {"restored": 1376, "unchanged": 0, "removed": 0, "error": 24},
+        }
+        self.assertGreater(len(_json.dumps(raw).encode("utf-8")), job_manager.MAX_JOB_RESULT_BYTES)
+        bounded = job_manager._bounded_result(raw)
+        self.assertLessEqual(len(_json.dumps(bounded).encode("utf-8")), job_manager.MAX_JOB_RESULT_BYTES)
+        self.assertTrue(bounded["truncated"])
+        self.assertTrue(bounded["result_truncated"])
+        self.assertEqual(bounded["counts"]["error"], 24)
+        self.assertEqual(bounded["counts"]["restored"], 1376)
+        self.assertEqual(bounded["safety_snapshot_id"], "snap-safe-1")
+        self.assertEqual(len(bounded["failure_sample"]), 24)
+
+        self.jm.submit("save-vault-restore:g-big", lambda _ctx: raw)
+        finished = self._wait_job("save-vault-restore:g-big")
+        op = get_operation_service().get(finished["job_id"])
+        self.assertEqual(op["state"], "partial")
+        self.assertEqual(op["result"]["counts"]["error"], 24)
+        self.assertEqual(op["result"]["safety_snapshot_id"], "snap-safe-1")
+        self.assertTrue(op["result"]["truncated"])
+
+    def test_bounded_result_operations_registry_and_data_handler_edge_cases(self):
+        from handlers.data import DataHandlers
+        from pkg.state.operations import _normalize_result
+        from pkg.state.registry import (
+            _running_matches_game_locked,
+            active_save_op,
+            attach_save_op_job,
+            release_save_op,
+            try_reserve_save_op,
+        )
+
+        clear_save_ops()
+        self.addCleanup(clear_save_ops)
+
+        # Registry empty-id guards
+        self.assertFalse(_running_matches_game_locked(""))
+        self.assertEqual(try_reserve_save_op("", "manual_backup")[0], None)
+        attach_save_op_job("", 1, "j1")
+        release_save_op("", 1)
+        self.assertIsNone(active_save_op(""))
+
+        # _normalize_result ignores bad ints gracefully
+        norm = _normalize_result({"added": "not-an-int", "counts": {"ok": 2, "bad": "nope"}})
+        self.assertNotIn("added", norm)
+        self.assertEqual(norm["counts"], {"ok": 2})
+
+        # _bounded_result handles truncation, bool/invalid counts, string failure_sample,
+        # >25 error files, dict errors, int counters, dict error, and budget trimming
+        huge_pad = "X" * 70000
+        res1 = job_manager._bounded_result({
+            "counts": {"restored": 5, "flag": True, "bad": "x"},
+            "failure_sample": ["A" * 300, {"relpath": "f.sav", "error": "B" * 300}],
+            "added": 3,
+            "files": 10,
+            "error": "E" * 600,
+            "pad": huge_pad,
+        })
+        self.assertEqual(res1["counts"], {"restored": 5})
+        self.assertEqual(res1["added"], 3)
+        self.assertEqual(res1["files"], 10)
+        self.assertTrue(res1["failure_sample"][0].endswith("…"))
+        self.assertTrue(res1["truncated"])
+
+        many_files = [{"path": f"/p/{i}", "relpath": f"r{i}", "status": "error", "error": "err"} for i in range(40)]
+        res2 = job_manager._bounded_result({
+            "files": many_files,
+            "error": {"code": "X", "message": "dict err"},
+            "pad": huge_pad,
+        })
+        self.assertEqual(len(res2["failure_sample"]), job_manager.MAX_FAILURE_SAMPLE_ITEMS)
+        self.assertEqual(res2["error"]["code"], "X")
+
+        res3 = job_manager._bounded_result({
+            "errors": ["plain err", {"path": "/p", "message": "dict msg"}],
+            "pad": huge_pad,
+        })
+        self.assertEqual(len(res3["failure_sample"]), 2)
+
+        # Force budget-trim loop when MAX_JOB_RESULT_BYTES is tiny
+        with mock.patch.object(job_manager, "MAX_JOB_RESULT_BYTES", 120):
+            res_tiny = job_manager._bounded_result({
+                "counts": {"error": 2},
+                "failure_sample": ["one" * 30, "two" * 30],
+                "error": "long error " * 20,
+                "reason": "long reason " * 20,
+                "pad": "z" * 400,
+            })
+            self.assertTrue(res_tiny["truncated"])
+            self.assertNotIn("failure_sample", res_tiny)
+
+        # savevault status shows active_operation + snapshot conflict + submit-failure cleanup
+        p1, p2, p3 = self._run_patches()
+        with p1, p2, p3:
+            tok, conflict = try_reserve_save_op("g-1", "finalizing_backup", launch_id="lid-act", label="Finishing backup")
+            self.assertIsNone(conflict)
+            try:
+                h_st = MockHandler()
+                savevault.vault_get_status(h_st, SimpleNamespace(query="game_id=g-1"))
+                self.assertEqual(h_st.responses[0][1]["active_operation"]["kind"], "finalizing_backup")
+                with self.assertRaises(Conflict):
+                    savevault.vault_snapshot(MockHandler(), {"game_id": "g-1", "trigger": "manual"})
+            finally:
+                release_save_op("g-1", tok)
+
+            # Submit error cleans up reservation on both snapshot and restore
+            snap_ok = savevault.create_snapshot(self.data_file.parent, self.state["games"][0], trigger="manual")
+            with mock.patch.object(self.jm, "submit", side_effect=RuntimeError("queue full")):
+                with self.assertRaises(RuntimeError):
+                    savevault.vault_snapshot(MockHandler(), {"game_id": "g-1", "trigger": "manual"})
+                self.assertIsNone(active_save_op("g-1"))
+                with self.assertRaises(RuntimeError):
+                    savevault.vault_restore(MockHandler(), {"game_id": "g-1", "snapshot_id": snap_ok["snapshot_id"], "dry_run": False})
+                self.assertIsNone(active_save_op("g-1"))
+
+        # handlers/data.py backup_game_saves & restore_game_saves reservation conflicts & cleanups
+        class FakeDataHandler(DataHandlers):
+            def __init__(self):
+                self.responses = []
+            def _save_management_off(self):
+                return False
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        dh = FakeDataHandler()
+        with (
+            mock.patch("handlers.data.load_state", return_value=self.state),
+            mock.patch("handlers.data.DATA", self.data_file),
+            mock.patch("handlers.data.JOB_MANAGER", self.jm),
+        ):
+            tok, _ = try_reserve_save_op("g-1", "finalizing_backup", label="Finishing backup")
+            try:
+                with self.assertRaises(Conflict):
+                    dh.backup_game_saves({"game_id": "g-1"})
+                with self.assertRaises(Conflict):
+                    dh.restore_game_saves({"game_id": "g-1", "backup": "b.zip", "dry_run": False})
+            finally:
+                release_save_op("g-1", tok)
+
+            # backup submit failure releases reservation
+            with mock.patch.object(self.jm, "submit", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    dh.backup_game_saves({"game_id": "g-1"})
+                self.assertIsNone(active_save_op("g-1"))
+
+            # restore preview error, conflict 409, submit failure, and success (dict + archive)
+            with mock.patch("handlers.data.preview_restore", side_effect=OSError("bad zip")):
+                with self.assertRaises(BadRequest):
+                    dh.restore_game_saves({"game_id": "g-1", "backup": "bad.zip", "dry_run": False})
+                self.assertIsNone(active_save_op("g-1"))
+
+            dh_conf = FakeDataHandler()
+            with mock.patch("handlers.data.preview_restore", return_value={"conflict": True}):
+                dh_conf.restore_game_saves({"game_id": "g-1", "backup": "c.zip", "dry_run": False})
+                self.assertEqual(dh_conf.responses[0][0], 409)
+                self.assertIsNone(active_save_op("g-1"))
+
+            with (
+                mock.patch("handlers.data.preview_restore", return_value={"conflict": False}),
+                mock.patch.object(self.jm, "submit", side_effect=RuntimeError("boom")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    dh.restore_game_saves({"game_id": "g-1", "backup": "ok.zip", "dry_run": False})
+                self.assertIsNone(active_save_op("g-1"))
+
+            # Successful dry-run dict & real restore archive name
+            dh_dry = FakeDataHandler()
+            with mock.patch("handlers.data.restore_saves", return_value={"dry_run": True}):
+                dh_dry.restore_game_saves({"game_id": "g-1", "backup": "ok.zip", "dry_run": True})
+                j_dry = self._wait_job("saves-restore:g-1")
+                self.assertTrue(j_dry["dry_run"])
+
+            dh_real = FakeDataHandler()
+            with (
+                mock.patch("handlers.data.preview_restore", return_value={"conflict": False}),
+                mock.patch("handlers.data.restore_saves", return_value=SimpleNamespace(name="ok.zip")),
+            ):
+                dh_real.restore_game_saves({"game_id": "g-1", "backup": "ok.zip", "dry_run": False})
+                j_real = self._wait_job("saves-restore:g-1")
+                self.assertEqual(j_real["restored"], "ok.zip")
+                self.assertIsNone(active_save_op("g-1"))
 
 
 if __name__ == "__main__":

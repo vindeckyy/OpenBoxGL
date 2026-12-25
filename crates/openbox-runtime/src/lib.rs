@@ -15,7 +15,10 @@ pub mod webhooks;
 pub use app_state::{AppState, CaptureBeforeHook, PostCommitHook};
 pub use cache::{CacheCoordinator, CachedPayload, FACET_DEGRADED, FacetCache, GZIP_THRESHOLD};
 pub use commands::{clean_commands, run_configured_commands};
-pub use job_manager::{JobContext, JobManager, operation_title_for_name, operation_type_for_name};
+pub use job_manager::{
+    JobContext, JobManager, MAX_JOB_RESULT_BYTES, bounded_result, operation_title_for_name,
+    operation_type_for_name,
+};
 pub use media_probe::{
     FIELDS, MEDIA_PATH_FIELDS, MEDIA_ROOTS_ENV, MEDIA_TYPES_ALL, MUSIC_MEDIA_TYPES,
     MediaProbeService, VIDEO_MEDIA_TYPES,
@@ -27,7 +30,10 @@ pub use notifications::{
 pub use play_queue::{
     advance, enqueue, normalize_queue, remove as remove_from_queue, reorder, resolve_queue,
 };
-pub use registry::{ProcessRegistry, SessionInfo};
+pub use registry::{
+    ProcessRegistry, SaveOperationConflict, SaveOperationReservation, SaveReservationGuard,
+    SessionInfo,
+};
 pub use sse::{
     SSE_BUSY_RETRY_AFTER, SSE_MAX_EVENT_BYTES, SSE_MAX_SUBSCRIBERS, SSE_QUEUE_SIZE,
     SessionEventParams, SseHub, SseMessage, SseSubscription,

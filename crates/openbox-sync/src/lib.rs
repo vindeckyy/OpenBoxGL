@@ -8,6 +8,7 @@ pub mod export;
 pub mod household;
 pub mod library_health;
 pub mod library_sync;
+pub mod post_session;
 pub mod repair;
 pub mod save_tools;
 pub mod save_vault;
@@ -297,5 +298,482 @@ mod tests {
         let mut local_game = json!({"game_id": "g1", "name": "Test"});
         let (merged, _) = cloud_sync::merge_game_stats(&mut local_game, &serde_json::Map::new());
         assert_eq!(merged["favorite"], json!(false));
+    }
+
+    fn wait_op_terminal(app: &openbox_runtime::AppState, job_id: &str) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let op = app.operations.get(job_id).expect("operation exists");
+            let st = op["state"].as_str().unwrap_or("");
+            if !matches!(st, "queued" | "running" | "cancelling") {
+                return op;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for job {job_id} (state={st})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn vault_launch_id_persists_through_rebuild_and_strict_moment_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let save_dir = dir.path().join("saves");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::write(save_dir.join("slot1.srm"), b"V1").unwrap();
+
+        let game = json!({
+            "game_id": "g-join",
+            "name": "JoinTest",
+            "platform": "SNES",
+            "save_paths": [save_dir.to_string_lossy()],
+        });
+
+        // Manual snapshot has NO launch_id
+        let manual = save_vault::create_snapshot_with_options(
+            &data_dir,
+            &game,
+            save_vault::CreateSnapshotOptions {
+                trigger: "manual",
+                include_shared: Some(true),
+                keep: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(manual.get("launch_id").is_none());
+
+        // Session-close snapshot WITH launch_id
+        let close_snap = save_vault::create_snapshot_with_options(
+            &data_dir,
+            &game,
+            save_vault::CreateSnapshotOptions {
+                trigger: "session_close",
+                include_shared: Some(false),
+                keep: Some(10),
+                launch_id: Some("run-exact-42"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let close_id = close_snap["snapshot_id"].as_str().unwrap().to_owned();
+        assert_eq!(close_snap["launch_id"], json!("run-exact-42"));
+
+        // Strict join requires BOTH game_id AND launch_id
+        assert_eq!(
+            save_vault::find_snapshot_for_launch(&data_dir, "g-join", "run-exact-42").unwrap()["id"],
+            json!(close_id)
+        );
+        assert!(
+            save_vault::find_snapshot_for_launch(&data_dir, "g-other", "run-exact-42").is_none()
+        );
+        assert!(save_vault::find_snapshot_for_launch(&data_dir, "g-join", "run-other").is_none());
+        assert!(save_vault::find_snapshot_for_launch(&data_dir, "g-join", "").is_none());
+
+        // Corrupt index.json and verify rebuild_index preserves launch_id
+        fs::write(
+            save_vault::vault_dir_for(&data_dir).join(save_vault::INDEX_FILE_NAME),
+            "{corrupt",
+        )
+        .unwrap();
+        let matched =
+            save_vault::find_snapshot_for_launch(&data_dir, "g-join", "run-exact-42").unwrap();
+        assert_eq!(matched["id"], json!(close_id));
+        assert_eq!(matched["launch_id"], json!("run-exact-42"));
+
+        // Deleting/pruning the linked snapshot makes strict join return None (never falls back to manual)
+        save_vault::delete_snapshot(&data_dir, Some(&game), &close_id).unwrap();
+        assert!(
+            save_vault::find_snapshot_for_launch(&data_dir, "g-join", "run-exact-42").is_none()
+        );
+    }
+
+    #[test]
+    fn vault_restore_precheck_corrupt_last_file_changed_root_stale_preview_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let save_dir = dir.path().join("saves");
+        let other_dir = dir.path().join("other-saves");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        let f1 = save_dir.join("a_first.srm");
+        let f2 = save_dir.join("z_last.srm");
+        fs::write(&f1, b"SNAP-FIRST").unwrap();
+        fs::write(&f2, b"SNAP-LAST").unwrap();
+
+        let game = json!({
+            "game_id": "g-restore",
+            "name": "RestoreTest",
+            "platform": "SNES",
+            "save_paths": [save_dir.to_string_lossy()],
+        });
+
+        // Cancellation before commit leaves zero snapshots and zero staging leftovers
+        let cancel_now = std::sync::atomic::AtomicBool::new(true);
+        let cancel_err = save_vault::create_snapshot_with_options(
+            &data_dir,
+            &game,
+            save_vault::CreateSnapshotOptions {
+                trigger: "session_close",
+                include_shared: Some(false),
+                cancel_flag: Some(&cancel_now),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.code, "JOB_CANCELLED");
+        assert!(save_vault::list_snapshots(&data_dir, "g-restore").is_empty());
+
+        let snap = save_vault::create_snapshot(
+            &data_dir,
+            &game,
+            "manual",
+            Some(true),
+            None,
+            Some(5),
+            None,
+        )
+        .unwrap();
+        let snap_id = snap["snapshot_id"].as_str().unwrap().to_owned();
+
+        // Changed root must fail diff & restore with VAULT_PATH_ESCAPE
+        let moved_game = json!({
+            "game_id": "g-restore",
+            "name": "RestoreTest",
+            "platform": "SNES",
+            "save_paths": [other_dir.to_string_lossy()],
+        });
+        let root_err = save_vault::diff_snapshot(&data_dir, &moved_game, &snap_id).unwrap_err();
+        assert_eq!(root_err.code, "VAULT_PATH_ESCAPE");
+
+        // Stale preview_digest must abort with PREVIEW_STALE before creating safety snapshot
+        fs::write(&f1, b"LIVE-V2").unwrap();
+        let dry = save_vault::restore_snapshot_with_options(
+            &data_dir,
+            &game,
+            &snap_id,
+            save_vault::RestoreSnapshotOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let digest_v2 = dry["preview_digest"].as_str().unwrap().to_owned();
+        assert!(!digest_v2.is_empty());
+
+        fs::write(&f1, b"LIVE-V3-CHANGED-AFTER-PREVIEW").unwrap();
+        let stale_err = save_vault::restore_snapshot_with_options(
+            &data_dir,
+            &game,
+            &snap_id,
+            save_vault::RestoreSnapshotOptions {
+                dry_run: false,
+                expected_preview_digest: Some(&digest_v2),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code, "PREVIEW_STALE");
+        assert_eq!(fs::read(&f1).unwrap(), b"LIVE-V3-CHANGED-AFTER-PREVIEW");
+        assert_eq!(save_vault::list_snapshots(&data_dir, "g-restore").len(), 1);
+
+        // Corrupt the LAST archived file: precheck must abort BEFORE touching f1!
+        let idx = save_vault::load_index(&data_dir);
+        let entry = &idx["snapshots"][0];
+        let snap_dir = save_vault::vault_dir_for(&data_dir)
+            .join(entry["game_key"].as_str().unwrap())
+            .join(entry["folder"].as_str().unwrap());
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(snap_dir.join(save_vault::SNAPSHOT_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        let last_file = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["relpath"] == "z_last.srm")
+            .unwrap();
+        fs::write(
+            snap_dir.join(last_file["archive_rel"].as_str().unwrap()),
+            b"TAMPERED-CORRUPT-BYTES",
+        )
+        .unwrap();
+
+        fs::write(&f1, b"LIVE-UNTOUCHED-1").unwrap();
+        fs::write(&f2, b"LIVE-UNTOUCHED-2").unwrap();
+        let precheck_res =
+            save_vault::restore_snapshot(&data_dir, &game, &snap_id, false, false, false, None)
+                .unwrap();
+        assert_eq!(precheck_res["precheck_failed"], json!(true));
+        assert_eq!(precheck_res["counts"]["restored"], json!(0));
+        assert_eq!(precheck_res["counts"]["error"], json!(1));
+        assert!(precheck_res["safety_snapshot_id"].is_null());
+        assert_eq!(fs::read(&f1).unwrap(), b"LIVE-UNTOUCHED-1");
+        assert_eq!(fs::read(&f2).unwrap(), b"LIVE-UNTOUCHED-2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_restore_partial_io_error_retains_safety_snapshot_and_reports_failed_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let save_dir = dir.path().join("saves");
+        let sub_ro = save_dir.join("locked");
+        fs::create_dir_all(&sub_ro).unwrap();
+        let f_ok = save_dir.join("a_ok.srm");
+        let f_fail = sub_ro.join("b_fail.srm");
+        fs::write(&f_ok, b"ORIG-OK").unwrap();
+        fs::write(&f_fail, b"ORIG-FAIL").unwrap();
+
+        let game = json!({
+            "game_id": "g-ioerr",
+            "name": "IoErrGame",
+            "platform": "PC",
+            "save_paths": [save_dir.to_string_lossy()],
+        });
+
+        let snap = save_vault::create_snapshot(
+            &data_dir,
+            &game,
+            "manual",
+            Some(true),
+            None,
+            Some(5),
+            None,
+        )
+        .unwrap();
+        let snap_id = snap["snapshot_id"].as_str().unwrap().to_owned();
+
+        fs::write(&f_ok, b"LIVE-OK-NEW").unwrap();
+        fs::write(&f_fail, b"LIVE-FAIL-NEW").unwrap();
+        // Make subdirectory read-only so creating temp file / rename fails for b_fail.srm
+        fs::set_permissions(&sub_ro, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res =
+            save_vault::restore_snapshot(&data_dir, &game, &snap_id, false, false, false, None)
+                .unwrap();
+
+        // Restore write permission immediately so tempdir cleanup succeeds
+        fs::set_permissions(&sub_ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Only verify partial failure if running as non-root (root bypasses 0555)
+        if res["counts"]["error"].as_u64().unwrap_or(0) > 0 {
+            let safety_id = res["safety_snapshot_id"]
+                .as_str()
+                .expect("safety snapshot retained on partial write failure");
+            assert_eq!(res["partial_failure"], json!(true));
+            assert_eq!(res["counts"]["restored"], json!(1));
+            assert_eq!(res["counts"]["error"], json!(1));
+            assert_eq!(
+                res["failure_sample"][0]["relpath"],
+                json!("locked/b_fail.srm")
+            );
+            assert_eq!(fs::read(&f_ok).unwrap(), b"ORIG-OK");
+            assert_eq!(fs::read(&f_fail).unwrap(), b"LIVE-FAIL-NEW");
+
+            // Recover original live bytes using the retained safety snapshot!
+            let rec =
+                save_vault::restore_snapshot(&data_dir, &game, safety_id, false, true, false, None)
+                    .unwrap();
+            assert_eq!(rec["counts"]["error"], json!(0));
+            assert_eq!(fs::read(&f_ok).unwrap(), b"LIVE-OK-NEW");
+            assert_eq!(fs::read(&f_fail).unwrap(), b"LIVE-FAIL-NEW");
+        }
+    }
+
+    #[test]
+    fn post_session_coordinator_honors_toggles_opt_out_shared_exclusion_and_recap_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let save_dir = dir.path().join("saves");
+        let shared_file = dir.path().join("shared/memcard.ps2");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(shared_file.parent().unwrap()).unwrap();
+        fs::write(save_dir.join("slot1.sav"), b"SAVE-BYTES-V1").unwrap();
+        fs::write(&shared_file, b"SHARED-MEMCARD").unwrap();
+
+        let app = openbox_runtime::AppState::new(
+            Some(data_dir.clone()),
+            dir.path().to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        let mut state = default_state();
+        state["games"] = json!([
+            {
+                "game_id": "g-pc",
+                "name": "Hades",
+                "platform": "PC",
+                "save_paths": [save_dir.to_string_lossy(), shared_file.to_string_lossy()],
+                "save_sources": {
+                    shared_file.to_string_lossy().to_string(): {"shared": true}
+                }
+            },
+            {
+                "game_id": "g-empty",
+                "name": "EmptyGame",
+                "platform": "PC",
+                "save_paths": []
+            }
+        ]);
+
+        // 1. save_management_enabled=false -> neither ZIP nor Vault runs
+        state["settings"]["save_management_enabled"] = json!(false);
+        state["settings"]["backup_on_close"] = json!(true);
+        state["settings"]["save_vault_enabled"] = json!(true);
+        state["settings"]["save_vault_on_close"] = json!(true);
+        app.store.save(&state).unwrap();
+        let off = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-pc".into(),
+                launch_id: "lid-off".into(),
+                reliable_exit: true,
+                unreliable_reason: String::new(),
+                expected_save_paths_fingerprint: None,
+            },
+        );
+        assert_eq!(off.vault["status"], json!("off"));
+        assert_eq!(off.zip_backup["status"], json!("off"));
+        assert!(off.vault_job_id.is_none());
+        assert!(off.zip_job_id.is_none());
+
+        // 2. Unreliable/ambiguous exit -> skipped, never queued
+        state["settings"]["save_management_enabled"] = json!(true);
+        app.store.save(&state).unwrap();
+        let skipped = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-pc".into(),
+                launch_id: "lid-ambig".into(),
+                reliable_exit: false,
+                unreliable_reason: "Game process was not observed.".into(),
+                expected_save_paths_fingerprint: None,
+            },
+        );
+        assert_eq!(skipped.vault["status"], json!("skipped"));
+        assert_eq!(skipped.zip_backup["status"], json!("skipped"));
+        assert!(skipped.vault_job_id.is_none());
+        assert!(skipped.zip_job_id.is_none());
+
+        // 3. Changed save mapping -> skipped
+        let changed = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-pc".into(),
+                launch_id: "lid-moved".into(),
+                reliable_exit: true,
+                unreliable_reason: String::new(),
+                expected_save_paths_fingerprint: Some("stale-fingerprint".into()),
+            },
+        );
+        assert_eq!(changed.vault["status"], json!("skipped"));
+        assert_eq!(changed.zip_backup["status"], json!("skipped"));
+
+        // 4. Both toggles on -> both run once, shared root excluded from Vault, launch_id stored,
+        //    and cached recap updated ONLY for matching launch_id!
+        app.sse.store_session_recap(json!({
+            "launch_id": "lid-both",
+            "game_id": "g-pc",
+            "name": "Hades",
+        }));
+        let both = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-pc".into(),
+                launch_id: "lid-both".into(),
+                reliable_exit: true,
+                unreliable_reason: String::new(),
+                expected_save_paths_fingerprint: Some(post_session::save_paths_fingerprint(
+                    &state["games"][0],
+                )),
+            },
+        );
+        assert_eq!(both.vault["status"], json!("running"));
+        assert_eq!(both.zip_backup["status"], json!("running"));
+        let v_jid = both.vault_job_id.as_deref().unwrap();
+        let z_jid = both.zip_job_id.as_deref().unwrap();
+        let v_op = wait_op_terminal(&app, v_jid);
+        let z_op = wait_op_terminal(&app, z_jid);
+        assert_eq!(v_op["state"], json!("done"));
+        assert_eq!(z_op["state"], json!("done"));
+        // Shared root excluded on session_close -> only 1 file snapshotted in Vault!
+        assert_eq!(v_op["result"]["files"], json!(1));
+        assert_eq!(v_op["result"]["launch_id"], json!("lid-both"));
+        assert!(
+            z_op["result"]["backup"]
+                .as_str()
+                .unwrap()
+                .ends_with("-on-close.zip")
+        );
+        // Reservation automatically released
+        assert!(app.registry.active_save_op("g-pc").is_none());
+        // Cached recap updated with exact snapshot_id and backup name
+        let cached_recap = app.sse.last_session_recap().unwrap();
+        assert_eq!(cached_recap["vault"]["status"], json!("saved"));
+        assert_eq!(
+            cached_recap["vault"]["snapshot_id"],
+            v_op["result"]["snapshot_id"]
+        );
+        assert_eq!(cached_recap["zip_backup"]["status"], json!("saved"));
+        assert_eq!(
+            cached_recap["zip_backup"]["backup"],
+            z_op["result"]["backup"]
+        );
+
+        // 5. History off -> Vault still runs, but omits launch_id from manifest & index!
+        state["settings"]["track_session_history"] = json!(false);
+        state["settings"]["backup_on_close"] = json!(false);
+        app.store.save(&state).unwrap();
+        let hist_off = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-pc".into(),
+                launch_id: "lid-private".into(),
+                reliable_exit: true,
+                unreliable_reason: String::new(),
+                expected_save_paths_fingerprint: None,
+            },
+        );
+        assert_eq!(hist_off.zip_backup["status"], json!("off"));
+        let priv_op = wait_op_terminal(&app, hist_off.vault_job_id.as_deref().unwrap());
+        assert_eq!(priv_op["state"], json!("done"));
+        assert!(priv_op["result"].get("launch_id").is_none());
+        assert!(save_vault::find_snapshot_for_launch(&data_dir, "g-pc", "lid-private").is_none());
+
+        // 6. Game with no saves -> clean no_saves, not error
+        state["settings"]["backup_on_close"] = json!(true);
+        app.store.save(&state).unwrap();
+        let empty_res = post_session::coordinate_post_session_saves(
+            &app,
+            post_session::PostSessionSaveInput {
+                game_id: "g-empty".into(),
+                launch_id: "lid-empty".into(),
+                reliable_exit: true,
+                unreliable_reason: String::new(),
+                expected_save_paths_fingerprint: None,
+            },
+        );
+        assert_eq!(empty_res.zip_backup["status"], json!("no_saves"));
+        let ev_op = wait_op_terminal(&app, empty_res.vault_job_id.as_deref().unwrap());
+        assert_eq!(ev_op["state"], json!("done"));
+        assert_eq!(ev_op["result"]["no_saves"], json!(true));
+
+        // 7. Scheduled auto vault pass skips game with active save reservation
+        let _active_guard = app
+            .registry
+            .try_reserve_save_op("g-pc", "restoring_saves", "", "Restoring saves", true, None)
+            .unwrap();
+        let pass = save_vault::run_auto_vault_pass_with_registry(
+            &data_dir,
+            &state,
+            None,
+            Some(&app.registry),
+        );
+        assert_eq!(pass["snapshotted"], json!(0));
+        assert_eq!(pass["skipped"], json!(2));
     }
 }

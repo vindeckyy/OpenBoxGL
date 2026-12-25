@@ -461,11 +461,17 @@ def _capture_flags():
         return {"moment": False, "clip": False}
 
 
+PENDING_RECAP_PATCHES: dict[str, dict[str, object]] = {}
+
+
 def store_session_recap(payload):
     """Remember the newest recap payload for the v2 recap route."""
     if not isinstance(payload, dict):
         return
     with SESSION_RECAP_LOCK:
+        lid = str(payload.get("launch_id") or "").strip()
+        if lid and lid in PENDING_RECAP_PATCHES:
+            payload.update(PENDING_RECAP_PATCHES.pop(lid))
         LAST_SESSION_RECAP.clear()
         LAST_SESSION_RECAP.update(payload)
 
@@ -476,7 +482,159 @@ def last_session_recap():
         return dict(LAST_SESSION_RECAP) if LAST_SESSION_RECAP else None
 
 
-def build_session_recap(*, launch_id, session, game, game_before, seconds, exit_code, stopped_at, data_parent, baseline, settings=None, profiles=None):
+def clear_session_recap():
+    """Clear the cached session recap (e.g. when history/recaps are disabled)."""
+    with SESSION_RECAP_LOCK:
+        LAST_SESSION_RECAP.clear()
+        PENDING_RECAP_PATCHES.clear()
+
+
+def update_session_recap_for_launch(launch_id, updater):
+    """Mutate the cached session recap ONLY when its launch_id matches."""
+    lid = str(launch_id or "").strip()
+    if not lid:
+        return False
+    with SESSION_RECAP_LOCK:
+        if not LAST_SESSION_RECAP or str(LAST_SESSION_RECAP.get("launch_id") or "") != lid:
+            return False
+        updater(LAST_SESSION_RECAP)
+        return True
+
+
+def patch_session_recap_field(launch_id, key, value):
+    """Set one top-level outcome field for launch_id, or stash it if the job beat recap publish."""
+    lid = str(launch_id or "").strip()
+    if not lid or not key:
+        return False
+    with SESSION_RECAP_LOCK:
+        if LAST_SESSION_RECAP and str(LAST_SESSION_RECAP.get("launch_id") or "") == lid:
+            LAST_SESSION_RECAP[key] = value
+            return True
+        PENDING_RECAP_PATCHES.setdefault(lid, {})[key] = value
+        while len(PENDING_RECAP_PATCHES) > 32:
+            PENDING_RECAP_PATCHES.pop(next(iter(PENDING_RECAP_PATCHES)))
+        return False
+
+
+def _build_checkpoint_outcome(data_parent, game_id, launch_id, *, game=None, settings=None, profiles=None, from_history=False):
+    """Build additive structured checkpoint outcome alongside legacy resume_state_available."""
+    if from_history:
+        return {
+            "status": "unknown",
+            "job_id": None,
+            "snapshot_id": None,
+            "capture_id": None,
+            "reason": "",
+            "captured_at": None,
+            "from_this_launch": False,
+        }
+    cfg = settings if isinstance(settings, dict) else {}
+    if cfg.get("quick_resume_enabled", True) is False:
+        return {
+            "status": "off",
+            "job_id": None,
+            "snapshot_id": None,
+            "capture_id": None,
+            "reason": "Quick Resume is disabled.",
+            "captured_at": None,
+            "from_this_launch": False,
+        }
+    needle = str(game_id or "").strip()
+    if not needle or not isinstance(game, dict):
+        return {
+            "status": "skipped",
+            "job_id": None,
+            "snapshot_id": None,
+            "capture_id": None,
+            "reason": "",
+            "captured_at": None,
+            "from_this_launch": False,
+        }
+    try:
+        from pkg.parity.parity_resume import resume_status
+        st = resume_status(game, cfg, profiles=profiles or {}, data_parent=data_parent)
+    except (OSError, ValueError, TypeError, ImportError):
+        st = {}
+    state_info = st.get("state") if isinstance(st.get("state"), dict) else {}
+    capture_id = str(state_info.get("capture_id") or "").strip() or None
+    captured_at = str(state_info.get("captured_at") or "").strip() or None
+    state_launch_id = str(state_info.get("launch_id") or "").strip()
+    avail = bool(st.get("enabled") and st.get("capable") and st.get("available") and not st.get("stale"))
+    lid = str(launch_id or "").strip()
+    from_this = bool(avail and lid and state_launch_id == lid)
+    if not st.get("capable"):
+        return {
+            "status": "off",
+            "job_id": None,
+            "snapshot_id": None,
+            "capture_id": None,
+            "reason": str(st.get("reason") or ""),
+            "captured_at": None,
+            "from_this_launch": False,
+        }
+    if from_this:
+        return {
+            "status": "saved",
+            "job_id": None,
+            "snapshot_id": capture_id,
+            "capture_id": capture_id,
+            "reason": "",
+            "captured_at": captured_at,
+            "from_this_launch": True,
+        }
+    if avail:
+        return {
+            "status": "skipped",
+            "job_id": None,
+            "snapshot_id": capture_id,
+            "capture_id": capture_id,
+            "reason": "Using an earlier checkpoint; this session did not produce a new one.",
+            "captured_at": captured_at,
+            "from_this_launch": False,
+        }
+    return {
+        "status": "no_saves",
+        "job_id": None,
+        "snapshot_id": None,
+        "capture_id": None,
+        "reason": str(st.get("reason") or ""),
+        "captured_at": None,
+        "from_this_launch": False,
+    }
+
+
+def _default_save_outcome(kind, *, status="off", reason=""):
+    base = {
+        "status": status,
+        "job_id": None,
+        "snapshot_id": None,
+        "reason": reason,
+        "captured_at": None,
+        "from_this_launch": False,
+    }
+    if kind == "zip_backup":
+        base["backup"] = None
+    return base
+
+
+def build_session_recap(
+    *,
+    launch_id,
+    session,
+    game,
+    game_before,
+    seconds,
+    exit_code,
+    stopped_at,
+    data_parent,
+    baseline,
+    settings=None,
+    profiles=None,
+    vault_outcome=None,
+    zip_outcome=None,
+    checkpoint_outcome=None,
+    from_history=False,
+):
     """Assemble the recap payload. Pure data shaping — never performs I/O
     beyond the two bounded filesystem probes (RA cache, resume_states)."""
     game = game if isinstance(game, dict) else None
@@ -486,6 +644,28 @@ def build_session_recap(*, launch_id, session, game, game_before, seconds, exit_
     shots_before = {str(p) for p in (game_before or {}).get("screenshots") or [] if p}
     shots_after = {str(p) for p in (game or {}).get("screenshots") or [] if p}
     exit_code = int(exit_code or 0)
+    resume_avail = _resume_state_available(
+        data_parent,
+        game_id,
+        game=game,
+        settings=settings,
+        profiles=profiles,
+    )
+    cp_out = checkpoint_outcome if isinstance(checkpoint_outcome, dict) else _build_checkpoint_outcome(
+        data_parent,
+        game_id,
+        launch_id,
+        game=game,
+        settings=settings,
+        profiles=profiles,
+        from_history=from_history,
+    )
+    v_out = vault_outcome if isinstance(vault_outcome, dict) else _default_save_outcome(
+        "vault", status="unknown" if from_history else "off"
+    )
+    z_out = zip_outcome if isinstance(zip_outcome, dict) else _default_save_outcome(
+        "zip_backup", status="unknown" if from_history else "off"
+    )
     return {
         "launch_id": str(launch_id or ""),
         "game_id": game_id,
@@ -500,18 +680,30 @@ def build_session_recap(*, launch_id, session, game, game_before, seconds, exit_
         "progress": str((game or {}).get("progress") or ""),
         "screenshots_taken": len(shots_after - shots_before),
         "ra": _ra_block(game, baseline, ra_cache_snapshot(data_parent, game_id)),
-        "resume_state_available": _resume_state_available(
-            data_parent,
-            game_id,
-            game=game,
-            settings=settings,
-            profiles=profiles,
-        ),
+        "resume_state_available": resume_avail,
+        "checkpoint": cp_out,
+        "vault": v_out,
+        "zip_backup": z_out,
         "capture": _capture_flags(),
     }
 
 
-def publish_session_recap(*, launch_id, session, game_name, exit_code, seconds, state, game_before, identity, data_parent, fallback_index=None):
+def publish_session_recap(
+    *,
+    launch_id,
+    session,
+    game_name,
+    exit_code,
+    seconds,
+    state,
+    game_before,
+    identity,
+    data_parent,
+    fallback_index=None,
+    vault_outcome=None,
+    zip_outcome=None,
+    checkpoint_outcome=None,
+):
     """Build, store, and broadcast ``session.recap``. Never raises.
 
     Called from ``finish_session``'s post-commit publish block once the
@@ -534,6 +726,9 @@ def publish_session_recap(*, launch_id, session, game_name, exit_code, seconds, 
             baseline=pop_session_ra_baseline(launch_id),
             settings=(state or {}).get("settings", {}) if isinstance(state, dict) else {},
             profiles=(state or {}).get("profiles", {}) if isinstance(state, dict) else {},
+            vault_outcome=vault_outcome,
+            zip_outcome=zip_outcome,
+            checkpoint_outcome=checkpoint_outcome,
         )
         if game is None and game_name:
             payload["name"] = str(game_name)
@@ -564,8 +759,26 @@ def session_recap_from_history(state=None):
         "stable_game_id": entry.get("game_id"),
         "game_name": entry.get("game"),
     })
+    launch_id = str(entry.get("launch_id") or "")
+    game_id = str((game or {}).get("game_id") or entry.get("game_id") or "")
+    vault_out = _default_save_outcome("vault", status="unknown")
+    if launch_id and game_id:
+        try:
+            from pkg.parity.parity_save_vault import find_snapshot_for_launch
+            matched = find_snapshot_for_launch(data_parent, game_id, launch_id)
+            if matched is not None:
+                vault_out = {
+                    "status": "saved",
+                    "job_id": None,
+                    "snapshot_id": str(matched.get("id") or "") or None,
+                    "reason": "",
+                    "captured_at": str(matched.get("created_at") or "") or None,
+                    "from_this_launch": True,
+                }
+        except Exception:
+            pass
     payload = build_session_recap(
-        launch_id="",
+        launch_id=launch_id,
         session=entry,
         game=game,
         game_before=None,
@@ -574,6 +787,9 @@ def session_recap_from_history(state=None):
         stopped_at="",
         data_parent=data_parent,
         baseline=None,
+        vault_outcome=vault_out,
+        zip_outcome=_default_save_outcome("zip_backup", status="unknown"),
+        from_history=True,
     )
     payload["partial"] = True
     return payload

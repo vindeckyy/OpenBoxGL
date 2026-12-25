@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -45,12 +46,16 @@ pub enum SaveError {
     NotFound(String),
     Invalid(String),
     Io(String),
+    Cancelled(String),
 }
 
 impl std::fmt::Display for SaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SaveError::NotFound(s) | SaveError::Invalid(s) | SaveError::Io(s) => f.write_str(s),
+            SaveError::NotFound(s)
+            | SaveError::Invalid(s)
+            | SaveError::Io(s)
+            | SaveError::Cancelled(s) => f.write_str(s),
         }
     }
 }
@@ -322,7 +327,11 @@ fn restrict_archive_permissions(folder: &Path) {
     }
 }
 
-fn write_private_archive<F>(archive: &Path, populate: F) -> Result<(), SaveError>
+fn write_private_archive<F>(
+    archive: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    populate: F,
+) -> Result<(), SaveError>
 where
     F: FnOnce(&mut ZipWriter<&mut File>) -> Result<(), SaveError>,
 {
@@ -361,10 +370,20 @@ where
         {
             let mut zip = ZipWriter::new(&mut file);
             populate(&mut zip)?;
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(SaveError::Cancelled(
+                    "Save backup was cancelled before commit.".to_owned(),
+                ));
+            }
             zip.finish().map_err(|e| SaveError::Io(e.to_string()))?;
         }
         file.flush().map_err(|e| SaveError::Io(e.to_string()))?;
         file.sync_all().map_err(|e| SaveError::Io(e.to_string()))?;
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SaveError::Cancelled(
+                "Save backup was cancelled before commit.".to_owned(),
+            ));
+        }
         Ok(())
     })();
 
@@ -872,6 +891,7 @@ pub fn save_source_for(game: &Value, path: &str) -> Map<String, Value> {
     empty
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn backup_saves(
     game: &Value,
     root: &Path,
@@ -881,6 +901,34 @@ pub fn backup_saves(
     core: Option<&str>,
     slot: Option<&str>,
 ) -> Result<Option<PathBuf>, SaveError> {
+    backup_saves_cancellable(
+        game,
+        root,
+        label,
+        allow_empty,
+        emulator_id,
+        core,
+        slot,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn backup_saves_cancellable(
+    game: &Value,
+    root: &Path,
+    label: &str,
+    allow_empty: bool,
+    emulator_id: Option<&str>,
+    core: Option<&str>,
+    slot: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Option<PathBuf>, SaveError> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(SaveError::Cancelled(
+            "Save backup was cancelled.".to_owned(),
+        ));
+    }
     let _guard = SAVE_SYNC_LOCK.lock();
     let raw_root = expand_user_path(&root.to_string_lossy());
     reject_symlink_components(&raw_root)?;
@@ -983,6 +1031,11 @@ pub fn backup_saves(
         .iter()
         .map(|p| json!({"path": p.to_string_lossy(), "file": p.is_file()}))
         .collect();
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(SaveError::Cancelled(
+            "Save backup was cancelled.".to_owned(),
+        ));
+    }
     let entries = manifest_entries(&roots)?;
     let manifest = json!({
         "game": game.get("name").and_then(Value::as_str).unwrap_or(""),
@@ -996,7 +1049,7 @@ pub fn backup_saves(
     let manifest_text =
         serde_json::to_string(&manifest).map_err(|e| SaveError::Io(e.to_string()))?;
 
-    write_private_archive(&archive, |package| {
+    write_private_archive(&archive, cancel_flag, |package| {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         package
             .start_file("manifest.json", opts)
@@ -1005,6 +1058,11 @@ pub fn backup_saves(
             .write_all(manifest_text.as_bytes())
             .map_err(|e| SaveError::Io(e.to_string()))?;
         for (index, source) in roots.iter().enumerate() {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(SaveError::Cancelled(
+                    "Save backup was cancelled before commit.".to_owned(),
+                ));
+            }
             if source.is_file() {
                 let fname = source
                     .file_name()
@@ -1014,6 +1072,11 @@ pub fn backup_saves(
             } else {
                 reject_symlink_components(source)?;
                 for (file_path, rel) in walk_regular_files_no_symlinks(source)? {
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(SaveError::Cancelled(
+                            "Save backup was cancelled before commit.".to_owned(),
+                        ));
+                    }
                     write_archive_file(package, &file_path, &format!("roots/{index}/{rel}"))?;
                 }
             }

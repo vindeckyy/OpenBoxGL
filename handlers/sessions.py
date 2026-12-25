@@ -175,9 +175,13 @@ class SessionHandlers:
         settings = state.get("settings", {}) if isinstance(state, dict) else {}
         if not settings.get("track_session_history", True) or not settings.get("session_recap_enabled", True):
             raise NotFound("Session recap is not available.")
+        qs = parse_qs(parsed.query or "")
+        wanted_launch = str((qs.get("launch_id") or [""])[0]).strip()
         recap = last_session_recap() or session_recap_from_history(state)
         if recap is None:
             raise NotFound("No session recap is available.")
+        if wanted_launch and str(recap.get("launch_id") or "") != wanted_launch:
+            raise NotFound("Session recap for that launch is not available.")
         self.send_json(200, recap)
         return
 

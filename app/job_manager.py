@@ -183,6 +183,79 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+MAX_FAILURE_SAMPLE_ITEMS = 25
+MAX_FAILURE_SAMPLE_STR_LEN = 240
+
+
+def _truncate_str(value, max_chars: int = MAX_FAILURE_SAMPLE_STR_LEN) -> str:
+    text = str(value)
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)] + "…"
+
+
+def _compact_counts(value) -> dict[str, int] | None:
+    if not isinstance(value, dict):
+        return None
+    cleaned: dict[str, int] = {}
+    for key, raw in value.items():
+        if isinstance(raw, bool):
+            continue
+        try:
+            cleaned[str(key)] = int(raw)
+        except (TypeError, ValueError):
+            continue
+    return cleaned or None
+
+
+def _extract_failure_sample(result: dict) -> list:
+    sample: list = []
+    existing = result.get("failure_sample")
+    if isinstance(existing, list):
+        for item in existing[:MAX_FAILURE_SAMPLE_ITEMS]:
+            if isinstance(item, dict):
+                clean = {
+                    k: _truncate_str(item[k])
+                    for k in ("path", "relpath", "error", "status")
+                    if k in item and item[k] is not None
+                }
+                if clean:
+                    sample.append(clean)
+            elif isinstance(item, str):
+                sample.append(_truncate_str(item))
+        if sample:
+            return sample
+    files = result.get("files")
+    if isinstance(files, list):
+        for item in files:
+            if len(sample) >= MAX_FAILURE_SAMPLE_ITEMS:
+                break
+            if isinstance(item, dict) and item.get("status") == "error":
+                clean = {
+                    k: _truncate_str(item[k])
+                    for k in ("path", "relpath", "error")
+                    if k in item and item[k] is not None
+                }
+                if clean:
+                    sample.append(clean)
+        if sample:
+            return sample
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        for err in errors[:MAX_FAILURE_SAMPLE_ITEMS]:
+            if isinstance(err, str):
+                sample.append(_truncate_str(err))
+            elif isinstance(err, dict):
+                clean = {
+                    k: _truncate_str(err[k])
+                    for k in ("path", "relpath", "code", "message", "error")
+                    if k in err and err[k] is not None
+                }
+                if clean:
+                    sample.append(clean)
+    return sample
+
+
 def _bounded_result(result):
     if not isinstance(result, dict):
         return {}
@@ -190,9 +263,64 @@ def _bounded_result(result):
         size = len(json.dumps(result, ensure_ascii=False, default=str).encode("utf-8"))
     except (TypeError, ValueError, OverflowError):
         return {}
-    if size > MAX_JOB_RESULT_BYTES:
-        return {"error": "Job result exceeded the size limit.", "result_truncated": True}
-    return result
+    if size <= MAX_JOB_RESULT_BYTES:
+        return result
+
+    out: dict = {"truncated": True, "result_truncated": True}
+    counts = _compact_counts(result.get("counts"))
+    if counts is not None:
+        out["counts"] = counts
+    if "safety_snapshot_id" in result:
+        val = result["safety_snapshot_id"]
+        out["safety_snapshot_id"] = None if val is None else _truncate_str(val)
+    for key in ("snapshot_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
+        if isinstance(result.get(key), str):
+            out[key] = _truncate_str(result[key])
+    for key in ("dry_run", "no_saves", "precheck_failed", "partial_failure", "cancelled"):
+        if isinstance(result.get(key), bool):
+            out[key] = result[key]
+    for key in (
+        "added",
+        "merged",
+        "skipped",
+        "excluded",
+        "failed",
+        "completed",
+        "downloaded",
+        "updated",
+        "bytes",
+        "pruned",
+        "trimmed",
+    ):
+        val = result.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    if isinstance(result.get("files"), int) and not isinstance(result.get("files"), bool):
+        out["files"] = result["files"]
+    raw_err = result.get("error")
+    if isinstance(raw_err, str) and raw_err:
+        out["error"] = _truncate_str(raw_err, MAX_ERROR_LENGTH)
+    elif isinstance(raw_err, dict):
+        out["error"] = raw_err
+    elif counts is None:
+        out["error"] = "Job result exceeded the size limit."
+
+    sample = _extract_failure_sample(result)
+    if sample:
+        out["failure_sample"] = sample
+
+    while len(json.dumps(out, ensure_ascii=False, default=str).encode("utf-8")) > MAX_JOB_RESULT_BYTES:
+        if sample:
+            sample.pop()
+            if sample:
+                out["failure_sample"] = sample
+            else:
+                out.pop("failure_sample", None)
+        else:
+            out.pop("error", None)
+            out.pop("reason", None)
+            break
+    return out
 
 
 class JobContext(threading.Event):
@@ -304,19 +432,66 @@ class JobManager:
         op_state = state
         if state == "done":
             errors = job.get("errors")
-            if isinstance(errors, list) and errors:
+            counts = _compact_counts(job.get("counts"))
+            count_errors = counts.get("error", 0) if counts else 0
+            if (isinstance(errors, list) and errors) or count_errors > 0 or job.get("partial_failure"):
                 op_state = "partial"
-        result = None
-        for key in ("added", "merged", "skipped", "excluded", "failed", "completed", "downloaded", "updated"):
-            if key in job:
-                result = result or {}
+        result: dict | None = None
+        for key in (
+            "added",
+            "merged",
+            "skipped",
+            "excluded",
+            "failed",
+            "completed",
+            "downloaded",
+            "updated",
+            "bytes",
+            "pruned",
+            "trimmed",
+        ):
+            if key in job and not isinstance(job[key], bool):
                 try:
-                    result[key] = int(job[key])
+                    val = int(job[key])
                 except (TypeError, ValueError):
-                    pass
+                    continue
+                result = result or {}
+                result[key] = val
+        if isinstance(job.get("files"), int) and not isinstance(job.get("files"), bool):
+            result = result or {}
+            result["files"] = job["files"]
+        counts = _compact_counts(job.get("counts"))
+        if counts is not None:
+            result = result or {}
+            result["counts"] = counts
+        if "safety_snapshot_id" in job and (job["safety_snapshot_id"] is None or isinstance(job["safety_snapshot_id"], str)):
+            result = result or {}
+            result["safety_snapshot_id"] = job["safety_snapshot_id"]
+        for key in ("snapshot_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
+            if isinstance(job.get(key), str):
+                result = result or {}
+                result[key] = _truncate_str(job[key])
+        for key in (
+            "dry_run",
+            "no_saves",
+            "precheck_failed",
+            "partial_failure",
+            "cancelled",
+            "truncated",
+            "result_truncated",
+        ):
+            if isinstance(job.get(key), bool):
+                result = result or {}
+                result[key] = job[key]
+        sample = _extract_failure_sample(job)
+        if sample:
+            result = result or {}
+            result["failure_sample"] = sample
         if isinstance(job.get("sources"), list):
             result = result or {}
             result["sources"] = job["sources"]
+        if result is not None:
+            result = _bounded_result(result) or None
         error = None
         if op_state == "error":
             raw = job.get("error")

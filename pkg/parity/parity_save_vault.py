@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from api_errors import (
+    Conflict,
+    PreviewStale,
     VaultGameMismatch,
     VaultLimitExceeded,
     VaultNoSaves,
@@ -42,6 +44,7 @@ MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 5_000
 SIZE_WARNING_BYTES = 5 * 1024 * 1024 * 1024
 PREVIEW_BUCKET_LIMIT = 200
+FAILURE_SAMPLE_LIMIT = 25
 VALID_TRIGGERS = frozenset({"manual", "session_close", "auto", "pre-restore"})
 
 _VAULT_LOCK = threading.RLock()
@@ -307,7 +310,7 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
                     continue
                 digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
                 trigger = str(raw.get("trigger") or "manual")
-                entries.append({
+                row: dict[str, Any] = {
                     "id": str(raw["id"]),
                     "game_id": str(raw.get("game_id") or ""),
                     "game_key": game_dir.name,
@@ -319,7 +322,11 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
                     "bytes": int(raw.get("bytes") or 0),
                     "sha256": digest,
                     "exempt_from_prune": trigger == "pre-restore",
-                })
+                }
+                lid = str(raw.get("launch_id") or "").strip()
+                if lid:
+                    row["launch_id"] = lid
+                entries.append(row)
     entries.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("folder") or "")), reverse=True)
     rebuilt = {"format": INDEX_FORMAT, "last_auto_at": last_auto_at, "snapshots": entries}
     with _VAULT_LOCK:
@@ -419,13 +426,18 @@ def create_snapshot(
     home: Path | None = None,
     now: datetime | None = None,
     keep: int | None = DEFAULT_KEEP,
+    launch_id: str | None = None,
+    cancel_event=None,
     progress_cb=None,
 ) -> dict[str, Any]:
     """Capture an indexed, SHA-256-verified snapshot of *game*'s saves."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise Conflict("Save Vault snapshot was cancelled.", code="JOB_CANCELLED")
     if trigger not in VALID_TRIGGERS:
         trigger = "manual"
     if include_shared is None:
         include_shared = trigger in ("manual", "pre-restore")
+    clean_launch_id = str(launch_id or "").strip()
 
     global _SNAPSHOT_SEQ
     vault_dir = vault_dir_for(data_dir)
@@ -451,6 +463,8 @@ def create_snapshot(
             total_bytes = 0
             total_items = len(items)
             for pos, item in enumerate(items, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise Conflict("Save Vault snapshot was cancelled before commit.", code="JOB_CANCELLED")
                 dest = staging_dir / item["archive_rel"]
                 digest = _copy_with_sha256(item["source_path"], dest)
                 total_bytes += item["size"]
@@ -466,7 +480,10 @@ def create_snapshot(
                 if progress_cb is not None:
                     progress_cb(pos, total_items)
 
-            manifest = {
+            if cancel_event is not None and cancel_event.is_set():
+                raise Conflict("Save Vault snapshot was cancelled before commit.", code="JOB_CANCELLED")
+
+            manifest: dict[str, Any] = {
                 "format": SNAPSHOT_FORMAT,
                 "id": snap_id,
                 "game_id": str(game.get("game_id") or ""),
@@ -477,15 +494,19 @@ def create_snapshot(
                 "files": manifest_files,
                 "bytes": total_bytes,
             }
+            if clean_launch_id:
+                manifest["launch_id"] = clean_launch_id
             manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
             manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
             atomic_write_text(staging_dir / SNAPSHOT_FILE_NAME, manifest_bytes.decode("utf-8"), mode=0o600)
             fsync_directory(staging_dir)
+            if cancel_event is not None and cancel_event.is_set():
+                raise Conflict("Save Vault snapshot was cancelled before commit.", code="JOB_CANCELLED")
             os.replace(staging_dir, final_dir)
             fsync_directory(game_dir)
 
             index = load_index(data_dir)
-            entry = {
+            entry: dict[str, Any] = {
                 "id": snap_id,
                 "game_id": manifest["game_id"],
                 "game_key": game_key,
@@ -498,12 +519,14 @@ def create_snapshot(
                 "sha256": manifest_sha,
                 "exempt_from_prune": trigger == "pre-restore",
             }
+            if clean_launch_id:
+                entry["launch_id"] = clean_launch_id
             index["snapshots"] = [entry, *[row for row in index["snapshots"] if row.get("id") != snap_id]]
             pruned = 0
             if keep is not None and trigger != "pre-restore":
                 pruned = _prune_game_snapshots_locked(vault_dir, index, game_key, _clamp_keep(keep))
             _write_index_locked(vault_dir, index)
-            return {
+            result: dict[str, Any] = {
                 "snapshot_id": snap_id,
                 "game_id": manifest["game_id"],
                 "game_key": game_key,
@@ -514,19 +537,42 @@ def create_snapshot(
                 "pruned": pruned,
                 "snapshot": entry,
             }
+            if clean_launch_id:
+                result["launch_id"] = clean_launch_id
+            return result
         finally:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def list_snapshots(data_dir: Path | str, *, game_id: str = "") -> list[dict[str, Any]]:
+def list_snapshots(data_dir: Path | str, *, game_id: str = "", launch_id: str = "") -> list[dict[str, Any]]:
     index = load_index(data_dir)
     rows = index.get("snapshots", [])
-    if game_id:
-        wanted = str(game_id).strip()
-        rows = [row for row in rows if str(row.get("game_id") or "") == wanted]
+    wanted_game = str(game_id or "").strip()
+    wanted_launch = str(launch_id or "").strip()
+    if wanted_launch:
+        if not wanted_game:
+            return []
+        rows = [
+            row
+            for row in rows
+            if str(row.get("game_id") or "") == wanted_game
+            and str(row.get("launch_id") or "") == wanted_launch
+        ]
+    elif wanted_game:
+        rows = [row for row in rows if str(row.get("game_id") or "") == wanted_game]
     rows.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("folder") or "")), reverse=True)
     return rows
+
+
+def find_snapshot_for_launch(data_dir: Path | str, game_id: str, launch_id: str) -> dict[str, Any] | None:
+    """Strictly join a Moment/session to a Vault snapshot by BOTH game_id and launch_id."""
+    gid = str(game_id or "").strip()
+    lid = str(launch_id or "").strip()
+    if not gid or not lid:
+        return None
+    matches = list_snapshots(data_dir, game_id=gid, launch_id=lid)
+    return matches[0] if matches else None
 
 
 def vault_summary_readonly(data_dir: Path | str) -> dict[str, int]:
@@ -593,15 +639,83 @@ def _locate_snapshot(data_dir: Path | str, game: dict[str, Any] | None, snapshot
     return entry, snap_dir, manifest
 
 
-def diff_snapshot(data_dir: Path | str, game: dict[str, Any], snapshot_id: str) -> dict[str, Any]:
+def _current_allowed_save_roots(game: dict[str, Any], *, home: Path | None = None) -> set[Path]:
+    allowed: set[Path] = set()
+    configured = game.get("save_paths") or []
+    if isinstance(configured, list):
+        for raw in configured:
+            text = str(raw or "").strip()
+            if text:
+                expanded = Path(text).expanduser()
+                _reject_symlinks(expanded)
+                allowed.add(expanded.resolve(strict=False))
+    for item in discover_save_paths(game, home=home) + extra_save_candidates(game, home=home):
+        text = str(item.get("path") or "").strip()
+        if not text:
+            continue
+        expanded = Path(text).expanduser()
+        try:
+            _reject_symlinks(expanded)
+            allowed.add(expanded.resolve(strict=False))
+        except VaultPathEscape:
+            continue
+    return allowed
+
+
+def _verify_manifest_roots_match_game(game: dict[str, Any], manifest: dict[str, Any], *, home: Path | None = None) -> None:
+    allowed = _current_allowed_save_roots(game, home=home)
+    m_roots = manifest.get("roots") or []
+    if not isinstance(m_roots, list) or not m_roots:
+        raise VaultPathEscape("Snapshot manifest has no save roots.")
+    for root_info in m_roots:
+        if not isinstance(root_info, dict):
+            raise VaultPathEscape("Snapshot contains an invalid save root.")
+        raw_text = str(root_info.get("path") or "").strip()
+        if not raw_text:
+            raise VaultPathEscape("Snapshot contains an empty save root.")
+        raw_path = Path(raw_text).expanduser()
+        _reject_symlinks(raw_path)
+        if raw_path.resolve(strict=False) not in allowed:
+            raise VaultPathEscape("Snapshot save root no longer matches this game's current save locations.")
+
+
+def _verify_snapshot_on_disk(data_dir: Path | str, game: dict[str, Any], snapshot_id: str) -> None:
+    _entry, snap_dir, manifest = _locate_snapshot(data_dir, game, snapshot_id)
+    snap_dir_res = snap_dir.resolve(strict=False)
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise VaultSafetySnapshotFailed("Safety snapshot manifest is missing file entries.")
+    for item in files:
+        archive_rel = str(item.get("archive_rel") or "")
+        _validate_relpath(archive_rel)
+        src = (snap_dir / archive_rel).resolve(strict=False)
+        if not src.is_relative_to(snap_dir_res):
+            raise VaultSafetySnapshotFailed("Safety snapshot path escaped vault directory.")
+        if src.is_symlink() or not src.is_file():
+            raise VaultSafetySnapshotFailed("Safety snapshot file is missing on disk.")
+        expected_sha = item.get("sha256")
+        if expected_sha and file_sha256(src) != expected_sha:
+            raise VaultSafetySnapshotFailed("Safety snapshot file checksum verification failed.")
+
+
+def diff_snapshot(
+    data_dir: Path | str,
+    game: dict[str, Any],
+    snapshot_id: str,
+    *,
+    include_removals: bool = False,
+    home: Path | None = None,
+) -> dict[str, Any]:
     """Compare *snapshot_id* against current live save files under its declared roots."""
     _entry, _snap_dir, manifest = _locate_snapshot(data_dir, game, snapshot_id)
+    _verify_manifest_roots_match_game(game, manifest, home=home)
     roots = {int(r["index"]): r for r in manifest.get("roots") or [] if isinstance(r, dict)}
 
     added: list[dict[str, Any]] = []
     changed: list[dict[str, Any]] = []
     unchanged: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
+    digest_rows: list[str] = []
 
     expected_targets: set[Path] = set()
     for item in manifest.get("files") or []:
@@ -612,37 +726,60 @@ def diff_snapshot(data_dir: Path | str, game: dict[str, Any], snapshot_id: str) 
         root_path = Path(str(root_info["path"]))
         target = _resolve_contained_target(root_path, str(item["relpath"]), is_file_root=bool(root_info.get("is_file")))
         expected_targets.add(target)
+        snap_sha = str(item.get("sha256") or "")
         row_info = {"path": str(target), "relpath": str(item["relpath"]), "size": int(item.get("size") or 0)}
         if not target.exists():
             added.append(row_info)
+            digest_rows.append(f"A|{root_idx}|{item['relpath']}|{snap_sha}|missing")
             continue
         live_hash = file_sha256(target)
         if live_hash == item.get("sha256"):
             unchanged.append(row_info)
+            digest_rows.append(f"U|{root_idx}|{item['relpath']}|{snap_sha}|{live_hash}")
         else:
             changed.append(row_info)
+            digest_rows.append(f"C|{root_idx}|{item['relpath']}|{snap_sha}|{live_hash}")
 
-    for root_info in roots.values():
+    for root_idx, root_info in roots.items():
         root_path = Path(str(root_info["path"]))
         if not root_path.exists():
             continue
         _reject_symlinks(root_path)
         if root_info.get("is_file"):
             if root_path.resolve(strict=False) not in expected_targets and root_path.is_file():
-                removed.append({"path": str(root_path), "relpath": root_path.name, "size": root_path.stat().st_size})
+                sz = root_path.stat().st_size
+                live_hash = file_sha256(root_path)
+                removed.append({"path": str(root_path), "relpath": root_path.name, "size": sz})
+                digest_rows.append(f"R|{root_idx}|{root_path.name}|{sz}|{live_hash}")
         else:
             for live in sorted(root_path.rglob("*")):
                 if live.is_symlink():
                     raise VaultPathEscape(f"Live save directory contains symlink: {live}")
                 if live.is_file() and live.resolve(strict=False) not in expected_targets:
+                    rel = live.relative_to(root_path).as_posix()
+                    sz = live.stat().st_size
+                    live_hash = file_sha256(live)
                     removed.append({
                         "path": str(live),
-                        "relpath": live.relative_to(root_path).as_posix(),
-                        "size": live.stat().st_size,
+                        "relpath": rel,
+                        "size": sz,
                     })
+                    digest_rows.append(f"R|{root_idx}|{rel}|{sz}|{live_hash}")
+
+    digest_rows.sort()
+    hasher = hashlib.sha256()
+    hasher.update(str(snapshot_id).encode("utf-8"))
+    hasher.update(b"|rem=1|" if include_removals else b"|rem=0|")
+    for row in digest_rows:
+        hasher.update(row.encode("utf-8"))
+        hasher.update(b"\n")
+    preview_digest = hasher.hexdigest()
+    would_change = bool(added or changed or (include_removals and removed))
 
     return {
         "snapshot_id": snapshot_id,
+        "preview_digest": preview_digest,
+        "would_change": would_change,
         "counts": {
             "added": len(added),
             "changed": len(changed),
@@ -676,79 +813,145 @@ def restore_snapshot(
     dry_run: bool = False,
     skip_safety: bool = False,
     include_removals: bool = False,
+    expected_preview_digest: str | None = None,
+    home: Path | None = None,
     now: datetime | None = None,
+    cancel_event=None,
     progress_cb=None,
 ) -> dict[str, Any]:
-    """Restore a Save Vault snapshot with mandatory safety snapshot and per-file verification."""
+    """Restore a Save Vault snapshot with precheck, verified safety snapshot, and per-file reporting."""
     with SAVE_SYNC_LOCK, _VAULT_LOCK:
         _entry, snap_dir, manifest = _locate_snapshot(data_dir, game, snapshot_id)
+        _verify_manifest_roots_match_game(game, manifest, home=home)
         roots = {int(r["index"]): r for r in manifest.get("roots") or [] if isinstance(r, dict)}
         # Pre-validate every target path before mutating anything on disk.
-        planned: list[tuple[dict[str, Any], Path, Path]] = []
+        planned: list[tuple[dict[str, Any], Path, Path, str]] = []
         for item in manifest.get("files") or []:
             root_idx = int(item.get("root", 0))
             root_info = roots.get(root_idx)
             if not root_info:
                 raise VaultPathEscape(f"Snapshot references unknown root index: {root_idx}")
             root_path = Path(str(root_info["path"]))
-            dest = _resolve_contained_target(root_path, str(item["relpath"]), is_file_root=bool(root_info.get("is_file")))
+            relpath = str(item["relpath"])
+            dest = _resolve_contained_target(root_path, relpath, is_file_root=bool(root_info.get("is_file")))
             archive_rel = str(item.get("archive_rel") or "")
             _validate_relpath(archive_rel)
             src = (snap_dir / archive_rel).resolve(strict=False)
             if not src.is_relative_to(snap_dir.resolve(strict=False)):
                 raise VaultPathEscape(f"Snapshot source path escapes vault: {archive_rel}")
-            planned.append((item, src, dest))
+            planned.append((item, src, dest, relpath))
 
-        diff = diff_snapshot(data_dir, game, snapshot_id)
+        diff = diff_snapshot(data_dir, game, snapshot_id, include_removals=include_removals, home=home)
+        preview_digest = str(diff.get("preview_digest") or "")
+        would_change = bool(diff.get("would_change"))
         if dry_run:
             return {
                 "snapshot_id": snapshot_id,
                 "safety_snapshot_id": None,
                 "dry_run": True,
+                "preview_digest": preview_digest,
+                "would_change": would_change,
                 "diff": diff,
                 "files": [],
                 "counts": {"restored": 0, "unchanged": diff["counts"]["unchanged"], "removed": 0, "error": 0},
             }
 
+        expected_clean = str(expected_preview_digest or "").strip()
+        if expected_clean and expected_clean != preview_digest:
+            raise PreviewStale("Live saves changed since preview. Review the updated diff before restoring.")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise Conflict("Restore was cancelled before modifying any live files.", code="JOB_CANCELLED")
+
+        # Precheck ALL source files and SHA-256 hashes BEFORE creating safety snapshot or writing live files.
+        precheck_errors: list[dict[str, Any]] = []
+        verified_planned: list[tuple[dict[str, Any], Path, Path, str, str]] = []
+        for item, src, dest, relpath in planned:
+            if not src.is_file() or src.is_symlink():
+                precheck_errors.append({
+                    "path": str(dest),
+                    "relpath": relpath,
+                    "status": "error",
+                    "error": "Snapshot file missing or invalid.",
+                })
+                continue
+            try:
+                src_sha = file_sha256(src)
+                if src_sha != item.get("sha256"):
+                    precheck_errors.append({
+                        "path": str(dest),
+                        "relpath": relpath,
+                        "status": "error",
+                        "error": "Snapshot file checksum mismatch.",
+                    })
+                else:
+                    verified_planned.append((item, src, dest, relpath, src_sha))
+            except (OSError, ValueError) as error:
+                precheck_errors.append({
+                    "path": str(dest),
+                    "relpath": relpath,
+                    "status": "error",
+                    "error": str(error),
+                })
+
+        if precheck_errors:
+            return {
+                "snapshot_id": snapshot_id,
+                "safety_snapshot_id": None,
+                "dry_run": False,
+                "precheck_failed": True,
+                "partial_failure": False,
+                "cancelled": False,
+                "files": precheck_errors,
+                "failure_sample": precheck_errors[:FAILURE_SAMPLE_LIMIT],
+                "counts": {"restored": 0, "unchanged": 0, "removed": 0, "error": len(precheck_errors)},
+            }
+
         safety_snapshot_id: str | None = None
-        if not skip_safety and _any_live_files(roots):
+        if not skip_safety and would_change and _any_live_files(roots):
             try:
                 safety = create_snapshot(
                     data_dir,
                     game,
                     trigger="pre-restore",
                     include_shared=True,
+                    home=home,
                     now=now,
                     keep=None,
+                    cancel_event=cancel_event,
                 )
-                safety_snapshot_id = safety["snapshot_id"]
+                safety_id = str(safety.get("snapshot_id") or "")
+                if not safety_id:
+                    raise VaultSafetySnapshotFailed("Pre-restore safety snapshot returned no snapshot ID.")
+                _verify_snapshot_on_disk(data_dir, game, safety_id)
+                safety_snapshot_id = safety_id
             except VaultNoSaves:
                 safety_snapshot_id = None
+            except VaultSafetySnapshotFailed:
+                raise
             except Exception as error:
                 raise VaultSafetySnapshotFailed(
                     f"Pre-restore safety snapshot failed; live saves were left untouched: {error}"
                 ) from error
 
         results: list[dict[str, Any]] = []
+        failure_sample: list[dict[str, Any]] = []
         counts = {"restored": 0, "unchanged": 0, "removed": 0, "error": 0}
-        total = len(planned)
+        cancelled = False
+        total = len(verified_planned)
 
-        for pos, (item, src, dest) in enumerate(planned, start=1):
+        for pos, (item, src, dest, relpath, src_sha) in enumerate(verified_planned, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             if progress_cb is not None:
                 progress_cb(pos, total)
-            if not src.is_file() or src.is_symlink():
-                counts["error"] += 1
-                results.append({"path": str(dest), "status": "error", "error": "Snapshot file missing or invalid."})
-                continue
             try:
-                src_sha = file_sha256(src)
-                if src_sha != item.get("sha256"):
-                    counts["error"] += 1
-                    results.append({"path": str(dest), "status": "error", "error": "Snapshot file checksum mismatch."})
-                    continue
-                if dest.exists() and not dest.is_symlink() and dest.is_file() and file_sha256(dest) == src_sha:
+                if dest.is_symlink():
+                    raise ValueError("Destination path is a symlink.")
+                if dest.exists() and dest.is_file() and file_sha256(dest) == src_sha:
                     counts["unchanged"] += 1
-                    results.append({"path": str(dest), "status": "unchanged"})
+                    results.append({"path": str(dest), "relpath": relpath, "status": "unchanged"})
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".vault-restore-", suffix=".tmp", dir=dest.parent)
@@ -763,28 +966,43 @@ def restore_snapshot(
                 finally:
                     tmp_path.unlink(missing_ok=True)
                 counts["restored"] += 1
-                results.append({"path": str(dest), "status": "restored"})
+                results.append({"path": str(dest), "relpath": relpath, "status": "restored"})
             except (OSError, ValueError) as error:
                 counts["error"] += 1
-                results.append({"path": str(dest), "status": "error", "error": str(error)})
+                row = {"path": str(dest), "relpath": relpath, "status": "error", "error": str(error)}
+                results.append(row)
+                if len(failure_sample) < FAILURE_SAMPLE_LIMIT:
+                    failure_sample.append(row)
 
-        if include_removals:
+        if not cancelled and include_removals:
             for item in diff.get("removed") or []:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
                 target = Path(str(item["path"]))
+                relpath = str(item.get("relpath") or "")
                 try:
                     if target.is_file() and not target.is_symlink():
                         target.unlink()
                         counts["removed"] += 1
-                        results.append({"path": str(target), "status": "removed"})
+                        results.append({"path": str(target), "relpath": relpath, "status": "removed"})
                 except OSError as error:
                     counts["error"] += 1
-                    results.append({"path": str(target), "status": "error", "error": str(error)})
+                    row = {"path": str(target), "relpath": relpath, "status": "error", "error": str(error)}
+                    results.append(row)
+                    if len(failure_sample) < FAILURE_SAMPLE_LIMIT:
+                        failure_sample.append(row)
 
+        partial_failure = counts["error"] > 0 and (counts["restored"] > 0 or counts["removed"] > 0)
         return {
             "snapshot_id": snapshot_id,
             "safety_snapshot_id": safety_snapshot_id,
             "dry_run": False,
+            "precheck_failed": False,
+            "partial_failure": partial_failure,
+            "cancelled": cancelled,
             "files": results,
+            "failure_sample": failure_sample,
             "counts": counts,
         }
 
@@ -828,6 +1046,8 @@ def run_auto_vault_pass(
     now: datetime | None = None,
     cancel_event=None,
 ) -> dict[str, Any]:
+    from pkg.state.registry import release_save_op, try_reserve_save_op
+
     settings = state.get("settings", {}) if isinstance(state, dict) else {}
     keep = _clamp_keep(settings.get("save_vault_keep", DEFAULT_KEEP))
     games = state.get("games", []) if isinstance(state, dict) else []
@@ -840,6 +1060,18 @@ def run_auto_vault_pass(
             break
         if not isinstance(game, dict) or game.get("hidden"):
             continue
+        gid = str(game.get("game_id") or "").strip()
+        token_id = None
+        if gid:
+            token_id, conflict = try_reserve_save_op(
+                gid,
+                "scheduled_vault",
+                label="Scheduled Save Vault snapshot",
+                block_if_running=True,
+            )
+            if conflict is not None:
+                skipped += 1
+                continue
         try:
             create_snapshot(
                 data_dir,
@@ -848,12 +1080,18 @@ def run_auto_vault_pass(
                 include_shared=False,
                 now=now,
                 keep=keep,
+                cancel_event=cancel_event,
             )
             snapshotted += 1
         except VaultNoSaves:
             skipped += 1
+        except Conflict:
+            break
         except (OSError, ValueError, VaultPathEscape, VaultLimitExceeded) as error:
             errors.append(f"{game.get('name', 'game')}: {error}")
+        finally:
+            if gid and token_id is not None:
+                release_save_op(gid, token_id)
 
     with _VAULT_LOCK:
         index = load_index(data_dir)

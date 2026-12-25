@@ -1,11 +1,11 @@
 import { $, escapeHtml, duration } from './util.js';
-import { api, notify, AppState, setButtonBusy, gameForSession, gameIdOf } from './state.js';
+import { api, notify, AppState, setButtonBusy, gameForSession, gameIdOf, waitForJob } from './state.js';
 import { subscribe, onOpen } from './events.js';
 import { refresh, launchExtra } from './library.js';
 import { t } from './i18n.js';
 import { renderTimelineTab } from './timeline.js';
 import { showSessionRecap, showSessionRecapForStopped } from './recap.js';
-import { renderSaveVaultPanel } from './savevault.js';
+import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
 
 
 
@@ -79,7 +79,31 @@ import { renderSaveVaultPanel } from './savevault.js';
           }
         }
         return true;
-      } catch(error) { notify(error.message); return Boolean(launched); }
+      } catch(error) {
+        const info = (error.context && typeof error.context === 'object')
+          ? error.context
+          : (error.detail && typeof error.detail === 'object' ? error.detail : null);
+        const jobIds = Array.isArray(info?.job_ids) ? info.job_ids.filter(Boolean) : [];
+        if (error.code === 'SAVE_OPERATION_IN_PROGRESS' && info?.kind === 'finalizing_backup' && jobIds.length) {
+          const { confirmAction } = await import('./dialogs.js');
+          const cancelNow = await confirmAction({
+            title: 'Finishing backup',
+            message: error.message || 'Saves from the previous session are still being backed up.',
+            consequence: 'Cancelling stops the backup before commit so you can launch right away.',
+            confirmLabel: 'Cancel backup',
+          });
+          if (cancelNow) {
+            await Promise.allSettled(jobIds.map(job_id => api('/api/v2/jobs/cancel', {
+              method: 'POST',
+              body: JSON.stringify({ job_id }),
+            })));
+            notify('info', 'Backup cancellation requested. Launch again once it finishes cancelling.');
+          }
+          return false;
+        }
+        notify('error', error.message);
+        return Boolean(launched);
+      }
       finally { setButtonBusy(trigger, false); }
     }
     function showLifecycle(kind, game, message, milliseconds) {
@@ -159,7 +183,7 @@ import { renderSaveVaultPanel } from './savevault.js';
           } else {
             showLifecycle('Session ended', stopped.game, 'Play time and history were saved', 1600);
           }
-          showSessionRecapForStopped().catch(() => {});
+          showSessionRecapForStopped(stopped.launch_id || '').catch(() => {});
           await refresh();
         }
         $('sessionsButton').textContent = result.running.length ? `${t('nav.running')} (${result.running.length})` : t('nav.running');
@@ -263,12 +287,60 @@ import { renderSaveVaultPanel } from './savevault.js';
         document.querySelectorAll('[data-backup]').forEach(button => button.onclick = () => restoreSaves(id,button.dataset.backup));
       } catch(error) { notify(error.message); }
     }
-    async function backupSaves(id) { try { const result = await api('/api/saves/backup',{method:'POST',body:JSON.stringify({id,game_id:gameIdOf(id)})}); notify(t('notify.sessions.backup_created', {name: result.backup})); loadBackups(id); } catch(error) { notify(error.message); } }
+    function resolveSaveHistoryTarget(gameOrId) {
+      if (gameOrId && typeof gameOrId === 'object') {
+        const gid = String(gameOrId.game_id || '').trim();
+        const found = gid
+          ? AppState.games.find(item => String(item.game_id || '') === gid)
+          : AppState.games.find(item => item.id === gameOrId.id);
+        return {
+          id: found ? found.id : gameOrId.id,
+          gameId: gid || String(found?.game_id || ''),
+        };
+      }
+      const raw = String(gameOrId ?? '').trim();
+      if (raw) {
+        const byStable = AppState.games.find(item => String(item.game_id || '') === raw);
+        if (byStable) return { id: byStable.id, gameId: String(byStable.game_id) };
+      }
+      const byRow = AppState.games.find(item => item.id === gameOrId || String(item.id) === raw);
+      if (byRow) return { id: byRow.id, gameId: String(byRow.game_id || '') };
+      const gid = gameIdOf(gameOrId);
+      if (gid) return { id: gameOrId, gameId: gid };
+      const numeric = /^\d+$/.test(raw);
+      return { id: numeric ? Number(raw) : undefined, gameId: numeric ? '' : raw };
+    }
+    async function backupSaves(id) {
+      try {
+        const target = resolveSaveHistoryTarget(id);
+        const result = await api('/api/saves/backup', {
+          method: 'POST',
+          body: JSON.stringify({ id: target.id, game_id: target.gameId }),
+        });
+        if (result.job_id) {
+          const job = await waitForJob(result.job_id);
+          const outcome = resolveSaveJobOutcome(job, 'zip_backup');
+          if (outcome.status === 'saved') {
+            notify('success', t('notify.sessions.backup_created', { name: outcome.backup || '' }));
+            if (target.id !== undefined) loadBackups(target.id);
+            return;
+          }
+          notify(outcome.status === 'cancelled' ? 'warning' : 'error', outcome.reason || 'Save backup did not complete.');
+          return;
+        }
+        notify('success', t('notify.sessions.backup_created', { name: result.backup || '' }));
+        if (target.id !== undefined) loadBackups(target.id);
+      } catch(error) { notify('error', error.message); }
+    }
     async function restoreSaves(id,backup) {
+      const target = resolveSaveHistoryTarget(id);
       const { confirmAction, openDialog, closeDialog } = await import('./dialogs.js');
+      const query = target.gameId
+        ? `game_id=${encodeURIComponent(target.gameId)}&backup=${encodeURIComponent(backup)}`
+        : `id=${encodeURIComponent(target.id ?? '')}&backup=${encodeURIComponent(backup)}`;
       let manifest;
-      try { manifest = await api(`/api/saves/manifest?id=${id}&backup=${encodeURIComponent(backup)}`); }
-      catch(error) { notify(error.message); return; }
+      try { manifest = await api(`/api/saves/manifest?${query}`); }
+      catch(error) { notify('error', error.message); return; }
       const dialog = document.createElement('dialog');
       dialog.className = 'dialog';
       dialog.innerHTML = `<div class="dialog-head"><h2>Restore ${escapeHtml(backup)}</h2><button type="button" class="icon-button" data-close>×</button></div><p class="description">${manifest.files.length} file${manifest.files.length === 1 ? '' : 's'} in this backup. Uncheck files you want to keep as-is.</p><div class="extras"><button type="button" class="icon-button" data-all>Select all</button><button type="button" class="icon-button" data-none>Select none</button></div><div id="saveManifestFiles">${manifest.files.map((file,index) => `<label class="check"><input type="checkbox" data-save-file="${index}" checked> ${escapeHtml(file.path)}</label>`).join('')}</div><p class="description" id="saveManifestStatus"></p><div class="description" id="saveRestoreConflicts"></div><div class="dialog-actions"><button type="button" class="icon-button" data-dry>Dry run</button><button type="button" class="primary" data-restore>Restore selected</button></div>`;
@@ -278,7 +350,7 @@ import { renderSaveVaultPanel } from './savevault.js';
       dialog.querySelector('[data-close]').onclick = finish;
       dialog.querySelector('[data-all]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = true; });
       dialog.querySelector('[data-none]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = false; });
-      const previewRestore = chosen => api('/api/saves/restore/preview', { method: 'POST', body: JSON.stringify({ id, game_id: gameIdOf(id), backup, selected: chosen }) });
+      const previewRestore = chosen => api('/api/saves/restore/preview', { method: 'POST', body: JSON.stringify({ id: target.id, game_id: target.gameId, backup, selected: chosen }) });
       const conflictMarkup = preview => {
         const overwrites = Array.isArray(preview.overwrite) ? preview.overwrite : [];
         const total = Number(preview.counts?.overwrite || overwrites.length || 0);
@@ -308,14 +380,36 @@ import { renderSaveVaultPanel } from './savevault.js';
         const detail = names.length ? ` Differing: ${names.join(', ')}${conflicts > names.length ? `, and ${conflicts - names.length} more` : ''}.` : '';
         const ok = await confirmAction({ title: 'Restore saves', message: `${chosen.length} file(s) will be restored from ${backup}.${conflicts ? ` ${conflicts} local file(s) will be overwritten.` : ''}${detail}`, consequence: 'Current saves will be backed up first.', confirmLabel: conflicts ? 'Restore anyway' : 'Restore' });
         if (!ok) return;
-        try { await api('/api/saves/restore',{method:'POST',body:JSON.stringify({id,game_id:gameIdOf(id),backup,selected:chosen,confirm_conflict:Boolean(conflicts)})}); notify(t('notify.sessions.save_restored')); finish(); loadBackups(id); } catch(error) { notify(error.message); }
+        try {
+          const queued = await api('/api/saves/restore', {
+            method: 'POST',
+            body: JSON.stringify({ id: target.id, game_id: target.gameId, backup, selected: chosen, confirm_conflict: Boolean(conflicts) }),
+          });
+          if (queued.job_id) {
+            dialog.querySelector('#saveManifestStatus').textContent = 'Restoring saves…';
+            const job = await waitForJob(queued.job_id);
+            if (!job || job.state !== 'done') {
+              const reason = job?.error?.message || String(job?.error || (job?.state === 'cancelled' ? 'Restore was cancelled.' : 'Restore did not complete cleanly.'));
+              dialog.querySelector('#saveManifestStatus').textContent = reason;
+              notify(job?.state === 'cancelled' || job?.state === 'partial' ? 'warning' : 'error', reason);
+              return;
+            }
+          }
+          notify('success', t('notify.sessions.save_restored'));
+          finish();
+          if (target.id !== undefined) loadBackups(target.id);
+        } catch(error) { notify('error', error.message); }
       };
       openDialog(dialog);
     }
-    async function openSaveHistory(id) {
+    async function openSaveHistory(gameOrId, { snapshotId = '', launchId = '', tab = 'vault' } = {}) {
+      const target = resolveSaveHistoryTarget(gameOrId);
+      const query = target.gameId
+        ? `game_id=${encodeURIComponent(target.gameId)}`
+        : `id=${encodeURIComponent(target.id ?? '')}`;
       let backups;
-      try { backups = (await api(`/api/saves?id=${encodeURIComponent(id)}`)).backups || []; }
-      catch(error) { notify(error.message); return; }
+      try { backups = (await api(`/api/saves?${query}`)).backups || []; }
+      catch(error) { notify('error', error.message); return; }
       const { openDialog, closeDialog } = await import('./dialogs.js');
       const dialog = document.createElement('dialog');
       dialog.className = 'dialog';
@@ -338,19 +432,20 @@ import { renderSaveVaultPanel } from './savevault.js';
       dialog.querySelectorAll('[data-save-tab]').forEach(btn => {
         btn.onclick = () => selectTab(btn.dataset.saveTab);
       });
-      renderSaveVaultPanel(vaultPane, id);
+      selectTab(tab === 'backups' ? 'backups' : 'vault');
+      renderSaveVaultPanel(vaultPane, target, { highlightSnapshotId: snapshotId, launchId });
       dialog.querySelectorAll('[data-version]').forEach(button => button.onclick = async () => {
         const backup = button.dataset.version;
         dialog.querySelectorAll('[data-version]').forEach(item => item.classList.toggle('active', item === button));
         const preview = dialog.querySelector('#saveVersionPreview');
         try {
-          const result = await api('/api/saves/restore/preview', { method: 'POST', body: JSON.stringify({ id, game_id: gameIdOf(id), backup }) });
+          const result = await api('/api/saves/restore/preview', { method: 'POST', body: JSON.stringify({ id: target.id, game_id: target.gameId, backup }) });
           const counts = result.counts || {};
           const overwrites = Array.isArray(result.overwrite) ? result.overwrite : [];
           const conflictPaths = overwrites.map(item => item.path || item.archive || '').filter(Boolean);
           const conflictList = conflictPaths.length ? `<ul>${conflictPaths.slice(0, 10).map(path => `<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>${Number(counts.overwrite || 0) > conflictPaths.length ? `<small>${Number(counts.overwrite) - conflictPaths.length} more not shown.</small>` : ''}` : '';
           preview.innerHTML = `<p><strong>${escapeHtml(backup)}</strong></p><p>${Number(counts.add || 0)} new · ${Number(counts.overwrite || 0)} overwritten · ${Number(counts.unchanged || 0)} unchanged${counts.missing ? ` · ${Number(counts.missing)} missing from archive` : ''}</p>${conflictList}<button type="button" class="icon-button" id="restoreVersion">${Number(counts.overwrite || 0) ? 'Restore anyway' : 'Restore this version'}</button>`;
-          preview.querySelector('#restoreVersion').onclick = () => { finish(); restoreSaves(id, backup); };
+          preview.querySelector('#restoreVersion').onclick = () => { finish(); restoreSaves(target, backup); };
         } catch(error) { preview.textContent = error.message; }
       });
       openDialog(dialog);
