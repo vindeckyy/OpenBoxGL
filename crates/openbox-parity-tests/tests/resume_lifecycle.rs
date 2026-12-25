@@ -42,8 +42,12 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
 }
 
 fn write_executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let parent = path.parent().expect("executable path has parent");
+    let fname = path.file_name().unwrap().to_string_lossy();
+    let tmp = parent.join(format!(".{fname}.{}.tmp", std::process::id()));
+    fs::write(&tmp, script).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, path).unwrap();
 }
 
 async fn http_json(
@@ -892,6 +896,178 @@ async fn b1_custom_launch_precedence_refuses_resume_without_rediscovering_adapte
     assert!(
         !ctrl.join("spawn_count.txt").exists(),
         "must never rediscover or spawn RetroArch when custom command won"
+    );
+}
+
+#[tokio::test]
+async fn b4_recap_resume_state_available_is_false_for_corrupt_stale_or_hardcore_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+    let ctrl = root.join("ctrl");
+    fs::create_dir_all(&ctrl).unwrap();
+    // Controlled RetroArch that exits cleanly WITHOUT writing a new auto-state when `no_write` exists.
+    let fake_ra = root.join("fake_retroarch_noop.sh");
+    write_executable(&fake_ra, "#!/bin/sh\nexit 0\n");
+    write_ra_adapter_def(root, &fake_ra);
+
+    let rom = root.join("FF6.sfc");
+    fs::write(&rom, b"ROM").unwrap();
+
+    let app = AppState::new(
+        Some(root.join("data")),
+        root.to_path_buf(),
+        Some("tok-b-life".to_owned()),
+    );
+    let mut st = openbox_core::default_state();
+    st["games"] = json!([
+        {
+            "game_id": "g-recap-truth",
+            "name": "Final Fantasy VI",
+            "platform": "SNES",
+            "path": rom.to_string_lossy(),
+            "emulator_adapter_id": "test-ra-life",
+        }
+    ]);
+    app.store.save(&st).unwrap();
+    let router = build_router(HttpState::new(Arc::clone(&app), None));
+    let gid = "g-recap-truth";
+    let game = app.load_state().unwrap()["games"][0].clone();
+    let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
+    let adapter = adapters
+        .iter()
+        .find(|a| a.adapter_id == "test-ra-life")
+        .unwrap();
+    let sdir = state_dir_for(&game, &app.data_dir).unwrap();
+    fs::create_dir_all(sdir.join(GENERATIONS_DIRNAME)).unwrap();
+
+    // 1. Corrupt state.json (swapped file bytes / SHA-256 mismatch): recap MUST report false!
+    let rel = format!("{GENERATIONS_DIRNAME}/cap-corrupt.state");
+    fs::write(sdir.join(&rel), b"TAMPERED-BYTES").unwrap();
+    fs::write(
+        sdir.join(STATE_META),
+        json!({
+            "schema_version": 2,
+            "game_id": gid,
+            "adapter_id": "test-ra-life",
+            "emulator_version": emulator_fingerprint(Some(adapter)),
+            "kind": "retroarch",
+            "slot": "",
+            "capture_id": "cap-corrupt",
+            "file": rel,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size": 14,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let l1 = start_game(&app, 0, gid).unwrap();
+    let lid1 = l1["launch_id"].as_str().unwrap().to_owned();
+    assert!(wait_until(Duration::from_secs(5), || {
+        app.is_session_finalized(&lid1)
+    }));
+    let (s1, r1) = http_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/recap?launch_id={lid1}"),
+        None,
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(
+        r1["resume_state_available"],
+        json!(false),
+        "corrupt state.json must report resume_state_available=false in recap: {r1}"
+    );
+
+    // 2. Stale state (different emulator_version / core): recap MUST report false!
+    let valid_bytes = b"VALID-BYTES-STALE-CORE";
+    let valid_sha = openbox_emulators::resume::streaming_sha256_bounded(
+        &{
+            let p = sdir.join(&rel);
+            fs::write(&p, valid_bytes).unwrap();
+            p
+        },
+        1024 * 1024,
+    )
+    .unwrap()
+    .0;
+    fs::write(
+        sdir.join(STATE_META),
+        json!({
+            "schema_version": 2,
+            "game_id": gid,
+            "adapter_id": "test-ra-life",
+            "emulator_version": "older-core-build-fingerprint",
+            "kind": "retroarch",
+            "slot": "",
+            "capture_id": "cap-stale",
+            "file": rel,
+            "sha256": valid_sha,
+            "size": valid_bytes.len(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let l2 = start_game(&app, 0, gid).unwrap();
+    let lid2 = l2["launch_id"].as_str().unwrap().to_owned();
+    assert!(wait_until(Duration::from_secs(5), || {
+        app.is_session_finalized(&lid2)
+    }));
+    let (s2, r2) = http_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/recap?launch_id={lid2}"),
+        None,
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(
+        r2["resume_state_available"],
+        json!(false),
+        "stale state must report resume_state_available=false in recap: {r2}"
+    );
+
+    // 3. Valid matching state, but RetroAchievements Hardcore mode enabled: recap MUST report false!
+    fs::write(
+        sdir.join(STATE_META),
+        json!({
+            "schema_version": 2,
+            "game_id": gid,
+            "adapter_id": "test-ra-life",
+            "emulator_version": emulator_fingerprint(Some(adapter)),
+            "kind": "retroarch",
+            "slot": "",
+            "capture_id": "cap-hc",
+            "file": rel,
+            "sha256": valid_sha,
+            "size": valid_bytes.len(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.transact_state(|st| {
+        st["settings"]["ra_hardcore"] = json!(true);
+        Ok(())
+    })
+    .unwrap();
+    let l3 = start_game(&app, 0, gid).unwrap();
+    let lid3 = l3["launch_id"].as_str().unwrap().to_owned();
+    assert!(wait_until(Duration::from_secs(5), || {
+        app.is_session_finalized(&lid3)
+    }));
+    let (s3, r3) = http_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/recap?launch_id={lid3}"),
+        None,
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    assert_eq!(
+        r3["resume_state_available"],
+        json!(false),
+        "hardcore-blocked state must report resume_state_available=false in recap: {r3}"
     );
 }
 

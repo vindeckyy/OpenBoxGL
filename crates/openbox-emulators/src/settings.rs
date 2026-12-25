@@ -262,8 +262,8 @@ pub fn attach_appendconfig(argv: &[String], config_path: &Path) -> Vec<String> {
                 let existing = updated[idx + 1].trim();
                 if existing.is_empty() {
                     updated[idx + 1] = path;
-                } else if existing != path {
-                    updated[idx + 1] = format!("{existing},{path}");
+                } else if !existing.split('|').any(|part| part.trim() == path) {
+                    updated[idx + 1] = format!("{existing}|{path}");
                 }
             } else {
                 updated.push(path);
@@ -274,8 +274,8 @@ pub fn attach_appendconfig(argv: &[String], config_path: &Path) -> Vec<String> {
             let trimmed = existing.trim();
             if trimmed.is_empty() {
                 updated[idx] = format!("--appendconfig={path}");
-            } else if trimmed != path {
-                updated[idx] = format!("--appendconfig={trimmed},{path}");
+            } else if !trimmed.split('|').any(|part| part.trim() == path) {
+                updated[idx] = format!("--appendconfig={trimmed}|{path}");
             }
             return updated;
         }
@@ -588,7 +588,7 @@ mod tests {
             vec![
                 "retroarch",
                 "--appendconfig",
-                "/tmp/a.cfg,/data/resume_states/g1/openbox-session.cfg",
+                "/tmp/a.cfg|/data/resume_states/g1/openbox-session.cfg",
                 "/roms/game.sfc",
             ]
         );
@@ -603,7 +603,7 @@ mod tests {
             ),
             vec![
                 "retroarch",
-                "--appendconfig=/tmp/a.cfg,/data/resume_states/g1/openbox-session.cfg",
+                "--appendconfig=/tmp/a.cfg|/data/resume_states/g1/openbox-session.cfg",
                 "/roms/game.sfc",
             ]
         );

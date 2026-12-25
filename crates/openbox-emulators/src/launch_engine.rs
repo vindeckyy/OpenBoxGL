@@ -13,7 +13,6 @@ use openbox_core::{ApiError, SESSION_ABANDONED, SESSION_ACTIVE, SESSION_STOPPING
 use openbox_platform::{
     process_alive, process_command_argv, process_command_line, process_group_id, process_is_zombie,
     process_start_token, resume_process_tree, suspend_process_tree, terminate_process_tree,
-    user_symlink_component,
 };
 use openbox_runtime::{
     AppState, PostSessionEvent, SessionEventParams, SessionExitKind, SessionExitOutcome,
@@ -22,7 +21,6 @@ use openbox_runtime::{
 use openbox_store::StateError;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value, json};
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -32,6 +30,7 @@ use crate::perf::{apply_perf_profile, effective_profile_name, restore_perf_profi
 use crate::resume::{
     ArmedResumeLaunch, CaptureLimits, ResumeRequest, arm_resume_launch, cleanup_aborted_staging,
     collect_resume_capture, is_pre_armed_resume_extra_args, merge_pre_armed_extra_args,
+    resume_status,
 };
 use crate::tracking::{
     TrackingPolicy, WaitControl, close_store_client, prepare_tracking, wait_for_session_exit,
@@ -313,81 +312,31 @@ fn build_ra_recap_block(game: Option<&Value>, baseline: Option<&Value>, current:
     })
 }
 
-fn resume_state_key_for_game(game: &Value) -> String {
-    let stable = game
-        .get("game_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !stable.is_empty() {
-        let mut safe: String = stable
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if matches!(safe.as_str(), "" | "." | "..") {
-            safe = "game".to_owned();
-        }
-        if safe != stable || safe.len() > 80 {
-            let digest = &hex::encode(Sha1::digest(stable.as_bytes()))[..12];
-            let prefix_max = 80 - digest.len() - 1;
-            let prefix: String = safe.chars().take(prefix_max).collect();
-            return format!("{prefix}-{digest}");
-        }
-        return safe;
-    }
-    let name = game.get("name").and_then(Value::as_str).unwrap_or("");
-    let path = game.get("path").and_then(Value::as_str).unwrap_or("");
-    hex::encode(Sha1::digest(format!("{name}|{path}").as_bytes()))[..16].to_owned()
-}
-
-fn resume_state_available_fast(data_dir: &Path, state: &Value, game: &Value) -> bool {
-    let enabled = state
+fn resume_state_available_verified(
+    root_dir: &Path,
+    data_dir: &Path,
+    state: &Value,
+    game: &Value,
+) -> bool {
+    let settings = state
         .get("settings")
-        .and_then(|s| s.get("quick_resume_enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if !enabled {
-        return false;
-    }
-    let shelf = game.get("shelf").and_then(Value::as_bool).unwrap_or(false);
-    let manual = game
-        .get("manual_entry")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let gpath = game
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if shelf || manual || gpath.is_empty() || !Path::new(gpath).exists() {
-        return false;
-    }
-    let dir = data_dir
-        .join("resume_states")
-        .join(resume_state_key_for_game(game));
-    let meta_path = dir.join("state.json");
-    if user_symlink_component(&meta_path).is_some() {
-        return false;
-    }
-    let Ok(raw) = std::fs::read_to_string(&meta_path) else {
-        return false;
-    };
-    let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let Some(file_rel) = meta.get("file").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(target) = openbox_platform::contained_path(&dir, &[file_rel]) else {
-        return false;
-    };
-    user_symlink_component(&target).is_none() && target.is_file()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let profiles = state
+        .get("profiles")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let adapters = load_adapters(root_dir, Some(data_dir));
+    let status = resume_status(game, &settings, &profiles, &adapters, data_dir);
+    status.get("enabled").and_then(Value::as_bool) == Some(true)
+        && status.get("capable").and_then(Value::as_bool) == Some(true)
+        && status.get("available").and_then(Value::as_bool) == Some(true)
+        && status.get("stale").and_then(Value::as_bool) == Some(false)
+        && status.get("corrupt").and_then(Value::as_bool) == Some(false)
+        && status.get("hardcore_restricted").and_then(Value::as_bool) == Some(false)
+        && status.get("unsafe_template").and_then(Value::as_bool) == Some(false)
 }
 
 pub fn cmd_fingerprint(args: &[String]) -> String {
@@ -1201,7 +1150,7 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         let resume_avail = if outcome.is_clean()
             && let (Some(st), Some(game)) = (committed_state.as_deref(), game_opt)
         {
-            resume_state_available_fast(&app.data_dir, st, game)
+            resume_state_available_verified(&app.root_dir, &app.data_dir, st, game)
         } else {
             false
         };
