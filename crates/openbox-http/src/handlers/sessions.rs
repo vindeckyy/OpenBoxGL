@@ -1,6 +1,7 @@
 //! Session lifecycle, launch, running/history, recap, Big Box mode, and state recovery routes.
 //! Mirrors `handlers/sessions.py`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,71 @@ use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
 static BIGBOX_ENTERED: AtomicBool = AtomicBool::new(false);
+
+fn build_history_fallback_recap(state: &Value, entry: &Value, root_dir: &Path) -> Value {
+    let gid = entry.get("game_id").and_then(Value::as_str).unwrap_or("");
+    let matched_game = if !gid.is_empty() {
+        state
+            .get("games")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|g| g.get("game_id").and_then(Value::as_str) == Some(gid))
+            })
+    } else {
+        None
+    };
+    let game_missing = matched_game.is_none();
+    let static_dir = root_dir.join("static");
+    json!({
+        "launch_id": entry.get("launch_id").and_then(Value::as_str).unwrap_or(""),
+        "game_id": gid,
+        "name": entry
+            .get("game")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| matched_game.and_then(|g| g.get("name").and_then(Value::as_str)))
+            .unwrap_or("Untitled"),
+        "platform": entry
+            .get("platform")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| matched_game.and_then(|g| g.get("platform").and_then(Value::as_str)))
+            .unwrap_or(""),
+        "started_at": entry.get("started").and_then(Value::as_str).unwrap_or(""),
+        "stopped_at": entry.get("stopped").and_then(Value::as_str).unwrap_or(""),
+        "seconds": entry.get("seconds").and_then(Value::as_i64).unwrap_or(0).max(0),
+        "exit_code": entry.get("exit_code").and_then(Value::as_i64).unwrap_or(0),
+        "timed_out": entry.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+        "partial": true,
+        "game_missing": game_missing,
+        "progress": matched_game
+            .and_then(|g| g.get("progress"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "screenshots_taken": 0,
+        "ra": {
+            "tracked": matched_game
+                .and_then(|g| g.get("ra_game_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            "available": false,
+            "baseline": false,
+            "earned": 0,
+            "earned_hardcore": 0,
+            "total": 0,
+            "progress_pct": 0.0,
+            "mastered": false,
+            "earned_delta": 0,
+            "earned_hardcore_delta": 0
+        },
+        "resume_state_available": false,
+        "capture": {
+            "moment": static_dir.join("moments.js").is_file(),
+            "clip": static_dir.join("clips.js").is_file(),
+        },
+    })
+}
 
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     match ctx.path {
@@ -42,10 +108,24 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .unwrap_or_default();
             let reg = ctx.app.registry.lock();
             let running: Vec<Value> = reg.running.values().cloned().collect();
+            let mut seen_stopped: HashSet<String> = HashSet::new();
             let events: Vec<Value> = reg
                 .session_events
                 .iter()
                 .filter(|ev| ev.get("id").and_then(Value::as_u64).unwrap_or(0) > after)
+                .filter(|ev| {
+                    if ev.get("kind").and_then(Value::as_str) == Some("stopped") {
+                        let lid = ev
+                            .get("launch_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if !lid.is_empty() {
+                            return seen_stopped.insert(lid.to_owned());
+                        }
+                    }
+                    true
+                })
                 .cloned()
                 .collect();
             let last_event = reg.event_sequence;
@@ -130,16 +210,90 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if !track || !recap_on {
+                // Invalidate any cached recap whenever privacy/recap toggles are off.
+                ctx.app.sse.clear_session_recap();
                 return Some(api_error_response(
                     &ApiError::not_found("Session recap is not available."),
                     ctx.request_id,
                     ctx.instance,
                 ));
             }
+            let requested_launch_id = ctx
+                .query_first("launch_id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
+            if let Some(req_lid) = requested_launch_id.as_deref() {
+                if let Some((ref last_lid, recap_eligible)) = ctx.app.sse.last_stopped_launch()
+                    && last_lid == req_lid
+                    && !recap_eligible
+                {
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if let Some(recap) = ctx.app.sse.last_session_recap()
+                    && recap.get("launch_id").and_then(Value::as_str) == Some(req_lid)
+                {
+                    return Some(json_response(StatusCode::OK, &recap, ctx.instance));
+                }
+                let matched_history =
+                    state
+                        .get("history")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().rev().find(|row| {
+                                row.get("launch_id").and_then(Value::as_str) == Some(req_lid)
+                            })
+                        });
+                let Some(entry) = matched_history else {
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                };
+                let recap = build_history_fallback_recap(&state, entry, &ctx.app.root_dir);
+                return Some(json_response(StatusCode::OK, &recap, ctx.instance));
+            }
+
+            if let Some((latest_lid, recap_eligible)) = ctx.app.sse.last_stopped_launch() {
+                if !recap_eligible {
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if let Some(recap) = ctx.app.sse.last_session_recap()
+                    && recap.get("launch_id").and_then(Value::as_str) == Some(latest_lid.as_str())
+                {
+                    return Some(json_response(StatusCode::OK, &recap, ctx.instance));
+                }
+                let matched_last = state
+                    .get("history")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.last())
+                    .filter(|row| {
+                        row.get("launch_id").and_then(Value::as_str) == Some(latest_lid.as_str())
+                    });
+                let Some(entry) = matched_last else {
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                };
+                let recap = build_history_fallback_recap(&state, entry, &ctx.app.root_dir);
+                return Some(json_response(StatusCode::OK, &recap, ctx.instance));
+            }
+
             if let Some(recap) = ctx.app.sse.last_session_recap() {
                 return Some(json_response(StatusCode::OK, &recap, ctx.instance));
             }
-            // Fallback: derive partial recap from newest history entry
+            // Fallback after server restart / SSE drop: derive partial recap from newest history row
             let Some(last) = state
                 .get("history")
                 .and_then(Value::as_array)
@@ -151,23 +305,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             };
-            let recap = json!({
-                "launch_id": last.get("launch_id").and_then(Value::as_str).unwrap_or(""),
-                "game_id": last.get("game_id").and_then(Value::as_str).unwrap_or(""),
-                "name": last.get("game").and_then(Value::as_str).unwrap_or("Untitled"),
-                "platform": last.get("platform").and_then(Value::as_str).unwrap_or(""),
-                "started_at": last.get("started").and_then(Value::as_str).unwrap_or(""),
-                "stopped_at": last.get("stopped").and_then(Value::as_str).unwrap_or(""),
-                "seconds": last.get("seconds").and_then(Value::as_i64).unwrap_or(0),
-                "exit_code": last.get("exit_code").and_then(Value::as_i64).unwrap_or(0),
-                "partial": true,
-                "game_missing": false,
-                "progress": "",
-                "screenshots_taken": 0,
-                "ra": {"tracked": false, "available": false, "baseline": false, "earned": 0, "earned_hardcore": 0, "total": 0, "progress_pct": 0.0, "mastered": false, "earned_delta": 0, "earned_hardcore_delta": 0},
-                "resume_state_available": false,
-                "capture": {"moment": true, "clip": true},
-            });
+            let recap = build_history_fallback_recap(&state, last, &ctx.app.root_dir);
             Some(json_response(StatusCode::OK, &recap, ctx.instance))
         }
         _ => None,

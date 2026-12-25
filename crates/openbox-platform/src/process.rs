@@ -3,6 +3,90 @@
 
 use std::path::Path;
 
+/// Verified OS process identity pairing PID with an OS-level start token
+/// so PID reuse cannot alias an unrelated process.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    pub pid: i32,
+    pub start_token: String,
+}
+
+/// True when `pid` exists in the OS process table as a dead/zombie entry.
+pub fn process_is_zombie(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Resolved executable image path for `pid`, or empty string when unavailable.
+pub fn process_exe(pid: i32) -> String {
+    if pid <= 0 {
+        return String::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                raw.strip_suffix(" (deleted)")
+                    .unwrap_or(raw.as_ref())
+                    .to_owned()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::pid_path(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::image_path(pid as u32)
+    }
+}
+
+/// Capture a verified live `(pid, start_token)` identity, rejecting dead, zombie,
+/// or unidentifiable processes.
+pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
+    if pid <= 0 || !process_alive(pid) || process_is_zombie(pid) {
+        return None;
+    }
+    let start_token = process_start_token(pid)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "0")?;
+    if !process_alive(pid) || process_is_zombie(pid) {
+        return None;
+    }
+    Some(ProcessIdentity { pid, start_token })
+}
+
+/// True iff `identity` still refers to the exact same live, non-zombie process.
+pub fn process_identity_alive(identity: &ProcessIdentity) -> bool {
+    if identity.pid <= 0 || identity.start_token.is_empty() {
+        return false;
+    }
+    if !process_alive(identity.pid) || process_is_zombie(identity.pid) {
+        return false;
+    }
+    process_start_token(identity.pid)
+        .map(|actual| actual.trim() == identity.start_token)
+        .unwrap_or(false)
+}
+
 #[cfg(unix)]
 fn group_target(pid: i32, pgid: Option<i32>) -> Option<i32> {
     if let Some(explicit) = pgid
@@ -320,10 +404,23 @@ pub fn find_pids_by_name(pattern: &str) -> Vec<i32> {
         };
         let mut out = Vec::new();
         for entry in entries.flatten() {
-            if let Some(Ok(pid)) = entry.file_name().to_str().map(str::parse::<i32>)
-                && process_name(pid).to_lowercase().contains(&needle)
-            {
-                out.push(pid);
+            if let Some(Ok(pid)) = entry.file_name().to_str().map(str::parse::<i32>) {
+                if process_is_zombie(pid) {
+                    continue;
+                }
+                let comm_match = process_name(pid).to_lowercase().contains(&needle);
+                let exe_match = if comm_match {
+                    true
+                } else {
+                    let exe = process_exe(pid);
+                    Path::new(&exe)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_lowercase().contains(&needle))
+                };
+                if exe_match {
+                    out.push(pid);
+                }
             }
         }
         out
@@ -353,13 +450,36 @@ pub fn find_pids_in_folder(folder: &Path) -> Vec<i32> {
             return Vec::new();
         };
         let folder_str = resolved.to_string_lossy();
-        let prefix = format!("{}/", folder_str.trim_end_matches('/'));
+        let trimmed = folder_str.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let prefix = format!("{trimmed}/");
         let mut out = Vec::new();
         for entry in entries.flatten() {
             if let Some(Ok(pid)) = entry.file_name().to_str().map(str::parse::<i32>) {
+                if process_is_zombie(pid) {
+                    continue;
+                }
                 let cwd = process_cwd(pid);
-                if cwd == folder_str.as_ref() || cwd.starts_with(&prefix) {
+                let cwd_match = if cwd.is_empty() {
+                    false
+                } else {
+                    let cwd_res = crate::paths::resolve_non_strict(Path::new(&cwd));
+                    let cwd_s = cwd_res.to_string_lossy();
+                    cwd_s.as_ref() == trimmed || cwd_s.starts_with(&prefix)
+                };
+                if cwd_match {
                     out.push(pid);
+                    continue;
+                }
+                let exe = process_exe(pid);
+                if !exe.is_empty() {
+                    let exe_res = crate::paths::resolve_non_strict(Path::new(&exe));
+                    let exe_s = exe_res.to_string_lossy();
+                    if exe_s.as_ref() == trimmed || exe_s.starts_with(&prefix) {
+                        out.push(pid);
+                    }
                 }
             }
         }
@@ -403,6 +523,27 @@ pub fn find_pids_in_folder(folder: &Path) -> Vec<i32> {
             .map(|e| e.pid as i32)
             .collect()
     }
+}
+
+/// Find live verified process identities matching `pattern`, excluding the current process.
+pub fn find_identities_by_name(pattern: &str) -> Vec<ProcessIdentity> {
+    let self_pid = std::process::id() as i32;
+    find_pids_by_name(pattern)
+        .into_iter()
+        .filter(|&pid| pid != self_pid)
+        .filter_map(process_identity)
+        .collect()
+}
+
+/// Find live verified process identities executing from or working inside `folder`,
+/// excluding the current process.
+pub fn find_identities_in_folder(folder: &Path) -> Vec<ProcessIdentity> {
+    let self_pid = std::process::id() as i32;
+    find_pids_in_folder(folder)
+        .into_iter()
+        .filter(|&pid| pid != self_pid)
+        .filter_map(process_identity)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
