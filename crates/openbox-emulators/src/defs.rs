@@ -1043,6 +1043,112 @@ pub struct LaunchPlan {
     pub cwd: String,
     pub precedence: &'static str,
     pub warnings: Vec<String>,
+    /// Actual adapter that won command precedence (with per-game core override applied),
+    /// or `None` when a custom game command, platform profile, or direct executable won.
+    pub adapter: Option<Adapter>,
+    /// Effective libretro core path or filename resolved for this launch (empty for non-RetroArch).
+    pub effective_core: String,
+}
+
+/// Resolve the effective libretro core path/name for an adapter and launch prefix.
+pub fn effective_core_for_adapter(adapter: &Adapter, prefix: &[String]) -> String {
+    let explicit = adapter.core_path.as_deref().unwrap_or("").trim();
+    if !explicit.is_empty() {
+        return flatpak_core_path(explicit, prefix);
+    }
+    let startup = resolved_startup_args(adapter);
+    let emu_dir = prefix.first().map(|p| path_parent(p)).unwrap_or_default();
+    if let Some(pos) = startup.iter().position(|s| s == "-L")
+        && let Some(next) = startup.get(pos + 1)
+    {
+        let cand = next.replace("{EmulatorDir}", &emu_dir);
+        if !cand.trim().is_empty() {
+            return flatpak_core_path(&cand, prefix);
+        }
+    }
+    adapter.retroarch_core.trim().to_owned()
+}
+
+/// Apply per-platform emulator overrides (`settings.emulator_platform_settings`) and
+/// per-game `launch_profile` selection consistently with `pkg/state/launch.py`.
+pub fn effective_launch_inputs(
+    game: &Value,
+    profiles: &Map<String, Value>,
+    settings: &Map<String, Value>,
+) -> (Value, Map<String, Value>, Vec<String>) {
+    let mut eff_game = game.clone();
+    let mut eff_profiles = profiles.clone();
+    let mut extra_platform_args = Vec::new();
+    let platform = game
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    if let Some(platform_override) = settings
+        .get("emulator_platform_settings")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&platform))
+        .and_then(Value::as_object)
+    {
+        if let Some(obj) = eff_game.as_object_mut() {
+            let has_explicit_adapter = obj
+                .get("emulator_adapter_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || obj
+                    .get("emulator_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_explicit_adapter
+                && let Some(aid) = platform_override
+                    .get("adapter_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("emulator_adapter_id".into(), Value::String(aid.to_owned()));
+            }
+            let has_explicit_core = obj
+                .get(RETROARCH_CORE_CHOICE_KEY)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_explicit_core
+                && let Some(core) = platform_override
+                    .get(RETROARCH_CORE_CHOICE_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    RETROARCH_CORE_CHOICE_KEY.into(),
+                    Value::String(core.to_owned()),
+                );
+            }
+        }
+        if let Some(extra) = platform_override
+            .get("extra_args")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra_platform_args = split_command(extra)
+                .unwrap_or_else(|_| extra.split_whitespace().map(str::to_owned).collect());
+        }
+    }
+
+    if let Some(selected_profile) = eff_game
+        .get("launch_profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(prof_val) = profiles.get(selected_profile)
+    {
+        eff_profiles = Map::new();
+        eff_profiles.insert(platform, prof_val.clone());
+    }
+
+    (eff_game, eff_profiles, extra_platform_args)
 }
 
 pub fn resolve_launch(
@@ -1076,6 +1182,8 @@ pub fn resolve_launch(
     let platform = game.get("platform").and_then(Value::as_str).unwrap_or("");
     let mut precedence = "direct_exe";
     let mut args: Option<Vec<String>> = None;
+    let mut resolved_adapter: Option<Adapter> = None;
+    let mut effective_core = String::new();
 
     if !game_command.is_empty() {
         let mut a = build_launch_args(game_command, game, Some(&path), &data_dir_str, "");
@@ -1093,11 +1201,18 @@ pub fn resolve_launch(
             .get("emulator_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some(adapter) = find_adapter(adapters, aid, eid)
-            && let Ok(a) = build_adapter_argv(adapter, game, &path, None, &data_dir_str)
-        {
-            args = Some(a);
-            precedence = "game_adapter";
+        if let Some(adapter) = find_adapter(adapters, aid, eid) {
+            let effective = apply_core_override(adapter, game);
+            let prefix = detect_adapter_prefix(&effective);
+            if !prefix.is_empty()
+                && let Ok(a) =
+                    build_adapter_argv(&effective, game, &path, Some(prefix.clone()), &data_dir_str)
+            {
+                effective_core = effective_core_for_adapter(&effective, &prefix);
+                resolved_adapter = Some(effective);
+                args = Some(a);
+                precedence = "game_adapter";
+            }
         }
         if args.is_none()
             && let Some(prof_cmd) = profiles
@@ -1115,10 +1230,18 @@ pub fn resolve_launch(
         }
         if args.is_none()
             && let Some(detected) = detect_adapter_for_platform(adapters, platform)
-            && let Ok(a) = build_adapter_argv(detected, game, &path, None, &data_dir_str)
         {
-            args = Some(a);
-            precedence = "registry_adapter";
+            let effective = apply_core_override(detected, game);
+            let prefix = detect_adapter_prefix(&effective);
+            if !prefix.is_empty()
+                && let Ok(a) =
+                    build_adapter_argv(&effective, game, &path, Some(prefix.clone()), &data_dir_str)
+            {
+                effective_core = effective_core_for_adapter(&effective, &prefix);
+                resolved_adapter = Some(effective);
+                args = Some(a);
+                precedence = "registry_adapter";
+            }
         }
     }
 
@@ -1169,6 +1292,8 @@ pub fn resolve_launch(
         cwd,
         precedence,
         warnings,
+        adapter: resolved_adapter,
+        effective_core,
     })
 }
 

@@ -1,25 +1,11 @@
-"""Quick Resume & Moments core plumbing (T1).
+"""Quick Resume & Moments core plumbing (Work Package B, Rust parity).
 
-Captures and replays emulator save-states for adapters that declare a
-``state:`` block in ``emulator_defs/*.yaml`` (the M0a capability matrix).
-States live under ``<data_parent>/resume_states/<stable-key>/`` with a
-``state.json`` meta file stamped with the adapter id and an emulator version
-fingerprint so upgrades flag stale states instead of silently loading them.
-
-Conventions:
-- RetroArch-family defs inject ``--appendconfig <state_dir>/openbox-session.cfg``
-  (auto-save into ``state_dir``, command net enabled, user config untouched).
-- MAME injects ``-autosave -state_directory {state_dir} -state {state_name}``
-  and keeps the canonical file named ``openbox-resume`` per machine dir.
-- Partial adapters (``adapter-cli`` without ``capture``) resume from a file
-  handed into the state dir; ``{state_path}`` templates canonicalize the
-  newest drop to ``resume<ext>`` while slot-managed defs (ScummVM) keep
-  emulator-chosen names.
-- Moment snapshots from T1-ui land in ``<state_dir>/moments/`` and are never
-  adopted as the resume state by this module.
-- A clean Start never deletes the stored state; a fresh capture only
-  overwrites the canonical file after archiving the old one (bounded by the
-  ``state_retention`` setting).
+Captures and replays emulator save-states for adapters that declare a safe
+``state:`` block in ``emulator_defs/*.yaml``. States live under
+``<data_parent>/resume_states/<stable-key>/`` with generation-first atomic
+commits (write + fsync new generation file first, then atomically publish
+``state.json`` referencing it) so a failed capture can never erase or relabel
+an earlier valid capture.
 """
 
 from __future__ import annotations
@@ -31,8 +17,12 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import threading
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -40,13 +30,13 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from pkg.parity.launch_tokens import apply_tokens, path_parent  # noqa: E402
+from pkg.parity.launch_tokens import apply_tokens  # noqa: E402
 from pkg.parity.parity_emulator_defs import (  # noqa: E402
-    apply_core_override,
-    resolved_startup_args,
     STATE_KINDS,
+    apply_core_override,
     detect_adapter_for_platform,
     detect_adapter_prefix,
+    effective_core_for_adapter,
     find_adapter,
 )
 
@@ -61,17 +51,84 @@ CAPTURE_SLOT = "openbox-session"
 RESUME_SLOT_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ARCHIVE_DIRNAME = "archive"
 MOMENTS_DIRNAME = "moments"
+GENERATIONS_DIRNAME = "generations"
 ARCHIVE_LIMIT = 20
+
+MAX_STATE_FILE_BYTES = 256 * 1024 * 1024
+MAX_SCAN_CANDIDATES = 256
+MAX_SCAN_DEPTH = 4
+_STREAM_BUF_SIZE = 64 * 1024
 _STATE_SUFFIXES = (".state.auto", ".state")
+
+_EXCLUDED_EXTENSIONS = frozenset({
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg", "tif", "tiff",
+    "cfg", "ini", "conf", "json", "yaml", "yml", "toml", "xml", "txt", "log", "md",
+    "zip", "7z", "tar", "gz", "tgz", "bz2", "xz", "rar", "zst",
+    "tmp", "part", "partial", "staging", "lock", "swp",
+})
+_RETROARCH_EXCLUDED_EXTENSIONS = frozenset({"srm", "rtc", "bsv", "lpl", "opt", "rmp"})
+_RA_HARDCORE_EMULATORS = frozenset({
+    "retroarch", "org.libretro.retroarch",
+    "dolphin", "org.dolphinemulator.dolphin", "org.dolphinemu.dolphin-emu",
+    "pcsx2", "net.pcsx2.pcsx2",
+    "duckstation", "org.duckstation.duckstation",
+    "ppsspp", "org.ppsspp.ppsspp",
+})
+_RA_SESSION_OWNED_KEYS = frozenset({
+    "savestate_auto_save",
+    "savestate_auto_load",
+    "savestate_directory",
+    "sort_savestates_enable",
+    "sort_savestates_by_content_enable",
+    "savestate_thumbnail_enable",
+    "state_slot",
+    "network_cmd_enable",
+})
+
+_ARMED_LOCK = threading.Lock()
+_ARMED_LAUNCHES: dict[str, dict] = {}
+_MAX_ARMED_CACHE = 64
+
+
+@dataclass(frozen=True)
+class CaptureLimits:
+    max_state_bytes: int = MAX_STATE_FILE_BYTES
+    max_candidates: int = MAX_SCAN_CANDIDATES
+    max_depth: int = MAX_SCAN_DEPTH
+
+
+class ResumeError(ValueError):
+    """Structured refusal carrying HTTP status, stable code, and machine reason."""
+
+    def __init__(self, status: int, code: str, reason: str, message: str):
+        super().__init__(message)
+        self.status = int(status)
+        self.code = str(code)
+        self.reason = str(reason)
+        self.message = str(message)
+
+
+def _record_armed_launch(launch_id: str, armed: dict) -> None:
+    if not launch_id:
+        return
+    with _ARMED_LOCK:
+        while len(_ARMED_LAUNCHES) >= _MAX_ARMED_CACHE:
+            _ARMED_LAUNCHES.pop(next(iter(_ARMED_LAUNCHES)), None)
+        _ARMED_LAUNCHES[launch_id] = armed
+
+
+def pop_armed_launch(launch_id: str) -> dict | None:
+    if not launch_id:
+        return None
+    with _ARMED_LOCK:
+        return _ARMED_LAUNCHES.pop(launch_id, None)
 
 
 def validate_resume_slot(value):
     """Validate a stored ``resume_slot``; ``""`` means the default slot."""
-    if value is None:
+    if value is None or str(value) == "":
         return ""
     slot = str(value)
-    if slot == "":
-        return ""
     if not RESUME_SLOT_PATTERN.fullmatch(slot):
         raise ValueError("Resume slot must be 1-32 letters, digits, '-' or '_'.")
     return slot
@@ -94,50 +151,48 @@ def resume_root(data_parent):
 
 def state_key(game):
     """Stable per-game directory key: game_id sanitized, else a content hash."""
-    stable = str(game.get("game_id") or "").strip()
+    stable = str((game or {}).get("game_id") or "").strip()
     if stable:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stable)
-        if safe in {"", ".", ".."}:
-            safe = "game"
-        # Keep readable keys for ordinary IDs, but append a digest whenever
-        # sanitization or truncation could make two IDs share a directory.
+        safe = "game" if safe in {"", ".", ".."} else safe
         if safe != stable or len(safe) > 80:
             digest = hashlib.sha1(stable.encode("utf-8")).hexdigest()[:12]
             safe = f"{safe[:80 - len(digest) - 1]}-{digest}"
         return safe
-    digest = hashlib.sha1(
-        f"{game.get('name', '')}|{game.get('path', '')}".encode("utf-8")
-    ).hexdigest()
-    return digest[:16]
+    return hashlib.sha1(
+        f"{(game or {}).get('name', '')}|{(game or {}).get('path', '')}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return stat.S_ISLNK(st.st_mode) or bool(attrs & reparse)
 
 
 def state_dir_for(game, data_parent):
     root = resume_root(data_parent)
+    if _is_symlink_or_reparse(root):
+        raise ValueError("Resume states root must not be a symlink.")
     candidate = root / state_key(game)
-    try:
-        if candidate.is_symlink():
-            raise ValueError("Resume state directory must not be a symlink.")
-        resolved_root = root.resolve()
-        resolved = candidate.resolve(strict=False)
-    except (OSError, RuntimeError) as error:
-        raise ValueError("Could not resolve resume state directory.") from error
+    if _is_symlink_or_reparse(candidate):
+        raise ValueError("Resume state directory must not be a symlink.")
+    resolved_root = root.resolve()
+    resolved = candidate.resolve(strict=False)
     if resolved == resolved_root or resolved_root not in resolved.parents:
         raise ValueError("Resume state directory escapes the OpenBox data root.")
-    # Return the resolved directory: the state files inside it are written and
-    # handed to the emulator through resolved paths, and a data root that is
-    # reached through an 8.3 alias or a junction would otherwise put two
-    # spellings of the same directory in one argv.
     return resolved
 
 
 def adapter_state(adapter):
     """Tolerant accessor for a normalized adapter's ``state`` block."""
-    empty = {"kind": "none", "template": [], "capture": [], "glob": []}
-    if not isinstance(adapter, dict):
-        return empty
-    state = adapter.get("state")
+    state = adapter.get("state") if isinstance(adapter, dict) else None
     if not isinstance(state, dict):
-        return empty
+        return {"kind": "none", "template": [], "capture": [], "glob": []}
     kind = state.get("kind")
     return {
         "kind": kind if kind in STATE_KINDS else "none",
@@ -147,19 +202,174 @@ def adapter_state(adapter):
     }
 
 
-def adapter_for_launch(game, profiles=None, *, which=None):
-    """Return ``(adapter, precedence)`` mirroring ``resolve_launch``.
+def has_auto_capture(state: dict) -> bool:
+    return state.get("kind") != "none" and bool(state.get("capture"))
 
-    Only the ``game_adapter`` and ``registry_adapter`` precedence levels carry
-    a ``state:`` schema; per-game commands, platform profiles and direct
-    executables bypass it entirely and return ``(None, <level>)``.
-    """
+
+def _is_retroarch_adapter(adapter: dict | None) -> bool:
+    if not isinstance(adapter, dict):
+        return False
+    aid = str(adapter.get("adapter_id") or "").casefold()
+    eid = str(adapter.get("emulator_id") or "").casefold()
+    return adapter_state(adapter)["kind"] == "retroarch" or aid.startswith("retroarch-") or "retroarch" in eid
+
+
+def _is_mame_adapter(adapter: dict | None) -> bool:
+    if not isinstance(adapter, dict):
+        return False
+    combined = f"{adapter.get('adapter_id') or ''} {adapter.get('emulator_id') or ''}".casefold()
+    return "mame" in combined
+
+
+def detect_unsafe_state_template(adapter: dict | None) -> str | None:
+    """Detect unsafe legacy RetroArch templates passing ``-s`` / ``--save`` (SRAM)."""
+    if not _is_retroarch_adapter(adapter):
+        return None
+    state = adapter_state(adapter)
+    msg = (
+        "Unsafe legacy RetroArch definition: '-s' sets SRAM (battery saves), "
+        "not save states. Update or roll back the local emulator definition "
+        "to re-enable Quick Resume."
+    )
+    for items in (state["template"], state["capture"]):
+        for token in items:
+            trimmed = str(token).strip()
+            if trimmed in ("-s", "--save") or trimmed.startswith(("-s=", "--save=")):
+                return msg
+    return None
+
+
+def is_hardcore_restricted(game: dict | None, adapter: dict | None, settings: dict | None) -> bool:
+    """True when RetroAchievements Hardcore mode disables save-state loading."""
+    if not bool((settings or {}).get("ra_hardcore")):
+        return False
+    if str((game or {}).get("ra_game_id") or "").strip() or _is_retroarch_adapter(adapter):
+        return True
+    if not isinstance(adapter, dict):
+        return False
+    eid = str(adapter.get("emulator_id") or "").strip().casefold()
+    aid = str(adapter.get("adapter_id") or "").strip().casefold()
+    return any(eid == k or aid.startswith(k) for k in _RA_HARDCORE_EMULATORS)
+
+
+def _safe_single_component(raw: str) -> str:
+    trimmed = str(raw or "").strip()
+    if not trimmed or trimmed in {".", ".."} or any(ch in trimmed for ch in ("/", "\\", "\0")):
+        return ""
+    return trimmed
+
+
+def _rom_stem_for(game: dict | None) -> str:
+    raw = str((game or {}).get("path") or "").strip()
+    return _safe_single_component(Path(raw).stem) if raw else ""
+
+
+def _is_manual_ra_slot_name(name: str, rom_stem: str) -> bool:
+    base = f"{rom_stem}.state"
+    return name == base or (name.startswith(base) and name[len(base):].isdigit())
+
+
+def _find_manual_slot_in_dir(directory: Path, rom_stem: str, max_depth: int) -> Path | None:
+    if not directory.is_dir():
+        return None
+    for path in sorted(directory.iterdir(), key=lambda p: p.name):
+        if _is_symlink_or_reparse(path):
+            continue
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and _is_manual_ra_slot_name(path.name, rom_stem):
+            return path
+        if stat.S_ISDIR(st.st_mode) and max_depth > 0:
+            found = _find_manual_slot_in_dir(path, rom_stem, max_depth - 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _parse_ra_cfg_value(text: str, key: str) -> str | None:
+    result = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        lhs, rhs = line.split("=", 1)
+        if lhs.strip() == key:
+            val = rhs.strip()
+            result = val[1:-1].strip() if len(val) >= 2 and val.startswith('"') and val.endswith('"') else val
+    return result
+
+
+def _default_ra_config_paths(adapter: dict, *, which=None) -> list[Path]:
+    prefix = detect_adapter_prefix(adapter, which=which or shutil.which)
+    home = Path.home()
+    if prefix and prefix[0] == "flatpak":
+        return [home / ".var" / "app" / "org.libretro.RetroArch" / "config" / "retroarch" / "retroarch.cfg"]
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    candidates = [Path(xdg) / "retroarch" / "retroarch.cfg"] if xdg else []
+    candidates.append(home / ".config" / "retroarch" / "retroarch.cfg")
+    return candidates
+
+
+def detect_retroarch_manual_slots_with_configs(
+    game: dict, state_dir: Path, config_paths: list[Path]
+) -> Path | None:
+    """Return an existing manual RetroArch slot path if isolating ``state_dir`` would hide it."""
+    rom_path_str = str((game or {}).get("path") or "").strip()
+    rom_stem = _rom_stem_for(game)
+    if not rom_path_str or not rom_stem:
+        return None
+    resolved_sdir = state_dir.resolve(strict=False)
+
+    rom_dir = Path(rom_path_str).parent
+    if rom_dir.is_dir() and rom_dir.resolve(strict=False) != resolved_sdir:
+        found = _find_manual_slot_in_dir(rom_dir.resolve(strict=False), rom_stem, 0)
+        if found is not None:
+            return found
+
+    for cfg_path in config_paths:
+        try:
+            text = Path(cfg_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        raw_dir = _parse_ra_cfg_value(text, "savestate_directory") or ""
+        if not raw_dir or raw_dir.casefold() == "default":
+            cand_dir = Path(cfg_path).parent / "states"
+        elif raw_dir.startswith("~/"):
+            cand_dir = Path.home() / raw_dir[2:]
+        elif raw_dir.startswith(":/"):
+            cand_dir = Path(cfg_path).parent / raw_dir[2:]
+        else:
+            cand_dir = Path(raw_dir)
+        if not cand_dir.is_dir():
+            continue
+        resolved_cand = cand_dir.resolve(strict=False)
+        if resolved_cand == resolved_sdir or resolved_sdir in resolved_cand.parents:
+            continue
+        sorted_flag = (
+            (_parse_ra_cfg_value(text, "sort_savestates_enable") or "").casefold() == "true"
+            or (_parse_ra_cfg_value(text, "sort_savestates_by_content_enable") or "").casefold() == "true"
+        )
+        found = _find_manual_slot_in_dir(resolved_cand, rom_stem, 1 if sorted_flag else 0)
+        if found is not None:
+            return found
+    return None
+
+
+def detect_retroarch_manual_slots(
+    game: dict, state_dir: Path, adapter: dict | None, *, config_paths=None, which=None
+) -> Path | None:
+    if not _is_retroarch_adapter(adapter):
+        return None
+    paths = [Path(p) for p in config_paths] if config_paths is not None else _default_ra_config_paths(adapter, which=which)
+    return detect_retroarch_manual_slots_with_configs(game, state_dir, paths)
+
+
+def adapter_for_launch(game, profiles=None, *, which=None):
+    """Return ``(adapter, precedence)`` mirroring ``resolve_launch``."""
     which = which or shutil.which
     profiles = profiles or {}
     if str(game.get("launch", "") or "").strip():
         return None, "game_launch"
     adapter = find_adapter(game.get("emulator_adapter_id", ""), game.get("emulator_id", ""))
-    # The game's own core choice is part of the launch, so it is part of the fingerprint too.
     if adapter and detect_adapter_prefix(adapter, which=which):
         return apply_core_override(adapter, game), "game_adapter"
     platform = str(game.get("platform", "") or "")
@@ -178,10 +388,9 @@ def _flatpak_version(app_id):
             ["flatpak", "info", "--show-version", str(app_id)],
             capture_output=True, text=True, timeout=3, check=False,
         )
+        return result.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         return None
-    version = result.stdout.strip()
-    return version or None
 
 
 def emulator_fingerprint(adapter, *, which=None):
@@ -190,45 +399,85 @@ def emulator_fingerprint(adapter, *, which=None):
     prefix = detect_adapter_prefix(adapter, which=which) if adapter else []
     if not prefix:
         return "uninstalled"
-    core = str((adapter or {}).get("core_path") or "").strip()
-    if not core:
-        startup_args = resolved_startup_args(adapter or {})
-        try:
-            index = list(startup_args).index("-L")
-            candidate = str(startup_args[index + 1] or "").replace("{EmulatorDir}", path_parent(prefix[0]))
-            if os.path.isabs(candidate):
-                core = candidate
-        except (ValueError, IndexError, TypeError):
-            core = ""
+    core = effective_core_for_adapter(adapter, prefix)
 
     def file_stamp(path):
-        if not path:
-            return ""
         try:
-            stat = os.stat(path)
-            return f"{path}:{stat.st_mtime_ns}:{stat.st_size}"
+            st = os.stat(path)
+            return f"{path}:{st.st_mtime_ns}:{st.st_size}"
         except OSError:
             return f"{path}:unknown"
 
-    core_stamp = f"|core:{file_stamp(core)}" if core else ""
+    core_stamp = f"|core:{file_stamp(core) if os.path.isabs(core) else core}" if core else ""
     if prefix[0] == "flatpak":
         app_id = prefix[-1] if len(prefix) > 1 else ""
         return f"flatpak:{app_id}:{_flatpak_version(app_id) or 'unknown'}{core_stamp}"
-    exe = prefix[0]
-    return f"{file_stamp(exe)}{core_stamp}"
+    return f"{file_stamp(prefix[0])}{core_stamp}"
+
+
+def _safe_state_path(state_dir, path):
+    """Return a state path only when it has no symlinks/reparse points and stays inside ``state_dir``."""
+    state_dir, path = Path(state_dir), Path(path)
+    if _is_symlink_or_reparse(state_dir):
+        return None
+    try:
+        resolved_dir = state_dir.resolve(strict=False)
+        rel = path.relative_to(state_dir)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not rel.parts or any(part in {"", ".", ".."} for part in rel.parts):
+        return None
+    cur = state_dir
+    for part in rel.parts:
+        cur = cur / part
+        if _is_symlink_or_reparse(cur):
+            return None
+    resolved = cur.resolve(strict=False)
+    try:
+        resolved.relative_to(resolved_dir)
+    except ValueError:
+        return None
+    return None if resolved == resolved_dir else resolved
+
+
+def _safe_state_file(state_dir, relative):
+    """Resolve a state filename without following links or escaping its dir."""
+    if not isinstance(relative, str) or not relative.strip() or "\0" in relative:
+        return None
+    raw = Path(relative.strip().replace("\\", "/"))
+    if raw.is_absolute():
+        return None
+    resolved = _safe_state_path(state_dir, Path(state_dir) / raw)
+    if resolved is None:
+        return None
+    try:
+        return resolved if stat.S_ISREG(os.lstat(resolved).st_mode) else None
+    except OSError:
+        return None
+
+
+def _load_meta_checked(state_dir: Path) -> tuple[str, dict | None, str]:
+    """Return ``('absent'|'valid'|'corrupt', meta, detail)``."""
+    meta_path = state_dir / STATE_META
+    try:
+        st = os.lstat(meta_path)
+    except FileNotFoundError:
+        return "absent", None, ""
+    if _is_symlink_or_reparse(meta_path) or not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+        return "corrupt", None, "state.json is not a valid regular file."
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "corrupt", None, "state.json contains invalid JSON."
+    if not isinstance(meta, dict):
+        return "corrupt", None, "state.json must contain a JSON object."
+    return "valid", meta, ""
 
 
 def load_meta(game, data_parent):
     """Read ``state.json`` for a game; missing/corrupt files read as absent."""
-    state_dir = state_dir_for(game, data_parent)
-    path = _safe_state_path(state_dir, state_dir / STATE_META)
-    if path is None:
-        return None
-    try:
-        meta = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return meta if isinstance(meta, dict) else None
+    kind, meta, _detail = _load_meta_checked(state_dir_for(game, data_parent))
+    return meta if kind == "valid" else None
 
 
 def is_stale(meta, adapter, *, which=None):
@@ -237,189 +486,99 @@ def is_stale(meta, adapter, *, which=None):
         return False
     if str(meta.get("adapter_id") or "") != str(adapter.get("adapter_id") or ""):
         return True
-    stored = str(meta.get("emulator_version") or "")
-    return stored != emulator_fingerprint(adapter, which=which)
+    return str(meta.get("emulator_version") or "") != emulator_fingerprint(adapter, which=which)
 
 
-def _write_ra_session_config(state_dir):
-    """Write the per-session RetroArch appendconfig inside the state dir.
-
-    Never touches the user's real RetroArch config: the file is injected via
-    ``--appendconfig`` so auto-save on exit writes into ``state_dir``.
-    """
-    state_dir.mkdir(parents=True, exist_ok=True)
-    lines = [
-        "# Auto-generated by OpenBox Quick Resume. Do not edit; rewritten per launch.",
-        'savestate_auto_save = "true"',
-        'savestate_auto_load = "false"',
-        f'savestate_directory = "{state_dir}"',
-        'savestate_thumbnail_enable = "true"',
-        'sort_savestates_enable = "false"',
-        'state_slot = "0"',
-        'network_cmd_enable = "true"',
-        "",
-    ]
-    path = _safe_state_path(state_dir, state_dir / RA_CONFIG_NAME)
-    if path is None:
-        raise OSError("Refusing to write a resume config outside the state directory.")
-    _write_state_text(path, "\n".join(lines))
-    return path
+def _is_slot_changed(meta: dict, game: dict) -> bool:
+    if meta.get("slot") is None:
+        return False
+    return str(meta.get("slot") or "") != validate_resume_slot((game or {}).get("resume_slot"))
 
 
-def _render_state_args(game, raw_args, state_dir, *, state_path="", state_name="", state_config=""):
-    rendered = []
-    for raw in raw_args:
-        rendered.append(apply_tokens(
-            str(raw), game,
-            path=str(game.get("path", "") or ""),
-            state_path=str(state_path),
-            state_dir=str(state_dir),
-            state_config=str(state_config),
-            state_name=str(state_name),
-        ))
-    return rendered
+# ---------------------------------------------------------------------------
+# Streaming SHA-256, bounded atomic writes & fsync helpers (B3)
+# ---------------------------------------------------------------------------
 
-
-def _needs_config(raw_args):
-    return any("{state_config}" in str(raw) for raw in raw_args)
-
-
-def _safe_state_file(state_dir, relative):
-    """Resolve a state filename without following links or escaping its dir."""
-    if not isinstance(relative, str) or not relative.strip():
-        return None
-    raw = Path(relative)
-    if raw.is_absolute() or any(part in {"", ".", ".."} for part in raw.parts):
-        return None
-    try:
-        current = state_dir
-        for part in raw.parts:
-            current = current / part
-            if current.is_symlink():
-                return None
-        resolved_dir = state_dir.resolve()
-        candidate = current.resolve(strict=False)
-        candidate.relative_to(resolved_dir)
-        if not candidate.is_file():
-            return None
-        return candidate
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
-def _resolve_resume_file(game, adapter, *, data_parent, resume, allow_stale, which):
-    meta = load_meta(game, data_parent)
-    if not meta:
-        raise FileNotFoundError("No captured state exists for this game.")
-    if is_stale(meta, adapter, which=which) and not allow_stale:
-        raise ValueError(
-            "The captured state was written by a different adapter or emulator build."
-        )
-    sdir = state_dir_for(game, data_parent)
-    rel = resume if isinstance(resume, str) and resume not in ("", "latest") else str(meta.get("file") or "")
-    candidate = _safe_state_file(sdir, rel)
-    if candidate is None:
-        raise FileNotFoundError("The captured state file is missing.")
-    return candidate
-
-
-def inject_resume_args(game, args, *, profiles=None, settings=None, resume=False, data_parent, allow_stale=False, which=None):
-    """Append capture args on clean starts or state args on resume.
-
-    ``resume`` is ``False`` (normal start, arm capture only), ``True`` (load
-    the newest captured state), or a file name inside the state dir.
-    Unsupported launches and ``state: {kind: none}`` adapters pass argv
-    through untouched so Resume affordances never appear for them.
-    """
-    args = [str(part) for part in args]
-    settings = settings or {}
-    if not settings.get("quick_resume_enabled", True):
-        if resume:
-            raise ValueError("Quick Resume is disabled in Settings.")
-        return args
-    adapter, _precedence = adapter_for_launch(game, profiles, which=which)
-    state = adapter_state(adapter)
-    if adapter is None or state["kind"] == "none":
-        if resume:
-            raise ValueError("No state-capable adapter is configured for this game.")
-        return args
-    sdir = state_dir_for(game, data_parent)
-    if resume:
-        target = _resolve_resume_file(
-            game, adapter, data_parent=data_parent, resume=resume,
-            allow_stale=allow_stale, which=which,
-        )
-        config = _write_ra_session_config(sdir) if _needs_config(state["template"]) else ""
-        return args + _render_state_args(
-            game, state["template"], sdir,
-            state_path=target, state_name=resume_state_name_for(game), state_config=config,
-        )
-    try:
-        config = _write_ra_session_config(sdir) if _needs_config(state["capture"]) else ""
-        return args + _render_state_args(
-            game, state["capture"], sdir,
-            state_name=resume_slot_for(game), state_config=config,
-        )
-    except OSError:
-        LOGGER.warning("Could not arm resume-state capture for %s", game.get("name", "game"))
-        return args
-
-
-def _state_suffix(picked):
-    name = picked.name
-    for compound in _STATE_SUFFIXES:
-        if name.endswith(compound):
-            # "<rom>.state.auto" is the emulator's auto-save marker; the
-            # canonical resume file drops it down to plain ".state".
-            return ".state" if compound == ".state.auto" else compound
-    return picked.suffix or ".state"
-
-
-def _state_files(state_dir, state):
-    """Candidate save files, newest anywhere except archive/moments/meta."""
-    if not state_dir.is_dir():
-        return []
-    patterns = state["glob"] or ["*"]
-    seen = set()
-    files = []
-    for pattern in patterns:
+def _fsync_dir(directory: Path) -> None:
+    if os.name != "nt":
         try:
-            matches = state_dir.glob(pattern)
-        except (OSError, ValueError):
-            continue
-        for path in matches:
-            if path in seen or path.is_symlink() or not path.is_file():
-                continue
-            if path.name in {STATE_META, RA_CONFIG_NAME} or path.name.startswith("thumb."):
-                continue
-            if path.parent.name in {ARCHIVE_DIRNAME, MOMENTS_DIRNAME}:
-                continue
-            seen.add(path)
-            files.append(path)
-    return files
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
 
 
-def _safe_state_path(state_dir, path):
-    """Return a state path only when it has no links and stays in ``state_dir``."""
-    state_dir = Path(state_dir)
-    path = Path(path)
+def _stream_file_bounded(
+    src: Path, *, max_bytes: int = MAX_STATE_FILE_BYTES, dst_fd: int | None = None
+) -> tuple[str, int, int]:
+    if _is_symlink_or_reparse(src):
+        raise ValueError("not-regular-file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        for candidate in (state_dir, path):
-            current = Path(os.path.abspath(os.fspath(candidate)))
-            while True:
-                if current.is_symlink():
-                    return None
-                if current.parent == current:
-                    break
-                current = current.parent
-        resolved_dir = state_dir.resolve(strict=False)
-        resolved = path.resolve(strict=False)
-        resolved.relative_to(resolved_dir)
-        if resolved == resolved_dir:
-            return None
-        return resolved
-    except (OSError, RuntimeError, ValueError):
-        return None
+        rfd = os.open(src, flags)
+    except OSError as exc:
+        raise ValueError(f"io-error:{exc}") from exc
+    try:
+        before = os.fstat(rfd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("not-regular-file")
+        if before.st_size == 0:
+            raise ValueError("empty")
+        if before.st_size > max_bytes:
+            raise ValueError("size-limit-exceeded")
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(rfd, _STREAM_BUF_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("size-limit-exceeded")
+            hasher.update(chunk)
+            if dst_fd is not None:
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst_fd, view):]
+        after = os.fstat(rfd)
+        if total == 0 or after.st_size != total or total != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
+            raise ValueError("incomplete-file")
+        return hasher.hexdigest(), total, after.st_mtime_ns
+    finally:
+        os.close(rfd)
+
+
+def streaming_sha256_bounded(path: Path, max_bytes: int = MAX_STATE_FILE_BYTES) -> tuple[str, int, int]:
+    """Stream a regular file computing SHA-256 while enforcing nonempty, size cap, and stability."""
+    return _stream_file_bounded(path, max_bytes=max_bytes)
+
+
+def _atomic_copy_state_file(src: Path, dst: Path, max_bytes: int = MAX_STATE_FILE_BYTES) -> tuple[str, int, int]:
+    """Stream-copy ``src`` to temp file in ``dst.parent``, fsync, chmod 0600, atomic replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if _is_symlink_or_reparse(dst.parent) or _is_symlink_or_reparse(dst):
+        raise ValueError("not-regular-file")
+    tmp_path = dst.parent / f".stage-{secrets.token_hex(8)}.tmp"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    wfd = os.open(tmp_path, wflags, 0o600)
+    try:
+        digest, total, _src_mtime = _stream_file_bounded(src, max_bytes=max_bytes, dst_fd=wfd)
+        os.fsync(wfd)
+        os.close(wfd)
+        wfd = None
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dst)
+        _fsync_dir(dst.parent)
+        return digest, total, os.stat(dst).st_mtime_ns
+    except BaseException:
+        if wfd is not None:
+            os.close(wfd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _write_state_text(path, text):
@@ -431,121 +590,975 @@ def _write_state_text(path, text):
     except BaseException:
         os.close(descriptor)
         raise
-    # Once fdopen owns the descriptor the ``with`` closes it; closing the raw
-    # number again on a write error could close another thread's new file.
     with output:
         output.write(text)
         output.flush()
         os.fsync(output.fileno())
 
 
-def _archive_file(path, state_dir):
+def _atomic_write_state_text(path: Path, text: str) -> None:
+    """Atomically write ``text`` to ``path`` via sibling temp + fsync + replace."""
+    if _is_symlink_or_reparse(path) or _is_symlink_or_reparse(path.parent):
+        raise OSError("Refusing to write through a symlink.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
     try:
-        archive_path = Path(state_dir) / ARCHIVE_DIRNAME
-        source = _safe_state_path(state_dir, path)
-        archive = _safe_state_path(state_dir, archive_path)
-        if source is None or archive is None or not source.is_file():
+        _write_state_text(tmp, text)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Bounded glob matcher & recursive scanner (B2.2)
+# ---------------------------------------------------------------------------
+
+def match_segment_glob(pattern: str, text: str) -> bool:
+    """Linear wildcard matcher for one path segment supporting ``*`` and ``?``."""
+    pi = ti = 0
+    star_pi = -1
+    star_ti = 0
+    plen, tlen = len(pattern), len(text)
+    while ti < tlen:
+        if pi < plen and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            pi += 1
+            ti += 1
+        elif pi < plen and pattern[pi] == "*":
+            star_pi, star_ti, pi = pi, ti, pi + 1
+        elif star_pi != -1:
+            star_ti += 1
+            pi, ti = star_pi + 1, star_ti
+        else:
             return False
-        archive.mkdir(exist_ok=True)
-        archive = _safe_state_path(state_dir, archive_path)
-        if archive is None:
-            return False
-        stamp = int(source.stat().st_mtime_ns)
-        target = _safe_state_path(state_dir, archive / f"{stamp}-{source.name}")
-        if target is None:
-            return False
-        source.replace(target)
-        return True
-    except OSError:
+    while pi < plen and pattern[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+def match_rel_path_glob(pattern: str, rel_posix: str) -> bool:
+    """Bounded path glob matcher supporting ``*``, ``?``, and ``**``."""
+    p_segs = [s for s in str(pattern or "").strip().replace("\\", "/").split("/") if s]
+    t_segs = [s for s in str(rel_posix or "").strip().replace("\\", "/").split("/") if s]
+    if not p_segs or not t_segs:
         return False
+    m, n = len(p_segs), len(t_segs)
+    dp = [[False] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = True
+    for i in range(1, m + 1):
+        if p_segs[i - 1] == "**":
+            dp[i][0] = dp[i - 1][0]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            if p_segs[i - 1] == "**":
+                dp[i][j] = dp[i - 1][j] or dp[i][j - 1]
+            elif dp[i - 1][j - 1] and match_segment_glob(p_segs[i - 1], t_segs[j - 1]):
+                dp[i][j] = True
+    return dp[m][n]
 
 
-def _relative_posix(path, state_dir):
-    """Stored state references always use POSIX separators (portable libraries)."""
-    return path.relative_to(state_dir).as_posix()
+def _is_excluded_filename(name: str, kind: str) -> bool:
+    if not name or name in {STATE_META, RA_CONFIG_NAME} or name.startswith((".", "thumb.")):
+        return True
+    lower = name.lower()
+    if "." in lower:
+        ext = lower.rsplit(".", 1)[1]
+        return ext in _EXCLUDED_EXTENSIONS or (kind == "retroarch" and ext in _RETROARCH_EXCLUDED_EXTENSIONS)
+    return False
 
 
-def _canonicalize(picked, state_dir, state, game=None):
-    """Move the newest capture to the canonical resume name, or leave in place."""
-    template = " ".join(state["template"])
-    if "{state_name}" in template:
-        canonical_name = f"{resume_state_name_for(game)}{_state_suffix(picked)}"
-    elif "{state_path}" in template:
-        canonical_name = f"{RESUME_BASENAME}{_state_suffix(picked)}"
-    else:
-        # Slot-managed saves (ScummVM) keep their emulator-chosen names.
-        return _relative_posix(picked, state_dir)
-    canonical = picked.parent / canonical_name
-    if picked != canonical:
+class _ScanBoundExceeded(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _scan_state_candidates(
+    state_dir: Path, kind: str, globs: list[str], limits: CaptureLimits
+) -> list[tuple[Path, str, int, int]]:
+    """Bounded recursive walker returning ``(resolved_path, rel_posix, size, mtime_ns)``."""
+    if not state_dir.is_dir():
+        return []
+    resolved_root = state_dir.resolve()
+    patterns = list(globs) if globs else ["*"]
+    seen: set[str] = set()
+    files: list[tuple[Path, str, int, int]] = []
+    visited = [0]
+
+    def walk(directory: Path, rel_prefix: str, depth: int) -> None:
+        for path in sorted(directory.iterdir(), key=lambda p: p.name):
+            name = path.name
+            if name.startswith(".") or _is_symlink_or_reparse(path):
+                continue
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode):
+                if depth == 0 and name in {ARCHIVE_DIRNAME, MOMENTS_DIRNAME, GENERATIONS_DIRNAME}:
+                    continue
+                if depth >= limits.max_depth:
+                    raise _ScanBoundExceeded("depth-limit-exceeded")
+                walk(path, rel_posix, depth + 1)
+                continue
+            if not stat.S_ISREG(st.st_mode) or _is_excluded_filename(name, kind):
+                continue
+            if not any(match_rel_path_glob(pat, rel_posix) for pat in patterns):
+                continue
+            visited[0] += 1
+            if visited[0] > limits.max_candidates:
+                raise _ScanBoundExceeded("candidate-limit-exceeded")
+            resolved_file = path.resolve()
+            if resolved_root in resolved_file.parents and rel_posix not in seen:
+                seen.add(rel_posix)
+                files.append((resolved_file, rel_posix, st.st_size, st.st_mtime_ns))
+
+    walk(state_dir, "", 0)
+    return files
+
+
+# ---------------------------------------------------------------------------
+# RetroArch appendconfig & staging (B2.1, B2.2)
+# ---------------------------------------------------------------------------
+
+def _extract_appendconfig_paths(argv: list[str]) -> list[Path]:
+    out: list[Path] = []
+    idx = 0
+    while idx < len(argv):
+        arg = str(argv[idx])
+        raw_val = None
+        if arg == "--appendconfig":
+            idx += 1
+            raw_val = str(argv[idx]) if idx < len(argv) else ""
+        elif arg.startswith("--appendconfig="):
+            raw_val = arg.split("=", 1)[1]
+        if raw_val:
+            out.extend(Path(p.strip()) for p in re.split(r"[|,]", raw_val) if p.strip())
+        idx += 1
+    return out
+
+
+def _collect_merged_ra_lines(argv: list[str], state: dict | None, platform: str) -> tuple[list[str], list[Path]]:
+    merged: list[str] = []
+    unreadable: list[Path] = []
+    seen_keys: set[str] = set()
+
+    def push_line(line: str) -> None:
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#") or "=" not in trimmed:
+            return
+        key = trimmed.split("=", 1)[0].strip().lower()
+        if key not in _RA_SESSION_OWNED_KEYS and key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(trimmed)
+
+    for cfg_path in _extract_appendconfig_paths(argv):
         try:
-            if canonical.exists():
-                if not _archive_file(canonical, state_dir):
-                    return _relative_posix(picked, state_dir)
-            picked.replace(canonical)
+            for line in cfg_path.read_text(encoding="utf-8").splitlines():
+                push_line(line)
         except OSError:
-            return _relative_posix(picked, state_dir)
-    return _relative_posix(canonical, state_dir)
+            unreadable.append(cfg_path)
+
+    if isinstance(state, dict):
+        from pkg.parity.parity_emulator_settings import _retroarch_settings, effective_values, is_managed
+
+        if is_managed(state, "retroarch"):
+            vals = effective_values(state, "retroarch", platform)
+            for k, v in _retroarch_settings(vals, []).items():
+                push_line(f'{k} = "{v}"')
+    return merged, unreadable
 
 
-def _select_thumbnail(state_dir, game, data_parent, picked):
-    """Prefer the emulator's own state thumbnail, else copy game media."""
-    try:
-        picked_stem = picked.name.split(".state")[0].rsplit(".", 1)[0]
-        named = state_dir / f"{picked_stem}.png"
-        if named.is_file():
-            return named.name
-        pngs = sorted(
-            (p for p in state_dir.glob("*.png") if p.is_file() and not p.name.startswith("thumb.")),
-            key=lambda p: p.stat().st_mtime_ns,
-            reverse=True,
+def _write_ra_session_config(state_dir, *, auto_save: bool = True, auto_load: bool = False, base_lines=()):
+    """Write the merged per-session RetroArch appendconfig inside ``state_dir``."""
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = _safe_state_path(state_dir, state_dir / RA_CONFIG_NAME)
+    if path is None:
+        raise OSError("Refusing to write a resume config outside the state directory.")
+    lines = [
+        "# Auto-generated by OpenBox Quick Resume. Do not edit; rewritten per launch.",
+        *[str(line) for line in base_lines],
+        f'savestate_auto_save = "{"true" if auto_save else "false"}"',
+        f'savestate_auto_load = "{"true" if auto_load else "false"}"',
+        f'savestate_directory = "{state_dir}"',
+        'savestate_thumbnail_enable = "true"',
+        'sort_savestates_enable = "false"',
+        'sort_savestates_by_content_enable = "false"',
+        'state_slot = "0"',
+        "",
+    ]
+    _atomic_write_state_text(path, "\n".join(lines))
+    return path
+
+
+def _set_single_appendconfig(argv: list[str], config_value: str) -> list[str]:
+    updated: list[str] = []
+    replaced = False
+    idx = 0
+    while idx < len(argv):
+        arg = str(argv[idx])
+        if arg == "--appendconfig" or arg.startswith("--appendconfig="):
+            if not replaced:
+                updated.extend(["--appendconfig", config_value])
+                replaced = True
+            idx += 2 if (arg == "--appendconfig" and idx + 1 < len(argv)) else 1
+            continue
+        updated.append(arg)
+        idx += 1
+    if replaced:
+        return updated
+    insert_at = len(updated) if (len(updated) < 2 or updated[-1].startswith("-")) else len(updated) - 1
+    return updated[:insert_at] + ["--appendconfig", config_value] + updated[insert_at:]
+
+
+def _render_state_args(game, raw_args, state_dir, *, state_path="", state_name="", state_config=""):
+    return [
+        apply_tokens(
+            str(raw), game,
+            path=str(game.get("path", "") or ""),
+            state_path=str(state_path),
+            state_dir=str(state_dir),
+            state_config=str(state_config),
+            state_name=str(state_name),
         )
-        if pngs:
-            return pngs[0].name
-    except OSError:
-        pass
+        for raw in raw_args
+    ]
+
+
+def _needs_config(raw_args):
+    return any("{state_config}" in str(raw) for raw in raw_args)
+
+
+def _apply_rendered_state_args(base_argv, rendered, *, is_retroarch: bool, session_cfg: Path | None, unreadable_cfgs: list[Path]):
+    if is_retroarch and session_cfg is not None:
+        extra: list[str] = []
+        idx = 0
+        while idx < len(rendered):
+            if rendered[idx] == "--appendconfig" or rendered[idx].startswith("--appendconfig="):
+                idx += 2 if (rendered[idx] == "--appendconfig" and idx + 1 < len(rendered)) else 1
+                continue
+            extra.append(rendered[idx])
+            idx += 1
+        cfg_val = "|".join([*(str(p) for p in unreadable_cfgs), str(session_cfg)]) if unreadable_cfgs else str(session_cfg)
+        return _set_single_appendconfig(list(base_argv), cfg_val) + extra
+    return list(base_argv) + list(rendered)
+
+
+def _remove_unreferenced_scratch(state_dir: Path, rel: str, active_file: str | None) -> None:
+    norm = rel.replace("\\", "/")
+    if (active_file and active_file.replace("\\", "/") == norm) or norm.startswith(("moments/", "generations/")):
+        return
+    target = _safe_state_file(state_dir, norm)
+    if target is not None:
+        target.unlink(missing_ok=True)
+
+
+def _mame_machine_for(game: dict, meta_machine: str | None = None, target_rel: str | None = None) -> str:
+    if meta_machine and _safe_single_component(meta_machine):
+        return _safe_single_component(meta_machine)
+    if target_rel and "/" in target_rel.replace("\\", "/"):
+        first = target_rel.replace("\\", "/").split("/", 1)[0]
+        if first not in {ARCHIVE_DIRNAME, MOMENTS_DIRNAME, GENERATIONS_DIRNAME} and _safe_single_component(first):
+            return _safe_single_component(first)
+    return _rom_stem_for(game)
+
+
+def _snapshot_pre_launch(state_dir: Path, kind: str, globs: list[str], limits: CaptureLimits) -> list[dict]:
+    try:
+        cands = _scan_state_candidates(state_dir, kind, globs, limits)
+    except _ScanBoundExceeded:
+        return []
+    out: list[dict] = []
+    for path, rel_posix, _size, _mtime in cands:
+        try:
+            sha, size, mtime_ns = streaming_sha256_bounded(path, limits.max_state_bytes)
+            out.append({"rel_path": rel_posix, "size": size, "mtime_ns": mtime_ns, "sha256": sha})
+        except ValueError:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Double validation (B4): shared eligibility + rolling state & Moment snapshot
+# ---------------------------------------------------------------------------
+
+def _require_resume_eligible(game: dict, adapter: dict, settings: dict) -> None:
+    if not settings.get("quick_resume_enabled", True):
+        raise ResumeError(400, "QUICK_RESUME_DISABLED", "disabled", "Quick Resume is disabled in Settings.")
+    path_str = str(game.get("path") or "").strip()
+    if game.get("shelf") or game.get("manual_entry") or not path_str or not Path(path_str).exists():
+        raise ResumeError(400, "RESUME_PATH_MISSING", "missing-path", "The game file or drive is currently unavailable.")
+    unsafe_msg = detect_unsafe_state_template(adapter)
+    if unsafe_msg:
+        raise ResumeError(400, "RESUME_UNSAFE_TEMPLATE", "unsafe-legacy-template", unsafe_msg)
+    if adapter_state(adapter)["kind"] == "none":
+        raise ResumeError(400, "RESUME_UNSUPPORTED", "unsupported-adapter", "This launch path cannot resume from a saved state.")
+    if is_hardcore_restricted(game, adapter, settings):
+        raise ResumeError(
+            409,
+            "RESUME_HARDCORE_RESTRICTED",
+            "ra-hardcore-restricted",
+            "Quick Resume is unavailable while RetroAchievements Hardcore mode is enabled.",
+        )
+
+
+def validate_resume_action(
+    game: dict,
+    adapter: dict,
+    settings: dict | None,
+    *,
+    data_parent,
+    relative_override: str = "",
+    expected_capture_id: str = "",
+    allow_stale: bool = False,
+    limits: CaptureLimits = CaptureLimits(),
+    which=None,
+) -> dict:
+    """Validate an explicit Resume request on disk (size, SHA-256, capture_id, slot, core, Hardcore)."""
+    _require_resume_eligible(game, adapter, settings or {})
+    sdir = state_dir_for(game, data_parent)
+    meta_status, meta, detail = _load_meta_checked(sdir)
+    if meta_status == "absent":
+        raise FileNotFoundError("No captured state exists for this game.")
+    if meta_status == "corrupt" or meta is None:
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", f"Stored Quick Resume metadata is corrupt: {detail}")
+
+    game_id = str(game.get("game_id") or "").strip()
+    meta_gid = str(meta.get("game_id") or "").strip()
+    if meta_gid and game_id and meta_gid != game_id:
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "game-id-mismatch", "The stored state metadata belongs to a different game.")
+
+    current_cid = str(meta.get("capture_id") or "").strip()
+    expected_cid = str(expected_capture_id or "").strip()
+    if expected_cid and expected_cid != current_cid:
+        raise ResumeError(
+            409,
+            "RESUME_CAPTURE_CHANGED",
+            "capture-changed",
+            f"The stored checkpoint changed before launch (expected {expected_cid}, current {current_cid or 'none'}).",
+        )
+
+    rel = (
+        str(relative_override).strip()
+        if isinstance(relative_override, str) and relative_override.strip() not in ("", "latest")
+        else str(meta.get("file") or "").strip()
+    )
+    if not rel:
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", "Stored Quick Resume metadata has no file reference.")
+    candidate = _safe_state_file(sdir, rel)
+    if candidate is None:
+        raise FileNotFoundError("The captured state file is missing.")
+
+    try:
+        actual_sha, actual_size, _ = streaming_sha256_bounded(candidate, limits.max_state_bytes)
+    except ValueError as err:
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", f"The captured state file failed validation ({err}).") from err
+
+    expected_size = meta.get("size")
+    if isinstance(expected_size, int) and expected_size > 0 and actual_size != expected_size:
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", "The captured state file size no longer matches metadata.")
+    expected_sha = str(meta.get("sha256") or "").strip()
+    if expected_sha and actual_sha.lower() != expected_sha.lower():
+        raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", "The captured state file failed integrity verification (checksum mismatch).")
+
+    slot_changed = _is_slot_changed(meta, game)
+    stale = is_stale(meta, adapter, which=which) or slot_changed
+    if stale and not allow_stale:
+        msg = (
+            "The stored state belongs to a different resume slot. Start clean, or switch back to that slot."
+            if slot_changed
+            else "The captured state was written by a different adapter, core, or emulator build."
+        )
+        raise ResumeError(409, "RESUME_STATE_STALE", "slot-changed" if slot_changed else "stale-state", msg)
+
+    return {
+        "state_dir": sdir,
+        "relative_path": rel.replace("\\", "/"),
+        "resolved_path": candidate,
+        "capture_id": current_cid,
+        "sha256": actual_sha,
+        "size": actual_size,
+        "meta": meta,
+        "stale": stale,
+        "slot_changed": slot_changed,
+    }
+
+
+def validate_moment_resume_target(
+    game: dict,
+    adapter: dict,
+    settings: dict | None,
+    resume_state: dict | None,
+    *,
+    data_parent,
+    limits: CaptureLimits = CaptureLimits(),
+    which=None,
+) -> dict:
+    """Validate an immutable Moment snapshot independently of rolling ``state.json``."""
+    _require_resume_eligible(game, adapter, settings or {})
+    if not isinstance(resume_state, dict) or resume_state.get("immutable") is not True:
+        raise ResumeError(404, "MOMENT_RESUME_MISSING", "missing-moment-snapshot", "This moment has no immutable resume snapshot.")
+    rel = str(resume_state.get("file") or "").strip().replace("\\", "/")
+    if not rel.startswith("moments/"):
+        raise ResumeError(400, "MOMENT_RESUME_INVALID", "invalid-moment-snapshot", "Moment resume reference is invalid.")
+    if str(resume_state.get("adapter_id") or "") != str(adapter.get("adapter_id") or ""):
+        raise ResumeError(409, "MOMENT_RESUME_STALE", "stale-moment", "The moment was captured by a different adapter.")
+    if str(resume_state.get("emulator_version") or "") != emulator_fingerprint(adapter, which=which):
+        raise ResumeError(409, "MOMENT_RESUME_STALE", "stale-moment", "The moment was captured by a different emulator build or core.")
+    sdir = state_dir_for(game, data_parent)
+    resolved = _safe_state_file(sdir, rel)
+    if resolved is None:
+        raise ResumeError(404, "MOMENT_RESUME_MISSING", "missing-moment-snapshot", "This moment's resume snapshot is missing.")
+    try:
+        actual_sha, actual_size, _ = streaming_sha256_bounded(resolved, limits.max_state_bytes)
+    except ValueError as err:
+        raise ResumeError(400, "MOMENT_RESUME_INVALID", "corrupt-moment-snapshot", f"Moment snapshot failed integrity check ({err}).") from err
+    expected_size = resume_state.get("size")
+    if isinstance(expected_size, int) and expected_size > 0 and actual_size != expected_size:
+        raise ResumeError(400, "MOMENT_RESUME_INVALID", "corrupt-moment-snapshot", "Moment resume snapshot size failed its integrity check.")
+    expected_sha = str(resume_state.get("sha256") or "").strip()
+    if expected_sha and actual_sha.lower() != expected_sha.lower():
+        raise ResumeError(400, "MOMENT_RESUME_INVALID", "corrupt-moment-snapshot", "Moment resume snapshot failed its integrity check.")
+    return {
+        "state_dir": sdir,
+        "relative_path": rel,
+        "resolved_path": resolved,
+        "sha256": actual_sha,
+        "size": actual_size,
+        "machine": _safe_single_component(str(resume_state.get("machine") or "")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Primary launch arming API (B1, B2, B4)
+# ---------------------------------------------------------------------------
+
+def _noop_arm(args: list[str], warnings: list[str] | None = None) -> dict:
+    return {
+        "args": args,
+        "armed": None,
+        "warnings": list(warnings or []),
+        "resumed_from_state": False,
+        "state_file": "",
+        "capture_id": "",
+    }
+
+
+def arm_resume_launch(
+    game,
+    args,
+    *,
+    adapter=None,
+    precedence="",
+    profiles=None,
+    settings=None,
+    state_root=None,
+    resume=False,
+    data_parent,
+    allow_stale=False,
+    expected_capture_id="",
+    launch_id="",
+    which=None,
+    config_paths=None,
+    limits: CaptureLimits = CaptureLimits(),
+) -> dict:
+    """Arm capture (Clean Play) or explicit Resume from the resolved launch plan."""
+    args = [str(part) for part in args]
+    settings = settings or {}
+    is_explicit = bool(resume)
+    if not settings.get("quick_resume_enabled", True):
+        if is_explicit:
+            raise ResumeError(400, "QUICK_RESUME_DISABLED", "disabled", "Quick Resume is disabled in Settings.")
+        return _noop_arm(args)
+
+    raw_slot = validate_resume_slot(game.get("resume_slot"))
+
+    if adapter is None and not precedence:
+        adapter, precedence = adapter_for_launch(game, profiles, which=which)
+    state_cfg = adapter_state(adapter)
+    if adapter is None or state_cfg["kind"] == "none":
+        if is_explicit:
+            reason = "custom-launch" if precedence in ("game_launch", "platform_profile") else "unsupported-adapter"
+            raise ResumeError(400, "RESUME_UNSUPPORTED", reason, "No state-capable adapter is configured for this game.")
+        return _noop_arm(args)
+
+    unsafe_msg = detect_unsafe_state_template(adapter)
+    if unsafe_msg:
+        if is_explicit:
+            raise ResumeError(400, "RESUME_UNSAFE_TEMPLATE", "unsafe-legacy-template", unsafe_msg)
+        return _noop_arm(args, [unsafe_msg])
+
+    if is_hardcore_restricted(game, adapter, settings):
+        if is_explicit:
+            raise ResumeError(
+                409,
+                "RESUME_HARDCORE_RESTRICTED",
+                "ra-hardcore-restricted",
+                "Quick Resume is unavailable while RetroAchievements Hardcore mode is enabled.",
+            )
+        return _noop_arm(args, ["Quick Resume capture is paused while RetroAchievements Hardcore mode is enabled."])
+
+    sdir = state_dir_for(game, data_parent)
+    existing_meta = load_meta(game, data_parent)
+    previous_file = str(existing_meta.get("file") or "") if existing_meta else ""
+    previous_cid = str(existing_meta.get("capture_id") or "") if existing_meta else ""
+    ra_adapter = _is_retroarch_adapter(adapter)
+    mame_adapter = _is_mame_adapter(adapter)
+    platform = str(game.get("platform") or "")
+    prefix = detect_adapter_prefix(adapter, which=which or shutil.which)
+    effective_core = effective_core_for_adapter(adapter, prefix)
+    rom_stem = _rom_stem_for(game)
+    warnings: list[str] = []
+
+    if not is_explicit:
+        if not has_auto_capture(state_cfg):
+            return _noop_arm(args)
+        if ra_adapter:
+            manual_slot = detect_retroarch_manual_slots(game, sdir, adapter, config_paths=config_paths, which=which)
+            if manual_slot is not None:
+                return _noop_arm(
+                    args,
+                    [f"Quick Resume automatic capture was left off because existing RetroArch manual save slots were found at {manual_slot}."],
+                )
+
+        expected_output_rel = ""
+        if ra_adapter and rom_stem:
+            expected_output_rel = f"{rom_stem}.state.auto"
+            _remove_unreferenced_scratch(sdir, expected_output_rel, previous_file)
+        elif mame_adapter:
+            machine = _mame_machine_for(game)
+            if machine:
+                expected_output_rel = f"{machine}/auto.sta"
+                _remove_unreferenced_scratch(sdir, expected_output_rel, previous_file)
+
+        needs_cfg = _needs_config(state_cfg["capture"])
+        base_lines, unreadable_cfgs = (
+            _collect_merged_ra_lines(args, state_root, platform) if (ra_adapter and needs_cfg) else ([], [])
+        )
+        session_cfg: Path | None = None
+        if needs_cfg:
+            try:
+                session_cfg = _write_ra_session_config(sdir, auto_save=True, auto_load=False, base_lines=base_lines)
+            except OSError as exc:
+                LOGGER.warning("Could not arm resume-state capture for %s: %s", game.get("name", "game"), exc)
+                return _noop_arm(args, [f"Could not arm resume-state capture: {exc}"])
+
+        rendered = _render_state_args(
+            game, state_cfg["capture"], sdir,
+            state_name=raw_slot or CAPTURE_SLOT, state_config=str(session_cfg or ""),
+        )
+        final_args = _apply_rendered_state_args(
+            args, rendered, is_retroarch=ra_adapter, session_cfg=session_cfg, unreadable_cfgs=unreadable_cfgs
+        )
+        armed = {
+            "game_id": str(game.get("game_id") or ""),
+            "launch_id": str(launch_id or ""),
+            "adapter_id": str(adapter.get("adapter_id") or ""),
+            "emulator_version": emulator_fingerprint(adapter, which=which),
+            "effective_core": effective_core,
+            "kind": state_cfg["kind"],
+            "slot": raw_slot,
+            "precedence": precedence,
+            "state_dir": str(sdir),
+            "expected_output_rel": expected_output_rel,
+            "expected_globs": list(state_cfg["glob"]),
+            "template": list(state_cfg["template"]),
+            "capture": list(state_cfg["capture"]),
+            "capture_armed": True,
+            "is_explicit_resume": False,
+            "resumed_file": "",
+            "resumed_capture_id": "",
+            "started_at_ns": time.time_ns(),
+            "pre_launch_snapshot_taken": True,
+            "pre_launch_files": _snapshot_pre_launch(sdir, state_cfg["kind"], state_cfg["glob"], limits),
+            "staged_files": [],
+            "previous_capture_id": previous_cid,
+            "previous_file": previous_file,
+            "rom_stem": rom_stem,
+            "warnings": warnings,
+        }
+        _record_armed_launch(str(launch_id or ""), armed)
+        return {"args": final_args, "armed": armed, "warnings": warnings, "resumed_from_state": False, "state_file": "", "capture_id": ""}
+
+    # Explicit Resume (Moment dict, independent moments/... path, or rolling checkpoint).
+    if isinstance(resume, dict):
+        validated = validate_moment_resume_target(
+            game, adapter, settings, resume, data_parent=data_parent, limits=limits, which=which
+        )
+        rel, target, resumed_cid, meta_machine = validated["relative_path"], validated["resolved_path"], "", validated["machine"]
+    elif isinstance(resume, str) and resume.replace("\\", "/").startswith("moments/"):
+        rel = resume.replace("\\", "/")
+        target = _safe_state_file(sdir, rel)
+        if target is None:
+            raise FileNotFoundError("The requested Moment state file is missing.")
+        streaming_sha256_bounded(target, limits.max_state_bytes)
+        resumed_cid, meta_machine = "", ""
+    else:
+        validated = validate_resume_action(
+            game, adapter, settings,
+            data_parent=data_parent,
+            relative_override=resume if isinstance(resume, str) else "",
+            expected_capture_id=expected_capture_id,
+            allow_stale=allow_stale,
+            limits=limits,
+            which=which,
+        )
+        rel, target, resumed_cid = validated["relative_path"], validated["resolved_path"], validated["capture_id"]
+        meta_machine = str(validated["meta"].get("machine") or "")
+
+    state_name = raw_slot or RESUME_SLOT
+    staged_files: list[str] = []
+    expected_output_rel = ""
+    capture_rearm = has_auto_capture(state_cfg)
+
+    if ra_adapter:
+        auto_rel = f"{rom_stem}.state.auto"
+        auto_dest = _safe_state_path(sdir, sdir / auto_rel)
+        if auto_dest is None:
+            raise ResumeError(400, "RESUME_STATE_INVALID", "invalid-state-path", "Invalid RetroArch staging path.")
+        if auto_dest.resolve(strict=False) != target.resolve(strict=False):
+            _atomic_copy_state_file(target, auto_dest, limits.max_state_bytes)
+        staged_files.append(auto_rel)
+        expected_output_rel = auto_rel
+        manual_slot = detect_retroarch_manual_slots(game, sdir, adapter, config_paths=config_paths, which=which)
+        if manual_slot is not None:
+            capture_rearm = False
+            warnings.append(f"Auto-save on exit left off because manual slots exist at {manual_slot}.")
+    elif mame_adapter:
+        machine = _mame_machine_for(game, meta_machine, rel)
+        stage_rel = f"{machine}/{state_name}.sta"
+        stage_dest = _safe_state_path(sdir, sdir / stage_rel)
+        if stage_dest is None:
+            raise ResumeError(400, "RESUME_STATE_INVALID", "invalid-state-path", "Invalid MAME staging path.")
+        if stage_dest.resolve(strict=False) != target.resolve(strict=False):
+            _atomic_copy_state_file(target, stage_dest, limits.max_state_bytes)
+        staged_files.append(stage_rel)
+        expected_output_rel = f"{machine}/auto.sta"
+        _remove_unreferenced_scratch(sdir, expected_output_rel, previous_file)
+
+    needs_cfg = _needs_config(state_cfg["template"])
+    base_lines, unreadable_cfgs = (
+        _collect_merged_ra_lines(args, state_root, platform) if (ra_adapter and needs_cfg) else ([], [])
+    )
+    session_cfg = (
+        _write_ra_session_config(sdir, auto_save=capture_rearm, auto_load=True, base_lines=base_lines)
+        if needs_cfg
+        else None
+    )
+    rendered = _render_state_args(
+        game, state_cfg["template"], sdir,
+        state_path=str(target), state_name=state_name, state_config=str(session_cfg or ""),
+    )
+    final_args = _apply_rendered_state_args(
+        args, rendered, is_retroarch=ra_adapter, session_cfg=session_cfg, unreadable_cfgs=unreadable_cfgs
+    )
+    armed = {
+        "game_id": str(game.get("game_id") or ""),
+        "launch_id": str(launch_id or ""),
+        "adapter_id": str(adapter.get("adapter_id") or ""),
+        "emulator_version": emulator_fingerprint(adapter, which=which),
+        "effective_core": effective_core,
+        "kind": state_cfg["kind"],
+        "slot": raw_slot,
+        "precedence": precedence,
+        "state_dir": str(sdir),
+        "expected_output_rel": expected_output_rel,
+        "expected_globs": list(state_cfg["glob"]),
+        "template": list(state_cfg["template"]),
+        "capture": list(state_cfg["capture"]),
+        "capture_armed": capture_rearm,
+        "is_explicit_resume": True,
+        "resumed_file": rel,
+        "resumed_capture_id": resumed_cid,
+        "started_at_ns": time.time_ns(),
+        "pre_launch_snapshot_taken": True,
+        "pre_launch_files": _snapshot_pre_launch(sdir, state_cfg["kind"], state_cfg["glob"], limits),
+        "staged_files": staged_files,
+        "previous_capture_id": previous_cid,
+        "previous_file": previous_file,
+        "rom_stem": rom_stem,
+        "warnings": warnings,
+    }
+    _record_armed_launch(str(launch_id or ""), armed)
+    return {
+        "args": final_args,
+        "armed": armed,
+        "warnings": warnings,
+        "resumed_from_state": True,
+        "state_file": rel,
+        "capture_id": resumed_cid,
+    }
+
+
+def inject_resume_args(
+    game,
+    args,
+    *,
+    profiles=None,
+    settings=None,
+    resume=False,
+    data_parent,
+    allow_stale=False,
+    expected_capture_id="",
+    launch_id="",
+    resolved_adapter=None,
+    resolved_precedence="",
+    state_root=None,
+    which=None,
+    config_paths=None,
+):
+    """Append capture args on clean starts or state args on explicit resume."""
+    return arm_resume_launch(
+        game, args,
+        adapter=resolved_adapter, precedence=resolved_precedence,
+        profiles=profiles, settings=settings, state_root=state_root,
+        resume=resume, data_parent=data_parent, allow_stale=allow_stale,
+        expected_capture_id=expected_capture_id, launch_id=launch_id,
+        which=which, config_paths=config_paths,
+    )["args"]
+
+
+# ---------------------------------------------------------------------------
+# Post-session generation-first capture & retention (B2.2, B3)
+# ---------------------------------------------------------------------------
+
+def _state_suffix(picked: Path) -> str:
+    name = picked.name
+    for compound in _STATE_SUFFIXES:
+        if name.endswith(compound):
+            return ".state" if compound == ".state.auto" else compound
+    return picked.suffix or ".state"
+
+
+def _select_thumbnail(state_dir: Path, game: dict, data_parent, picked: Path) -> str:
+    for cand_name in (f"{picked.name}.png", f"{picked.name.split('.state')[0].rsplit('.', 1)[0]}.png"):
+        found = _safe_state_file(state_dir, cand_name)
+        if found is not None:
+            return found.name
     for key in ("screenshot", "cover", "background", "thumbnail"):
         media = str(game.get(key) or "").strip()
         if not media:
             continue
-        source = Path(media)
-        if not source.is_absolute():
-            source = Path(data_parent) / media
-        if not source.is_file():
+        source = Path(media) if Path(media).is_absolute() else Path(data_parent) / media
+        if _is_symlink_or_reparse(source) or not source.is_file():
             continue
-        target = state_dir / f"thumb{source.suffix or '.png'}"
-        try:
-            shutil.copyfile(source, target)
-        except OSError:
-            return ""
-        return target.name
+        ext = source.suffix if (source.suffix and source.suffix[1:].isalnum()) else ".png"
+        target = _safe_state_path(state_dir, state_dir / f"thumb{ext}")
+        if target is not None:
+            try:
+                _atomic_copy_state_file(source, target, 32 * 1024 * 1024)
+                return target.name
+            except (OSError, ValueError):
+                return ""
     return ""
 
 
-def _enforce_retention(state_dir, settings):
+def _uses_in_place_slot_storage(armed: dict) -> bool:
+    if armed.get("kind") == "retroarch":
+        return False
+    tpl = " ".join(armed.get("template") or [])
+    return "{state_path}" not in tpl and "{state_name}" not in tpl
+
+
+def _enforce_generation_retention(state_dir: Path, retained_files: set[str], retention: int) -> None:
+    gen_dir = state_dir / GENERATIONS_DIRNAME
+    if not _is_symlink_or_reparse(gen_dir) and gen_dir.is_dir():
+        for path in gen_dir.iterdir():
+            if not _is_symlink_or_reparse(path) and path.is_file() and f"{GENERATIONS_DIRNAME}/{path.name}" not in retained_files:
+                path.unlink(missing_ok=True)
+    archive = _safe_state_path(state_dir, state_dir / ARCHIVE_DIRNAME)
+    if archive is not None and archive.is_dir():
+        files = sorted(
+            (p for p in archive.iterdir() if _safe_state_path(state_dir, p) is not None and p.is_file()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for stale_path in files[max(0, retention - 1):]:
+            stale_path.unlink(missing_ok=True)
+
+
+def collect_resume_capture(
+    armed: dict,
+    settings: dict | None,
+    game: dict,
+    *,
+    data_parent,
+    session_confirmed: bool = True,
+    limits: CaptureLimits = CaptureLimits(),
+) -> dict:
+    """Adopt a fresh, complete, bounded state file using generation-first atomic promotion."""
+    def skip(reason: str) -> dict:
+        return {"captured": False, "reason": reason, "meta": None, "preserved_previous": True}
+
+    if not session_confirmed:
+        return skip("unconfirmed-session")
+    settings = settings or {}
+    if not settings.get("quick_resume_enabled", True):
+        return skip("disabled")
+    if not armed.get("capture_armed") or armed.get("kind") == "none" or not armed.get("capture"):
+        return skip("capture-unsupported")
+
+    sdir = Path(armed["state_dir"])
+    if sdir.resolve(strict=False) != state_dir_for(game, data_parent).resolve(strict=False):
+        return skip("state-dir-mismatch")
+    if _is_symlink_or_reparse(sdir):
+        return skip("symlink-escape")
+
     try:
-        retention = int(settings.get("state_retention", 1) or 1)
+        scanned = _scan_state_candidates(sdir, str(armed["kind"]), list(armed.get("expected_globs") or []), limits)
+    except _ScanBoundExceeded as exc:
+        return skip(exc.reason)
+    if not scanned:
+        return skip("no-new-state")
+
+    pre_map = {item["rel_path"]: item for item in (armed.get("pre_launch_files") or [])}
+    staged_set = set(armed.get("staged_files") or [])
+    meta_status, existing_meta, _ = _load_meta_checked(sdir)
+    existing_meta = existing_meta if meta_status == "valid" else None
+    existing_file_rel = str(existing_meta.get("file") or "") if existing_meta else ""
+    existing_sha = str(existing_meta.get("sha256") or "") if existing_meta else ""
+    started_at_ns = int(armed.get("started_at_ns") or 0)
+    expected_out = str(armed.get("expected_output_rel") or "")
+
+    fresh_list: list[dict] = []
+    saw_oversize = False
+
+    for path, rel_posix, size, _mtime in scanned:
+        if size == 0:
+            continue
+        if size > limits.max_state_bytes:
+            saw_oversize = True
+            continue
+        try:
+            sha256, actual_size, mtime_ns = streaming_sha256_bounded(path, limits.max_state_bytes)
+        except ValueError as err:
+            if str(err) == "size-limit-exceeded":
+                saw_oversize = True
+            continue
+
+        pre = pre_map.get(rel_posix)
+        if pre is not None:
+            content_changed = pre["sha256"] != sha256 or pre["size"] != actual_size
+            time_advanced = mtime_ns > pre["mtime_ns"]
+            if (not content_changed and not time_advanced) or (rel_posix in staged_set and not content_changed and rel_posix != expected_out):
+                continue
+        elif not armed.get("pre_launch_snapshot_taken") and started_at_ns > 0:
+            same_as_committed = bool(existing_file_rel) and rel_posix == existing_file_rel and existing_sha.lower() == sha256.lower()
+            if same_as_committed or mtime_ns <= started_at_ns:
+                continue
+
+        fresh_list.append({
+            "path": path,
+            "rel_posix": rel_posix,
+            "sha256": sha256,
+            "size": actual_size,
+            "mtime_ns": mtime_ns,
+            "matches_expected": bool(expected_out and rel_posix == expected_out),
+        })
+
+    if not fresh_list:
+        return skip("size-limit-exceeded" if saw_oversize else "no-new-state")
+
+    expected_matches = [item for item in fresh_list if item["matches_expected"]]
+    if expected_matches:
+        picked = expected_matches[0]
+    else:
+        fresh_list.sort(key=lambda item: item["mtime_ns"], reverse=True)
+        if len(fresh_list) > 1 and fresh_list[0]["mtime_ns"] == fresh_list[1]["mtime_ns"] and fresh_list[0]["sha256"] != fresh_list[1]["sha256"]:
+            return skip("ambiguous-state")
+        picked = fresh_list[0]
+
+    capture_id = f"capture-{secrets.token_hex(12)}"
+    in_place = _uses_in_place_slot_storage(armed)
+
+    if in_place:
+        committed_rel, committed_abs, committed_sha, committed_size = picked["rel_posix"], picked["path"], picked["sha256"], picked["size"]
+    else:
+        gen_rel = f"{GENERATIONS_DIRNAME}/{capture_id}{_state_suffix(picked['path'])}"
+        gen_dest = _safe_state_path(sdir, sdir / gen_rel)
+        if gen_dest is None:
+            return skip("symlink-escape")
+        try:
+            committed_sha, committed_size, _ = _atomic_copy_state_file(picked["path"], gen_dest, limits.max_state_bytes)
+        except (OSError, ValueError):
+            return skip("io-error")
+        committed_rel, committed_abs = gen_rel, gen_dest
+
+    try:
+        retention = max(1, min(ARCHIVE_LIMIT, int(settings.get("state_retention", 1) or 1)))
     except (TypeError, ValueError):
         retention = 1
-    retention = max(1, min(ARCHIVE_LIMIT, retention))
-    archive = _safe_state_path(state_dir, Path(state_dir) / ARCHIVE_DIRNAME)
-    if archive is None or not archive.is_dir():
-        return
+
+    captured_at = datetime.now().isoformat(timespec="seconds")
+    generations = [{
+        "capture_id": capture_id,
+        "file": committed_rel,
+        "sha256": committed_sha,
+        "size": committed_size,
+        "captured_at": captured_at,
+        "launch_id": str(armed.get("launch_id") or ""),
+    }]
+    retained_files = {committed_rel}
+    if existing_meta:
+        prev_entries = existing_meta.get("generations")
+        if not isinstance(prev_entries, list) and existing_meta.get("file"):
+            prev_entries = [{
+                "capture_id": str(existing_meta.get("capture_id") or ""),
+                "file": str(existing_meta["file"]),
+                "sha256": str(existing_meta.get("sha256") or ""),
+                "size": int(existing_meta.get("size") or 0),
+                "captured_at": str(existing_meta.get("captured_at") or ""),
+                "launch_id": str(existing_meta.get("launch_id") or ""),
+            }]
+        for entry in prev_entries or []:
+            if len(generations) >= retention:
+                break
+            if isinstance(entry, dict) and entry.get("file") and entry["file"] not in retained_files:
+                retained_files.add(str(entry["file"]))
+                generations.append(entry)
+
+    machine = _safe_single_component(picked["rel_posix"].split("/", 1)[0]) if "/" in picked["rel_posix"] else ""
+    meta = {
+        "schema_version": 2,
+        "game_id": str(armed.get("game_id") or ""),
+        "adapter_id": str(armed.get("adapter_id") or ""),
+        "emulator_version": str(armed.get("emulator_version") or ""),
+        "effective_core": str(armed.get("effective_core") or ""),
+        "kind": str(armed.get("kind") or ""),
+        "slot": str(armed.get("slot") or ""),
+        "capture_id": capture_id,
+        "file": committed_rel,
+        "sha256": committed_sha,
+        "size": committed_size,
+        "captured_at": captured_at,
+        "thumbnail": _select_thumbnail(sdir, game, data_parent, picked["path"]),
+        "launch_id": str(armed.get("launch_id") or ""),
+        "generations": generations,
+    }
+    if machine:
+        meta["machine"] = machine
+
+    meta_path = _safe_state_path(sdir, sdir / STATE_META)
+    if meta_path is None:
+        if not in_place:
+            committed_abs.unlink(missing_ok=True)
+        return skip("symlink-escape")
+
     try:
-        files = []
-        for path in archive.iterdir():
-            safe_path = _safe_state_path(state_dir, path)
-            if safe_path is not None and safe_path.is_file():
-                files.append(safe_path)
-        files.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        _atomic_write_state_text(meta_path, json.dumps(meta, indent=2))
     except OSError:
-        return
-    for stale_path in files[max(0, retention - 1):]:
-        try:
-            safe_path = _safe_state_path(state_dir, stale_path)
-            if safe_path is not None:
-                safe_path.unlink()
-        except OSError:
-            pass
+        if not in_place:
+            committed_abs.unlink(missing_ok=True)
+        return skip("commit-failed")
+
+    if not in_place:
+        _remove_unreferenced_scratch(sdir, picked["rel_posix"], committed_rel)
+        for staged in armed.get("staged_files") or []:
+            _remove_unreferenced_scratch(sdir, staged, committed_rel)
+    _enforce_generation_retention(sdir, retained_files, retention)
+    return {"captured": True, "reason": "ok", "meta": meta, "preserved_previous": False}
 
 
 def collect_resume_state(
@@ -557,145 +1570,239 @@ def collect_resume_state(
     launch_id="",
     started_at=None,
     which=None,
+    limits: CaptureLimits = CaptureLimits(),
 ):
-    """Adopt the newest state file in the game's dir after a session ends.
-
-    Returns the written meta dict, or ``None`` when the feature is disabled,
-    the adapter cannot hold state, or no file was captured.
-    """
+    """Adopt the newest state file after a session ends; returns meta dict or None."""
     settings = settings or {}
     if not settings.get("quick_resume_enabled", True):
         return None
-    adapter, _precedence = adapter_for_launch(game, profiles, which=which)
+    armed = pop_armed_launch(str(launch_id or ""))
+    if armed is not None:
+        return collect_resume_capture(armed, settings, game, data_parent=data_parent, session_confirmed=True, limits=limits)["meta"]
+
+    adapter, precedence = adapter_for_launch(game, profiles, which=which)
+    if adapter is None or detect_unsafe_state_template(adapter) is not None or is_hardcore_restricted(game, adapter, settings):
+        return None
     state = adapter_state(adapter)
-    if adapter is None or state["kind"] == "none":
+    if not has_auto_capture(state):
         return None
     sdir = state_dir_for(game, data_parent)
-    candidates = _state_files(sdir, state)
+    prefix = detect_adapter_prefix(adapter, which=which or shutil.which)
+    started_ns = 0
     if started_at is not None:
-        try:
-            started_timestamp = (
-                started_at.timestamp() if hasattr(started_at, "timestamp")
-                else float(started_at)
-            )
-        except (TypeError, ValueError, OverflowError, OSError):
-            started_timestamp = None
-        if started_timestamp is not None:
-            fresh = []
-            for path in candidates:
-                try:
-                    if path.stat().st_mtime > started_timestamp:
-                        fresh.append(path)
-                except OSError:
-                    continue
-            candidates = fresh
-    if not candidates:
-        return None
-    try:
-        picked = max(candidates, key=lambda p: p.stat().st_mtime_ns)
-    except OSError:
-        return None
-    canonical_rel = _canonicalize(picked, sdir, state, game)
-    canonical = sdir / canonical_rel
-    try:
-        captured_at = datetime.fromtimestamp(canonical.stat().st_mtime).isoformat(timespec="seconds")
-        size = canonical.stat().st_size
-    except OSError:
-        captured_at = datetime.now().isoformat(timespec="seconds")
-        size = 0
-    meta = {
+        ts = started_at.timestamp() if hasattr(started_at, "timestamp") else float(started_at)
+        started_ns = int(max(0.0, ts) * 1e9)
+    rom_stem = _rom_stem_for(game)
+    expected_out = f"{rom_stem}.state.auto" if (_is_retroarch_adapter(adapter) and rom_stem) else (
+        f"{_mame_machine_for(game)}/auto.sta" if (_is_mame_adapter(adapter) and _mame_machine_for(game)) else ""
+    )
+
+    fallback_armed = {
+        "game_id": str(game.get("game_id") or ""),
+        "launch_id": str(launch_id or ""),
         "adapter_id": str(adapter.get("adapter_id") or ""),
         "emulator_version": emulator_fingerprint(adapter, which=which),
+        "effective_core": effective_core_for_adapter(adapter, prefix),
         "kind": state["kind"],
-        "capture_id": f"capture-{secrets.token_hex(12)}",
-        "file": canonical_rel,
-        "captured_at": captured_at,
-        "size": size,
-        "thumbnail": _select_thumbnail(sdir, game, data_parent, canonical),
-        "launch_id": str(launch_id or ""),
+        "slot": validate_resume_slot(game.get("resume_slot")),
+        "precedence": precedence,
+        "state_dir": str(sdir),
+        "expected_output_rel": expected_out,
+        "expected_globs": list(state["glob"]),
+        "template": list(state["template"]),
+        "capture": list(state["capture"]),
+        "capture_armed": True,
+        "is_explicit_resume": False,
+        "started_at_ns": started_ns,
+        "pre_launch_snapshot_taken": False,
+        "pre_launch_files": [],
+        "staged_files": [],
+        "rom_stem": rom_stem,
     }
-    try:
-        sdir.mkdir(parents=True, exist_ok=True)
-        meta_path = _safe_state_path(sdir, sdir / STATE_META)
-        if meta_path is None:
-            return None
-        _write_state_text(meta_path, json.dumps(meta, indent=2))
-    except OSError:
-        return None
-    _enforce_retention(sdir, settings)
-    return meta
+    return collect_resume_capture(fallback_armed, settings, game, data_parent=data_parent, session_confirmed=True, limits=limits)["meta"]
 
 
-def resume_status(game, settings=None, *, profiles=None, data_parent, which=None):
-    """Snapshot of resume capability and the stored state for one game."""
+# ---------------------------------------------------------------------------
+# Status & Discard (B2, B4)
+# ---------------------------------------------------------------------------
+
+def _effective_launch_inputs(game, profiles, settings):
+    """Apply ``emulator_platform_settings`` and ``launch_profile`` matching ``launch.py``."""
+    eff_game = dict(game or {})
+    eff_profiles = dict(profiles or {})
+    platform = str(eff_game.get("platform") or "")
+    platform_settings = (settings or {}).get("emulator_platform_settings")
+    if isinstance(platform_settings, dict):
+        override = platform_settings.get(platform)
+        if isinstance(override, dict):
+            if override.get("adapter_id") and not (eff_game.get("emulator_adapter_id") or eff_game.get("emulator_id")):
+                eff_game["emulator_adapter_id"] = override["adapter_id"]
+            if override.get("retroarch_core") and not eff_game.get("retroarch_core"):
+                eff_game["retroarch_core"] = override["retroarch_core"]
+    selected_profile = str(eff_game.get("launch_profile") or "").strip()
+    if selected_profile and selected_profile in eff_profiles:
+        eff_profiles = {platform: eff_profiles[selected_profile]}
+    return eff_game, eff_profiles
+
+
+def resume_status(
+    game,
+    settings=None,
+    *,
+    profiles=None,
+    data_parent,
+    which=None,
+    config_paths=None,
+    limits: CaptureLimits = CaptureLimits(),
+):
+    """Snapshot of resume capability and validated stored state for one game."""
     settings = settings or {}
+    game, profiles = _effective_launch_inputs(game, profiles, settings)
     adapter, precedence = adapter_for_launch(game, profiles, which=which)
     state = adapter_state(adapter)
+    prefix = detect_adapter_prefix(adapter, which=which or shutil.which) if adapter else []
+    effective_core = effective_core_for_adapter(adapter, prefix) if adapter else ""
+    unsafe_msg = detect_unsafe_state_template(adapter)
+    hardcore = is_hardcore_restricted(game, adapter, settings)
+
     status = {
         "game_id": str(game.get("game_id") or ""),
         "enabled": bool(settings.get("quick_resume_enabled", True)),
         "capable": False,
         "kind": state["kind"],
-        "capture": bool(state["capture"]) or state["kind"] == "retroarch",
+        "capture": False,
         "adapter_id": str(adapter.get("adapter_id") or "") if adapter else "",
+        "effective_core": effective_core,
         "precedence": precedence,
         "available": False,
         "stale": False,
         "adapter_changed": False,
+        "slot_changed": False,
+        "corrupt": False,
+        "hardcore_restricted": hardcore,
+        "unsafe_template": unsafe_msg is not None,
+        "manual_slots_detected": False,
         "state": None,
         "reason": "ok",
+        "reason_detail": "",
+        "capture_blocked_reason": "",
     }
     path = str(game.get("path") or "").strip()
     if game.get("shelf") or game.get("manual_entry") or not path or not Path(path).exists():
         status["reason"] = "missing-path"
+        status["reason_detail"] = "The game file or drive is currently unavailable."
         return status
     if adapter is None or state["kind"] == "none":
-        status["reason"] = "unsupported-adapter"
+        status["reason"] = "custom-launch" if (adapter is None and precedence in ("game_launch", "platform_profile")) else "unsupported-adapter"
         return status
+    if unsafe_msg:
+        status["reason"] = "unsafe-legacy-template"
+        status["reason_detail"] = status["capture_blocked_reason"] = unsafe_msg
+        return status
+
+    sdir = state_dir_for(game, data_parent)
+    manual_slot = detect_retroarch_manual_slots(game, sdir, adapter, config_paths=config_paths, which=which)
+    manual_detected = manual_slot is not None
+    status["manual_slots_detected"] = manual_detected
+    status["capture"] = has_auto_capture(state) and not hardcore and not manual_detected
+    if manual_detected:
+        status["capture_blocked_reason"] = (
+            f"Existing RetroArch manual save slots were detected at {manual_slot}; "
+            "automatic capture is disabled to avoid hiding them."
+        )
+    if hardcore:
+        status["capable"] = True
+        status["reason"] = "ra-hardcore-restricted"
+        status["reason_detail"] = "Quick Resume is unavailable while RetroAchievements Hardcore mode is enabled."
+        status["capture_blocked_reason"] = "RetroAchievements Hardcore mode disables save-state capture and loading."
+        return status
+
     status["capable"] = True
-    meta = load_meta(game, data_parent)
-    if not meta:
+    meta_status, meta, detail = _load_meta_checked(sdir)
+    if meta_status == "absent":
+        if manual_detected:
+            status["reason"] = "manual-slots-isolated"
+            status["reason_detail"] = status["capture_blocked_reason"]
         return status
+    if meta_status == "corrupt" or meta is None:
+        status["corrupt"] = True
+        status["reason"] = "corrupt-state"
+        status["reason_detail"] = detail
+        return status
+
+    game_id, meta_gid = str(game.get("game_id") or "").strip(), str(meta.get("game_id") or "").strip()
+    if meta_gid and game_id and meta_gid != game_id:
+        status["corrupt"] = True
+        status["reason"] = "game-id-mismatch"
+        status["reason_detail"] = "Stored state metadata belongs to a different game."
+        return status
+
     file_rel = str(meta.get("file") or "")
-    target = _safe_state_file(state_dir_for(game, data_parent), file_rel)
+    target = _safe_state_file(sdir, file_rel)
     if target is None:
         return status
+    try:
+        actual_sha, actual_size, _ = streaming_sha256_bounded(target, limits.max_state_bytes)
+    except ValueError:
+        status["corrupt"] = True
+        status["reason"] = "corrupt-state"
+        status["reason_detail"] = "Stored state file is empty, oversized, or unreadable."
+        return status
+    expected_size = meta.get("size")
+    expected_sha = str(meta.get("sha256") or "").strip()
+    if (isinstance(expected_size, int) and expected_size > 0 and actual_size != expected_size) or (
+        expected_sha and actual_sha.lower() != expected_sha.lower()
+    ):
+        status["corrupt"] = True
+        status["reason"] = "corrupt-state"
+        status["reason_detail"] = "Stored state file failed integrity verification."
+        return status
+
+    slot_changed = _is_slot_changed(meta, game)
+    stale = is_stale(meta, adapter, which=which) or slot_changed
     status["available"] = True
     status["adapter_changed"] = str(meta.get("adapter_id") or "") != str(adapter.get("adapter_id") or "")
-    status["stale"] = is_stale(meta, adapter, which=which)
+    status["slot_changed"] = slot_changed
+    status["stale"] = stale
+    if slot_changed:
+        status["reason"] = "slot-changed"
+        status["reason_detail"] = "Game resume slot changed since this state was captured."
+    elif stale:
+        status["reason"] = "stale-state"
+        status["reason_detail"] = "Stored state was captured by a different adapter, core, or emulator build."
     status["state"] = {
         "file": file_rel,
         "capture_id": str(meta.get("capture_id") or ""),
         "captured_at": str(meta.get("captured_at") or ""),
         "emulator_version": str(meta.get("emulator_version") or ""),
         "adapter_id": str(meta.get("adapter_id") or ""),
+        "effective_core": str(meta.get("effective_core") or ""),
+        "slot": str(meta.get("slot") or ""),
+        "sha256": str(meta.get("sha256") or actual_sha),
         "thumbnail": str(meta.get("thumbnail") or ""),
-        "size": meta.get("size") if meta.get("size") is not None else target.stat().st_size,
+        "size": actual_size,
         "launch_id": str(meta.get("launch_id") or ""),
     }
     return status
 
 
 def discard_resume_state(game, data_parent):
-    """Delete the stored resume state + meta; returns True when something was removed."""
+    """Delete stored rolling state + generations + meta; never touches ``moments/``."""
     sdir = state_dir_for(game, data_parent)
     removed = False
     meta = load_meta(game, data_parent)
     if meta:
-        rel = str(meta.get("file") or "")
-        if rel:
-            candidate = _safe_state_file(sdir, rel)
-            if candidate is not None:
-                try:
-                    candidate.unlink()
+        rels = [str(meta.get("file") or "")] + [
+            str(g["file"]) for g in (meta.get("generations") or []) if isinstance(g, dict) and g.get("file")
+        ]
+        for rel in rels:
+            if rel and not rel.replace("\\", "/").startswith("moments/"):
+                candidate = _safe_state_file(sdir, rel)
+                if candidate is not None:
+                    candidate.unlink(missing_ok=True)
                     removed = True
-                except OSError:
-                    pass
     meta_path = sdir / STATE_META
-    try:
-        if meta_path.exists():
-            meta_path.unlink()
-            removed = True
-    except OSError:
-        pass
+    if not _is_symlink_or_reparse(meta_path) and meta_path.is_file():
+        meta_path.unlink(missing_ok=True)
+        removed = True
     return removed

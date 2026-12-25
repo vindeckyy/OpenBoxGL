@@ -15,6 +15,7 @@ pub mod highscores;
 pub mod launch_engine;
 pub mod netplay;
 pub mod perf;
+pub mod resume;
 pub mod settings;
 pub mod tokens;
 pub mod tracking;
