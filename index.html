@@ -171,7 +171,7 @@
         </div>
         <div class="query-chips" id="queryChips" aria-label="Active filters" data-i18n-aria-label="library.active_filters"></div>
       </div>
-      <section id="homeHero" class="home-hero" hidden aria-label="Jump back in" data-i18n-aria-label="library.jump_back_in"></section>
+      <section id="homeHero" class="home-hero" hidden aria-label="Continue" data-i18n-aria-label="continue.title"></section>
       <button type="button" class="drop-zone drop-zone-idle-hidden" id="dropZone" data-i18n="library.drop_zone">Drop ROM folders or game files here to import</button>
       <div class="arrange-wrap">
         <section class="grid" id="grid"><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div><div class="card-skeleton" aria-hidden="true"></div></section>
@@ -901,7 +901,7 @@
     <video class="bigbox-video-backdrop" id="bigBoxBackdrop" muted loop playsinline aria-hidden="true" hidden></video>
     <div class="bigbox-head"><strong>OpenBox</strong><input class="hybrid-search" id="bigBoxHybridSearch" type="search" placeholder="Search this platform" hidden><button type="button" class="dna-mode single" id="bigBoxDnaToggle" data-dna-mode="title" title="Smart search is 100% local" hidden>Title</button><span class="bigbox-status" id="bigBoxStatus"></span><span class="bigbox-battery" id="bigBoxBattery" hidden></span><span id="bigBoxCounter"></span><button type="button" class="icon-button bigbox-exit-btn" id="bigBoxExitButton" data-i18n="bigbox.exit">Exit</button></div>
     <div class="bigbox-stage" id="bigBoxStage"></div>
-    <div class="bigbox-foot"><span>← → Browse</span><span>Enter / A Play</span><span>P Pause</span><span>M Filters</span><span>F / X Favorite</span><span>Esc / B Back</span></div>
+    <div class="bigbox-foot"><span>← → Browse</span><span>Enter / A Play</span><span id="bigBoxContinueHint" hidden data-i18n="continue.bigbox_hint">C Continue</span><span>P Pause</span><span>M Filters</span><span>F / X Favorite</span><span>Esc / B Back</span></div>
     <div class="bigbox-menu" id="bigBoxMenu" role="dialog" aria-modal="true" aria-label="Big Box menu" hidden>
       <div class="bigbox-menu-panel">
         <h2>Filter and Sort</h2>
@@ -910,9 +910,10 @@
         <label class="field"><span>Quick preset</span><select id="bigBoxQuickPreset"><option value="">None</option></select></label>
         <label class="field"><span>Achievements</span><select id="bigBoxRaFilter"><option value="all">All games</option><option value="matched">RetroAchievements matched</option><option value="unmatched">Not matched</option></select></label>
         <div class="dialog-actions"><button class="icon-button" id="closeBigBoxMenu" type="button">Cancel</button><button class="primary" id="applyBigBoxMenu" type="button">Apply</button></div>
-        <div class="dialog-actions"><button class="icon-button" id="partyMenuButton" type="button" data-i18n="party.open">Game Night</button><button class="icon-button" id="bigBoxNetplay" type="button" data-i18n="tools.netplay">Online play</button></div>
+        <div class="dialog-actions"><button class="icon-button" id="bigBoxContinueMenuButton" type="button" hidden data-i18n="continue.bigbox_open">Continue</button><button class="icon-button" id="partyMenuButton" type="button" data-i18n="party.open">Game Night</button><button class="icon-button" id="bigBoxNetplay" type="button" data-i18n="tools.netplay">Online play</button></div>
       </div>
     </div>
+    <div class="bigbox-continue" id="bigBoxContinue" role="dialog" aria-modal="true" aria-label="Continue" data-i18n-aria-label="continue.title" hidden></div>
     <div class="screensaver" id="screenSaver" role="dialog" aria-modal="true" aria-label="Screensaver" hidden><video id="screenSaverVideo" muted autoplay loop></video><div class="screensaver-copy"><div class="hero-kicker" id="screenSaverPlatform"></div><h2 id="screenSaverTitle"></h2><p class="screensaver-stats" id="screenSaverStats" aria-live="polite"></p><p>Press Play to launch, or any other control to return.</p></div></div>
     <div class="bigbox-pause" id="bigBoxPause" role="dialog" aria-modal="true" aria-label="Running game" hidden><div class="bigbox-pause-panel"><h2 id="bigBoxPauseTitle">Running game</h2><p class="description" id="bigBoxPauseMeta"></p><div class="extras" id="bigBoxPauseActions"></div><div class="description" id="bigBoxPauseHighscores"></div><div class="dialog-actions"><button class="icon-button" id="closeBigBoxPause" type="button" data-i18n="bigbox.pause_close">Close</button></div></div></div>
     <div class="bigbox-osk" id="bigBoxOsk" hidden></div>

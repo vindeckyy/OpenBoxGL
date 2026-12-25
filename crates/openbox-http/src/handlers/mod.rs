@@ -28,6 +28,7 @@ pub mod moments;
 pub mod native;
 pub mod party;
 pub mod picker;
+pub mod pins;
 pub mod playerlog;
 pub mod projection;
 pub mod resume;

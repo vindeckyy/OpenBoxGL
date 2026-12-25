@@ -1288,6 +1288,8 @@ def _build_public_state():
     # removing a plugin drops its games on the next rebuild.
     if not os.environ.get("OPENBOX_SAFE_MODE"):
         games = merge_library_source_games(games, data_parent)
+    from handlers.pins import sanitize_continue_shelf
+
     return {
         "games": games,
         "playlists": state.get("playlists", []),
@@ -1296,6 +1298,7 @@ def _build_public_state():
         "ra_configured": bool(load_ra_credentials(data_parent)),
         "ra_hardcore": bool(settings.get("ra_hardcore", False)),
         "settings": pub_settings(state),
+        "continue_shelf": sanitize_continue_shelf(state),
         "discovery": _discovery_with_plugins(raw_games, data_parent),
         "media_epoch": media_epoch,
         "startup_errors": list(_ns("STARTUP_ERRORS", []))[:20],

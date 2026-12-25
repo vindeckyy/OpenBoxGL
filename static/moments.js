@@ -258,12 +258,17 @@ async function captureMoment(gameOrOptions, options = {}) {
     launch_id: settings.launchId || settings.launch_id || '',
   };
   if (settings.title) body.title = settings.title;
-  if (settings.includeResume !== false) {
+  if (settings.includeResume === false || settings.resumeState === false) {
+    body.resume_state = false;
+  } else if (settings.resumeState && typeof settings.resumeState === 'object') {
+    body.resume_state = settings.resumeState;
+  } else if (settings.includeResume !== false) {
     try {
       const status = await api(`/api/v2/resume/status?game_id=${encodeURIComponent(stableGameId(game))}`);
-    if (status.enabled && status.capable && status.available && !status.stale && status.state) body.resume_state = status.state;
+      if (status.enabled && status.capable && status.available && !status.stale && status.state) body.resume_state = status.state;
     } catch { /* resume is optional for a moment */ }
   }
+  if (settings.requireCheckpoint) body.require_checkpoint = true;
   try {
     const result = await api('/api/v2/moments', { method: 'POST', body: JSON.stringify(body) });
     const item = result.item || result;
@@ -302,14 +307,23 @@ function renderGalleryState(titleKey, hintKey = '') {
 
 function renderMomentItems(items, game, resumeStatus) {
   if (!items.length) return `<div class="moments-empty"><strong>${escapeHtml(t('moments.empty'))}</strong><span>${escapeHtml(t('moments.empty_hint'))}</span></div>`;
+  const gameId = stableGameId(game);
+  const supportsPins = Boolean(AppState.continueShelf && Array.isArray(AppState.continueShelf.pins));
+  const currentPin = supportsPins
+    ? AppState.continueShelf.pins.find(p => String(p?.game_id || '') === gameId)
+    : null;
   return items.map(item => {
     const image = screenshotUrl(game, item);
     const resume = canResumeItem(item, resumeStatus);
+    const isPinnedMoment = Boolean(currentPin && currentPin.moment_id === item.moment_id);
+    const pinButton = supportsPins
+      ? `<button type="button" class="icon-button${isPinnedMoment ? ' active' : ''}" data-moment-action="${isPinnedMoment ? 'unpin' : 'pin'}" aria-pressed="${isPinnedMoment ? 'true' : 'false'}">${escapeHtml(isPinnedMoment ? t('continue.pinned_moment') : t('continue.pin_moment'))}</button>`
+      : '';
     return `<article class="moment-card" data-moment-id="${escapeHtml(item.moment_id)}">
       <div class="moment-thumb">${image ? `<img src="${image}" alt="" loading="lazy" decoding="async">` : `<span>${escapeHtml(t('moments.note_only'))}</span>`}</div>
       <div class="moment-card-body"><div class="moment-card-head"><strong>${escapeHtml(item.title || t('moments.tab'))}</strong><time datetime="${escapeHtml(item.created_at)}">${escapeHtml(formatDate(item.created_at))}</time></div>
       <span class="moment-trigger">${escapeHtml(triggerLabel(item.trigger))}</span>${item.note ? `<p>${escapeHtml(item.note)}</p>` : ''}${item.capture_error ? `<p class="moment-warning">${escapeHtml(t('moments.capture_failed'))}</p>` : ''}
-      <div class="moment-actions"><button type="button" class="icon-button" data-moment-action="edit">${escapeHtml(t('moments.edit_note'))}</button><button type="button" class="icon-button" data-moment-action="share">${escapeHtml(t('moments.share'))}</button>${resume ? `<button type="button" class="icon-button" data-moment-action="resume">${escapeHtml(t('moments.resume'))}</button>` : ''}<button type="button" class="icon-button" data-moment-action="delete">${escapeHtml(t('moments.delete'))}</button></div></div>
+      <div class="moment-actions">${pinButton}<button type="button" class="icon-button" data-moment-action="edit">${escapeHtml(t('moments.edit_note'))}</button><button type="button" class="icon-button" data-moment-action="share">${escapeHtml(t('moments.share'))}</button>${resume ? `<button type="button" class="icon-button" data-moment-action="resume">${escapeHtml(t('moments.resume'))}</button>` : ''}<button type="button" class="icon-button" data-moment-action="delete">${escapeHtml(t('moments.delete'))}</button></div></div>
     </article>`;
   }).join('');
 }
@@ -389,7 +403,13 @@ async function mountMomentsPanel(gameOrId, host) {
     if (!item) return;
     const action = button.dataset.momentAction;
     try {
-      if (action === 'edit') {
+      if (action === 'pin') {
+        const { pinGameToContinue } = await import('./library.js');
+        await pinGameToContinue({ gameId, momentId: item.moment_id });
+      } else if (action === 'unpin') {
+        const { unpinGameFromContinue } = await import('./library.js');
+        await unpinGameFromContinue({ gameId });
+      } else if (action === 'edit') {
         const note = await promptMomentNote(item.note || '');
         if (note === null) return;
         await api('/api/v2/moments/update', { method: 'POST', body: JSON.stringify({ game_id: gameId, moment_id: item.moment_id, note }) });
@@ -397,13 +417,18 @@ async function mountMomentsPanel(gameOrId, host) {
         const { confirmAction } = await import('./dialogs.js');
         const ok = await confirmAction({ title: t('moments.delete_title'), message: t('moments.delete_consequence'), target: item.title, recovery: t('moments.delete_recovery'), confirmLabel: t('moments.delete'), destructive: true });
         if (!ok) return;
-        await api('/api/v2/moments/delete', { method: 'POST', body: JSON.stringify({ game_id: gameId, moment_id: item.moment_id }) });
+        const delResult = await api('/api/v2/moments/delete', { method: 'POST', body: JSON.stringify({ game_id: gameId, moment_id: item.moment_id }) });
+        if (delResult?.downgraded_pin) {
+          notify(t('continue.moment_deleted_downgraded'));
+          const { refresh } = await import('./library.js');
+          await refresh();
+        }
       } else if (action === 'share') {
         await shareMoment(item, game);
         return;
       } else if (action === 'resume') {
-        await api('/api/v2/moments/resume', { method: 'POST', body: JSON.stringify({ game_id: gameId, moment_id: item.moment_id }) });
-        notify(t('moments.resume_started'));
+        const { launchBookmarkSnapshot } = await import('./library.js');
+        await launchBookmarkSnapshot(game, item, status, button);
         return;
       }
       await mountMomentsPanel(game, host);

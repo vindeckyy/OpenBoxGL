@@ -1350,13 +1350,31 @@ def test_empty_state_is_translated():
 def test_home_hero_surface():
     html = INDEX.read_text(encoding="utf-8")
     library = LIBRARY_JS.read_text(encoding="utf-8")
+    shelf = (ROOT / "static" / "continue_shelf.js").read_text(encoding="utf-8")
+    palette = (ROOT / "static" / "palette.js").read_text(encoding="utf-8")
+    recap = (ROOT / "static" / "recap.js").read_text(encoding="utf-8")
+    bigbox = (ROOT / "static" / "bigbox.js").read_text(encoding="utf-8")
+    osk = (ROOT / "static" / "osk.js").read_text(encoding="utf-8")
+    gamepad = (ROOT / "static" / "gamepad.js").read_text(encoding="utf-8")
     assert 'id="homeHero"' in html
     assert html.index('id="grid"') < html.index('id="insightsPanel"'), (
         "Play insights must follow the grid so games lead the first screen"
     )
     body = _function_body(library, "renderHomeHero")
-    assert "renderHomeHero()" in _function_body(library, "renderGrid")
-    assert "!game.hidden" in body, "a hidden game must never be the Jump back in hero"
+    grid_body = _function_body_loose(library, "renderGrid")
+    assert "if (!fromScroll) renderHomeHero();" in grid_body, (
+        "Continue shelf must not rebuild on grid scroll"
+    )
+    assert "!entry.game.hidden" in body and "!game || game.hidden" in shelf, (
+        "a hidden game must never appear on the Continue shelf"
+    )
+    assert "/api/v2/library/pins" in library
+    assert "resolveDiscoveryContinueIds" in library
+    assert "show-continue" in palette
+    assert "recapBookmarkNote" in recap and "recapKeepCheckpoint" in recap and "recapRetryPin" in recap
+    assert 'id="bigBoxContinue"' in html and 'id="bigBoxContinueMenuButton"' in html
+    assert "openBigBoxContinue" in bigbox and "consumeGamepadButtons" in bigbox
+    assert "bigbox-osk-modal" in osk and "consumeGamepadButtons" in gamepad
 
 def test_setup_steps_are_keyed():
     setup = (ROOT / "static" / "setup.js").read_text(encoding="utf-8")

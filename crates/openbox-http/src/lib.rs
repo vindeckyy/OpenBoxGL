@@ -1,4 +1,4 @@
-//! Axum-based HTTP server, security middleware, declarative 417-route contract registry,
+//! Axum-based HTTP server, security middleware, declarative 418-route contract registry,
 //! static Range/304 file serving, SSE streaming, Strangler proxy, and domain handlers.
 
 #![recursion_limit = "512"]
@@ -51,8 +51,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contracts_match_417_api_routes() {
-        assert_eq!(PUBLIC_API_ROUTES.len(), 413);
+    async fn contracts_match_418_api_routes() {
+        assert_eq!(PUBLIC_API_ROUTES.len(), 414);
         assert_eq!(HOST_API_ROUTES.len(), 4);
         let dump = dump_contracts_json();
         assert_eq!(dump["app_version"], json!("3.1.0"));

@@ -167,6 +167,7 @@ def _ensure_handlers_loaded() -> None:
         "handlers.screenscraper",
         "handlers.resume",
         "handlers.moments",
+        "handlers.pins",
         "handlers.steamgrid",
         "handlers.library_health",
         "handlers.timemachine",
