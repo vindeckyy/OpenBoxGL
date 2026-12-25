@@ -1859,7 +1859,8 @@
     "sessions": {
       "backup_created": "Creado {name}",
       "save_restored": "Partida restaurada",
-      "save_location_added": "Ubicación de partidas añadida"
+      "save_location_added": "Ubicación de partidas añadida",
+      "backup_cancel_requested": "Cancelación de copia solicitada. Vuelve a iniciar cuando termine de cancelarse."
     },
     "media": {
       "bulk_finished": "Descarga masiva de medios terminada",
