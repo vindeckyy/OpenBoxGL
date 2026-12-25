@@ -57,9 +57,8 @@ def merge_plugin_discovery(payload, games, limit=MAX_IDS, *, plugins_dir=None):
         manifests = list_plugins(root)
     except (OSError, ValueError):
         return payload
-    names = payload.setdefault("discovery_names", {})
-    if not isinstance(names, dict):
-        names = payload["discovery_names"] = {}
+    existing_names = payload.pop("discovery_names", None)
+    names = dict(existing_names) if isinstance(existing_names, dict) else {}
     for manifest in manifests:
         if not manifest.get("valid") or not manifest.get("enabled"):
             continue
@@ -78,6 +77,8 @@ def merge_plugin_discovery(payload, games, limit=MAX_IDS, *, plugins_dir=None):
         for key, name in (result.get("names") or {}).items():
             if isinstance(key, str) and isinstance(name, str):
                 names[key] = name
+    if names:
+        payload["discovery_names"] = names
     return payload
 
 

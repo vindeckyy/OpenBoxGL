@@ -128,6 +128,16 @@ def test_merge_adds_plugin_lists_without_clobbering_builtins():
         assert payload["discovery_names"][key] == "Plugin recent"
 
 
+def test_merge_omits_empty_discovery_names():
+    with TemporaryDirectory() as directory:
+        root = Path(directory) / "plugins"
+        root.mkdir(parents=True)
+        payload = discovery.merge_plugin_discovery(
+            {"recently_added": [0]}, _games(), limit=10, plugins_dir=root)
+        assert payload["recently_added"] == [0]
+        assert "discovery_names" not in payload
+
+
 def test_disabled_plugin_rejected():
     with TemporaryDirectory() as directory:
         root = _make_plugin(Path(directory) / "plugins")
