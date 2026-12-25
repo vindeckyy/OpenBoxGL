@@ -3,6 +3,7 @@
 import copy
 import re
 import sqlite3
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -311,13 +312,20 @@ class MetadataHandlers:
                 target_count=target_count,
             )
 
+        preview_id = preview["preview_id"]
+        submit_tid = threading.get_ident()
+        job_id_ready = threading.Event()
+
         def worker(cancel_event):
+            if threading.get_ident() != submit_tid:
+                job_id_ready.wait()
             checkpoint = None
-            operation = get_operation_service().get(preview.get("job_id") or "")
+            current_preview = load_match_preview(preview_id, allow_expired=True)
+            operation = get_operation_service().get(current_preview.get("job_id") or "")
             if operation:
                 checkpoint = operation.get("checkpoint")
             return run_match_preview_job(
-                preview["preview_id"],
+                preview_id,
                 database_path=METADATA_DATABASE,
                 transact_state=transact_state,
                 cancel_event=cancel_event,
@@ -325,18 +333,19 @@ class MetadataHandlers:
                 resolved_game_ids=resolved_library_ids,
             )
 
-        job = JOB_MANAGER.submit(
-            f"metadata-match-preview:{preview['preview_id']}",
-            worker,
-            replace=True,
-            operation_type="metadata.match_preview",
-            input_data={"preview_id": preview["preview_id"], "scope": scope, "target_count": target_count},
-        )
-        preview = load_match_preview(preview["preview_id"], allow_expired=True)
-        preview["job_id"] = job["job_id"]
-        if preview.get("state") == "queued":
-            preview["state"] = "queued"
-        save_match_preview(preview)
+        try:
+            job = JOB_MANAGER.submit(
+                f"metadata-match-preview:{preview_id}",
+                worker,
+                replace=True,
+                operation_type="metadata.match_preview",
+                input_data={"preview_id": preview_id, "scope": scope, "target_count": target_count},
+            )
+            preview = load_match_preview(preview_id, allow_expired=True)
+            preview["job_id"] = job["job_id"]
+            save_match_preview(preview)
+        finally:
+            job_id_ready.set()
         state = _match_preview_state_for_job(job["job_id"])
         self.send_json(
             202,

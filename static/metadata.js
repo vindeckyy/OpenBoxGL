@@ -501,7 +501,7 @@ function buildMatchPreviewRequestBody({import_batch_id: importBatchId = null, ga
 async function startMatchEntireLibrary({scope = 'library', game_ids: gameIds = null, import_batch_id: importBatchId = null} = {}) {
   ensureMatchReviewHosts();
   updateMatchLibraryLabels();
-  const status = await api('/api/metadata/status');
+  const status = await api('/api/v2/metadata/status');
   renderMetadataStatus(status);
   if (!status.ready) {
     setMissingDbNotice(true);
@@ -532,7 +532,7 @@ async function openMetadataTools(trigger = null) {
   renderClassFilters();
   updateBulkAcceptButtons();
   try {
-    const status = await api('/api/metadata/status');
+    const status = await api('/api/v2/metadata/status');
     renderMetadataStatus(status);
     setMissingDbNotice(!status.ready);
   } catch (error) {
@@ -627,7 +627,7 @@ async function openMetadata(game) {
   setMetadataTab('search');
   refreshSteamgridProvider();
   try {
-    const status = await api('/api/metadata/status');
+    const status = await api('/api/v2/metadata/status');
     renderMetadataStatus(status);
     if (status.ready) searchMetadata();
   } catch(error) { notify(error.message); }
@@ -1000,7 +1000,7 @@ async function watchMatchMetadata() {
 }
 async function watchMetadata() {
   try {
-    const status = await api('/api/metadata/status');
+    const status = await api('/api/v2/metadata/status');
     renderMetadataStatus(status);
     if (status?.job?.state === 'downloading') return setTimeout(watchMetadata, 1500);
     if (status.ready) { notify(t('notify.metadata.database_ready')); searchMetadata(); }

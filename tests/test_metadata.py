@@ -1188,6 +1188,53 @@ class MatchPreviewV2Tests(unittest.TestCase):
         )
         self.assertEqual(len(tx_calls), 0)
 
+    def test_async_preview_job_id_persistence_has_no_toctou_overwrite(self):
+        import threading
+        from metadata import load_match_preview
+
+        package = self.data_dir / "race_check.zip"
+        xml = """<LaunchBox>
+          <Game><DatabaseID>701</DatabaseID><Name>Super Mario Bros.</Name><Platform>Nintendo Entertainment System</Platform></Game>
+        </LaunchBox>"""
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("Metadata.xml", xml)
+        db = self.data_dir / "race_check.db"
+        build_database(package, db)
+        games = [{"game_id": "g-race-1", "name": "Super Mario Bros.", "platform": "NES"}]
+        self.openbox.STATE_STORE.save({"schema_version": 7, "games": games, "settings": {}})
+
+        handler = DummyMetadataHandler()
+        worker_threads = []
+        worker_errors = []
+
+        def spawn_async(name, worker, **kwargs):
+            def run():
+                try:
+                    worker(None)
+                except Exception as exc:
+                    worker_errors.append(exc)
+            t = threading.Thread(target=run)
+            t.start()
+            worker_threads.append(t)
+            return {"job_id": f"async-job-{len(worker_threads)}"}
+
+        with mock.patch("handlers.metadata.METADATA_DATABASE", db), \
+             mock.patch("handlers.metadata.load_state_view", return_value={"games": games}), \
+             mock.patch("handlers.metadata.JOB_MANAGER") as mock_jm, \
+             mock.patch("handlers.metadata._match_preview_state_for_job", return_value="queued"):
+            mock_jm.submit.side_effect = spawn_async
+            for i in range(5):
+                self.openbox.STATE_STORE.save({"schema_version": 7, "games": [dict(g) for g in games], "settings": {}})
+                handler._api_post_api_v2_metadata_matches_preview({"scope": "library"})
+                status, payload, _ = handler.responses[-1]
+                self.assertEqual(status, 202)
+                worker_threads[-1].join(timeout=5)
+                self.assertFalse(worker_errors, f"worker failed on iter {i}: {worker_errors}")
+                saved = load_match_preview(payload["preview_id"], data_dir=self.openbox.DATA, allow_expired=True)
+                self.assertEqual(saved["state"], "ready")
+                self.assertEqual(saved["job_id"], payload["job_id"])
+                self.assertEqual(saved["counts"]["auto_applied"], 1)
+
 
 class MetadataHandlerRouteTests(MatchPreviewV2Tests):
     def test_metadata_status_and_search(self):

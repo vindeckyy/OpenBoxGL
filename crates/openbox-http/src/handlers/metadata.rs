@@ -1218,12 +1218,33 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let app = Arc::clone(&ctx.app);
             let pid_c = pid.clone();
             let target = json!({"preview_id": pid, "scope": scope, "target_count": target_count});
+            // Gate the background worker until job_id is persisted to preview.json so
+            // the HTTP thread and worker never concurrently overwrite each other's file.
+            struct NotifyOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for NotifyOnDrop {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *ready = true;
+                    cvar.notify_all();
+                }
+            }
+            let job_id_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let worker_gate = Arc::clone(&job_id_gate);
+            let release_worker = NotifyOnDrop(Arc::clone(&job_id_gate));
             let job = match ctx.app.jobs.submit(
                 &format!("metadata-match-preview:{pid}"),
                 true,
                 Some("metadata.match_preview"),
                 Some(&target),
                 move |jctx| {
+                    {
+                        let (lock, cvar) = &*worker_gate;
+                        let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*ready {
+                            ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
                     let st = app.load_state_view().map_err(|e| e.to_string())?;
                     run_match_preview_job_batched(
                         &app.data_dir,
@@ -1261,11 +1282,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .to_owned();
             if let Ok(mut reloaded) = load_match_preview(&ctx.app.data_dir, &pid, true) {
                 reloaded["job_id"] = Value::String(job_id.clone());
-                if reloaded.get("state").and_then(Value::as_str) == Some("queued") {
-                    reloaded["state"] = Value::String("queued".to_owned());
-                }
                 let _ = save_match_preview(&ctx.app.data_dir, &reloaded);
             }
+            drop(release_worker);
             let st = preview_state_for_job(ctx, Some(&job_id));
             Some(json_response(
                 StatusCode::ACCEPTED,

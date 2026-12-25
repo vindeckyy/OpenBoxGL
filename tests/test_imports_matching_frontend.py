@@ -288,6 +288,67 @@ await previewPromise;
 assert.equal(elements.get('applyLaunchBox').hidden, true, 'late preview must not re-enable Apply after form edit');
 assert.equal(elements.get('applyLaunchBox').disabled, true, 'late preview must keep Apply disabled');
 
+// 3b. E2: Keyboard focus restoration on import review filter chips and pagination buttons!
+const lbReportEl = elements.get('launchboxReport');
+let parsedReportButtons = [];
+Object.defineProperty(lbReportEl, 'innerHTML', {
+  get() { return this._html || ''; },
+  set(val) {
+    this._html = String(val || '');
+    parsedReportButtons = [];
+    const btnRe = /<button([^>]*)>([\s\S]*?)<\/button>/g;
+    let m;
+    while ((m = btnRe.exec(this._html)) !== null) {
+      const attrs = m[1];
+      const b = makeEl('', 'button');
+      const fm = /data-import-filter="([^"]+)"/.exec(attrs);
+      if (fm) b.dataset.importFilter = fm[1];
+      const pm = /data-import-page="([^"]+)"/.exec(attrs);
+      if (pm) b.dataset.importPage = pm[1];
+      const ap = /aria-pressed="([^"]+)"/.exec(attrs);
+      if (ap) b.setAttribute('aria-pressed', ap[1]);
+      b.disabled = /\bdisabled\b/.test(attrs);
+      parsedReportButtons.push(b);
+    }
+  },
+});
+lbReportEl.querySelectorAll = (sel) => {
+  if (sel === '[data-import-filter]') return parsedReportButtons.filter(b => b.dataset.importFilter);
+  return [];
+};
+lbReportEl.querySelector = (sel) => {
+  if (sel === '[data-import-page="prev"]') return parsedReportButtons.find(b => b.dataset.importPage === 'prev') || null;
+  if (sel === '[data-import-page="next"]') return parsedReportButtons.find(b => b.dataset.importPage === 'next') || null;
+  return null;
+};
+
+globalThis.fetch = async (url, opts) => {
+  const href = String(url);
+  if (href.includes('/api/v2/import/launchbox/preview')) {
+    return { ok: true, status: 200, text: async () => JSON.stringify(report51), json: async () => report51 };
+  }
+  return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
+};
+await elements.get('previewLaunchBox').onclick();
+// Activate Next on page 1 -> moves to page 2 (last page), Next is now disabled so focus lands on Prev!
+const nextBtn1 = lbReportEl.querySelector('[data-import-page="next"]');
+assert.ok(nextBtn1 && !nextBtn1.disabled);
+nextBtn1.onclick();
+const prevBtn2 = lbReportEl.querySelector('[data-import-page="prev"]');
+assert.ok(prevBtn2 && !prevBtn2.disabled);
+assert.equal(globalThis.document.activeElement, prevBtn2, 'Next on last page must move focus to Prev button');
+// Activate Prev on page 2 -> moves back to page 1, Prev is now disabled so focus lands on Next!
+prevBtn2.onclick();
+const nextBtnBack = lbReportEl.querySelector('[data-import-page="next"]');
+assert.ok(nextBtnBack && !nextBtnBack.disabled);
+assert.equal(globalThis.document.activeElement, nextBtnBack, 'Prev on first page must move focus to Next button');
+// Activate filter chip "add" -> focus stays on the new "add" filter chip!
+const addChip = lbReportEl.querySelectorAll('[data-import-filter]').find(b => b.dataset.importFilter === 'add');
+assert.ok(addChip);
+addChip.onclick();
+const activeAddChip = lbReportEl.querySelectorAll('[data-import-filter]').find(b => b.dataset.importFilter === 'add');
+assert.equal(globalThis.document.activeElement, activeAddChip, 'activating filter chip must keep focus on that chip');
+
 // 4. E1: Unified opener switches to search panel, hides Match Review, scrolls & focuses file field
 const triggerBtn = makeEl('customTrigger', 'button');
 elements.get('metadataReviewPanel').hidden = false;
@@ -302,6 +363,16 @@ assert.equal(elements.get('esdeImportSection')._scrolled, true);
 metadataMod.openMigrationImport('launchbox', triggerBtn);
 assert.equal(globalThis.document.activeElement, elements.get('launchboxXmlPath'));
 assert.equal(elements.get('launchboxMigrationSection')._scrolled, true);
+
+// 4b. E4: openMetadataTools calls /api/v2/metadata/status (not legacy /api/metadata/status)
+const requestedUrls = [];
+globalThis.fetch = async (url) => {
+  requestedUrls.push(String(url));
+  const body = { ready: true, game_count: 100 };
+  return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+};
+await metadataMod.openMetadataTools(triggerBtn);
+assert.ok(requestedUrls.some(u => u.includes('/api/v2/metadata/status')), `expected /api/v2/metadata/status in ${requestedUrls}`);
 
 // 5. E4: Whole-library match request body uses explicit scope:'library' (tiny JSON < 64 KiB!)
 const libBody = metadataMod.buildMatchPreviewRequestBody({});

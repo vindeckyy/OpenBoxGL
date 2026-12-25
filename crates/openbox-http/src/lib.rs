@@ -1148,6 +1148,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert_eq!(doc["state"], json!("ready"));
+        assert_eq!(doc["job_id"], queued["job_id"]);
         assert_eq!(doc["counts"]["auto_applied"], json!(20));
         assert_eq!(doc["counts"]["exact_review"], json!(1));
         assert_eq!(doc["counts"]["total"], json!(2048));
@@ -1163,6 +1164,38 @@ mod tests {
         assert_eq!(linked, 20);
         // Ambiguous game was NOT auto-applied!
         assert!(saved_games[20].get("launchbox_db_id").is_none());
+
+        // Fast 1-game preview submissions never race job_id persistence against worker completion
+        let first_gid = saved_games[0]["game_id"].as_str().unwrap().to_owned();
+        for _ in 0..5 {
+            let (fst, fq) = post_json(
+                &router,
+                &tok,
+                "/api/v2/metadata/matches/preview",
+                &json!({"game_ids": [&first_gid]}),
+            )
+            .await;
+            assert_eq!(fst, StatusCode::ACCEPTED);
+            let fpid = fq["preview_id"].as_str().unwrap();
+            let mut fdoc = Value::Null;
+            for _ in 0..100 {
+                let (gst, gbody) = get_json(
+                    &router,
+                    &tok,
+                    &format!("/api/v2/metadata/matches/preview?preview_id={fpid}"),
+                )
+                .await;
+                assert_eq!(gst, StatusCode::OK);
+                fdoc = gbody;
+                if fdoc["state"] == json!("ready") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(fdoc["state"], json!("ready"));
+            assert_eq!(fdoc["job_id"], fq["job_id"]);
+            assert_eq!(fdoc["counts"]["already_matched"], json!(1));
+        }
 
         // HTTP 201-item review leaving exactly 1 undecided after accepting 200
         let mut items_map = serde_json::Map::new();

@@ -332,7 +332,7 @@ function importActionLabel(action, format) {
   return t(keys[action] || 'metadata.launchbox_skip');
 }
 
-function renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton}) {
+function renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton, restoreFocus = null}) {
   const report = state.preview;
   if (!reportElement || !statusElement || !report) return;
   const model = buildImportReviewModel(report);
@@ -424,25 +424,65 @@ function renderPaginatedImportReport({format, state, reportElement, statusElemen
 
   reportElement.querySelectorAll('[data-import-filter]').forEach(button => {
     button.onclick = () => {
-      state.filter = button.dataset.importFilter || 'all';
+      const nextFilter = button.dataset.importFilter || 'all';
+      state.filter = nextFilter;
       state.page = 1;
-      renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton});
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'filter', value: nextFilter},
+      });
     };
   });
   const prevBtn = reportElement.querySelector('[data-import-page="prev"]');
   if (prevBtn) prevBtn.onclick = () => {
     if (state.page > 1) {
       state.page -= 1;
-      renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton});
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'page', value: 'prev'},
+      });
     }
   };
   const nextBtn = reportElement.querySelector('[data-import-page="next"]');
   if (nextBtn) nextBtn.onclick = () => {
     if (state.page < pageData.pages) {
       state.page += 1;
-      renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton});
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'page', value: 'next'},
+      });
     }
   };
+
+  if (restoreFocus) {
+    let target = null;
+    if (restoreFocus.type === 'filter') {
+      target = Array.from(reportElement.querySelectorAll('[data-import-filter]'))
+        .find(btn => (btn.dataset?.importFilter || '') === restoreFocus.value) || null;
+    } else if (restoreFocus.type === 'page') {
+      const primary = restoreFocus.value === 'prev' ? prevBtn : nextBtn;
+      const fallback = restoreFocus.value === 'prev' ? nextBtn : prevBtn;
+      if (primary && !primary.disabled) target = primary;
+      else if (fallback && !fallback.disabled) target = fallback;
+      else {
+        target = Array.from(reportElement.querySelectorAll('[data-import-filter]'))
+          .find(btn => btn.getAttribute?.('aria-pressed') === 'true') || null;
+      }
+    }
+    target?.focus?.();
+  }
 
   statusElement.textContent = t(`metadata.${prefix}_preview_ready`);
   if (applyButton) {
