@@ -358,6 +358,37 @@ mod tests {
             true,
         );
         assert!(folders.is_empty());
+
+        // Even in explicit `folder` mode, a known opener/detached client with empty install_dir
+        // MUST NOT fall back to watching the opener's own non-system directory.
+        let opener_dir = tempfile::tempdir().unwrap();
+        let fake_heroic = opener_dir.path().join("heroic");
+        std::fs::write(&fake_heroic, b"").unwrap();
+        let baseline = tracking::prepare_tracking(
+            &json!({
+                "path": fake_heroic.to_string_lossy(),
+                "install_dir": "",
+                "tracking_mode": "folder",
+            }),
+            &json!({}),
+            &[fake_heroic.to_string_lossy().into_owned()],
+            &opener_dir.path().to_string_lossy(),
+            None,
+        );
+        assert!(baseline.is_opener_launch());
+        match baseline.effective_mode {
+            tracking::EffectiveTrackingMode::Folder {
+                folders,
+                opener_launch,
+            } => {
+                assert!(opener_launch);
+                assert!(
+                    folders.is_empty(),
+                    "explicit folder mode on an opener must never watch the opener's directory: {folders:?}"
+                );
+            }
+            other => panic!("expected Folder mode, got {other:?}"),
+        }
     }
 
     #[test]

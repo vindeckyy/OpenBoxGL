@@ -224,6 +224,13 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .filter(|s| !s.is_empty());
 
             if let Some(req_lid) = requested_launch_id.as_deref() {
+                if ctx.app.sse.is_recap_suppressed(req_lid) {
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
                 if let Some((ref last_lid, recap_eligible)) = ctx.app.sse.last_stopped_launch()
                     && last_lid == req_lid
                     && !recap_eligible

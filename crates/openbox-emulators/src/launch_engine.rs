@@ -860,7 +860,13 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
     };
 
     let stopped_at = jiff::Timestamp::now().to_string();
-    let elapsed_seconds = seconds.max(0);
+    // Never credit playtime when no real game process was ever observed
+    // (e.g. NotObserved after discovery timeout, or Ambiguous opener without install_dir).
+    let elapsed_seconds = if outcome.observed_game {
+        seconds.max(0)
+    } else {
+        0
+    };
     let reported_code = outcome.reported_exit_code();
     let timed_out = outcome.timed_out;
     let outcome_kind = outcome.kind.as_str().to_owned();
@@ -1138,11 +1144,13 @@ fn owned_process_matches(pid: i32, expected_start: &str) -> bool {
     if pid <= 0 || !process_alive(pid) || process_is_zombie(pid) {
         return false;
     }
-    if expected_start.is_empty() || expected_start == "0" {
-        return true;
+    let trimmed = expected_start.trim();
+    // Never accept an empty or zero start token: PID reuse could signal an unrelated process.
+    if trimmed.is_empty() || trimmed == "0" {
+        return false;
     }
     process_start_token(pid)
-        .map(|actual| actual.trim() == expected_start.trim())
+        .map(|actual| actual.trim() == trimmed)
         .unwrap_or(false)
 }
 
@@ -1422,6 +1430,9 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
                     );
                 }
                 if !verify_persisted_session_identity(&identity_map) {
+                    if control_sup.is_force_kill_requested() {
+                        break SessionExitOutcome::signaled(None);
+                    }
                     break SessionExitOutcome::tracked_close();
                 }
                 let still_running = app_sup.registry.lock().running.contains_key(&lid_sup);
@@ -1757,5 +1768,61 @@ mod tests {
             assert!(unreliable.is_unreliable());
             assert_eq!(unreliable.reported_exit_code(), -1);
         }
+    }
+
+    #[test]
+    fn owned_process_matches_rejects_empty_zero_and_mismatched_start_tokens() {
+        let pid = std::process::id() as i32;
+        let actual = process_start_token(pid).expect("current process has start token");
+        assert!(owned_process_matches(pid, &actual));
+        assert!(!owned_process_matches(pid, ""));
+        assert!(!owned_process_matches(pid, "   "));
+        assert!(!owned_process_matches(pid, "0"));
+        assert!(!owned_process_matches(pid, "forged-different-token"));
+        assert!(!owned_process_matches(0, &actual));
+        assert!(!owned_process_matches(-1, &actual));
+    }
+
+    #[test]
+    fn unobserved_exit_credits_zero_playtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(tmp.path().join("data")),
+            tmp.path().to_path_buf(),
+            Some("tok".into()),
+        );
+        let mut st = openbox_core::default_state();
+        st["games"].as_array_mut().unwrap().push(json!({
+            "name": "Phantom Guard",
+            "platform": "PC",
+            "path": "/tmp/fake-game",
+            "playtime_seconds": 500,
+        }));
+        app.store.save(&st).unwrap();
+        let gid = app.load_state().unwrap()["games"][0]["game_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let empty_shots = HashSet::new();
+        finalize_session_once(FinalizeArgs {
+            app: &app,
+            launch_id: "unobs-lid-1",
+            game_id: &gid,
+            game_name: "Phantom Guard",
+            platform: "PC",
+            started_at: "2026-12-25T00:00:00Z",
+            outcome: SessionExitOutcome::not_observed("no game started"),
+            seconds: 45,
+            lease: None,
+            shots_before: &empty_shots,
+        });
+        let after = app.load_state().unwrap();
+        assert_eq!(
+            after["games"][0]["playtime_seconds"],
+            json!(500),
+            "unobserved exit must not add phantom playtime"
+        );
+        assert_eq!(after["history"][0]["seconds"], json!(0));
+        assert_eq!(after["history"][0]["exit_code"], json!(-1));
     }
 }

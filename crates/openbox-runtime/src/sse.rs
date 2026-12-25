@@ -46,6 +46,8 @@ pub struct SseHub {
     last_stopped: Mutex<Option<(String, bool)>>,
     /// Bounded set of launch_ids whose `session.recap` SSE has already been broadcast.
     published_recaps: Mutex<VecDeque<String>>,
+    /// Bounded set of launch_ids whose recap was explicitly suppressed (privacy/toggle off).
+    suppressed_recaps: Mutex<VecDeque<String>>,
     /// Bounded set of launch_ids whose `stopped` session event has already been emitted.
     emitted_stopped: Mutex<VecDeque<String>>,
     ra_baselines: Mutex<Vec<(String, Value)>>,
@@ -75,6 +77,7 @@ impl SseHub {
             last_recap: Mutex::new(None),
             last_stopped: Mutex::new(None),
             published_recaps: Mutex::new(VecDeque::new()),
+            suppressed_recaps: Mutex::new(VecDeque::new()),
             emitted_stopped: Mutex::new(VecDeque::new()),
             ra_baselines: Mutex::new(Vec::new()),
         }
@@ -239,14 +242,35 @@ impl SseHub {
 
     /// Record the most recent stopped session in this process.
     /// If `recap_eligible` is false (e.g. privacy disabled), any cached recap is cleared
-    /// so a subsequent poll never serves a previous game's recap.
+    /// and `launch_id` is recorded as recap-suppressed so subsequent `?launch_id=` polls
+    /// never fall back to `history` for a launch whose recap was suppressed.
     pub fn record_stopped_launch(&self, launch_id: &str, recap_eligible: bool) {
         if !launch_id.is_empty() {
             *self.last_stopped.lock() = Some((launch_id.to_owned(), recap_eligible));
+            if !recap_eligible {
+                let mut suppressed = self.suppressed_recaps.lock();
+                if !suppressed.iter().any(|id| id == launch_id) {
+                    suppressed.push_back(launch_id.to_owned());
+                    while suppressed.len() > DEDUPE_LAUNCH_LIMIT {
+                        suppressed.pop_front();
+                    }
+                }
+            }
         }
         if !recap_eligible {
             self.clear_session_recap();
         }
+    }
+
+    /// True if `launch_id` finished while recaps or history tracking were disabled.
+    pub fn is_recap_suppressed(&self, launch_id: &str) -> bool {
+        if launch_id.is_empty() {
+            return false;
+        }
+        self.suppressed_recaps
+            .lock()
+            .iter()
+            .any(|id| id == launch_id)
     }
 
     /// Return `(launch_id, recap_eligible)` for the most recent stopped session in this process.

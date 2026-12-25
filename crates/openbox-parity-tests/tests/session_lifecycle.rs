@@ -540,6 +540,7 @@ async fn a2_not_observed_ignores_preexisting_and_marks_unreliable() {
             "path": opener_bin.to_string_lossy(),
             "install_dir": install_dir.to_string_lossy(),
             "launch": launch_cmd,
+            "playtime_seconds": 500,
         })],
         json!({"track_session_history": true, "session_recap_enabled": true}),
     );
@@ -585,10 +586,17 @@ async fn a2_not_observed_ignores_preexisting_and_marks_unreliable() {
     assert!(events[0].outcome.timed_out);
     assert!(!events[0].outcome.observed_game);
     assert_eq!(events[0].outcome.reported_exit_code(), -1);
+    assert_eq!(events[0].seconds, 0);
 
     let after = app.load_state().unwrap();
+    assert_eq!(
+        after["games"][0]["playtime_seconds"],
+        json!(500),
+        "unobserved exit must not add phantom playtime"
+    );
     let hist = after["history"].as_array().unwrap();
     assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0]["seconds"], json!(0));
     assert_eq!(hist[0]["exit_code"], json!(-1));
     assert_eq!(hist[0]["timed_out"], json!(true));
     assert_eq!(hist[0]["outcome"], json!("not_observed"));
@@ -1394,6 +1402,61 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
         vec!["reattach-valid:tracked_close"]
     );
 
+    // 2b. Reattached watcher killed via `control_game_session(..., "kill")` MUST classify as
+    //     `Signaled` (NOT clean `TrackedClose` / exit_code 0)!
+    let rek_ready = tmp.path().join("rek_ready.sig");
+    let rek_go = tmp.path().join("rek_go.sig");
+    let rek_child = Command::new(&game_bin)
+        .args([
+            "--ready-file",
+            rek_ready.to_str().unwrap(),
+            "--wait-file",
+            rek_go.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let rek_pid = rek_child.id() as i32;
+    let mut rek_guard = KillOnDrop(Some(rek_child));
+    assert!(wait_for_file(&rek_ready, Duration::from_secs(5)));
+    let rek_ident = process_identity(rek_pid).unwrap();
+    let rek_sess = json!({
+        "launch_id": "reattach-killed",
+        "game_id": gids[1],
+        "game": "Beta",
+        "platform": "PC",
+        "pid": rek_pid,
+        "pgid": rek_pid,
+        "proc_start_time": rek_ident.start_token,
+        "started": "2026-12-25T00:00:00Z",
+        "status": "active",
+    });
+    app.transact_local_state(|st| {
+        st["active_sessions"] = json!([rek_sess.clone()]);
+        Ok(())
+    })
+    .unwrap();
+    app.registry
+        .lock()
+        .running
+        .insert("reattach-killed".into(), rek_sess.clone());
+    spawn_reattached_session_watcher(&app, &rek_sess);
+    control_game_session(&app, "reattach-killed", "kill").unwrap();
+    if let Some(ref mut c) = rek_guard.0 {
+        let _ = c.wait();
+    }
+    rek_guard.0 = None;
+    assert!(wait_until(
+        || app.is_session_finalized("reattach-killed") && app.registry.is_empty(),
+        Duration::from_secs(5),
+    ));
+    assert_eq!(
+        *hook_reattach.lock().unwrap(),
+        vec!["reattach-valid:tracked_close", "reattach-killed:signaled"]
+    );
+
     // 3. Restart control action: kills first session and launches a fresh session for the same game.
     let rst_ready = tmp.path().join("rst_ready.sig");
     let rst_go = tmp.path().join("rst_go.sig");
@@ -1633,6 +1696,20 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
     )
     .await;
     assert_eq!(stale_q_status, 404);
+
+    // Earlier launch `lid2` ran with track_session_history=true & session_recap_enabled=false
+    // (so it is in `history`), then newer launches ran and recaps were re-enabled:
+    // querying `?launch_id=<lid2>` MUST STILL return 404 (never leak a recap-suppressed launch).
+    let (earlier_suppressed_status, _) = api_get(
+        &router,
+        "tok",
+        &format!("/api/v2/sessions/recap?launch_id={lid2}"),
+    )
+    .await;
+    assert_eq!(
+        earlier_suppressed_status, 404,
+        "earlier recap-suppressed launch must remain 404 even when queried by launch_id after later launches"
+    );
 
     // Test 5: Deduplication of concurrent SSE + polling delivery by `launch_id`.
     let dedup_payload = json!({"launch_id": "dup-lid-1", "name": "Dup Game"});

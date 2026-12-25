@@ -451,8 +451,8 @@ pub fn prepare_tracking(
 ) -> PreLaunchBaseline {
     let config = resolve_mode(game, settings);
     let policy = policy_override.unwrap_or_else(|| TrackingPolicy::for_config(&config));
-    let opener_launch = matches!(config.mode.as_str(), "default" | "process")
-        && is_opener_or_detached_launch(launch_args);
+    let is_opener = is_opener_or_detached_launch(launch_args);
+    let opener_launch = matches!(config.mode.as_str(), "default" | "process") && is_opener;
 
     let effective_mode = if opener_launch {
         EffectiveTrackingMode::Folder {
@@ -463,8 +463,8 @@ pub fn prepare_tracking(
         match config.mode.as_str() {
             "original_process" => EffectiveTrackingMode::OriginalProcess,
             "folder" => EffectiveTrackingMode::Folder {
-                folders: resolve_tracking_folders(game, false),
-                opener_launch: false,
+                folders: resolve_tracking_folders(game, is_opener),
+                opener_launch: is_opener,
             },
             "process_name" => {
                 let pattern = if !config.process_name.is_empty() {
@@ -733,13 +733,11 @@ where
 
         // Prune dead or PID-reused identities (verified via PID + start token).
         tracked.retain(|id| {
-            if opener_launch && id.pid == child_pid {
+            let is_direct_child = id.pid == child_pid && child_identity.is_none_or(|cid| cid == id);
+            if opener_launch && is_direct_child {
                 return false;
             }
-            if child_outcome.is_some()
-                && id.pid == child_pid
-                && child_identity.is_none_or(|cid| cid == id)
-            {
+            if child_outcome.is_some() && is_direct_child {
                 return false;
             }
             process_identity_alive(id)
