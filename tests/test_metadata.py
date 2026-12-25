@@ -663,12 +663,16 @@ class MatchPreviewV2Tests(unittest.TestCase):
             transact_state=fake_transact,
             data_dir=self.openbox.DATA,
             cancel_event=cancel,
+            batch_size=1,
         )
         state = json.loads(self.openbox.DATA.read_text(encoding="utf-8"))
         exact = next(game for game in state["games"] if game["game_id"] == "g-exact")
         self.assertEqual(exact.get("launchbox_db_id"), "10")
         loaded = load_match_preview(preview["preview_id"], data_dir=self.openbox.DATA)
-        self.assertGreaterEqual(loaded["counts"]["auto_applied"], 1)
+        self.assertEqual(loaded["counts"]["auto_applied"], 1)
+        self.assertEqual(loaded["counts"]["pending"], 1)
+        self.assertEqual(loaded["state"], "cancelled")
+        self.assertTrue(loaded["cancelled"])
 
     def test_decisions_apply_and_never_persist(self):
         dup_db = self._dup_database()
@@ -822,6 +826,414 @@ class MatchPreviewV2Tests(unittest.TestCase):
                 data_parent=self.openbox.DATA.parent,
                 running_map={},
             )
+
+
+    def test_scope_library_validation_2048_and_50000_small_request(self):
+        handler = DummyMetadataHandler()
+        with mock.patch("handlers.metadata.METADATA_DATABASE") as mock_db:
+            mock_db.is_file.return_value = True
+            # Missing scope + empty selection remains 400; mutual exclusivity & invalid scope are 400
+            for bad in (
+                {},
+                {"game_ids": []},
+                {"scope": "filtered"},
+                {"scope": "library", "game_ids": ["g1"]},
+                {"scope": "library", "game_ids": []},
+                {"scope": "library", "import_batch_id": "b1"},
+            ):
+                with self.assertRaises(BadRequest, msg=f"expected BadRequest for {bad!r}"):
+                    handler._api_post_api_v2_metadata_matches_preview(bad)
+
+        # Verify request body size for 2,048 and 50,000 generated IDs stays well under 64 KiB!
+        for count in (2048, 50000):
+            games = [{"game_id": f"gen-{i:028d}", "name": f"Game {i}", "platform": "NES"} for i in range(count)]
+            req = {"scope": "library"}
+            self.assertLess(len(json.dumps(req).encode()), 64)
+            captured_ids = []
+            with mock.patch("handlers.metadata.METADATA_DATABASE") as mock_db, \
+                 mock.patch("handlers.metadata.load_state_view", return_value={"games": games}), \
+                 mock.patch("handlers.metadata.JOB_MANAGER") as mock_jm, \
+                 mock.patch(
+                     "handlers.metadata.run_match_preview_job",
+                     side_effect=lambda *a, _ids=captured_ids, **k: _ids.extend(k.get("resolved_game_ids") or []),
+                 ):
+                mock_db.is_file.return_value = True
+                def submit_and_run(name, worker, _count=count, **kwargs):
+                    worker(None)
+                    return {"job_id": f"job-{_count}"}
+                mock_jm.submit.side_effect = submit_and_run
+                handler._api_post_api_v2_metadata_matches_preview(req)
+                status, payload, _ = handler.responses[-1]
+                self.assertEqual(status, 202)
+                self.assertEqual(payload["scope"], "library")
+                self.assertEqual(payload["target_count"], count)
+                self.assertEqual(len(captured_ids), count)
+
+    def test_batched_commit_revalidates_and_preserves_batches_on_cancel(self):
+        package = self.data_dir / "batch_reval.zip"
+        xml = """<LaunchBox>
+          <Game><DatabaseID>101</DatabaseID><Name>Alpha</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>102</DatabaseID><Name>Beta</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>103</DatabaseID><Name>Gamma</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>104</DatabaseID><Name>Delta</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>105</DatabaseID><Name>Epsilon</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>201</DatabaseID><Name>Ambig</Name><Platform>Nintendo Entertainment System</Platform></Game>
+          <Game><DatabaseID>202</DatabaseID><Name>Ambig (USA)</Name><Platform>Nintendo Entertainment System</Platform></Game>
+        </LaunchBox>"""
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("Metadata.xml", xml)
+        db = self.data_dir / "batch_reval.db"
+        build_database(package, db)
+
+        snapshot_games = [
+            {"game_id": "g-ok", "name": "Alpha", "platform": "NES"},
+            {"game_id": "g-del", "name": "Beta", "platform": "NES"},
+            {"game_id": "g-title", "name": "Gamma", "platform": "NES"},
+            {"game_id": "g-plat", "name": "Delta", "platform": "NES"},
+            {"game_id": "g-rej", "name": "Epsilon", "platform": "NES"},
+            {"game_id": "g-bound", "name": "Alpha", "platform": "NES", "launchbox_db_id": "999"},
+            {"game_id": "g-ambig", "name": "Ambig", "platform": "NES"},
+        ]
+        self.openbox.STATE_STORE.save({"schema_version": 7, "games": snapshot_games, "settings": {}})
+        # Live state concurrently diverges before batch commit
+        live_state = {
+            "schema_version": 7,
+            "games": [
+                {"game_id": "g-ok", "name": "Alpha", "platform": "NES"},
+                {"game_id": "g-title", "name": "Gamma Edited", "platform": "NES"},
+                {"game_id": "g-plat", "name": "Delta", "platform": "SNES"},
+                {"game_id": "g-rej", "name": "Epsilon", "platform": "NES", "rejected_launchbox_ids": ["105"]},
+                {"game_id": "g-bound", "name": "Alpha", "platform": "NES", "launchbox_db_id": "999"},
+                {"game_id": "g-ambig", "name": "Ambig", "platform": "NES"},
+            ],
+            "settings": {},
+        }
+        transact_calls = []
+
+        def fake_transact(mutator):
+            transact_calls.append(1)
+            res = mutator(live_state)
+            return live_state, res
+
+        preview = create_match_preview_record(scope="library", target_count=7, data_dir=self.openbox.DATA)
+        result = run_match_preview_job(
+            preview["preview_id"],
+            database_path=db,
+            transact_state=fake_transact,
+            data_dir=self.openbox.DATA,
+            batch_size=10,
+        )
+        # Committed in ONE bounded batch, NOT 1 write per game!
+        self.assertEqual(len(transact_calls), 1)
+        self.assertEqual(result["counts"]["auto_applied"], 1)
+        self.assertEqual(result["counts"]["skipped_stale"], 4)
+        self.assertEqual(result["counts"]["already_matched"], 1)
+        self.assertEqual(result["counts"]["exact_review"], 1)
+        self.assertEqual(result["auto_applied"], ["g-ok"])
+        by_id = {g["game_id"]: g for g in live_state["games"]}
+        self.assertEqual(by_id["g-ok"].get("launchbox_db_id"), "101")
+        self.assertIsNone(by_id["g-title"].get("launchbox_db_id"))
+        self.assertIsNone(by_id["g-plat"].get("launchbox_db_id"))
+        self.assertIsNone(by_id["g-rej"].get("launchbox_db_id"))
+        self.assertEqual(by_id["g-bound"].get("launchbox_db_id"), "999")
+        self.assertIsNone(by_id["g-ambig"].get("launchbox_db_id"))
+
+        # Multi-batch cancellation: 5 exact games, batch_size=2, cancel mid-batch 2
+        cancel_games = [
+            {"game_id": "c1", "name": "Alpha", "platform": "NES"},
+            {"game_id": "c2", "name": "Beta", "platform": "NES"},
+            {"game_id": "c3", "name": "Gamma", "platform": "NES"},
+            {"game_id": "c4", "name": "Delta", "platform": "NES"},
+            {"game_id": "c5", "name": "Epsilon", "platform": "NES"},
+        ]
+        self.openbox.STATE_STORE.save({"schema_version": 7, "games": cancel_games, "settings": {}})
+        cancel_live = {"schema_version": 7, "games": [dict(g) for g in cancel_games], "settings": {}}
+        commits = []
+
+        def cancel_transact(mutator):
+            commits.append(1)
+            res = mutator(cancel_live)
+            return cancel_live, res
+
+        # Trigger cancel right before processing index 3 (after batch 1 committed and c3 staged!)
+        class StepCancel:
+            def __init__(self):
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 4  # False for c1, c2, c3; True before c4
+
+        prev_c = create_match_preview_record(scope="library", target_count=5, data_dir=self.openbox.DATA)
+        res_c = run_match_preview_job(
+            prev_c["preview_id"],
+            database_path=db,
+            transact_state=cancel_transact,
+            cancel_event=StepCancel(),
+            data_dir=self.openbox.DATA,
+            batch_size=2,
+        )
+        # Only batch 1 (c1, c2) was committed; c3 was NOT committed after cancel!
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(res_c["state"], "cancelled")
+        self.assertTrue(res_c["cancelled"])
+        self.assertEqual(res_c["counts"]["auto_applied"], 2)
+        self.assertEqual(res_c["counts"]["processed"], 2)
+        self.assertEqual(res_c["counts"]["pending"], 3)
+        c_by_id = {g["game_id"]: g for g in cancel_live["games"]}
+        self.assertEqual(c_by_id["c1"].get("launchbox_db_id"), "101")
+        self.assertEqual(c_by_id["c2"].get("launchbox_db_id"), "102")
+        self.assertIsNone(c_by_id["c3"].get("launchbox_db_id"))
+        self.assertIsNone(c_by_id["c4"].get("launchbox_db_id"))
+        self.assertIsNone(c_by_id["c5"].get("launchbox_db_id"))
+
+    def test_201_item_review_leaves_exact_one_undecided_after_accepting_200(self):
+        from metadata import list_match_preview_items, save_match_preview
+
+        items = {
+            f"g-{i:03d}": {
+                "game_id": f"g-{i:03d}",
+                "class": "likely",
+                "score": {"title_similarity": 0.95, "token_overlap": 0.9, "platform_exact": True, "reasons": []},
+                "current": {"title": f"Game {i}", "platform": "NES"},
+                "proposed": {"database_id": str(2000 + i), "title": f"Game {i}", "platform": "NES"},
+                "alternatives": [],
+            }
+            for i in range(1, 202)
+        }
+        preview = {
+            "preview_id": "py-201",
+            "revision": 1,
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "state": "ready",
+            "cancelled": False,
+            "job_id": None,
+            "scope": "library",
+            "target_count": 201,
+            "game_ids": [],
+            "import_batch_id": "",
+            "counts": {"auto_applied": 0, "exact_review": 0, "likely": 201, "possible": 0, "unmatched": 0},
+            "items": items,
+            "decisions": {},
+            "auto_applied": [],
+        }
+        save_match_preview(preview, data_dir=self.openbox.DATA)
+
+        page1 = list_match_preview_items("py-201", limit=200, match_class="likely", undecided_only=True, data_dir=self.openbox.DATA)
+        self.assertEqual(len(page1["items"]), 200)
+        self.assertEqual(page1["total"], 201)
+        self.assertIsNotNone(page1["next_cursor"])
+
+        # >200 batch is rejected with 400
+        with self.assertRaises(BadRequest):
+            apply_match_decisions(
+                "py-201",
+                [{"game_id": f"g-{i:03d}", "action": "accept", "database_id": None} for i in range(1, 202)],
+                revision=1,
+                data_dir=self.openbox.DATA,
+            )
+
+        # Accept first 200 undecided items at revision 1
+        batch1 = [{"game_id": it["game_id"], "action": "accept", "database_id": None} for it in page1["items"]]
+        res1, _ = apply_match_decisions("py-201", batch1, revision=1, data_dir=self.openbox.DATA)
+        self.assertEqual(res1["accepted"], 200)
+        self.assertEqual(res1["revision"], 2)
+        self.assertEqual(res1["undecided_counts"]["likely"], 1)
+
+        # Stale revision 1 is rejected with PreviewStale (409)
+        with self.assertRaises(PreviewStale):
+            apply_match_decisions("py-201", batch1[:1], revision=1, data_dir=self.openbox.DATA)
+
+        # Second undecided fetch returns ONLY the 1 remaining undecided item!
+        page2 = list_match_preview_items("py-201", limit=200, match_class="likely", undecided_only=True, data_dir=self.openbox.DATA)
+        self.assertEqual(len(page2["items"]), 1)
+        self.assertEqual(page2["total"], 1)
+        self.assertIsNone(page2["next_cursor"])
+        remaining_id = page2["items"][0]["game_id"]
+        self.assertNotIn(remaining_id, {entry["game_id"] for entry in batch1})
+
+        # Accept the remaining 1 item at revision 2 -> 0 undecided
+        res2, _ = apply_match_decisions(
+            "py-201",
+            [{"game_id": remaining_id, "action": "accept", "database_id": None}],
+            revision=2,
+            data_dir=self.openbox.DATA,
+        )
+        self.assertEqual(res2["accepted"], 1)
+        self.assertEqual(res2["revision"], 3)
+        self.assertEqual(res2["undecided_counts"]["likely"], 0)
+
+    def test_metadata_batch_helpers_validation_and_apply_edges(self):
+        import threading
+        from metadata import (
+            _selected_games,
+            apply_match_preview,
+            commit_staged_auto_matches,
+            create_match_preview_record,
+            save_match_preview,
+        )
+
+        # commit_staged_auto_matches edge cases: empty batch, non-list games, rejected id
+        self.assertEqual(commit_staged_auto_matches({"games": []}, []), [])
+        self.assertEqual(
+            commit_staged_auto_matches({"games": "bad"}, [{"game_id": "g1", "expected_title": "A", "expected_platform": "NES", "database_id": "1"}]),
+            [],
+        )
+        st_rej = {"games": [{"game_id": "g1", "name": "Alpha", "platform": "NES", "rejected_launchbox_ids": ["101"]}]}
+        self.assertEqual(
+            commit_staged_auto_matches(st_rej, [{"game_id": "g1", "expected_title": "Alpha", "expected_platform": "NES", "database_id": "101"}]),
+            [],
+        )
+        self.assertIsNone(st_rej["games"][0].get("launchbox_db_id"))
+
+        # create_match_preview_record direct validation errors
+        with self.assertRaises(BadRequest):
+            create_match_preview_record(scope="filtered", data_dir=self.openbox.DATA)
+        with self.assertRaises(BadRequest):
+            create_match_preview_record(scope="library", game_ids=["g1"], data_dir=self.openbox.DATA)
+        with self.assertRaises(BadRequest):
+            create_match_preview_record(data_dir=self.openbox.DATA)
+
+        # _selected_games direct scope="library" without resolved_game_ids
+        sel = _selected_games(
+            {"games": [{"game_id": "g1"}, {"game_id": ""}, {"game_id": "g2"}]},
+            {"scope": "library"},
+        )
+        self.assertEqual([g["game_id"] for g in sel], ["g1", "g2"])
+
+        # Handler decisions route revision validation (int accepted, bool/str rejected)
+        handler = DummyMetadataHandler()
+        with self.assertRaises(BadRequest):
+            handler._api_post_api_v2_metadata_matches_decisions({
+                "preview_id": "rev-check",
+                "revision": True,
+                "items": [{"game_id": "g1", "action": "accept"}],
+            })
+        with mock.patch("handlers.metadata.apply_match_decisions", return_value=({"accepted": 1, "revision": 2}, [])) as mock_dec, \
+             mock.patch("handlers.metadata.persist_never_rejections"):
+            handler._api_post_api_v2_metadata_matches_decisions({
+                "preview_id": "rev-check",
+                "revision": 1,
+                "items": [{"game_id": "g1", "action": "accept"}],
+            })
+            mock_dec.assert_called_once_with("rev-check", [{"game_id": "g1", "action": "accept"}], revision=1)
+
+        # apply_match_preview batched commits, missing target skip, and cancel_event
+        package = self.data_dir / "apply_batch.zip"
+        xml = """<LaunchBox>
+          <Game><DatabaseID>101</DatabaseID><Name>Alpha</Name><Platform>Nintendo Entertainment System</Platform><Developer>DevA</Developer></Game>
+          <Game><DatabaseID>102</DatabaseID><Name>Beta</Name><Platform>Nintendo Entertainment System</Platform><Developer>DevB</Developer></Game>
+        </LaunchBox>"""
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("Metadata.xml", xml)
+        db = self.data_dir / "apply_batch.db"
+        build_database(package, db)
+        save_match_preview(
+            {
+                "preview_id": "apply-batch",
+                "revision": 2,
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "state": "ready",
+                "cancelled": False,
+                "job_id": None,
+                "scope": "library",
+                "target_count": 2,
+                "game_ids": [],
+                "import_batch_id": "",
+                "counts": {},
+                "items": {},
+                "decisions": {
+                    "g-present": {"action": "accept", "database_id": "101"},
+                    "g-missing": {"action": "accept", "database_id": "102"},
+                },
+                "auto_applied": [],
+            },
+            data_dir=self.openbox.DATA,
+        )
+        live = {"games": [{"game_id": "g-present", "name": "Alpha", "platform": "NES"}], "settings": {}}
+        tx_calls = []
+
+        def fake_tx(mutator):
+            tx_calls.append(1)
+            return live, mutator(live)
+
+        with mock.patch("metadata.MATCH_COMMIT_BATCH_SIZE", 1):
+            apply_match_preview(
+                "apply-batch",
+                revision=2,
+                database_path=db,
+                data_dir=self.openbox.DATA,
+                transact_state=fake_tx,
+                create_backup=lambda *a, **k: None,
+                data_parent=self.data_dir,
+                running_map={},
+            )
+        self.assertEqual(len(tx_calls), 2)
+        self.assertEqual(live["games"][0].get("developer"), "DevA")
+
+        # Cancelled apply_match_preview performs zero writes
+        tx_calls.clear()
+        ev = threading.Event()
+        ev.set()
+        apply_match_preview(
+            "apply-batch",
+            revision=2,
+            database_path=db,
+            data_dir=self.openbox.DATA,
+            transact_state=fake_tx,
+            create_backup=lambda *a, **k: None,
+            data_parent=self.data_dir,
+            running_map={},
+            cancel_event=ev,
+        )
+        self.assertEqual(len(tx_calls), 0)
+
+    def test_async_preview_job_id_persistence_has_no_toctou_overwrite(self):
+        import threading
+        from metadata import load_match_preview
+
+        package = self.data_dir / "race_check.zip"
+        xml = """<LaunchBox>
+          <Game><DatabaseID>701</DatabaseID><Name>Super Mario Bros.</Name><Platform>Nintendo Entertainment System</Platform></Game>
+        </LaunchBox>"""
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("Metadata.xml", xml)
+        db = self.data_dir / "race_check.db"
+        build_database(package, db)
+        games = [{"game_id": "g-race-1", "name": "Super Mario Bros.", "platform": "NES"}]
+        self.openbox.STATE_STORE.save({"schema_version": 7, "games": games, "settings": {}})
+
+        handler = DummyMetadataHandler()
+        worker_threads = []
+        worker_errors = []
+
+        def spawn_async(name, worker, **kwargs):
+            def run():
+                try:
+                    worker(None)
+                except Exception as exc:
+                    worker_errors.append(exc)
+            t = threading.Thread(target=run)
+            t.start()
+            worker_threads.append(t)
+            return {"job_id": f"async-job-{len(worker_threads)}"}
+
+        with mock.patch("handlers.metadata.METADATA_DATABASE", db), \
+             mock.patch("handlers.metadata.load_state_view", return_value={"games": games}), \
+             mock.patch("handlers.metadata.JOB_MANAGER") as mock_jm, \
+             mock.patch("handlers.metadata._match_preview_state_for_job", return_value="queued"):
+            mock_jm.submit.side_effect = spawn_async
+            for i in range(5):
+                self.openbox.STATE_STORE.save({"schema_version": 7, "games": [dict(g) for g in games], "settings": {}})
+                handler._api_post_api_v2_metadata_matches_preview({"scope": "library"})
+                status, payload, _ = handler.responses[-1]
+                self.assertEqual(status, 202)
+                worker_threads[-1].join(timeout=5)
+                self.assertFalse(worker_errors, f"worker failed on iter {i}: {worker_errors}")
+                saved = load_match_preview(payload["preview_id"], data_dir=self.openbox.DATA, allow_expired=True)
+                self.assertEqual(saved["state"], "ready")
+                self.assertEqual(saved["job_id"], payload["job_id"])
+                self.assertEqual(saved["counts"]["auto_applied"], 1)
 
 
 class MetadataHandlerRouteTests(MatchPreviewV2Tests):

@@ -3,6 +3,7 @@
 import copy
 import re
 import sqlite3
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -268,45 +269,83 @@ class MetadataHandlers:
         if not METADATA_DATABASE.is_file():
             raise Conflict("Download the metadata database first.")
         payload = payload or {}
+        scope_raw = payload.get("scope")
+        scope = None
+        if scope_raw is not None:
+            if not isinstance(scope_raw, str) or scope_raw.strip() != "library":
+                raise BadRequest("scope must be 'library'.")
+            scope = "library"
         game_ids = payload.get("game_ids")
         import_batch_id = payload.get("import_batch_id")
         if game_ids is not None and not isinstance(game_ids, list):
             raise BadRequest("game_ids must be an array or null.")
-        if game_ids and import_batch_id:
-            raise BadRequest("Provide either game_ids or import_batch_id.")
-        has_games = bool(game_ids)
-        has_batch = bool(str(import_batch_id or "").strip())
-        if has_games == has_batch:
-            raise BadRequest("Provide either game_ids or import_batch_id.")
-        preview = create_match_preview_record(
-            game_ids=game_ids if has_games else None,
-            import_batch_id=str(import_batch_id or "").strip() or None,
-        )
+        batch_clean = str(import_batch_id or "").strip()
+        if scope is not None:
+            if game_ids is not None or batch_clean:
+                raise BadRequest("scope='library' is mutually exclusive with game_ids and import_batch_id.")
+            state_view = load_state_view()
+            seen = set()
+            resolved_library_ids = []
+            for game in state_view.get("games") or []:
+                if isinstance(game, dict):
+                    gid = str(game.get("game_id") or "").strip()
+                    if gid and gid not in seen:
+                        seen.add(gid)
+                        resolved_library_ids.append(gid)
+            target_count = len(resolved_library_ids)
+            preview = create_match_preview_record(
+                scope="library",
+                target_count=target_count,
+            )
+        else:
+            if game_ids and batch_clean:
+                raise BadRequest("Provide either game_ids, import_batch_id, or scope='library'.")
+            has_games = bool(game_ids)
+            has_batch = bool(batch_clean)
+            if has_games == has_batch:
+                raise BadRequest("Provide either game_ids, import_batch_id, or scope='library'.")
+            resolved_library_ids = None
+            target_count = len(game_ids) if has_games else 0
+            preview = create_match_preview_record(
+                game_ids=game_ids if has_games else None,
+                import_batch_id=batch_clean or None,
+                target_count=target_count,
+            )
+
+        preview_id = preview["preview_id"]
+        submit_tid = threading.get_ident()
+        job_id_ready = threading.Event()
 
         def worker(cancel_event):
+            if threading.get_ident() != submit_tid:
+                job_id_ready.wait()
             checkpoint = None
-            operation = get_operation_service().get(preview.get("job_id") or "")
+            current_preview = load_match_preview(preview_id, allow_expired=True)
+            operation = get_operation_service().get(current_preview.get("job_id") or "")
             if operation:
                 checkpoint = operation.get("checkpoint")
             return run_match_preview_job(
-                preview["preview_id"],
+                preview_id,
                 database_path=METADATA_DATABASE,
                 transact_state=transact_state,
                 cancel_event=cancel_event,
                 checkpoint=checkpoint,
+                resolved_game_ids=resolved_library_ids,
             )
 
-        job = JOB_MANAGER.submit(
-            f"metadata-match-preview:{preview['preview_id']}",
-            worker,
-            replace=True,
-            operation_type="metadata.match_preview",
-            input_data={"preview_id": preview["preview_id"]},
-        )
-        preview = load_match_preview(preview["preview_id"], allow_expired=True)
-        preview["job_id"] = job["job_id"]
-        preview["state"] = "queued"
-        save_match_preview(preview)
+        try:
+            job = JOB_MANAGER.submit(
+                f"metadata-match-preview:{preview_id}",
+                worker,
+                replace=True,
+                operation_type="metadata.match_preview",
+                input_data={"preview_id": preview_id, "scope": scope, "target_count": target_count},
+            )
+            preview = load_match_preview(preview_id, allow_expired=True)
+            preview["job_id"] = job["job_id"]
+            save_match_preview(preview)
+        finally:
+            job_id_ready.set()
         state = _match_preview_state_for_job(job["job_id"])
         self.send_json(
             202,
@@ -315,6 +354,8 @@ class MetadataHandlers:
                 "revision": preview["revision"],
                 "job_id": job["job_id"],
                 "state": state,
+                "scope": scope,
+                "target_count": target_count,
             },
         )
 
@@ -332,8 +373,8 @@ class MetadataHandlers:
             raise
         doc = match_preview_document(preview)
         doc["state"] = _match_preview_state_for_job(preview.get("job_id"))
-        if preview.get("state") == "ready":
-            doc["state"] = "ready"
+        if preview.get("state") in {"ready", "cancelled"}:
+            doc["state"] = preview["state"]
         self.send_json(200, doc)
 
     @route("GET", "/api/v2/metadata/matches/items")
@@ -347,11 +388,14 @@ class MetadataHandlers:
         match_class = query.get("class", [None])[0]
         if match_class and match_class not in {"exact_review", "likely", "possible", "unmatched"}:
             raise BadRequest("Invalid class filter.")
+        undecided_raw = str(query.get("undecided", [""])[0]).strip().casefold()
+        undecided_only = undecided_raw in {"1", "true", "yes"}
         payload = list_match_preview_items(
             preview_id,
             cursor=cursor,
             limit=limit,
             match_class=match_class,
+            undecided_only=undecided_only,
         )
         self.send_json(200, payload)
 
@@ -380,10 +424,16 @@ class MetadataHandlers:
         preview_id = str(payload.get("preview_id") or "").strip()
         if not preview_id:
             raise BadRequest("preview_id is required.")
+        raw_revision = payload.get("revision")
+        revision = None
+        if raw_revision is not None:
+            if isinstance(raw_revision, bool) or not isinstance(raw_revision, int):
+                raise BadRequest("revision must be an integer.")
+            revision = raw_revision
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             raise BadRequest("items must be a non-empty array.")
-        result, never_rejections = apply_match_decisions(preview_id, items)
+        result, never_rejections = apply_match_decisions(preview_id, items, revision=revision)
         persist_never_rejections(transact_state, never_rejections)
         self.send_json(200, {"preview_id": preview_id, **result})
 

@@ -665,11 +665,16 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
 
     let exclusions = options
         .get("import_exclusions")
-        .or_else(|| options.get("exclusions"))
-        .or_else(|| settings.get("import_exclusions"))
         .and_then(Value::as_array)
+        .or_else(|| options.get("exclusions").and_then(Value::as_array))
+        .or_else(|| settings.get("import_exclusions").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
+    let exclusions_digest = canonical_json_digest(&Value::Array(exclusions.clone()));
+    let state_revision = canonical_json_digest(&json!({
+        "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest,
+    }));
     let overwrite = overwrite_fields(options);
 
     let mut operations = Vec::new();
@@ -846,6 +851,7 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         "source_digest": source_digest,
         "options_digest": options_digest,
         "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest,
     }));
     let preview_games: Vec<Value> = operations
         .iter()
@@ -869,6 +875,8 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         "options": options,
         "options_digest": options_digest,
         "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest,
+        "state_revision": state_revision,
         "preview_token": preview_token,
         "counts": counts,
         "operations": operations,
@@ -897,6 +905,8 @@ pub fn preview_import(xml_path: &Path, state: &Value, options: &Value) -> Result
         "source_digest",
         "base_digest",
         "options_digest",
+        "exclusions_digest",
+        "state_revision",
     ] {
         if let Some(v) = plan.get(k) {
             report.insert(k.to_owned(), v.clone());
@@ -904,6 +914,50 @@ pub fn preview_import(xml_path: &Path, state: &Value, options: &Value) -> Result
     }
     report.insert("plan".into(), plan);
     Ok(Value::Object(report))
+}
+
+pub fn apply_compact_import_plan(
+    parsed: &Value,
+    state: &mut Value,
+    preview_token: &str,
+    source_digest: &str,
+    state_revision: Option<&str>,
+    options: &Value,
+) -> Result<Value, ApiError> {
+    if preview_token.trim().is_empty() || source_digest.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "preview_token and source_digest are required for compact LaunchBox apply.",
+        ));
+    }
+    if Some(source_digest) != parsed.get("source_digest").and_then(Value::as_str) {
+        return Err(ApiError::conflict(
+            "LaunchBox XML changed since the preview; review it again.",
+        )
+        .with_code("LAUNCHBOX_STALE_PLAN"));
+    }
+    let canonical = build_import_plan(parsed, state, options);
+    if let Some(rev) = state_revision
+        && Some(rev) != canonical.get("state_revision").and_then(Value::as_str)
+    {
+        return Err(ApiError::conflict(
+            "OpenBox library or exclusions changed since the LaunchBox preview; review it again.",
+        )
+        .with_code("LAUNCHBOX_STALE_PLAN"));
+    }
+    if canonical.get("preview_token").and_then(Value::as_str) != Some(preview_token) {
+        return Err(
+            ApiError::conflict("LaunchBox preview decisions changed; review them again.")
+                .with_code("LAUNCHBOX_STALE_PLAN"),
+        );
+    }
+    apply_import_plan(
+        &canonical,
+        state,
+        Some(preview_token),
+        Some(source_digest),
+        None,
+        options,
+    )
 }
 
 pub fn apply_import_plan(
@@ -923,9 +977,10 @@ pub fn apply_import_plan(
     let effective_plan = if let Some(src) = source {
         let canonical = build_import_plan(src, state, options);
         if canonical.get("preview_token").and_then(Value::as_str) != Some(expected_token.as_str()) {
-            return Err(ApiError::bad_request(
+            return Err(ApiError::conflict(
                 "LaunchBox preview decisions changed; review them again.",
-            ));
+            )
+            .with_code("LAUNCHBOX_STALE_PLAN"));
         }
         canonical
     } else {
@@ -934,16 +989,18 @@ pub fn apply_import_plan(
     if let Some(pt) = preview_token
         && pt != expected_token
     {
-        return Err(ApiError::bad_request(
-            "LaunchBox import preview token is stale.",
-        ));
+        return Err(
+            ApiError::conflict("LaunchBox import preview token is stale.")
+                .with_code("LAUNCHBOX_STALE_PLAN"),
+        );
     }
     if let Some(sd) = source_digest
         && Some(sd) != effective_plan.get("source_digest").and_then(Value::as_str)
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::conflict(
             "LaunchBox XML changed since the preview; review it again.",
-        ));
+        )
+        .with_code("LAUNCHBOX_STALE_PLAN"));
     }
     let current_games = state
         .get("games")
@@ -952,9 +1009,10 @@ pub fn apply_import_plan(
         .unwrap_or_default();
     let cur_digest = canonical_json_digest(&Value::Array(current_games.clone()));
     if Some(cur_digest.as_str()) != effective_plan.get("base_digest").and_then(Value::as_str) {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::conflict(
             "OpenBox library changed since the LaunchBox preview; review it again.",
-        ));
+        )
+        .with_code("LAUNCHBOX_STALE_PLAN"));
     }
     let mut result_games = current_games;
     let mut added = 0usize;
@@ -1000,9 +1058,10 @@ pub fn apply_import_plan(
                         }
                     });
                 let Some(idx) = pos else {
-                    return Err(ApiError::bad_request(
+                    return Err(ApiError::conflict(
                         "A LaunchBox merge target changed since the preview.",
-                    ));
+                    )
+                    .with_code("LAUNCHBOX_STALE_PLAN"));
                 };
                 if let (Some(target), Some(ch)) = (
                     result_games[idx].as_object_mut(),

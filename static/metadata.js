@@ -7,6 +7,7 @@ import { mountGameTrailCard } from './trail.js';
 
 const MATCH_FIELDS = ['title', 'platform', 'year', 'developer', 'publisher', 'genre', 'esrb', 'description', 'media_categories'];
 const REVIEW_CLASSES = ['exact_review', 'likely', 'possible', 'unmatched'];
+const MAX_MATCH_DECISION_BATCH = 200;
 const FIELD_ALLOW_OPTIONS = ['title', 'platform', 'year', 'developer', 'publisher', 'genre', 'esrb', 'description'];
 const MEDIA_ALLOW_OPTIONS = [
   ['cover', 'metadataCover'], ['background', 'metadataBackground'], ['screenshots', 'metadataScreenshots'],
@@ -21,17 +22,82 @@ const reviewState = {
   previewId: '',
   revision: 0,
   counts: null,
+  undecidedCounts: null,
+  decidedIds: new Set(),
+  cancelled: false,
   items: [],
   nextCursor: null,
   classFilter: '',
   loading: false,
   mode: 'review',
-  // S43: bumped by every openMatchReview, so a superseded preview's poll
-  // cannot write its revision over the current one.
+  // S43: bumped by every openMatchReview and openMigrationImport, so a superseded
+  // preview's poll cannot write its revision over the current one or steal focus.
   generation: 0,
 };
 
 class SupersededReview extends Error {}
+
+function totalLibraryCount() {
+  return Array.isArray(AppState.games) ? AppState.games.length : 0;
+}
+
+function updateMatchLibraryLabels() {
+  const count = totalLibraryCount();
+  const label = t('metadata.match_entire_library_count', {count});
+  const searchBtn = $('autoMatchMetadata');
+  if (searchBtn) searchBtn.textContent = label;
+  const reviewStartBtn = $('matchReviewStartLibrary');
+  if (reviewStartBtn) reviewStartBtn.textContent = label;
+}
+
+function undecidedCountFor(matchClass) {
+  if (reviewState.undecidedCounts && reviewState.undecidedCounts[matchClass] != null) {
+    return Math.max(0, Number(reviewState.undecidedCounts[matchClass]) || 0);
+  }
+  if (reviewState.counts && reviewState.counts[matchClass] != null) {
+    const total = Number(reviewState.counts[matchClass]) || 0;
+    const decidedInVisible = reviewState.items.filter(
+      item => item.class === matchClass && (item.decision || reviewState.decidedIds.has(item.game_id)),
+    ).length;
+    return Math.max(0, total - decidedInVisible);
+  }
+  return 0;
+}
+
+function updateBulkAcceptButtons() {
+  const pairs = [
+    ['exact_review', 'matchReviewBulkExact'],
+    ['likely', 'matchReviewBulkLikely'],
+  ];
+  for (const [matchClass, id] of pairs) {
+    const button = $(id);
+    if (!button) continue;
+    const kind = matchClass.replace('_', ' ');
+    const remaining = undecidedCountFor(matchClass);
+    if (!reviewState.previewId) {
+      button.textContent = t('metadata.match_bulk_accept_none', {kind});
+      button.disabled = true;
+    } else if (remaining <= 0) {
+      button.textContent = t('metadata.match_bulk_accept_none', {kind});
+      button.disabled = true;
+    } else if (remaining <= MAX_MATCH_DECISION_BATCH) {
+      button.textContent = t('metadata.match_bulk_accept_all', {count: remaining, kind});
+      button.disabled = false;
+    } else {
+      button.textContent = t('metadata.match_bulk_accept_batch', {
+        batch: MAX_MATCH_DECISION_BATCH,
+        total: remaining,
+        kind,
+      });
+      button.disabled = false;
+    }
+  }
+}
+
+function setMissingDbNotice(missing) {
+  const box = $('matchReviewMissingDb');
+  if (box) box.hidden = !missing;
+}
 
 function ensureMatchReviewHosts() {
   const dialog = $('metadataDialog');
@@ -53,6 +119,18 @@ function ensureMatchReviewHosts() {
   reviewPanel.id = 'metadataReviewPanel';
   reviewPanel.className = 'match-review-panel wide';
   reviewPanel.innerHTML = `
+    <div class="detail-card" id="matchReviewStartBox">
+      <p class="description" id="matchReviewPolicyNotice">${escapeHtml(t('metadata.match_policy_notice'))}</p>
+      <div class="extras">
+        <button type="button" class="primary" id="matchReviewStartLibrary">${escapeHtml(t('metadata.match_entire_library'))}</button>
+      </div>
+      <div id="matchReviewMissingDb" hidden>
+        <p class="description" role="status">${escapeHtml(t('metadata.match_db_missing'))}</p>
+        <div class="extras">
+          <button type="button" class="icon-button" id="matchReviewDownloadDb">${escapeHtml(t('metadata.download_database'))}</button>
+        </div>
+      </div>
+    </div>
     <div class="match-review-toolbar">
       <div class="match-review-counts" id="matchReviewCounts"></div>
       <div class="match-review-bulk">
@@ -76,13 +154,24 @@ function ensureMatchReviewHosts() {
   tabs.querySelectorAll('[data-metadata-tab]').forEach(button => {
     button.onclick = () => setMetadataTab(button.dataset.metadataTab);
   });
+  $('matchReviewStartLibrary').onclick = () => startMatchEntireLibrary().catch(error => notify(error.message));
+  $('matchReviewDownloadDb').onclick = () => {
+    setMetadataTab('search');
+    const syncBtn = $('syncMetadata');
+    if (syncBtn) {
+      syncBtn.scrollIntoView({block: 'nearest', behavior: 'auto'});
+      syncBtn.focus();
+    }
+  };
   $('matchReviewBulkExact').onclick = () => bulkAcceptClass('exact_review').catch(error => notify(error.message));
   $('matchReviewBulkLikely').onclick = () => bulkAcceptClass('likely').catch(error => notify(error.message));
   $('matchReviewApply').onclick = () => applyMatchReview().catch(error => notify(error.message));
   $('matchReviewLoadMore').onclick = () => loadMatchItems({append: true});
   const fieldAllow = $('matchReviewFieldAllow');
   fieldAllow.innerHTML = FIELD_ALLOW_OPTIONS.map(name => `<label class="check"><input type="checkbox" data-field-allow="${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('')
-    + MEDIA_ALLOW_OPTIONS.map(([name, id]) => `<label class="check"><input type="checkbox" data-media-allow="${name}" id="matchReviewMedia_${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('');
+    + MEDIA_ALLOW_OPTIONS.map(([name]) => `<label class="check"><input type="checkbox" data-media-allow="${name}" id="matchReviewMedia_${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('');
+  updateMatchLibraryLabels();
+  updateBulkAcceptButtons();
 }
 
 function setMetadataTab(mode) {
@@ -152,6 +241,7 @@ function renderMatchCounts(counts = {}) {
     ['possible', 'Possible'],
     ['unmatched', 'Unmatched'],
   ];
+  if (Number(counts.pending || 0) > 0) parts.push(['pending', 'Pending']);
   return parts.map(([key, label]) => `<span class="match-review-count" data-count="${key}"><strong>${Number(counts[key] || 0)}</strong> ${label}</span>`).join('');
 }
 
@@ -233,8 +323,11 @@ async function refreshPreviewDocument() {
   const doc = await api(`/api/v2/metadata/matches/preview?preview_id=${encodeURIComponent(reviewState.previewId)}`);
   reviewState.revision = doc.revision;
   reviewState.counts = doc.counts || {};
+  reviewState.undecidedCounts = doc.undecided_counts || null;
+  reviewState.cancelled = Boolean(doc.cancelled || doc.state === 'cancelled');
   const countsBox = $('matchReviewCounts');
   if (countsBox) countsBox.innerHTML = renderMatchCounts(reviewState.counts);
+  updateBulkAcceptButtons();
 }
 
 async function waitForPreviewReady(previewId, generation) {
@@ -243,7 +336,9 @@ async function waitForPreviewReady(previewId, generation) {
     if (generation !== reviewState.generation) throw new SupersededReview();
     reviewState.revision = doc.revision;
     reviewState.counts = doc.counts || {};
-    if (doc.state === 'ready') return doc;
+    reviewState.undecidedCounts = doc.undecided_counts || null;
+    reviewState.cancelled = Boolean(doc.cancelled || doc.state === 'cancelled');
+    if (doc.state === 'ready' || doc.state === 'cancelled') return doc;
     if (doc.state === 'expired') throw new Error('Match preview expired');
     $('metadataStatus').textContent = doc.state === 'running' ? 'Building match preview…' : 'Match preview queued…';
     await new Promise(resolve => setTimeout(resolve, 800));
@@ -265,45 +360,92 @@ async function loadMatchItems({append = false} = {}) {
   reviewState.revision = page.revision;
   reviewState.nextCursor = page.next_cursor || null;
   const items = Array.isArray(page.items) ? page.items : [];
+  for (const item of items) {
+    if (item?.decision && item.game_id) reviewState.decidedIds.add(item.game_id);
+  }
   reviewState.items = append ? [...reviewState.items, ...items] : items;
   renderMatchList();
+  updateBulkAcceptButtons();
   const more = $('matchReviewLoadMore');
   if (more) more.hidden = !reviewState.nextCursor;
   reviewState.loading = false;
 }
 
 async function postDecisions(items) {
-  return api('/api/v2/metadata/matches/decisions', {
+  const payload = {preview_id: reviewState.previewId, items};
+  if (Number.isInteger(reviewState.revision) && reviewState.revision > 0) {
+    payload.revision = reviewState.revision;
+  }
+  const result = await api('/api/v2/metadata/matches/decisions', {
     method: 'POST',
-    body: JSON.stringify({preview_id: reviewState.previewId, items}),
+    body: JSON.stringify(payload),
   });
+  for (const entry of items) {
+    if (entry?.game_id) reviewState.decidedIds.add(entry.game_id);
+  }
+  if (result?.revision != null) reviewState.revision = Number(result.revision);
+  if (result?.undecided_counts) reviewState.undecidedCounts = result.undecided_counts;
+  return result;
+}
+
+async function collectUndecidedAcceptBatch(matchClass) {
+  const batch = [];
+  const seen = new Set();
+  let cursor = null;
+  let pageRevision = null;
+  for (let pageCount = 0; pageCount < 25 && batch.length < MAX_MATCH_DECISION_BATCH; pageCount += 1) {
+    const params = new URLSearchParams({
+      preview_id: reviewState.previewId,
+      limit: String(MAX_MATCH_DECISION_BATCH),
+      class: matchClass,
+      undecided: '1',
+    });
+    if (cursor) params.set('cursor', cursor);
+    const page = await api(`/api/v2/metadata/matches/items?${params}`);
+    if (page?.revision != null) {
+      if (pageRevision !== null && page.revision !== pageRevision) break;
+      pageRevision = page.revision;
+      reviewState.revision = page.revision;
+    }
+    const rows = Array.isArray(page.items) ? page.items : [];
+    for (const item of rows) {
+      if (batch.length >= MAX_MATCH_DECISION_BATCH) break;
+      if (!item?.game_id || seen.has(item.game_id)) continue;
+      if (item.class && item.class !== matchClass) continue;
+      if (item.decision || reviewState.decidedIds.has(item.game_id)) continue;
+      const databaseId = item.proposed?.database_id || null;
+      if (!databaseId) continue;
+      seen.add(item.game_id);
+      batch.push({game_id: item.game_id, action: 'accept', database_id: databaseId});
+    }
+    if (!page.next_cursor || page.next_cursor === cursor) break;
+    cursor = page.next_cursor;
+  }
+  return batch;
 }
 
 async function bulkAcceptClass(matchClass) {
-  const params = new URLSearchParams({preview_id: reviewState.previewId, limit: '200', class: matchClass});
-  const page = await api(`/api/v2/metadata/matches/items?${params}`);
-  const items = (page.items || []).map(item => ({
-    game_id: item.game_id,
-    action: 'accept',
-    database_id: item.proposed?.database_id || null,
-  })).filter(entry => entry.database_id);
+  if (!reviewState.previewId) return;
+  const kind = matchClass.replace('_', ' ');
+  const items = await collectUndecidedAcceptBatch(matchClass);
   if (!items.length) {
-    notify(t('notify.metadata.none_to_accept', {kind: matchClass.replace('_', ' ')}));
+    notify(t('notify.metadata.none_to_accept', {kind}));
+    updateBulkAcceptButtons();
     return;
   }
-  // S37: the decisions POST is atomic -- one stale game_id rejects the whole
-  // batch -- and the onclick discarded this promise, so the button just looked
-  // dead. Say that nothing was accepted, and reload so the list is current.
+  // S37: the decisions POST is atomic -- one stale game_id or revision rejects
+  // the whole batch. Say that nothing was accepted and reload so the list is current.
   try {
     await postDecisions(items);
   } catch (error) {
     notify(t('notify.metadata.no_matches_accepted', {message: error.message}));
+    await refreshPreviewDocument().catch(() => {});
     await loadMatchItems().catch(() => {});
     return;
   }
   await refreshPreviewDocument();
   await loadMatchItems();
-  notify(t('notify.metadata.accepted', {count: items.length, kind: matchClass.replace('_', ' ')}));
+  notify(t('notify.metadata.accepted', {count: items.length, kind}));
 }
 
 function collectApplyOptions() {
@@ -350,29 +492,122 @@ async function applyMatchReview() {
   await refresh();
 }
 
-async function openMatchReview({preview_id: previewId = '', import_batch_id: importBatchId = null, game_ids: gameIds = null, class_filter: classFilter = ''} = {}) {
+function buildMatchPreviewRequestBody({import_batch_id: importBatchId = null, game_ids: gameIds = null, scope = null} = {}) {
+  if (importBatchId) return {import_batch_id: importBatchId};
+  if (Array.isArray(gameIds) && gameIds.length) return {game_ids: gameIds};
+  return {scope: scope || 'library'};
+}
+
+async function startMatchEntireLibrary({scope = 'library', game_ids: gameIds = null, import_batch_id: importBatchId = null} = {}) {
   ensureMatchReviewHosts();
+  updateMatchLibraryLabels();
+  const status = await api('/api/v2/metadata/status');
+  renderMetadataStatus(status);
+  if (!status.ready) {
+    setMissingDbNotice(true);
+    if (!$('metadataDialog').open) openDialog($('metadataDialog'));
+    setMetadataTab('review');
+    $('matchReviewDownloadDb')?.focus();
+    notify(t('metadata.match_db_missing'));
+    return;
+  }
+  setMissingDbNotice(false);
+  const count = Array.isArray(gameIds) && gameIds.length ? gameIds.length : totalLibraryCount();
+  const ok = await confirmAction({
+    title: t('metadata.match_confirm_title'),
+    message: t('metadata.match_confirm_message', {count}),
+    consequence: t('metadata.match_policy_notice'),
+    confirmLabel: t('metadata.match_confirm_button', {count}),
+  });
+  if (!ok) return;
+  await openMatchReview({scope, game_ids: gameIds, import_batch_id: importBatchId});
+}
+
+async function openMetadataTools(trigger = null) {
+  ensureMatchReviewHosts();
+  updateMatchLibraryLabels();
+  const opener = trigger instanceof HTMLElement ? trigger : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  if (!$('metadataDialog').open) openDialog($('metadataDialog'), opener);
+  setMetadataTab('review');
+  renderClassFilters();
+  updateBulkAcceptButtons();
+  try {
+    const status = await api('/api/v2/metadata/status');
+    renderMetadataStatus(status);
+    setMissingDbNotice(!status.ready);
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+function openMigrationImport(kind = 'launchbox', trigger = null) {
+  ensureMatchReviewHosts();
+  updateMatchLibraryLabels();
+  // Cancel any in-flight Match Review poll and clear previous Match Review UI so it cannot obscure the form.
+  reviewState.generation += 1;
+  reviewState.previewId = '';
+  reviewState.items = [];
+  reviewState.nextCursor = null;
+  reviewState.counts = null;
+  reviewState.undecidedCounts = null;
+  reviewState.decidedIds.clear();
+  reviewState.cancelled = false;
+  const reviewList = $('matchReviewList');
+  if (reviewList) reviewList.innerHTML = '';
+  const reviewCounts = $('matchReviewCounts');
+  if (reviewCounts) reviewCounts.innerHTML = '';
+  const more = $('matchReviewLoadMore');
+  if (more) more.hidden = true;
+  updateBulkAcceptButtons();
+
+  const opener = trigger instanceof HTMLElement
+    ? trigger
+    : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const dialog = $('metadataDialog');
+  setMetadataTab('search');
+  if (dialog && !dialog.open) openDialog(dialog, opener);
+
+  const isEsde = String(kind).toLowerCase() === 'esde';
+  const section = $(isEsde ? 'esdeImportSection' : 'launchboxMigrationSection')
+    || $(isEsde ? 'esdeImportCard' : 'launchboxMigrationCard');
+  const input = $(isEsde ? 'esdeXmlPath' : 'launchboxXmlPath');
+  section?.scrollIntoView?.({block: 'start', behavior: 'auto'});
+  input?.focus?.({preventScroll: true});
+}
+
+async function openMatchReview({preview_id: previewId = '', import_batch_id: importBatchId = null, game_ids: gameIds = null, scope = null, class_filter: classFilter = ''} = {}) {
+  ensureMatchReviewHosts();
+  updateMatchLibraryLabels();
   const generation = ++reviewState.generation;
   reviewState.classFilter = classFilter || '';
+  reviewState.decidedIds.clear();
+  reviewState.undecidedCounts = null;
+  reviewState.cancelled = false;
   if (!$('metadataDialog').open) openDialog($('metadataDialog'));
   setMetadataTab('review');
   renderClassFilters();
   try {
     if (!previewId) {
-      const body = {};
-      if (importBatchId) body.import_batch_id = importBatchId;
-      else if (Array.isArray(gameIds) && gameIds.length) body.game_ids = gameIds;
-      else body.game_ids = AppState.games.map(game => game.game_id || String(game.id)).filter(Boolean);
+      const body = buildMatchPreviewRequestBody({import_batch_id: importBatchId, game_ids: gameIds, scope});
       const queued = await api('/api/v2/metadata/matches/preview', {method: 'POST', body: JSON.stringify(body)});
       previewId = queued.preview_id;
     }
     if (generation !== reviewState.generation) return;
     reviewState.previewId = previewId;
-    await waitForPreviewReady(previewId, generation);
+    setMissingDbNotice(false);
+    const doc = await waitForPreviewReady(previewId, generation);
     const countsBox = $('matchReviewCounts');
     if (countsBox) countsBox.innerHTML = renderMatchCounts(reviewState.counts);
     await loadMatchItems();
-    $('metadataStatus').textContent = 'Review proposed matches before applying. Only exact title+platform matches auto-apply.';
+    updateBulkAcceptButtons();
+    if (doc?.state === 'cancelled' || reviewState.cancelled) {
+      $('metadataStatus').textContent = t('metadata.match_cancelled_notice', {
+        committed: Number(reviewState.counts?.auto_applied || 0),
+        pending: Number(reviewState.counts?.pending || 0),
+      });
+    } else {
+      $('metadataStatus').textContent = t('metadata.match_policy_notice');
+    }
   } catch (error) {
     if (error instanceof SupersededReview) return;
     notify(error.message);
@@ -382,6 +617,7 @@ async function openMatchReview({preview_id: previewId = '', import_batch_id: imp
 async function steamMetadata(id) { try { notify(t('notify.metadata.steam_downloading')); await api('/api/metadata/steam',{method:'POST',body:JSON.stringify({id,game_id:gameIdOf(id)})}); await refresh(); notify(t('notify.metadata.steam_updated')); } catch(error) { notify(error.message); } }
 async function openMetadata(game) {
   ensureMatchReviewHosts();
+  updateMatchLibraryLabels();
   AppState.metadataGameId = game.id;
   $('metadataQuery').value = game.name;
   $('metadataResults').innerHTML = '';
@@ -391,7 +627,7 @@ async function openMetadata(game) {
   setMetadataTab('search');
   refreshSteamgridProvider();
   try {
-    const status = await api('/api/metadata/status');
+    const status = await api('/api/v2/metadata/status');
     renderMetadataStatus(status);
     if (status.ready) searchMetadata();
   } catch(error) { notify(error.message); }
@@ -552,7 +788,7 @@ $('syncMetadata').onclick = async () => {
 $('autoMatchMetadata').onclick = async () => {
   try {
     $('autoMatchMetadata').disabled = true;
-    await openMatchReview({game_ids: AppState.games.map(game => game.game_id || String(game.id)).filter(Boolean)});
+    await startMatchEntireLibrary({scope: 'library'});
   } catch(error) { notify(error.message); }
   finally { $('autoMatchMetadata').disabled = false; }
 };
@@ -764,7 +1000,7 @@ async function watchMatchMetadata() {
 }
 async function watchMetadata() {
   try {
-    const status = await api('/api/metadata/status');
+    const status = await api('/api/v2/metadata/status');
     renderMetadataStatus(status);
     if (status?.job?.state === 'downloading') return setTimeout(watchMetadata, 1500);
     if (status.ready) { notify(t('notify.metadata.database_ready')); searchMetadata(); }
@@ -856,7 +1092,7 @@ async function loadAchievements(id) {
 
 ensureMatchReviewHosts();
 queueMicrotask(() => {
-  if ($('metadataButton')) $('metadataButton').onclick = () => openMatchReview();
+  if ($('metadataButton')) $('metadataButton').onclick = () => openMetadataTools($('toolsButton'));
 });
 
-export { steamMetadata, openMetadata, openMatchReview, renderMetadataStatus, searchMetadata, applyMetadata, watchMatchMetadata, watchMetadata, loadAchievements, renderAchievementTabs };
+export { steamMetadata, openMetadata, openMatchReview, openMigrationImport, openMetadataTools, startMatchEntireLibrary, buildMatchPreviewRequestBody, renderMetadataStatus, searchMetadata, applyMetadata, watchMatchMetadata, watchMetadata, loadAchievements, renderAchievementTabs };

@@ -173,17 +173,124 @@ async function pickEmulatorForPlatform(platform, items) {
       if (failed.length) notify(t('notify.imports.auto_failed', {sources: failed.join(', ')}));
     }
 
-let launchBoxPreview = null;
-let esdePreview = null;
+const IMPORT_PAGE_SIZE = 50;
+const STALE_IMPORT_CODES = new Set(['LAUNCHBOX_STALE_PLAN', 'ESDE_STALE_PLAN', 'CONFLICT', 'PREVIEW_STALE']);
 
-function invalidateLaunchBoxPreview() {
-  launchBoxPreview = null;
+const launchBoxState = {
+  preview: null,
+  options: {},
+  filter: 'all',
+  page: 1,
+  generation: 0,
+  controller: null,
+};
+
+const esdeState = {
+  preview: null,
+  options: {},
+  filter: 'all',
+  page: 1,
+  generation: 0,
+  controller: null,
+};
+
+function isStaleImportError(error) {
+  return Boolean(error && STALE_IMPORT_CODES.has(String(error.code || '')));
+}
+
+function buildImportReviewModel(report) {
+  const plan = report?.plan || report || {};
+  const counts = report?.counts || plan?.counts || report || {};
+  const operations = Array.isArray(plan?.operations) ? plan.operations : [];
+  const rawErrors = Array.isArray(plan?.errors)
+    ? plan.errors
+    : (Array.isArray(report?.errors) ? report.errors : []);
+  const totalInXml = Number(counts.total_in_xml ?? counts.found ?? operations.length);
+  const added = Number(counts.added ?? 0);
+  const merged = Number(counts.merged ?? 0);
+  const duplicates = Number(counts.duplicates ?? 0);
+  const excluded = Number(counts.excluded ?? 0);
+  // Duplicate rows are already counted inside `counts.skipped` in both Rust and Python;
+  // compute non-duplicate skips separately so duplicates are never double-counted.
+  const skippedTotal = Number(counts.skipped ?? 0);
+  const otherSkipped = Math.max(0, skippedTotal - duplicates);
+  const malformed = Number(counts.skipped_malformed ?? 0);
+  const errorRows = rawErrors.map(message => ({action: 'error', message: String(message)}));
+  if (malformed > rawErrors.length) {
+    errorRows.push({
+      action: 'error',
+      message: t('metadata.import_malformed_summary', {count: malformed - rawErrors.length}),
+    });
+  }
+  return {
+    plan,
+    counts: {
+      totalInXml,
+      added,
+      merged,
+      duplicates,
+      excluded,
+      skippedTotal,
+      otherSkipped,
+      malformed,
+    },
+    operations,
+    errorRows,
+    emulatorIds: Array.isArray(plan?.emulator_ids) ? plan.emulator_ids : (Array.isArray(report?.emulator_ids) ? report.emulator_ids : []),
+    unsupportedFields: Array.isArray(plan?.unsupported_fields) ? plan.unsupported_fields : (Array.isArray(report?.unsupported_fields) ? report.unsupported_fields : []),
+  };
+}
+
+function filterImportOperations(model, filter = 'all') {
+  if (filter === 'error') return model.errorRows;
+  if (filter === 'all') return model.operations;
+  return model.operations.filter(operation => operation.action === filter);
+}
+
+function paginateImportRows(rows, page = 1, pageSize = IMPORT_PAGE_SIZE) {
+  const list = Array.isArray(rows) ? rows : [];
+  const total = list.length;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, Number(page) || 1), pages);
+  const startIndex = (safePage - 1) * pageSize;
+  const pageRows = list.slice(startIndex, startIndex + pageSize);
+  return {
+    page: safePage,
+    pages,
+    total,
+    start: total ? startIndex + 1 : 0,
+    end: startIndex + pageRows.length,
+    rows: pageRows,
+  };
+}
+
+function buildCompactApplyPayload(xmlPath, preview, options = {}) {
+  const plan = preview?.plan || preview || {};
+  const payload = {
+    xml_path: xmlPath,
+    options: options || {},
+    preview_token: preview?.preview_token || plan?.preview_token || '',
+    source_digest: preview?.source_digest || plan?.source_digest || '',
+  };
+  const stateRevision = preview?.state_revision || plan?.state_revision;
+  if (stateRevision) payload.state_revision = stateRevision;
+  return payload;
+}
+
+function invalidateLaunchBoxPreview({keepStatus = false} = {}) {
+  launchBoxState.generation += 1;
+  launchBoxState.controller?.abort();
+  launchBoxState.controller = null;
+  launchBoxState.preview = null;
+  launchBoxState.options = {};
+  launchBoxState.filter = 'all';
+  launchBoxState.page = 1;
   const apply = $('applyLaunchBox');
   if (apply) { apply.hidden = true; apply.disabled = true; }
   const report = $('launchboxReport');
   if (report) { report.hidden = true; report.textContent = ''; }
   const status = $('launchboxStatus');
-  if (status) status.textContent = '';
+  if (status && !keepStatus) status.textContent = '';
 }
 
 function collectLaunchBoxOptions() {
@@ -208,95 +315,253 @@ function collectLaunchBoxOptions() {
   return options;
 }
 
-function launchBoxActionLabel(action) {
+function importActionLabel(action, format) {
+  if (format === 'esde') {
+    const keys = {
+      add: 'metadata.esde_add', merge: 'metadata.esde_merge',
+      skip: 'metadata.launchbox_skip', exclude: 'metadata.launchbox_exclude',
+      error: 'metadata.esde_errors',
+    };
+    return t(keys[action] || 'metadata.esde_add');
+  }
   const keys = {
     add: 'metadata.launchbox_add', merge: 'metadata.launchbox_merge',
     skip: 'metadata.launchbox_skip', exclude: 'metadata.launchbox_exclude',
+    error: 'metadata.launchbox_errors',
   };
   return t(keys[action] || 'metadata.launchbox_skip');
 }
 
-function renderLaunchBoxReport(report) {
-  const reportElement = $('launchboxReport');
-  const status = $('launchboxStatus');
-  const plan = report?.plan || report;
-  const counts = report?.counts || report?.plan?.counts || report || {};
-  const operations = Array.isArray(plan?.operations) ? plan.operations : [];
-  if (!reportElement || !status) return;
-  const summary = [
-    t('metadata.launchbox_found', {count: counts.total_in_xml ?? counts.found ?? 0}),
-    t('metadata.launchbox_add_count', {count: counts.added ?? 0}),
-    t('metadata.launchbox_merge_count', {count: counts.merged ?? 0}),
-    t('metadata.launchbox_skip_count', {count: (counts.skipped ?? 0) + (counts.duplicates ?? 0) + (counts.excluded ?? 0)}),
-  ].join(' · ');
-  const rows = operations.slice(0, 50).map(operation => {
+function renderPaginatedImportReport({format, state, reportElement, statusElement, applyButton, restoreFocus = null}) {
+  const report = state.preview;
+  if (!reportElement || !statusElement || !report) return;
+  const model = buildImportReviewModel(report);
+  const {counts, operations, errorRows} = model;
+  const prefix = format === 'esde' ? 'esde' : 'launchbox';
+
+  const summaryParts = [
+    t(`metadata.${prefix}_found`, {count: counts.totalInXml}),
+    t(`metadata.${prefix}_add_count`, {count: counts.added}),
+    t(`metadata.${prefix}_merge_count`, {count: counts.merged}),
+  ];
+  if (counts.duplicates > 0) summaryParts.push(t('metadata.import_duplicates_count', {count: counts.duplicates}));
+  if (counts.otherSkipped > 0) summaryParts.push(t(`metadata.${prefix}_skip_count`, {count: counts.otherSkipped}));
+  if (counts.excluded > 0) summaryParts.push(t('metadata.import_excluded_count', {count: counts.excluded}));
+  if (counts.malformed > 0) summaryParts.push(t('metadata.import_malformed_count', {count: counts.malformed}));
+
+  const warnings = [];
+  if (model.emulatorIds.length) warnings.push(`${t('metadata.launchbox_emulators')}: ${model.emulatorIds.join(', ')}`);
+  if (model.unsupportedFields.length) warnings.push(`${t('metadata.launchbox_unsupported')}: ${model.unsupportedFields.join(', ')}`);
+  if (errorRows.length) {
+    const sampleErrors = errorRows.slice(0, 5).map(row => row.message);
+    warnings.push(`${t(`metadata.${prefix}_errors`)}: ${sampleErrors.join(' · ')}`);
+  }
+
+  const filterDefs = [
+    ['all', 'metadata.import_filter_all', operations.length],
+    ['add', 'metadata.import_filter_add', operations.filter(op => op.action === 'add').length],
+    ['merge', 'metadata.import_filter_merge', operations.filter(op => op.action === 'merge').length],
+    ['skip', 'metadata.import_filter_skip', operations.filter(op => op.action === 'skip').length],
+    ['exclude', 'metadata.import_filter_exclude', operations.filter(op => op.action === 'exclude').length],
+    ['error', 'metadata.import_filter_error', errorRows.length],
+  ];
+
+  const filtered = filterImportOperations(model, state.filter);
+  const pageData = paginateImportRows(filtered, state.page, IMPORT_PAGE_SIZE);
+  state.page = pageData.page;
+
+  const filterBar = `<div class="match-review-filters" role="group" aria-label="${escapeHtml(t(`metadata.${prefix}_heading`))}">${filterDefs.map(([key, labelKey, count]) => `<button type="button" class="match-review-filter${state.filter === key ? ' active' : ''}" data-import-filter="${key}" aria-pressed="${state.filter === key}">${escapeHtml(t(labelKey, {total: count}))}</button>`).join('')}</div>`;
+
+  const banner = `<p class="description" role="status">${escapeHtml(t('metadata.import_filter_banner', {
+    total: operations.length,
+    added: counts.added,
+    merged: counts.merged,
+    excluded: counts.excluded,
+    duplicates: counts.duplicates,
+  }))}</p>`;
+
+  const rowsHtml = pageData.rows.map(operation => {
+    if (operation.action === 'error') {
+      return `<div class="detail-card" data-import-row="error"><strong>${escapeHtml(importActionLabel('error', format))}</strong> ${escapeHtml(operation.message)}</div>`;
+    }
     const game = operation.game || {};
     const details = [];
     if (game.path) details.push(`${t('metadata.launchbox_path')}: ${game.path}`);
-    if (operation.review_fields?.length) details.push(`${t('metadata.launchbox_review')}: ${operation.review_fields.join(', ')}`);
-    return `<div class="detail-card"><strong>${escapeHtml(launchBoxActionLabel(operation.action))}</strong> ${escapeHtml(game.name || operation.source_id || t('metadata.launchbox_unnamed'))}${details.length ? `<p class="description">${escapeHtml(details.join(' · '))}</p>` : ''}</div>`;
+    if (operation.action === 'skip' && operation.reason === 'duplicate_source') {
+      details.push(t('metadata.import_duplicate_reason'));
+    } else if (operation.action === 'exclude') {
+      details.push(t('metadata.import_excluded_reason'));
+    } else if (operation.action === 'merge' && Object.keys(operation.changes || {}).length === 0) {
+      details.push(t('metadata.import_unchanged'));
+    }
+    if (operation.review_fields?.length) {
+      details.push(`${t(`metadata.${prefix}_review`)}: ${operation.review_fields.join(', ')}`);
+    }
+    const unnamedKey = format === 'esde' ? 'metadata.esde_unnamed' : 'metadata.launchbox_unnamed';
+    return `<div class="detail-card" data-import-row="${escapeHtml(operation.action || 'skip')}"><strong>${escapeHtml(importActionLabel(operation.action, format))}</strong> ${escapeHtml(game.name || operation.source_id || t(unnamedKey))}${details.length ? `<p class="description">${escapeHtml(details.join(' · '))}</p>` : ''}</div>`;
   }).join('');
-  // S51: the review list was silently cut at 50 while the summary above it showed
-  // the true totals, so a user with 400 operations reviewed 50 of them and then
-  // clicked Apply. The Apply path rewrites the whole library, so the review has
-  // to say it is a sample -- and the same has to be true for the ESDe panel, or
-  // the two disagree about what "reviewed" means.
-  const hidden = Math.max(0, operations.length - 50);
-  const overflow = hidden
-    ? `<p class="description" role="status">${escapeHtml(t('metadata.launchbox_more', {shown: Math.min(50, operations.length), total: operations.length}))}</p>`
+
+  const paginationBar = pageData.total > 0
+    ? `<div class="match-review-pagination extras">
+        <button type="button" class="icon-button" data-import-page="prev" ${pageData.page <= 1 ? 'disabled' : ''}>${escapeHtml(t('metadata.import_prev_page'))}</button>
+        <span class="description" role="status" data-import-page-status>${escapeHtml(t('metadata.import_page_status', {
+          page: pageData.page,
+          pages: pageData.pages,
+          start: pageData.start,
+          end: pageData.end,
+          total: pageData.total,
+        }))}</span>
+        <button type="button" class="icon-button" data-import-page="next" ${pageData.page >= pageData.pages ? 'disabled' : ''}>${escapeHtml(t('metadata.import_next_page'))}</button>
+      </div>`
     : '';
-  const warnings = [];
-  if (plan?.emulator_ids?.length) warnings.push(`${t('metadata.launchbox_emulators')}: ${plan.emulator_ids.join(', ')}`);
-  if (plan?.errors?.length) warnings.push(`${t('metadata.launchbox_errors')}: ${plan.errors.join(' · ')}`);
-  if (plan?.unsupported_fields?.length) warnings.push(`${t('metadata.launchbox_unsupported')}: ${plan.unsupported_fields.join(', ')}`);
-  reportElement.innerHTML = `<div class="detail-card"><strong>${escapeHtml(summary)}</strong>${warnings.length ? `<p class="description">${escapeHtml(warnings.join(' · '))}</p>` : ''}</div>${rows || `<p class="description">${escapeHtml(t('metadata.launchbox_no_operations'))}</p>`}${overflow}`;
+
+  const emptyMessage = operations.length === 0 && errorRows.length === 0
+    ? t(`metadata.${prefix}_no_operations`)
+    : t('metadata.import_no_matching_filter');
+
+  reportElement.innerHTML = `<div class="detail-card"><strong>${escapeHtml(summaryParts.join(' · '))}</strong>${warnings.length ? `<p class="description">${escapeHtml(warnings.join(' · '))}</p>` : ''}${banner}</div>${filterBar}${rowsHtml || `<p class="description">${escapeHtml(emptyMessage)}</p>`}${paginationBar}`;
   reportElement.hidden = false;
-  status.textContent = t('metadata.launchbox_preview_ready');
-  const apply = $('applyLaunchBox');
-  if (apply) {
-    apply.hidden = false;
-    apply.disabled = !report?.plan || !report?.preview_token;
+
+  reportElement.querySelectorAll('[data-import-filter]').forEach(button => {
+    button.onclick = () => {
+      const nextFilter = button.dataset.importFilter || 'all';
+      state.filter = nextFilter;
+      state.page = 1;
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'filter', value: nextFilter},
+      });
+    };
+  });
+  const prevBtn = reportElement.querySelector('[data-import-page="prev"]');
+  if (prevBtn) prevBtn.onclick = () => {
+    if (state.page > 1) {
+      state.page -= 1;
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'page', value: 'prev'},
+      });
+    }
+  };
+  const nextBtn = reportElement.querySelector('[data-import-page="next"]');
+  if (nextBtn) nextBtn.onclick = () => {
+    if (state.page < pageData.pages) {
+      state.page += 1;
+      renderPaginatedImportReport({
+        format,
+        state,
+        reportElement,
+        statusElement,
+        applyButton,
+        restoreFocus: {type: 'page', value: 'next'},
+      });
+    }
+  };
+
+  if (restoreFocus) {
+    let target = null;
+    if (restoreFocus.type === 'filter') {
+      target = Array.from(reportElement.querySelectorAll('[data-import-filter]'))
+        .find(btn => (btn.dataset?.importFilter || '') === restoreFocus.value) || null;
+    } else if (restoreFocus.type === 'page') {
+      const primary = restoreFocus.value === 'prev' ? prevBtn : nextBtn;
+      const fallback = restoreFocus.value === 'prev' ? nextBtn : prevBtn;
+      if (primary && !primary.disabled) target = primary;
+      else if (fallback && !fallback.disabled) target = fallback;
+      else {
+        target = Array.from(reportElement.querySelectorAll('[data-import-filter]'))
+          .find(btn => btn.getAttribute?.('aria-pressed') === 'true') || null;
+      }
+    }
+    target?.focus?.();
   }
+
+  statusElement.textContent = t(`metadata.${prefix}_preview_ready`);
+  if (applyButton) {
+    const plan = report?.plan || report;
+    const hasToken = Boolean(report?.preview_token || plan?.preview_token);
+    const hasDigest = Boolean(report?.source_digest || plan?.source_digest);
+    applyButton.hidden = false;
+    applyButton.disabled = !hasToken || !hasDigest;
+  }
+}
+
+function renderLaunchBoxReport(report) {
+  launchBoxState.preview = report;
+  launchBoxState.filter = 'all';
+  launchBoxState.page = 1;
+  renderPaginatedImportReport({
+    format: 'launchbox',
+    state: launchBoxState,
+    reportElement: $('launchboxReport'),
+    statusElement: $('launchboxStatus'),
+    applyButton: $('applyLaunchBox'),
+  });
 }
 
 async function previewLaunchBox() {
   const xmlPath = $('launchboxXmlPath')?.value.trim() || '';
   if (!xmlPath) return notify(t('metadata.launchbox_source_required'));
   const button = $('previewLaunchBox');
+  let options;
   try {
-    const options = collectLaunchBoxOptions();
+    options = collectLaunchBoxOptions();
+  } catch (error) {
+    notify(error.message);
+    return;
+  }
+  launchBoxState.controller?.abort();
+  const controller = new AbortController();
+  launchBoxState.controller = controller;
+  const gen = ++launchBoxState.generation;
+  try {
     if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
     const report = await api('/api/v2/import/launchbox/preview', {
-      method: 'POST', body: JSON.stringify({xml_path: xmlPath, options}),
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({xml_path: xmlPath, options}),
     });
-    launchBoxPreview = report;
+    if (gen !== launchBoxState.generation) return;
+    launchBoxState.options = options;
     renderLaunchBoxReport(report);
   } catch (error) {
-    launchBoxPreview = null;
-    const apply = $('applyLaunchBox');
-    if (apply) { apply.hidden = true; apply.disabled = true; }
+    if (error?.name === 'AbortError' || gen !== launchBoxState.generation) return;
+    invalidateLaunchBoxPreview();
     notify(error.message);
   } finally {
-    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    if (gen === launchBoxState.generation) {
+      launchBoxState.controller = null;
+      if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    }
   }
 }
 
 async function applyLaunchBox() {
   const xmlPath = $('launchboxXmlPath')?.value.trim() || '';
-  if (!xmlPath || !launchBoxPreview?.plan) return notify(t('metadata.launchbox_preview_required'));
+  const preview = launchBoxState.preview;
+  if (!xmlPath || !preview?.preview_token || !preview?.source_digest) {
+    return notify(t('metadata.launchbox_preview_required'));
+  }
   const button = $('applyLaunchBox');
-  // S50: this is the only bulk-mutating action in the app with no confirm
-  // dialog, and it rewrites the whole library from the user's XML. The plan is
-  // in hand, so the consequence can be stated exactly -- including the review
-  // list being a sample (S51), which is exactly the case a confirmation is for.
-  const planned = launchBoxPreview.plan?.operations?.length ?? 0;
+  const model = buildImportReviewModel(preview);
   const ok = await confirmAction({
     title: t('metadata.launchbox_confirm_title'),
     message: t('metadata.launchbox_confirm_message'),
     consequence: t('metadata.launchbox_confirm_consequence', {
-      total: planned,
-      added: launchBoxPreview.plan?.counts?.added ?? 0,
-      merged: launchBoxPreview.plan?.counts?.merged ?? 0,
+      total: model.operations.length,
+      added: model.counts.added,
+      merged: model.counts.merged,
+      excluded: model.counts.excluded,
+      duplicates: model.counts.duplicates,
+      malformed: model.counts.malformed,
     }),
     confirmLabel: t('metadata.launchbox_confirm_button'),
     destructive: true,
@@ -305,23 +570,24 @@ async function applyLaunchBox() {
   try {
     const options = collectLaunchBoxOptions();
     if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
+    const body = buildCompactApplyPayload(xmlPath, preview, options);
     const result = await api('/api/v2/import/launchbox/apply', {
       method: 'POST',
-      body: JSON.stringify({
-        xml_path: xmlPath,
-        plan: launchBoxPreview.plan,
-        preview_token: launchBoxPreview.preview_token,
-        options,
-      }),
+      body: JSON.stringify(body),
     });
-    launchBoxPreview = null;
-    if (button) button.hidden = true;
-    $('launchboxStatus').textContent = t('metadata.launchbox_applied', {added: result.added ?? 0, merged: result.merged ?? 0});
+    invalidateLaunchBoxPreview({keepStatus: true});
+    const status = $('launchboxStatus');
+    if (status) status.textContent = t('metadata.launchbox_applied', {added: result.added ?? 0, merged: result.merged ?? 0});
     await refresh();
   } catch (error) {
+    if (isStaleImportError(error)) {
+      invalidateLaunchBoxPreview({keepStatus: true});
+      const status = $('launchboxStatus');
+      if (status) status.textContent = t('metadata.import_stale_conflict');
+    }
     notify(error.message);
   } finally {
-    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    if (button) { button.disabled = !launchBoxState.preview; button.removeAttribute('aria-busy'); }
   }
 }
 
@@ -337,83 +603,87 @@ function bindLaunchBoxMigration() {
   if (apply) apply.onclick = applyLaunchBox;
   for (const id of ['launchboxXmlPath', 'launchboxSourceRoot', 'launchboxDestinationRoot', 'launchboxEmulatorMap', 'launchboxOverwrite']) {
     const control = $(id);
-    control?.addEventListener(control.type === 'checkbox' ? 'change' : 'input', invalidateLaunchBoxPreview);
+    control?.addEventListener(control.type === 'checkbox' ? 'change' : 'input', () => invalidateLaunchBoxPreview());
   }
 }
 
-function invalidateEsdePreview() {
-  esdePreview = null;
+function invalidateEsdePreview({keepStatus = false} = {}) {
+  esdeState.generation += 1;
+  esdeState.controller?.abort();
+  esdeState.controller = null;
+  esdeState.preview = null;
+  esdeState.options = {};
+  esdeState.filter = 'all';
+  esdeState.page = 1;
   const apply = $('applyEsde');
   if (apply) { apply.hidden = true; apply.disabled = true; }
   const report = $('esdeReport');
   if (report) { report.hidden = true; report.textContent = ''; }
   const status = $('esdeStatus');
-  if (status) status.textContent = '';
+  if (status && !keepStatus) status.textContent = '';
 }
 
 function renderEsdeReport(report) {
-  const reportElement = $('esdeReport');
-  const status = $('esdeStatus');
-  if (!reportElement || !status) return;
-  const counts = report?.counts || {};
-  const operations = Array.isArray(report?.operations) ? report.operations : [];
-  const summary = [
-    t('metadata.esde_found', {count: counts.found ?? counts.total_in_xml ?? 0}),
-    t('metadata.esde_add_count', {count: counts.added ?? 0}),
-    t('metadata.esde_merge_count', {count: counts.merged ?? 0}),
-    t('metadata.esde_skip_count', {count: counts.skipped_malformed ?? 0}),
-  ].join(' · ');
-  const rows = operations.slice(0, 50).map(operation => {
-    const game = operation.game || {};
-    const action = operation.action === 'merge' ? t('metadata.esde_merge') : t('metadata.esde_add');
-    const review = operation.review_fields?.length ? ` · ${t('metadata.esde_review')}: ${operation.review_fields.join(', ')}` : '';
-    return `<div class="detail-card"><strong>${escapeHtml(action)}</strong> ${escapeHtml(game.name || t('metadata.esde_unnamed'))}${escapeHtml(review)}</div>`;
-  }).join('');
-  const errors = (report?.errors || []).slice(0, 10);
-  // S51: same silent 50-row cut as the LaunchBox panel; both have to agree that
-  // the visible list is a sample, or "reviewed 50" means something different in
-  // each place.
-  const esdeHidden = Math.max(0, operations.length - 50);
-  const esdeOverflow = esdeHidden
-    ? `<p class="description" role="status">${escapeHtml(t('metadata.launchbox_more', {shown: Math.min(50, operations.length), total: operations.length}))}</p>`
-    : '';
-  reportElement.innerHTML = `<div class="detail-card"><strong>${escapeHtml(summary)}</strong>${errors.length ? `<p class="description">${escapeHtml(`${t('metadata.esde_errors')}: ${errors.join(' · ')}`)}</p>` : ''}</div>${rows || `<p class="description">${escapeHtml(t('metadata.esde_no_operations'))}</p>`}${esdeOverflow}`;
-  reportElement.hidden = false;
-  status.textContent = t('metadata.esde_preview_ready');
-  const apply = $('applyEsde');
-  if (apply) { apply.hidden = false; apply.disabled = !report?.preview_token; }
+  esdeState.preview = report;
+  esdeState.filter = 'all';
+  esdeState.page = 1;
+  renderPaginatedImportReport({
+    format: 'esde',
+    state: esdeState,
+    reportElement: $('esdeReport'),
+    statusElement: $('esdeStatus'),
+    applyButton: $('applyEsde'),
+  });
 }
 
 async function previewEsde() {
   const xmlPath = $('esdeXmlPath')?.value.trim() || '';
   if (!xmlPath) return notify(t('metadata.esde_source_required'));
   const button = $('previewEsde');
+  esdeState.controller?.abort();
+  const controller = new AbortController();
+  esdeState.controller = controller;
+  const gen = ++esdeState.generation;
   try {
     if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
-    const report = await api('/api/v2/import/esde/preview', {method: 'POST', body: JSON.stringify({xml_path: xmlPath})});
-    esdePreview = report;
+    const report = await api('/api/v2/import/esde/preview', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({xml_path: xmlPath, options: {}}),
+    });
+    if (gen !== esdeState.generation) return;
+    esdeState.options = {};
     renderEsdeReport(report);
   } catch (error) {
+    if (error?.name === 'AbortError' || gen !== esdeState.generation) return;
     invalidateEsdePreview();
     notify(error.message);
   } finally {
-    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    if (gen === esdeState.generation) {
+      esdeState.controller = null;
+      if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    }
   }
 }
 
 async function applyEsde() {
   const xmlPath = $('esdeXmlPath')?.value.trim() || '';
-  if (!xmlPath || !esdePreview?.preview_token) return notify(t('metadata.esde_preview_required'));
+  const preview = esdeState.preview;
+  if (!xmlPath || !preview?.preview_token || !preview?.source_digest) {
+    return notify(t('metadata.esde_preview_required'));
+  }
   const button = $('applyEsde');
-  // S50: same whole-library rewrite, same missing confirmation.
-  const counts = esdePreview.counts || esdePreview.plan?.counts || {};
+  const model = buildImportReviewModel(preview);
   const ok = await confirmAction({
     title: t('metadata.esde_confirm_title'),
     message: t('metadata.esde_confirm_message'),
     consequence: t('metadata.esde_confirm_consequence', {
-      total: esdePreview.operations?.length ?? counts.total ?? 0,
-      added: counts.added ?? 0,
-      merged: counts.merged ?? 0,
+      total: model.operations.length,
+      added: model.counts.added,
+      merged: model.counts.merged,
+      excluded: model.counts.excluded,
+      duplicates: model.counts.duplicates,
+      malformed: model.counts.malformed,
     }),
     confirmLabel: t('metadata.esde_confirm_button'),
     destructive: true,
@@ -421,15 +691,24 @@ async function applyEsde() {
   if (!ok) return;
   try {
     if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
-    const result = await api('/api/v2/import/esde/apply', {method: 'POST', body: JSON.stringify({xml_path: xmlPath, plan: esdePreview, preview_token: esdePreview.preview_token})});
-    esdePreview = null;
-    if (button) button.hidden = true;
-    $('esdeStatus').textContent = t('metadata.esde_applied', {added: result.added ?? result.counts?.added ?? 0, merged: result.merged ?? result.counts?.merged ?? 0});
+    const body = buildCompactApplyPayload(xmlPath, preview, esdeState.options || {});
+    const result = await api('/api/v2/import/esde/apply', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    invalidateEsdePreview({keepStatus: true});
+    const status = $('esdeStatus');
+    if (status) status.textContent = t('metadata.esde_applied', {added: result.added ?? result.counts?.added ?? 0, merged: result.merged ?? result.counts?.merged ?? 0});
     await refresh();
   } catch (error) {
+    if (isStaleImportError(error)) {
+      invalidateEsdePreview({keepStatus: true});
+      const status = $('esdeStatus');
+      if (status) status.textContent = t('metadata.import_stale_conflict');
+    }
     notify(error.message);
   } finally {
-    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+    if (button) { button.disabled = !esdeState.preview; button.removeAttribute('aria-busy'); }
   }
 }
 
@@ -441,7 +720,7 @@ function bindEsdeImport() {
   };
   if ($('previewEsde')) $('previewEsde').onclick = previewEsde;
   if ($('applyEsde')) $('applyEsde').onclick = applyEsde;
-  $('esdeXmlPath')?.addEventListener('input', invalidateEsdePreview);
+  $('esdeXmlPath')?.addEventListener('input', () => invalidateEsdePreview());
 }
 
-export { importFolder, importSteam, importHeroic, importEpic, importLutris, importGog, importEa, importUbisoft, importArcade, importPico8, importMsu1, importWhdload, importDroppedFolder, runStartupStorefrontImports, bindLaunchBoxMigration, bindEsdeImport };
+export { importFolder, importSteam, importHeroic, importEpic, importLutris, importGog, importEa, importUbisoft, importArcade, importPico8, importMsu1, importWhdload, importDroppedFolder, runStartupStorefrontImports, bindLaunchBoxMigration, bindEsdeImport, buildImportReviewModel, filterImportOperations, paginateImportRows, buildCompactApplyPayload };

@@ -6,7 +6,7 @@ import { setupDetailsPopup } from './details.js';
 import { initMigrationGate } from './migrate.js';
 import { openSettings, openProfiles, openThemes, openAchievements, openPlugins, health, openBackups, openFeature, bulkAction, saveFilter, savePreset, openPlaylists, createManualPlaylist, createFilterPlaylist, createNamedBackup, filterSettings, gracefulShutdown, loadTheme, addGamesToPlaylist } from './settings.js';
 import { importFolder, importSteam, importHeroic, importEpic, importLutris, importGog, importEa, importUbisoft, importArcade, importPico8, importMsu1, importWhdload, runStartupStorefrontImports, bindLaunchBoxMigration, bindEsdeImport } from './imports.js';
-import { watchMetadata } from './metadata.js';
+import { watchMetadata, openMigrationImport } from './metadata.js';
 import { openMediaManager } from './media.js';
 import { resetReaderFrame } from './reader.js';
 import { openSessions, openHistory, launch, connectSessionEvents, pollSessions } from './sessions.js';
@@ -120,6 +120,8 @@ window.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('app:palette-open-household', () => $('householdButton')?.click());
   document.addEventListener('app:palette-surprise', () => $('surpriseButton')?.click());
   document.addEventListener('app:palette-focus-search', () => $('sidebarSearch')?.focus());
+  document.addEventListener('app:palette-import-launchbox', () => openMigrationImport('launchbox', document.activeElement));
+  document.addEventListener('app:palette-import-esde', () => openMigrationImport('esde', document.activeElement));
 });
 // Scrub the token from browser history immediately after reading it: keep any
 // deeplink params, drop only 'token'.
@@ -461,6 +463,8 @@ window.addEventListener('DOMContentLoaded', () => {
           else if (action === 'heroic') importHeroic();
           else if (action === 'lutris') importLutris();
           else if (action === 'store') openStorefronts();
+          else if (action === 'launchbox') openMigrationImport('launchbox', button);
+          else if (action === 'esde') openMigrationImport('esde', button);
         });
       });
     }

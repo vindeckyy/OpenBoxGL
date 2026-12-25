@@ -444,6 +444,8 @@ def build_import_plan(
             if path:
                 path_by_key.setdefault(path, game)
     exclusions = _exclusions(opts, settings)
+    exclusions_digest = _digest(exclusions)
+    state_revision = _digest({"base_digest": base_digest, "exclusions_digest": exclusions_digest})
     operations: list[dict[str, Any]] = []
     normalized_rows: list[dict[str, Any]] = []
     seen_sources: set[str] = set()
@@ -491,13 +493,19 @@ def build_import_plan(
         "found": counts["total_in_xml"] - counts["excluded"],
         "would_import": counts["added"], "would_change": counts["merged"],
     })
-    token_payload = {"source_digest": source_digest, "options_digest": options_digest, "base_digest": base_digest}
+    token_payload = {
+        "source_digest": source_digest,
+        "options_digest": options_digest,
+        "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest,
+    }
     preview_token = _digest(token_payload)
     return {
         "schema_version": 1,
         "source": {"digest": source_digest, "bytes": parsed["source_bytes"], "label": parsed["source_label"]},
         "source_digest": source_digest, "options": normalized_options,
         "options_digest": options_digest, "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest, "state_revision": state_revision,
         "preview_token": preview_token, "counts": counts, "operations": operations,
         "emulator_ids": parsed["emulator_ids"], "errors": parsed["errors"],
         "unsupported_fields": parsed.get("unsupported_fields", []),
@@ -585,6 +593,36 @@ def apply_import_plan(
     return {"games": result_games, "counts": counts, "import_counts": counts}
 
 
+def apply_compact_import_plan(
+    parsed: dict[str, Any],
+    current_games: Any,
+    *,
+    preview_token: str,
+    source_digest: str,
+    state_revision: str | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Apply a compact reviewed LaunchBox submission after recomputing from source."""
+    if not isinstance(preview_token, str) or not preview_token.strip():
+        raise ValueError("preview_token is required for compact LaunchBox apply.")
+    if not isinstance(source_digest, str) or not source_digest.strip():
+        raise ValueError("source_digest is required for compact LaunchBox apply.")
+    if str(source_digest) != str(parsed.get("source_digest") or ""):
+        raise StaleImportPlan("LaunchBox XML changed since the preview; review it again.")
+    canonical = build_import_plan(parsed, current_games, options=options)
+    if state_revision is not None and str(state_revision) != str(canonical.get("state_revision") or ""):
+        raise StaleImportPlan("OpenBox library or exclusions changed since the LaunchBox preview; review it again.")
+    if str(preview_token) != str(canonical.get("preview_token") or ""):
+        raise StaleImportPlan("LaunchBox preview decisions changed; review them again.")
+    return apply_import_plan(
+        canonical,
+        current_games,
+        preview_token=preview_token,
+        source_digest=source_digest,
+        options=options,
+    )
+
+
 def apply_plan(*args, **kwargs):
     """Compatibility spelling for :func:`apply_import_plan`."""
     return apply_import_plan(*args, **kwargs)
@@ -599,7 +637,8 @@ def preview_import(xml_path: str | Path, existing_games: list[dict[str, Any]], o
         "unsupported_fields": plan["unsupported_fields"],
         "preview_games": plan["preview_games"], "preview_token": plan["preview_token"],
         "source_digest": plan["source_digest"], "base_digest": plan["base_digest"],
-        "options_digest": plan["options_digest"], "plan": plan,
+        "options_digest": plan["options_digest"], "exclusions_digest": plan["exclusions_digest"],
+        "state_revision": plan["state_revision"], "plan": plan,
     })
     return report
 

@@ -462,11 +462,22 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         }
     }
 
+    let exclusions = options
+        .get("import_exclusions")
+        .and_then(Value::as_array)
+        .or_else(|| options.get("exclusions").and_then(Value::as_array))
+        .or_else(|| settings.get("import_exclusions").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
     let overwrite = overwrite_set(options);
     let mut normalized = Vec::new();
     let mut operations = Vec::new();
+    let mut seen_identities: HashSet<String> = HashSet::new();
     let mut added = 0usize;
     let mut merged = 0usize;
+    let mut excluded_c = 0usize;
+    let mut dup_c = 0usize;
+    let mut skipped_c = 0usize;
 
     for row in &source_games {
         let mut game = row.as_object().cloned().unwrap_or_default();
@@ -504,6 +515,67 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         let imported = Value::Object(game.clone());
         normalized.push(imported.clone());
 
+        let is_excluded = exclusions.iter().any(|item| match item {
+            Value::String(s) => {
+                let t = s.trim();
+                !t.is_empty() && (t == ident || (!esde_id.is_empty() && t == esde_id))
+            }
+            Value::Array(a) if a.len() >= 2 => {
+                let s = a[0].as_str().unwrap_or("").trim().to_lowercase();
+                let eid = a[1].as_str().unwrap_or("").trim();
+                matches!(
+                    s.as_str(),
+                    "esde" | "es-de" | "esde_xml" | "esde_gamelist" | "esde_source"
+                ) && !eid.is_empty()
+                    && (eid == ident
+                        || (!esde_id.is_empty() && eid == esde_id)
+                        || path_key(eid) == path_key(&path_val))
+            }
+            Value::Object(m) => {
+                let s = m
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let eid = m
+                    .get("external_id")
+                    .or_else(|| m.get("esde_source_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                matches!(
+                    s.as_str(),
+                    "esde" | "es-de" | "esde_xml" | "esde_gamelist" | "esde_source"
+                ) && !eid.is_empty()
+                    && (eid == ident
+                        || (!esde_id.is_empty() && eid == esde_id)
+                        || path_key(eid) == path_key(&path_val))
+            }
+            _ => false,
+        });
+        if is_excluded {
+            excluded_c += 1;
+            operations.push(json!({
+                "action": "exclude",
+                "reason": "import_exclusion",
+                "source_id": ident,
+                "game": imported,
+            }));
+            continue;
+        }
+        if !seen_identities.insert(ident.clone()) {
+            dup_c += 1;
+            skipped_c += 1;
+            operations.push(json!({
+                "action": "skip",
+                "reason": "duplicate_source",
+                "source_id": ident,
+                "game": imported,
+            }));
+            continue;
+        }
+
         let tidx = by_ident
             .get(&ident)
             .or_else(|| by_path.get(&path_key(&path_val)))
@@ -512,6 +584,7 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
             added += 1;
             operations.push(json!({
                 "action": "add",
+                "source_id": ident,
                 "game": imported,
                 "changes": imported,
             }));
@@ -551,7 +624,9 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
             .unwrap_or_default();
         operations.push(json!({
             "action": "merge",
+            "source_id": ident,
             "target_game_id": target_id,
+            "target_index": tidx,
             "game": imported,
             "changes": Value::Object(changes),
             "review_fields": review.into_iter().collect::<Vec<_>>(),
@@ -560,14 +635,21 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
 
     let base_digest = canonical_json_digest(&Value::Array(existing_games));
     let options_digest = canonical_json_digest(options);
+    let exclusions_digest = canonical_json_digest(&Value::Array(exclusions));
+    let state_revision = canonical_json_digest(&json!({
+        "base_digest": base_digest,
+        "exclusions_digest": exclusions_digest,
+    }));
     let source_games_digest = canonical_json_digest(&Value::Array(source_games.clone()));
     let token = canonical_json_digest(&json!({
         "source_digest": source_digest,
         "source_games_digest": source_games_digest,
         "base_digest": base_digest,
         "options_digest": options_digest,
+        "exclusions_digest": exclusions_digest,
     }));
     let total = source_games.len();
+    let found = total.saturating_sub(excluded_c);
     json!({
         "schema_version": 1,
         "source": {
@@ -580,19 +662,69 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         "base_digest": base_digest,
         "options": options,
         "options_digest": options_digest,
+        "exclusions_digest": exclusions_digest,
+        "state_revision": state_revision,
         "preview_token": token,
         "counts": {
             "total_in_xml": total,
             "skipped_malformed": parsed.get("skipped").and_then(Value::as_u64).unwrap_or(0),
+            "excluded": excluded_c,
+            "duplicates": dup_c,
+            "skipped": skipped_c,
             "added": added,
             "merged": merged,
-            "found": total,
+            "found": found,
         },
         "operations": operations,
         "errors": parsed.get("errors").cloned().unwrap_or_else(|| json!([])),
         "normalized_games": normalized,
         "settings": settings,
     })
+}
+
+pub fn apply_compact_import_plan(
+    parsed: &Value,
+    state: &mut Value,
+    preview_token: &str,
+    source_digest: &str,
+    state_revision: Option<&str>,
+    options: &Value,
+) -> Result<Value, ApiError> {
+    if preview_token.trim().is_empty() || source_digest.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "preview_token and source_digest are required for compact ES-DE apply.",
+        )
+        .with_code("ESDE_INVALID_PLAN"));
+    }
+    if Some(source_digest) != parsed.get("source_digest").and_then(Value::as_str) {
+        return Err(ApiError::conflict(
+            "ES-DE gamelist changed since the preview; review it again.",
+        )
+        .with_code("ESDE_STALE_PLAN"));
+    }
+    let canonical = build_import_plan(parsed, state, options);
+    if let Some(rev) = state_revision
+        && Some(rev) != canonical.get("state_revision").and_then(Value::as_str)
+    {
+        return Err(ApiError::conflict(
+            "OpenBox library or exclusions changed since the ES-DE preview; review it again.",
+        )
+        .with_code("ESDE_STALE_PLAN"));
+    }
+    if canonical.get("preview_token").and_then(Value::as_str) != Some(preview_token) {
+        return Err(
+            ApiError::conflict("ES-DE preview decisions changed; review them again.")
+                .with_code("ESDE_STALE_PLAN"),
+        );
+    }
+    apply_import_plan(
+        &canonical,
+        state,
+        Some(preview_token),
+        Some(source_digest),
+        None,
+        options,
+    )
 }
 
 pub fn apply_import_plan(
@@ -619,7 +751,7 @@ pub fn apply_import_plan(
     };
     if canonical.get("preview_token").and_then(Value::as_str) != Some(expected.as_str()) {
         return Err(
-            ApiError::bad_request("ES-DE preview decisions changed; review them again.")
+            ApiError::conflict("ES-DE preview decisions changed; review them again.")
                 .with_code("ESDE_STALE_PLAN"),
         );
     }
@@ -627,14 +759,14 @@ pub fn apply_import_plan(
         && pt != expected
     {
         return Err(
-            ApiError::bad_request("ES-DE preview token is stale.").with_code("ESDE_STALE_PLAN")
+            ApiError::conflict("ES-DE preview token is stale.").with_code("ESDE_STALE_PLAN")
         );
     }
     if let Some(sd) = source_digest
         && Some(sd) != canonical.get("source_digest").and_then(Value::as_str)
     {
         return Err(
-            ApiError::bad_request("ES-DE gamelist changed since the preview.")
+            ApiError::conflict("ES-DE gamelist changed since the preview.")
                 .with_code("ESDE_STALE_PLAN"),
         );
     }
@@ -646,13 +778,15 @@ pub fn apply_import_plan(
     let cur_digest = canonical_json_digest(&Value::Array(current_games.clone()));
     if Some(cur_digest.as_str()) != canonical.get("base_digest").and_then(Value::as_str) {
         return Err(
-            ApiError::bad_request("OpenBox library changed since the ES-DE preview.")
+            ApiError::conflict("OpenBox library changed since the ES-DE preview.")
                 .with_code("ESDE_STALE_PLAN"),
         );
     }
     let mut result_games = current_games;
     let mut added = 0usize;
     let mut merged = 0usize;
+    let mut skipped = 0usize;
+    let mut excluded = 0usize;
     for op in canonical
         .get("operations")
         .and_then(Value::as_array)
@@ -671,15 +805,32 @@ pub fn apply_import_plan(
                     .get("target_game_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let pos = result_games.iter().position(|g| {
-                    g.get("game_id").and_then(Value::as_str) == Some(target_id)
-                        || g.get("id")
-                            .map(|v| v.to_string().trim_matches('"').to_owned())
-                            .as_deref()
-                            == Some(target_id)
-                });
+                let source_id = op.get("source_id").and_then(Value::as_str).unwrap_or("");
+                let pos = result_games
+                    .iter()
+                    .position(|g| {
+                        (!target_id.is_empty()
+                            && (g.get("game_id").and_then(Value::as_str) == Some(target_id)
+                                || g.get("id")
+                                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                                    .as_deref()
+                                    == Some(target_id)))
+                            || (!source_id.is_empty()
+                                && g.get("source_identity").and_then(Value::as_str)
+                                    == Some(source_id))
+                    })
+                    .or_else(|| {
+                        if target_id.is_empty() {
+                            op.get("target_index")
+                                .and_then(Value::as_u64)
+                                .map(|i| i as usize)
+                                .filter(|&i| i < result_games.len())
+                        } else {
+                            None
+                        }
+                    });
                 let Some(idx) = pos else {
-                    return Err(ApiError::bad_request(
+                    return Err(ApiError::conflict(
                         "An ES-DE merge target changed since the preview.",
                     )
                     .with_code("ESDE_STALE_PLAN"));
@@ -694,6 +845,8 @@ pub fn apply_import_plan(
                 }
                 merged += 1;
             }
+            Some("exclude") => excluded += 1,
+            Some("skip") => skipped += 1,
             _ => {}
         }
     }
@@ -702,7 +855,13 @@ pub fn apply_import_plan(
         .and_then(|c| c.get("found"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let counts = json!({"added": added, "merged": merged, "found": found});
+    let counts = json!({
+        "added": added,
+        "merged": merged,
+        "skipped": skipped,
+        "excluded": excluded,
+        "found": found,
+    });
     if let Some(obj) = state.as_object_mut() {
         obj.insert("games".into(), Value::Array(result_games));
         obj.insert("import_counts".into(), counts.clone());

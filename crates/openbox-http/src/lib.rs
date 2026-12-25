@@ -798,4 +798,474 @@ mod tests {
             json!({"snapshots": 1, "bytes": 128, "games": 1})
         );
     }
+
+    async fn post_json(
+        router: &axum::Router,
+        tok: &str,
+        uri: &str,
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", tok)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    async fn get_json(router: &axum::Router, tok: &str, uri: &str) -> (StatusCode, Value) {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    #[tokio::test]
+    async fn compact_import_apply_over_64kib_and_stale_or_malformed_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        // Build a LaunchBox XML with 250 games so the full preview plan JSON exceeds MAX_BODY (65,536 bytes).
+        let mut xml = String::from("<LaunchBox>");
+        for i in 0..250 {
+            xml.push_str(&format!(
+                "<Game><ID>lb-{i}</ID><Title>Large Library Game {i:04}</Title>\
+                 <ApplicationPath>C:\\Games\\SNES\\Game_{i:04}.sfc</ApplicationPath>\
+                 <Platform>SNES</Platform><CommandLine>evil-{i}</CommandLine></Game>"
+            ));
+        }
+        xml.push_str("</LaunchBox>");
+        let lb_path = dir.path().join("large_lb.xml");
+        std::fs::write(&lb_path, &xml).unwrap();
+
+        let opts = json!({"path_mappings": [{"source": "C:\\Games", "destination": "/roms"}]});
+        let (st, preview) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/preview",
+            &json!({"xml_path": lb_path.to_string_lossy(), "options": opts}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(preview["added"], json!(250));
+
+        // Prove the full plan exceeds the 65,536-byte HTTP body cap -> rejected cleanly (400 Request is too large)!
+        let full_body = serde_json::to_vec(&json!({
+            "xml_path": lb_path.to_string_lossy(),
+            "plan": preview["plan"],
+            "preview_token": preview["preview_token"],
+            "options": opts,
+        }))
+        .unwrap();
+        assert!(full_body.len() > crate::middleware::MAX_BODY);
+        let (st_oversized, body_oversized) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/apply",
+            &json!({
+                "xml_path": lb_path.to_string_lossy(),
+                "plan": preview["plan"],
+                "preview_token": preview["preview_token"],
+                "options": opts,
+            }),
+        )
+        .await;
+        assert_eq!(st_oversized, StatusCode::BAD_REQUEST);
+        assert!(
+            body_oversized["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("too large")
+        );
+
+        // Malformed compact requests MUST return 400 and NEVER fall through to unreviewed apply!
+        for bad in [
+            json!({"xml_path": lb_path.to_string_lossy(), "preview_token": preview["preview_token"]}),
+            json!({"xml_path": lb_path.to_string_lossy(), "source_digest": preview["source_digest"]}),
+            json!({"xml_path": lb_path.to_string_lossy(), "preview_token": "", "source_digest": preview["source_digest"]}),
+            json!({"xml_path": lb_path.to_string_lossy(), "plan": Value::Null}),
+            json!({"xml_path": lb_path.to_string_lossy(), "plan": {}}),
+            json!({"xml_path": lb_path.to_string_lossy(), "preview_token": preview["preview_token"], "source_digest": preview["source_digest"], "options": "bad"}),
+        ] {
+            let (bad_st, _) =
+                post_json(&router, &tok, "/api/v2/import/launchbox/apply", &bad).await;
+            assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                app.load_state().unwrap()["games"].as_array().unwrap().len(),
+                0
+            );
+        }
+
+        // Stale options -> 409 Conflict
+        let (st_opts, body_opts) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/apply",
+            &json!({
+                "xml_path": lb_path.to_string_lossy(),
+                "options": {"overwrite_fields": true},
+                "preview_token": preview["preview_token"],
+                "source_digest": preview["source_digest"],
+                "state_revision": preview["state_revision"],
+            }),
+        )
+        .await;
+        assert_eq!(st_opts, StatusCode::CONFLICT);
+        assert_eq!(body_opts["code"], json!("LAUNCHBOX_STALE_PLAN"));
+
+        // Stale exclusions via API -> 409 Conflict
+        let (ex_st, _) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/exclusions",
+            &json!({"source": "launchbox", "external_id": "lb-0"}),
+        )
+        .await;
+        assert_eq!(ex_st, StatusCode::OK);
+        let (st_excl, body_excl) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/apply",
+            &json!({
+                "xml_path": lb_path.to_string_lossy(),
+                "options": opts,
+                "preview_token": preview["preview_token"],
+                "source_digest": preview["source_digest"],
+                "state_revision": preview["state_revision"],
+            }),
+        )
+        .await;
+        assert_eq!(st_excl, StatusCode::CONFLICT);
+        assert_eq!(body_excl["code"], json!("LAUNCHBOX_STALE_PLAN"));
+        assert_eq!(
+            app.load_state().unwrap()["games"].as_array().unwrap().len(),
+            0
+        );
+
+        // Re-preview after exclusion change and apply via tiny compact body (< 1 KiB)!
+        let (st2, preview2) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/preview",
+            &json!({"xml_path": lb_path.to_string_lossy(), "options": opts}),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(preview2["added"], json!(249));
+        assert_eq!(preview2["excluded"], json!(1));
+        let compact_req = json!({
+            "xml_path": lb_path.to_string_lossy(),
+            "options": opts,
+            "preview_token": preview2["preview_token"],
+            "source_digest": preview2["source_digest"],
+            "state_revision": preview2["state_revision"],
+        });
+        assert!(serde_json::to_vec(&compact_req).unwrap().len() < 1024);
+        let (st_ok, res_ok) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/apply",
+            &compact_req,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(res_ok["added"], json!(249));
+        assert_eq!(res_ok["excluded"], json!(1));
+        let final_games = app.load_state().unwrap()["games"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(final_games.len(), 249);
+        assert!(final_games.iter().all(|g| g.get("launch").is_none()));
+        assert_eq!(final_games[0]["path"], json!("/roms/SNES/Game_0001.sfc"));
+
+        // Replaying the same compact apply after library changed -> 409 Conflict!
+        let (st_lib, body_lib) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/launchbox/apply",
+            &compact_req,
+        )
+        .await;
+        assert_eq!(st_lib, StatusCode::CONFLICT);
+        assert_eq!(body_lib["code"], json!("LAUNCHBOX_STALE_PLAN"));
+
+        // ES-DE compact apply + stale file rejection (409 ESDE_STALE_PLAN)
+        let mut exml = String::from("<gameList>");
+        for i in 0..250 {
+            exml.push_str(&format!(
+                "<game><id>es-{i}</id><path>/roms/es_{i:04}.zip</path><name>ESDE Game {i:04}</name></game>"
+            ));
+        }
+        exml.push_str("</gameList>");
+        let esde_path = dir.path().join("large_gamelist.xml");
+        std::fs::write(&esde_path, &exml).unwrap();
+        let (est, eprev) = post_json(
+            &router,
+            &tok,
+            "/api/v2/import/esde/preview",
+            &json!({"xml_path": esde_path.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(est, StatusCode::OK);
+        assert_eq!(eprev["counts"]["added"], json!(250));
+        let ecompact = json!({
+            "xml_path": esde_path.to_string_lossy(),
+            "options": {},
+            "preview_token": eprev["preview_token"],
+            "source_digest": eprev["source_digest"],
+            "state_revision": eprev["state_revision"],
+        });
+        assert!(serde_json::to_vec(&ecompact).unwrap().len() < 1024);
+
+        // Modify ES-DE file on disk -> 409 ESDE_STALE_PLAN
+        std::fs::write(&esde_path, format!("{exml} ")).unwrap();
+        let (est_stale, ebody_stale) =
+            post_json(&router, &tok, "/api/v2/import/esde/apply", &ecompact).await;
+        assert_eq!(est_stale, StatusCode::CONFLICT);
+        assert_eq!(ebody_stale["code"], json!("ESDE_STALE_PLAN"));
+
+        // Restore file and apply via compact payload -> 200 OK
+        std::fs::write(&esde_path, &exml).unwrap();
+        let (est_ok, eres_ok) =
+            post_json(&router, &tok, "/api/v2/import/esde/apply", &ecompact).await;
+        assert_eq!(est_ok, StatusCode::OK);
+        assert_eq!(eres_ok["added"], json!(250));
+    }
+
+    #[tokio::test]
+    async fn metadata_match_scope_library_2048_small_body_and_201_bulk_accept_http() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        // Build a local metadata DB with exact entries and 1 ambiguous pair.
+        let meta_dir = app.data_dir.join("metadata");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let zip_path = dir.path().join("lb.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("Metadata.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            let mut db_xml = String::from("<LaunchBox>");
+            for i in 0..20 {
+                db_xml.push_str(&format!(
+                    "<Game><DatabaseID>{}</DatabaseID><Name>Exact Title {i:04}</Name><Platform>Nintendo Entertainment System</Platform></Game>",
+                    5000 + i
+                ));
+            }
+            db_xml.push_str(
+                "<Game><DatabaseID>9001</DatabaseID><Name>Ambig Title</Name><Platform>Nintendo Entertainment System</Platform></Game>\
+                 <Game><DatabaseID>9002</DatabaseID><Name>Ambig Title (USA)</Name><Platform>Nintendo Entertainment System</Platform></Game>\
+                 </LaunchBox>",
+            );
+            zw.write_all(db_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        openbox_metadata::lbdb::build_database(&zip_path, &meta_dir.join("launchbox.db")).unwrap();
+
+        // Populate 2,048 games with generated 32-char IDs (where {"game_ids":[...]} would exceed 65,536 bytes!).
+        let mut games = Vec::with_capacity(2048);
+        for i in 0..2048 {
+            let gid = format!("gen-{i:028}");
+            let name = if i < 20 {
+                format!("Exact Title {i:04}")
+            } else if i == 20 {
+                "Ambig Title".to_owned()
+            } else {
+                format!("Unmatched Game {i:04}")
+            };
+            games.push(json!({"game_id": gid, "name": name, "platform": "NES"}));
+        }
+        let mut state = openbox_core::default_state();
+        state["games"] = Value::Array(games);
+        app.store.save(&state).unwrap();
+
+        // Validation: missing scope + empty selection -> 400; mutually exclusive scope -> 400
+        for bad in [
+            json!({}),
+            json!({"game_ids": []}),
+            json!({"scope": "invalid"}),
+            json!({"scope": "library", "game_ids": ["g1"]}),
+            json!({"scope": "library", "game_ids": []}),
+            json!({"scope": "library", "import_batch_id": "b1"}),
+        ] {
+            let (st, _) = post_json(&router, &tok, "/api/v2/metadata/matches/preview", &bad).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+        }
+
+        // Valid scope="library" request body is tiny (19 bytes < 65,536 bytes)!
+        let req_body = json!({"scope": "library"});
+        assert!(serde_json::to_vec(&req_body).unwrap().len() < 64);
+        let (st, queued) =
+            post_json(&router, &tok, "/api/v2/metadata/matches/preview", &req_body).await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert_eq!(queued["scope"], json!("library"));
+        assert_eq!(queued["target_count"], json!(2048));
+        let pid = queued["preview_id"].as_str().unwrap().to_owned();
+
+        // Poll until the background job finishes
+        let mut doc = Value::Null;
+        for _ in 0..100 {
+            let (gst, gbody) = get_json(
+                &router,
+                &tok,
+                &format!("/api/v2/metadata/matches/preview?preview_id={pid}"),
+            )
+            .await;
+            assert_eq!(gst, StatusCode::OK);
+            doc = gbody;
+            if doc["state"] == json!("ready") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(doc["state"], json!("ready"));
+        assert_eq!(doc["job_id"], queued["job_id"]);
+        assert_eq!(doc["counts"]["auto_applied"], json!(20));
+        assert_eq!(doc["counts"]["exact_review"], json!(1));
+        assert_eq!(doc["counts"]["total"], json!(2048));
+        assert_eq!(doc["counts"]["pending"], json!(0));
+
+        // Verify actual committed library records match committed count!
+        let saved = app.load_state().unwrap();
+        let saved_games = saved["games"].as_array().unwrap();
+        let linked = saved_games
+            .iter()
+            .filter(|g| g.get("launchbox_db_id").and_then(Value::as_str).is_some())
+            .count();
+        assert_eq!(linked, 20);
+        // Ambiguous game was NOT auto-applied!
+        assert!(saved_games[20].get("launchbox_db_id").is_none());
+
+        // Fast 1-game preview submissions never race job_id persistence against worker completion
+        let first_gid = saved_games[0]["game_id"].as_str().unwrap().to_owned();
+        for _ in 0..5 {
+            let (fst, fq) = post_json(
+                &router,
+                &tok,
+                "/api/v2/metadata/matches/preview",
+                &json!({"game_ids": [&first_gid]}),
+            )
+            .await;
+            assert_eq!(fst, StatusCode::ACCEPTED);
+            let fpid = fq["preview_id"].as_str().unwrap();
+            let mut fdoc = Value::Null;
+            for _ in 0..100 {
+                let (gst, gbody) = get_json(
+                    &router,
+                    &tok,
+                    &format!("/api/v2/metadata/matches/preview?preview_id={fpid}"),
+                )
+                .await;
+                assert_eq!(gst, StatusCode::OK);
+                fdoc = gbody;
+                if fdoc["state"] == json!("ready") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(fdoc["state"], json!("ready"));
+            assert_eq!(fdoc["job_id"], fq["job_id"]);
+            assert_eq!(fdoc["counts"]["already_matched"], json!(1));
+        }
+
+        // HTTP 201-item review leaving exactly 1 undecided after accepting 200
+        let mut items_map = serde_json::Map::new();
+        for i in 1..=201 {
+            let gid = format!("r-{i:03}");
+            items_map.insert(
+                gid.clone(),
+                json!({
+                    "game_id": gid,
+                    "class": "likely",
+                    "score": {"title_similarity": 0.95, "token_overlap": 0.9, "platform_exact": true, "reasons": []},
+                    "current": {"title": format!("G {i}"), "platform": "NES"},
+                    "proposed": {"database_id": format!("{}", 7000 + i), "title": format!("G {i}"), "platform": "NES"},
+                    "alternatives": [],
+                }),
+            );
+        }
+        let p201 = json!({
+            "preview_id": "http201",
+            "revision": 1,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "state": "ready",
+            "cancelled": false,
+            "job_id": Value::Null,
+            "scope": "library",
+            "target_count": 201,
+            "game_ids": [],
+            "import_batch_id": "",
+            "counts": {"auto_applied": 0, "exact_review": 0, "likely": 201, "possible": 0, "unmatched": 0},
+            "items": Value::Object(items_map),
+            "decisions": {},
+            "auto_applied": [],
+        });
+        openbox_metadata::lbdb::save_match_preview(&app.data_dir, &p201).unwrap();
+
+        let (ist1, ipage1) = get_json(
+            &router,
+            &tok,
+            "/api/v2/metadata/matches/items?preview_id=http201&class=likely&limit=200&undecided=1",
+        )
+        .await;
+        assert_eq!(ist1, StatusCode::OK);
+        assert_eq!(ipage1["items"].as_array().unwrap().len(), 200);
+        let d_batch: Vec<Value> = ipage1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| json!({"game_id": it["game_id"], "action": "accept", "database_id": null}))
+            .collect();
+        let (dst1, dres1) = post_json(
+            &router,
+            &tok,
+            "/api/v2/metadata/matches/decisions",
+            &json!({"preview_id": "http201", "revision": 1, "items": d_batch}),
+        )
+        .await;
+        assert_eq!(dst1, StatusCode::OK);
+        assert_eq!(dres1["accepted"], json!(200));
+        assert_eq!(dres1["revision"], json!(2));
+        assert_eq!(dres1["undecided_counts"]["likely"], json!(1));
+
+        let (ist2, ipage2) = get_json(
+            &router,
+            &tok,
+            "/api/v2/metadata/matches/items?preview_id=http201&class=likely&limit=200&undecided=1",
+        )
+        .await;
+        assert_eq!(ist2, StatusCode::OK);
+        assert_eq!(ipage2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(ipage2["total"], json!(1));
+        assert!(ipage2["next_cursor"].is_null());
+    }
 }
