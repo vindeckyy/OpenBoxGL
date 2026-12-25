@@ -26,9 +26,13 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::defs::{load_adapters, resolve_launch};
+use crate::defs::{effective_launch_inputs, load_adapters, resolve_launch};
 use crate::gamescope::wrap_launch_command;
 use crate::perf::{apply_perf_profile, effective_profile_name, restore_perf_profile};
+use crate::resume::{
+    ArmedResumeLaunch, CaptureLimits, ResumeRequest, arm_resume_launch, cleanup_aborted_staging,
+    collect_resume_capture, is_pre_armed_resume_extra_args, merge_pre_armed_extra_args,
+};
 use crate::tracking::{
     TrackingPolicy, WaitControl, close_store_client, prepare_tracking, wait_for_session_exit,
 };
@@ -459,6 +463,35 @@ pub fn start_game_with_options(
     stable_game_id: &str,
     options: LaunchOptions,
 ) -> Result<Value, ApiError> {
+    start_game_internal(
+        app,
+        index,
+        stable_game_id,
+        ResumeRequest::CleanPlay,
+        options,
+    )
+}
+
+/// Unified single-launch entry point for explicit Quick Resume (`Latest`, `File`, `Moment`)
+/// and Clean Play (`CleanPlay`). Revalidates and arms Quick Resume once under the atomic
+/// launch reservation before Gamescope/wrappers, and promotes captures only on confirmed clean exit.
+pub fn start_game_with_resume(
+    app: &Arc<AppState>,
+    index: usize,
+    stable_game_id: &str,
+    resume_request: ResumeRequest,
+    options: LaunchOptions,
+) -> Result<Value, ApiError> {
+    start_game_internal(app, index, stable_game_id, resume_request, options)
+}
+
+fn start_game_internal(
+    app: &Arc<AppState>,
+    index: usize,
+    stable_game_id: &str,
+    resume_request: ResumeRequest,
+    options: LaunchOptions,
+) -> Result<Value, ApiError> {
     // Phase 1: Read-only target resolution (no PROCESS lock held).
     let state = app
         .load_state()
@@ -537,26 +570,94 @@ pub fn start_game_with_options(
     }
     let mut pending_guard = PendingLaunchGuard::new(app, &gid, &launch_id);
 
-    // Phase 3: Launch preparation & pre-launch tracking baseline (outside PROCESS lock).
+    // Phase 3: Launch preparation, single-path Quick Resume arming/validation (under
+    // reservation, BEFORE Gamescope/wrappers), and pre-launch tracking baseline (outside PROCESS lock).
     let profiles = state
         .get("profiles")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
-    let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
-    let mut plan = resolve_launch(&game, &profiles, &adapters, &app.data_dir, Some(&state))
-        .map_err(ApiError::bad_request)?;
-    if !options.extra_args.is_empty() {
-        plan.args.extend(options.extra_args.iter().cloned());
+    let settings_map = state
+        .get("settings")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let settings = Value::Object(settings_map.clone());
+    let is_explicit_resume = !matches!(resume_request, ResumeRequest::CleanPlay);
+    if is_explicit_resume
+        && !settings_map
+            .get("quick_resume_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        return Err(ApiError::new(
+            400,
+            "QUICK_RESUME_DISABLED",
+            "Quick Resume is disabled in Settings.",
+        ));
     }
-    let final_args = wrap_launch_command(&plan.args, &game, &settings);
+
+    let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
+    let (eff_game, eff_profiles, extra_platform_args) =
+        effective_launch_inputs(&game, &profiles, &settings_map);
+    let mut plan = resolve_launch(
+        &eff_game,
+        &eff_profiles,
+        &adapters,
+        &app.data_dir,
+        Some(&state),
+    )
+    .map_err(|msg| {
+        if is_explicit_resume {
+            ApiError::new(400, "RESUME_PATH_MISSING", msg)
+        } else {
+            ApiError::bad_request(msg)
+        }
+    })?;
+    if !extra_platform_args.is_empty() {
+        plan.args.extend(extra_platform_args);
+    }
+
+    let pre_armed_resume =
+        !is_explicit_resume && is_pre_armed_resume_extra_args(&options.extra_args, &app.data_dir);
+    let (armed_launch, resumed_from_state, resumed_state_file, resumed_capture_id) =
+        if pre_armed_resume {
+            plan.args = merge_pre_armed_extra_args(&plan.args, &options.extra_args);
+            (None, false, None, None)
+        } else {
+            let armed_res = arm_resume_launch(
+                &plan,
+                &eff_game,
+                &settings_map,
+                Some(&state),
+                &app.data_dir,
+                &launch_id,
+                resume_request,
+            )
+            .map_err(|e| e.into_api_error())?;
+            plan.args = armed_res.args;
+            plan.warnings.extend(armed_res.warnings);
+            if !options.extra_args.is_empty() {
+                plan.args.extend(options.extra_args.iter().cloned());
+            }
+            (
+                armed_res.armed,
+                armed_res.resumed_from_state,
+                armed_res.state_file,
+                armed_res.capture_id,
+            )
+        };
+
+    let final_args = wrap_launch_command(&plan.args, &eff_game, &settings);
     if final_args.is_empty() {
+        if let Some(ref armed) = armed_launch {
+            cleanup_aborted_staging(armed);
+        }
         return Err(ApiError::bad_request("Empty launch command."));
     }
 
     let baseline = prepare_tracking(
-        &game,
+        &eff_game,
         &settings,
         &final_args,
         &plan.cwd,
@@ -564,7 +665,7 @@ pub fn start_game_with_options(
     );
     let tracking_mode_name = baseline.config.mode.clone();
 
-    let profile_name = effective_profile_name(&game, &profiles);
+    let profile_name = effective_profile_name(&eff_game, &eff_profiles);
     let perf_applied = apply_perf_profile(&profile_name, &state);
     let lease = Arc::new(PerfLease::new(profile_name.clone(), perf_applied));
 
@@ -587,6 +688,9 @@ pub fn start_game_with_options(
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some(ref armed) = armed_launch {
+                cleanup_aborted_staging(armed);
+            }
             lease.restore(app, Some(&state));
             return Err(ApiError::bad_request(format!(
                 "Could not launch {game_name}: {e}"
@@ -622,6 +726,8 @@ pub fn start_game_with_options(
     let control_sup = Arc::clone(&control);
     let done_sup = Arc::clone(&done);
     let child_slot_sup = Arc::clone(&child_slot);
+    let armed_for_abort = armed_launch.clone();
+    let armed_sup = armed_launch;
 
     if let Err(err) = std::thread::Builder::new()
         .name(format!("openbox-session-{lid_sup}"))
@@ -635,6 +741,9 @@ pub fn start_game_with_options(
                 let _ = terminate_process_tree(pid, false, Some(pgid));
                 let _ = terminate_process_tree(pid, true, Some(pgid));
                 let _ = child.wait();
+                if let Some(ref armed) = armed_sup {
+                    cleanup_aborted_staging(armed);
+                }
                 lease_sup.restore(&app_sup, None);
                 let _ = pause_tracker_take_duration(&lid_sup);
                 remove_session_control(&lid_sup);
@@ -661,6 +770,7 @@ pub fn start_game_with_options(
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &shots_sup,
+                armed_launch: armed_sup.as_ref(),
             });
             mark_done(&done_sup);
         })
@@ -669,6 +779,9 @@ pub fn start_game_with_options(
         let _ = terminate_process_tree(pid, true, Some(pgid));
         if let Some(mut unspawned_child) = child_slot.lock().take() {
             let _ = unspawned_child.wait();
+        }
+        if let Some(ref armed) = armed_for_abort {
+            cleanup_aborted_staging(armed);
         }
         lease.restore(app, Some(&state));
         return Err(ApiError::bad_request(format!(
@@ -794,7 +907,7 @@ pub fn start_game_with_options(
     // Supervisor may now observe child exit and publish completion strictly after start.
     start_gate.signal_ready();
 
-    Ok(json!({
+    let mut resp = json!({
         "launch_id": launch_id,
         "pid": pid,
         "game_id": gid,
@@ -802,7 +915,17 @@ pub fn start_game_with_options(
         "precedence": plan.precedence,
         "tracking_mode": tracking_mode_name,
         "warnings": plan.warnings,
-    }))
+        "resumed_from_state": resumed_from_state,
+    });
+    if let Some(obj) = resp.as_object_mut() {
+        if let Some(sf) = resumed_state_file {
+            obj.insert("state_file".into(), Value::String(sf));
+        }
+        if let Some(cid) = resumed_capture_id {
+            obj.insert("capture_id".into(), Value::String(cid));
+        }
+    }
+    Ok(resp)
 }
 
 struct FinalizeArgs<'a> {
@@ -816,6 +939,7 @@ struct FinalizeArgs<'a> {
     seconds: i64,
     lease: Option<&'a PerfLease>,
     shots_before: &'a HashSet<String>,
+    armed_launch: Option<&'a ArmedResumeLaunch>,
 }
 
 /// Single-owner finalization path per `launch_id` shared by live supervisors,
@@ -832,6 +956,7 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         seconds,
         lease,
         shots_before,
+        armed_launch,
     } = args;
 
     if !app.claim_session_finalizer(launch_id) {
@@ -1021,6 +1146,23 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
         close_store_client(game, &settings);
     }
 
+    // Collect Quick Resume capture outside all locks: promotes a new atomic generation ONLY on
+    // confirmed clean exit (`outcome.is_clean()`), preserving the previous good state on any
+    // failed, signaled, timed-out, unobserved, ambiguous, or shutdown exit (B3).
+    let checkpoint_outcome = if let (Some(armed), Some(game)) = (armed_launch, game_opt) {
+        let settings_map = settings.as_object().cloned().unwrap_or_default();
+        Some(collect_resume_capture(
+            armed,
+            &settings_map,
+            game,
+            &app.data_dir,
+            outcome.is_clean(),
+            CaptureLimits::default(),
+        ))
+    } else {
+        None
+    };
+
     // Invoke registered post-session hook (e.g. Save Vault / ZIP on close) outside all locks.
     // Runs even when history/recap are disabled so explicit save protection is preserved;
     // receives exact `outcome` so unreliable/ambiguous/timeout exits skip automatic backups.
@@ -1092,6 +1234,11 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
                 "clip": static_dir.join("clips.js").is_file(),
             },
         });
+        if let Some(ref cp) = checkpoint_outcome
+            && let Some(recap_obj) = recap.as_object_mut()
+        {
+            recap_obj.insert("checkpoint".into(), cp.to_recap_checkpoint());
+        }
         if let Some(Value::Object(extras)) = hook_extras
             && let Some(recap_obj) = recap.as_object_mut()
         {
@@ -1460,6 +1607,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
                 seconds,
                 lease: Some(&lease_sup),
                 shots_before: &empty_shots,
+                armed_launch: None,
             });
             mark_done(&done_sup);
         })
@@ -1485,6 +1633,7 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
             seconds: 0,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            armed_launch: None,
         });
     }
 }
@@ -1649,6 +1798,7 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
             seconds,
             lease: Some(&lease),
             shots_before: &empty_shots,
+            armed_launch: None,
         });
     }
 
@@ -1815,6 +1965,7 @@ mod tests {
             seconds: 45,
             lease: None,
             shots_before: &empty_shots,
+            armed_launch: None,
         });
         let after = app.load_state().unwrap();
         assert_eq!(

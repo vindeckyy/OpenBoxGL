@@ -1132,6 +1132,13 @@ def arm_resume_launch(
             if machine:
                 expected_output_rel = f"{machine}/auto.sta"
                 _remove_unreferenced_scratch(sdir, expected_output_rel, previous_file)
+                if _safe_state_file(sdir, expected_output_rel) is not None:
+                    return _noop_arm(
+                        args,
+                        [
+                            "Quick Resume capture was left off on Clean Play because an active MAME auto.sta is still present and -autosave would auto-load it."
+                        ],
+                    )
 
         needs_cfg = _needs_config(state_cfg["capture"])
         base_lines, unreadable_cfgs = (

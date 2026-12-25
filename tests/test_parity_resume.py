@@ -808,6 +808,26 @@ class CollectStateTests(unittest.TestCase):
         self.assertFalse(no_save["captured"])
         self.assertEqual(no_save["reason"], "no-new-state")
 
+        # Legacy pre-3.2 state.json pointing directly to pacman/auto.sta: Clean Play omits -autosave
+        # so clean boot never silently auto-loads or clobbers the legacy file.
+        _write(sdir / "pacman" / "auto.sta", b"LEGACY-MAME-AUTO")
+        (sdir / "state.json").write_text(json.dumps({
+            "schema_version": 1,
+            "game_id": game["game_id"],
+            "adapter_id": "t1-mame",
+            "emulator_version": parity_resume.emulator_fingerprint(mame_adapter),
+            "kind": "adapter-cli",
+            "file": "pacman/auto.sta",
+            "capture_id": "legacy-mame",
+        }), encoding="utf-8")
+        leg = parity_resume.arm_resume_launch(
+            game, ["/bin/mame", "pacman"], profiles={}, settings={}, resume=False, data_parent=self.data_parent
+        )
+        self.assertIsNone(leg["armed"])
+        self.assertNotIn("-autosave", leg["args"])
+        self.assertTrue(leg["warnings"])
+        self.assertEqual((sdir / "pacman" / "auto.sta").read_bytes(), b"LEGACY-MAME-AUTO")
+
     def test_scummvm_style_files_stay_in_place(self):
         scumm_adapter = dict(self.adapter)
         scumm_adapter["adapter_id"] = "t1-scumm"

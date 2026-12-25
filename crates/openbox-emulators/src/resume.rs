@@ -256,6 +256,7 @@ impl CaptureOutcome {
                 "reason": "",
                 "captured_at": if cat.is_empty() { Value::Null } else { json!(cat) },
                 "from_this_launch": true,
+                "preserved_previous": self.preserved_previous,
             });
         }
         let status = match self.reason.as_str() {
@@ -272,6 +273,7 @@ impl CaptureOutcome {
             "reason": self.reason,
             "captured_at": Value::Null,
             "from_this_launch": false,
+            "preserved_previous": self.preserved_previous,
         })
     }
 }
@@ -1591,6 +1593,65 @@ fn apply_rendered_state_args(
     out
 }
 
+/// Remove any scratch staged files created during `arm_resume_launch` when launch aborts
+/// before the emulator starts (never deletes `previous_file`, `generations/`, or `moments/`).
+pub fn cleanup_aborted_staging(armed: &ArmedResumeLaunch) {
+    for staged in &armed.staged_files {
+        remove_unreferenced_scratch(&armed.state_dir, staged, armed.previous_file.as_deref());
+    }
+}
+
+/// Detect whether legacy `extra_args` passed to `start_game_with_extra_args` (such as
+/// `moments.rs` calling `inject_resume_args` ahead of launch) already contain pre-armed
+/// Quick Resume arguments targeting `<data_dir>/resume_states`.
+pub fn is_pre_armed_resume_extra_args(extra_args: &[String], data_dir: &Path) -> bool {
+    if extra_args.is_empty() {
+        return false;
+    }
+    let root = data_dir.join(RESUME_DIRNAME);
+    let root_str = root.to_string_lossy();
+    let root_canon = fs::canonicalize(&root).ok();
+    let root_canon_str = root_canon
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    extra_args.iter().any(|arg| {
+        if !root_str.is_empty() && arg.contains(root_str.as_ref()) {
+            return true;
+        }
+        if let Some(ref c) = root_canon_str
+            && !c.is_empty()
+            && arg.contains(c.as_str())
+        {
+            return true;
+        }
+        false
+    })
+}
+
+/// Merge pre-armed `extra_args` (e.g. from `moments.rs`) into `base_args`, preserving any
+/// managed RetroArch `--appendconfig` already present on `base_args`.
+pub fn merge_pre_armed_extra_args(base_args: &[String], extra_args: &[String]) -> Vec<String> {
+    let mut out = base_args.to_vec();
+    let mut i = 0;
+    while i < extra_args.len() {
+        if extra_args[i] == "--appendconfig"
+            && let Some(val) = extra_args.get(i + 1)
+        {
+            out = crate::settings::attach_appendconfig(&out, Path::new(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = extra_args[i].strip_prefix("--appendconfig=") {
+            out = crate::settings::attach_appendconfig(&out, Path::new(val));
+            i += 1;
+            continue;
+        }
+        out.push(extra_args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// Extract only the state-specific extra arguments introduced by `arm_resume_launch` relative to
 /// `plan.args`. Used by callers bridging through `start_game_with_extra_args` until `launch_engine`
 /// consumes `ArmedLaunchResult::args` directly.
@@ -2353,6 +2414,23 @@ pub fn arm_resume_launch_with_options(
             } else if mame_adapter && let Some(machine) = mame_machine_for(game, None, None) {
                 let auto_rel = format!("{machine}/auto.sta");
                 remove_unreferenced_scratch(&sdir, &auto_rel, previous_file.as_deref());
+                // MAME `-autosave` both saves on exit AND auto-loads `<machine>/auto.sta` on start.
+                // If `<machine>/auto.sta` still exists (e.g. a legacy pre-3.2 `state.json` directly
+                // references it instead of `generations/`), leave `-autosave` off on Clean Play so
+                // clean boot never silently auto-loads an old state.
+                if safe_state_file(&sdir, &auto_rel).is_some() {
+                    warnings.push(
+                        "Quick Resume capture was left off on Clean Play because an active MAME auto.sta is still present and -autosave would auto-load it.".to_owned(),
+                    );
+                    return Ok(ArmedLaunchResult {
+                        args: plan.args.clone(),
+                        armed: None,
+                        warnings,
+                        resumed_from_state: false,
+                        state_file: None,
+                        capture_id: None,
+                    });
+                }
                 expected_output_rel = Some(auto_rel);
             }
 

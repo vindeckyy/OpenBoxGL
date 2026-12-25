@@ -3,12 +3,11 @@
 use axum::http::StatusCode;
 use axum::response::Response;
 use openbox_core::ApiError;
-use openbox_emulators::defs::{effective_launch_inputs, load_adapters, resolve_launch};
+use openbox_emulators::defs::load_adapters;
 use openbox_emulators::resume::{
-    ResumeRequest, arm_resume_launch, discard_resume_state, extra_args_delta, resume_status,
-    validate_resume_slot,
+    ResumeRequest, discard_resume_state, resume_status, validate_resume_slot,
 };
-use openbox_emulators::start_game_with_extra_args;
+use openbox_emulators::{LaunchOptions, start_game_with_resume};
 use serde_json::{Map, Value, json};
 
 use crate::handlers::projection::find_game_index_in_state;
@@ -120,105 +119,30 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .unwrap_or("")
                 .to_owned();
 
-            // Check active session conflict before staging any resume files.
-            if !stable_id.is_empty() {
-                let reg = ctx.app.registry.lock();
-                if reg.running.values().any(|s| {
-                    s.get("stable_game_id").and_then(Value::as_str) == Some(stable_id.as_str())
-                }) {
-                    return Some(api_error_response(
-                        &ApiError::new(
-                            409,
-                            "LAUNCH_ALREADY_ACTIVE",
-                            "This game is already running.",
-                        ),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            }
-
-            let settings = state
-                .get("settings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let profiles = state
-                .get("profiles")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let adapters = load_adapters(&ctx.app.root_dir, Some(&ctx.app.data_dir));
             let allow_stale = bool_field(payload, "allow_stale");
 
-            // Check disabled / missing-path upfront before resolving launch plan.
-            if !settings
-                .get("quick_resume_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-            {
-                return Some(api_error_response(
-                    &ApiError::new(
-                        400,
-                        "QUICK_RESUME_DISABLED",
-                        "Quick Resume is disabled in Settings.",
-                    ),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            let (eff_game, eff_profiles, _) = effective_launch_inputs(&game, &profiles, &settings);
-            let plan = match resolve_launch(
-                &eff_game,
-                &eff_profiles,
-                &adapters,
-                &ctx.app.data_dir,
-                Some(&state),
-            ) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return Some(api_error_response(
-                        &ApiError::new(400, "RESUME_PATH_MISSING", msg),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            };
-
-            let armed = match arm_resume_launch(
-                &plan,
-                &eff_game,
-                &settings,
-                Some(&state),
-                &ctx.app.data_dir,
-                "",
+            // Route directly through `launch_engine::start_game_with_resume` so all Quick Resume
+            // validation (`expected_capture_id`, integrity, staleness, slot, Hardcore, legacy `-s`,
+            // custom-launch precedence), staging, and wrapping happen ONCE under the atomic launch
+            // reservation with no TOCTOU window.
+            match start_game_with_resume(
+                &ctx.app,
+                idx,
+                &stable_id,
                 ResumeRequest::Latest {
                     expected_capture_id,
                     allow_stale,
                 },
+                LaunchOptions::default(),
             ) {
-                Ok(res) => res,
-                Err(err) => {
-                    return Some(api_error_response(
-                        &err.into_api_error(),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            };
-
-            let state_file = armed.state_file.clone().unwrap_or_default();
-            let capture_id = armed.capture_id.clone().unwrap_or_default();
-            let extra_args = extra_args_delta(&plan.args, &armed.args);
-            match start_game_with_extra_args(&ctx.app, idx, &stable_id, &extra_args) {
                 Ok(entry) => Some(json_response(
                     StatusCode::OK,
                     &json!({
                         "ok": true,
                         "resumed_from_state": true,
                         "launch_id": entry.get("launch_id").and_then(Value::as_str).unwrap_or(""),
-                        "state_file": state_file,
-                        "capture_id": capture_id,
+                        "state_file": entry.get("state_file").and_then(Value::as_str).unwrap_or(""),
+                        "capture_id": entry.get("capture_id").and_then(Value::as_str).unwrap_or(""),
                     }),
                     ctx.instance,
                 )),
