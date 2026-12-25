@@ -183,6 +183,18 @@
     "179:a-sealed-player-s-log-time-capsule-is-queried-before-its-unl",
     "180:a-player-s-log-time-capsule-unlocks-once-and-the-system-cloc",
     "181:backlog-itinerary-plans-against-custom-progress-values-aband",
-    "182:library-of-50-000-games-opened-and-written-on-the-rust-backe"
+    "182:library-of-50-000-games-opened-and-written-on-the-rust-backe",
+    "183:a-launcher-wrapper-or-uri-opener-exits-early-while-the-child",
+    "184:pid-reuse-a-pre-existing-process-or-an-unobserved-discovery-",
+    "185:session-recap-privacy-toggles-track-session-history-or-sessi",
+    "186:a-legacy-retroarch-yaml-override-or-older-signed-definition-",
+    "187:a-quick-resume-checkpoint-is-corrupt-stale-retroachievements",
+    "188:mame-normal-play-vs-explicit-quick-resume-load-with-nested-s",
+    "189:save-vault-restore-encounters-a-corrupted-payload-partial-fi",
+    "190:a-save-vault-backup-or-restore-overlaps-a-running-session-or",
+    "191:continue-shelf-pin-mutations-race-across-tabs-exceed-6-pins-",
+    "192:a-moment-bookmark-is-pinned-while-rolling-checkpoints-rotate",
+    "193:a-launchbox-xml-or-es-de-gamelist-plan-exceeds-64-kib-or-goe",
+    "194:whole-library-metadata-matching-runs-on-a-large-library-scop"
   ]
 }

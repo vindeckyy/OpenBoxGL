@@ -41,6 +41,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="3.2.0" date="2026-12-25">
+      <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.2.0</url>
+      <description>
+        <p>OpenBox 3.2.0 ("Pick Up &amp; Play") adds a Continue shelf with up to six pinned games and session bookmarks across desktop and Big Box, completes real process-boundary session tracking and privacy parity in openbox-server, wires the native Rust Quick Resume capture and validated checkpoint-loading loop for supported RetroArch and MAME profiles, and connects on-close Save Vault snapshots, ZIP backups, and trustworthy partial-restore reporting.</p>
+        <p>Large-library migration and matching also improve with direct Add games and Ctrl/Cmd+K shortcuts for LaunchBox XML and ES-DE gamelist imports, paginated 50-row review with compact token-verified apply, and whole-library batched metadata matching. Library schema 7 stays unchanged with zero migration on open, packaged releases remain Rust-only, and the source-level Python fallback and differential oracle are retained through 3.2 per ADR 0118.</p>
+      </description>
+    </release>
     <release version="3.1.0" date="2026-12-01">
       <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.1.0</url>
       <description>

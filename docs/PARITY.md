@@ -1,6 +1,6 @@
 # OpenBox Parity Matrix
 
-OpenBox tracks LaunchBox feature parity for Linux, Windows, and macOS environments. For contribution and release workflow, see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). The latest release is **v3.1.0**, hardening the native Rust backend (`openbox-server`) for security, lifecycle, concurrency, and API parity while consolidating the repository layout under ADR 0117 (`app/`, `native/`, `packaging/`, `scripts/`), keeping library schema 7 unchanged without migration on open and formal scale at 50,000 games (ADR 0116). The previous line was **v3.0.0** ("The Rust-y Box", migrating the backend to Rust and adding Save Vault, Achievement Trail, Deal Radar, Player's Log, and Backlog Itinerary), **v2.1.0** ("the 2.0 contracts made permanent"), **v2.0.0** ("Stable contracts"), 1.19.1 was "Platform parity", 1.19.0 was "Now on macOS", 1.18.0 was "Clearer, deeper library", 1.17.0 was "Every Launcher", and 1.16.0/1.16.1 were "Make it true" and its fix release.
+OpenBox tracks LaunchBox feature parity for Linux, Windows, and macOS environments. For contribution and release workflow, see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). The latest release is **v3.2.0** ("Pick Up & Play"), adding the Continue shelf with up to six pinned games and bookmarks across desktop and Big Box, completing real process-boundary session tracking, privacy parity, native Rust Quick Resume capture/load for supported RetroArch and MAME profiles, on-close Save Vault and ZIP save protection with trustworthy partial-restore reporting, direct LaunchBox/ES-DE imports with compact token-verified apply, and whole-library batched metadata matching—while retaining the source-level Python fallback and differential oracle through 3.2 (ADR 0118), keeping library schema 7 unchanged without migration on open and formal scale at 50,000 games (ADR 0116). The previous lines were **v3.1.0** (Rust server hardening and ADR 0117 layout consolidation), **v3.0.0** ("The Rust-y Box", migrating the backend to Rust and adding Save Vault, Achievement Trail, Deal Radar, Player's Log, and Backlog Itinerary), **v2.1.0** ("the 2.0 contracts made permanent"), **v2.0.0** ("Stable contracts"), 1.19.1 ("Platform parity"), 1.19.0 ("Now on macOS"), 1.18.0 ("Clearer, deeper library"), 1.17.0 ("Every Launcher"), and 1.16.0/1.16.1 ("Make it true" and its fix release).
 
 > **Legal disclaimer:** OpenBox is an independent open-source project and is NOT affiliated, associated, authorized, endorsed by, or in any way officially connected with LaunchBox or Unbroken Software, LLC. Reference to LaunchBox features is solely for software compatibility tracking and open-source parity comparison.
 
@@ -34,7 +34,8 @@ These are the capabilities 3.0 adds on top of the matrix below.
 
 | Capability | Linux | Windows | macOS | Notes |
 |---|---|---|---|---|
-| Native Rust backend and 50,000-game scale | done | done | done | `openbox-server` ships in every package with zero bundled CPython; the formal scale is 50,000 games (ADR 0115, ADR 0116) |
+| Native Rust backend and 50,000-game scale | done | done | done | `openbox-server` ships in every package with zero bundled CPython; formal scale is 50,000 games (ADR 0115, ADR 0116); source-level Python fallback and differential oracle are retained through 3.2 (ADR 0118) |
+| Continue shelf, pins, and bookmarks | done | done | done | Up to 6 pinned games and Moment bookmarks in `ui_state.continue_shelf` (`POST /api/v2/library/pins`), shared across desktop and Big Box (Stage, Hybrid, CoverFlow), 3.1 schema-7 round-trip safe (3.2.0) |
 
 ## Capability matrix
 
@@ -50,7 +51,7 @@ These are the capabilities 3.0 adds on top of the matrix below.
 | Epic, GOG, and Amazon imports through Heroic | done | Installed manifests import and launch through Heroic |
 | EA, Ubisoft, and Xbox imports | partial | Windows imports installed GOG, EA app, and Ubisoft Connect games natively; on Linux, Lutris/Heroic catalog import provides EA, Ubisoft, and Xbox/Game Pass tagging. Native Xbox PC package scanning remains unavailable on Linux (1.17.0) |
 | MAME and FinalBurn full-set imports | done | DAT/XML metadata classifies and imports merged, split, and non-merged sets |
-| LaunchBox Games Database matching | done | Official daily database sync, local matching, and selected metadata/media downloads work |
+| LaunchBox Games Database matching | done | Official daily database sync, local matching, selected metadata/media downloads, and `scope: "library"` whole-library batched matching (`POST /api/v2/metadata/matches/preview`, < 64 KiB request) work (3.2.0) |
 | Full LaunchBox media catalog | done | Box backs, spines, 3D boxes, clear logos, fanart, banners, title screens, carts, discs, and advertisement flyers download from the database alongside covers, backgrounds, and screenshots; manuals are user-supplied paths because the LaunchBox metadata feed ships no manual images |
 | Media manager and image groups | done | Grid image groups, extended artwork groups, audits, bulk downloads, duplicate cleanup, region priority, and download limits work |
 | Media automation queue | done | Auto-import enqueues poster, square, screenshot, video, music, and manual downloads into a durable queue with pause/resume/cancel/retry, per-item errors, global and per-group limits, provider priority, and LaunchBox media content validation (1.18) |
@@ -86,7 +87,7 @@ These are the capabilities 3.0 adds on top of the matrix below.
 | Session history toggle and viewer | done | Play sessions can be disabled and are browsable from the History menu |
 | Arrange-by scrollbar | done | Large sorted views expose a jump bar with group markers |
 | Delete media on game removal | done | Removing a game can optionally delete its associated media files |
-| Save backup on session close | done | Automatic save backups can run when a game session ends |
+| Save backup on session close | done | Automatic Save Vault snapshots (`save_vault_on_close`) and ZIP backups (`backup_saves_on_close`) run natively on confirmed clean session closes and report explicit `backed_up`, `pending`, `not_backed_up`, or `error` outcomes in the session recap (3.2.0) |
 | Game progress automation | done | Playing and paused progress values can be updated from play time and idle days |
 | Open emulator and install all | done | Installed emulators can be launched directly and bulk-installed from Flathub |
 | Shutdown progress and force close | done | Exiting with running games shows shutdown status and supports force close |
@@ -154,18 +155,18 @@ These are the capabilities 3.0 adds on top of the matrix below.
 | Year-in-review report and session timeline | done | Printable Wrapped aggregates via GET /api/v2/insights/wrapped plus a History Timeline tab (1.9.0, ADR 0029) |
 | Mastery completionist dashboard | done | Per-platform/decade progress bars with RetroAchievements cache columns via GET /api/v2/insights/mastery (1.9.0, ADR 0030) |
 | Big Box party mode (Game Night) | done | Couch-multiplayer queue builder, spinning wheel, up-next strip, gamepad/keyboard control, persistent rounds (1.9.0, ADR 0031) |
-| LaunchBox XML library migration | done | `POST /api/v2/import/launchbox/preview` and `/apply` parse LaunchBox XML exports with dedup and emulator reporting (1.9.0, ADR 0033) |
+| LaunchBox XML library migration | done | Direct **Add games → Import from LaunchBox** and `Ctrl/Cmd+K` (`>`) entry points, 50-row paginated review, and compact token-verified `POST /api/v2/import/launchbox/preview` and `/apply` supporting plans larger than 64 KiB with stale-plan protection (1.9.0, 3.2.0, ADR 0033, ADR 0040) |
 | Big Box video snaps | done | Stage mode shows looping gameplay videos with debounce, BGM duck, reduced-motion support (1.9.0, ADR 0034) |
 | Full library catalog sync | done | Opt-in causal catalog transport records validated events, tombstones, outbox acknowledgements, recovery snapshots, and independently selectable conflicts; legacy routes fail closed before mutation. Launch paths, commands, credentials, and media remain local (ADRs 0038–0039) |
 | Manual/shelf entries | done | Create, edit, filter, export, and explicit conversion for games without local files through the `/api/v2/library/manual-entry*` routes (1.10.0, ADR 0036) |
-| Quick Resume and Moments | done | Resume-aware progress, session recaps, captures, and a per-game Moments timeline keep a player's place visible (1.11.0) |
+| Quick Resume and Moments | done | Verified native Rust capture/load loop for RetroArch (isolated `--appendconfig`, unsafe legacy `-s` refused) and MAME (clean boot vs explicit slot load, nested `**/*.sta`), pinned Moment checkpoints exempt from eviction, session recaps with privacy parity, and a per-game Moments timeline; non-certified emulators and native PC games never silently claim checkpoint support (1.11.0, 3.2.0) |
 | Library Time Machine | done | Journal-backed event history supports bounded timeline, as-of inspection, and safe revert previews (1.11.0, ADR 0044) |
 | Backlog Radio and natural query | done | Habit-aware backlog recommendations, explainable query chips, and the Ctrl/Cmd-K command palette are local and deterministic (1.11.0, ADR 0043, ADR 0045) |
 | Arcade Room and Museum mode | done | Controller-friendly platform room, museum facts, reduced-motion rendering, and optional local kiosk convenience boundary (1.11.0) |
 | Household challenges and leaderboard | partial | Opt-in local records converge through the sync folder; no accounts or hosted multiplayer service (1.11.0) |
 | Record That clips and reels | done | Replay-buffer or fail-safe screenshot capture plus bounded, deterministic highlight reels (1.11.0) |
 | Steam Bridge shortcuts | done | Preview/apply/remove `shortcuts.vdf` entries and launch an OpenBox game with `openbox --play <id>` (1.11.0) |
-| ES-DE gamelist import | done | Reviewable `gamelist.xml` preview/apply with stale-plan and source-digest protection (1.11.0) |
+| ES-DE gamelist import | done | Direct **Add games → Import from ES-DE** and `Ctrl/Cmd+K` (`>`) entry points, 50-row paginated review, and compact token-verified `gamelist.xml` preview/apply supporting plans larger than 64 KiB with stale-plan and source-digest protection (1.11.0, 3.2.0) |
 | Smart collections | done | Named Backlog Radio queries persist as live sidebar shelves evaluated at read time via `GET/POST /api/v2/collections` and `POST /api/v2/collections/delete` (1.12.0, ADR 0047) |
 | Per-game Game Story | done | Detail-pane Story tab narrates added/first-played/milestone/moment history via `GET /api/v2/story` (1.12.0, ADR 0047) |
 | Per-game launch environment and confirm | done | `launch_env` KEY=value overrides merge over the launch environment and `launch_confirm` asks before preflight, per game (1.12.0, ADR 0047) |
@@ -216,7 +217,7 @@ These are the capabilities 3.0 adds on top of the matrix below.
 | Bulk find and replace | done | Literal preview-and-apply over one metadata field for selected games (1.18.0) |
 | Controller types and per-platform emulator overrides | done | Controller types are user-defined; platforms can override adapter, RetroArch core, and extra arguments (1.18.0) |
 | Tray recent games | done | Linux, Windows, and macOS tray menus launch one of the eight most recent games (1.18.0; macOS from 1.19.0) |
-| Save Vault save-file snapshots | done | Indexed, SHA-256-verified save snapshots (manual, on session close, scheduled) with symlink/traversal checks, shared-root auto exclusion, `pre-restore` safety snapshots, dry-run diff preview, and self-healing `index.json` via `/api/v2/saves/vault*` (3.0.0, ADR 0109) |
+| Save Vault save-file snapshots | done | Indexed, SHA-256-verified save snapshots (manual, native on-close, scheduled) with symlink/traversal checks, shared-root auto exclusion, `pre-restore` safety snapshots, per-game serialization (`409 SAVE_OPERATION_IN_PROGRESS`), hash pre-checks, honest partial-restore reporting (`counts.error > 0`, bounded >64 KiB truncation), dry-run diff preview, and self-healing `index.json` via `/api/v2/saves/vault*` (3.0.0, 3.2.0, ADR 0109) |
 | Achievement Trail offline analytics | done | Signature-keyed `cache/trail.json` computes 8-week ISO velocity, confidence-rated ETAs, streaks, 100-pt milestones, and cheapest-first next-up queues offline from `cache/retroachievements/` with cancellable refresh jobs via `/api/v2/ra/trail*` (3.0.0, ADR 0110) |
 | Deal Radar (opt-in price watch) | done | Off by default (`deals_enabled=false`); opt-in watchlist & manual entries with `https://store.steampowered.com` request+redirect allowlist and durable `last_notified_price_cents` drop alerts via `/api/v2/deals*` (3.0.0, ADR 0111) |
 | Player's Log (Time Capsules & Milestones) | done | Server-redacted `time_capsules` unlocking once at local midnight and 9 deterministic milestone kinds with offline 1200×630 PNG export via `/api/v2/capsules*` and `/api/v2/insights/milestones` (3.0.0, ADR 0112) |

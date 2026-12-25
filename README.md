@@ -17,11 +17,11 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=for-the-badge" alt="License: AGPL-3.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.92+-DEA584?logo=rust&logoColor=white&style=for-the-badge" alt="Rust 1.92+"></a>
-  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-0052CC?style=for-the-badge" alt="Release v3.1.0"></a>
+  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Release-v3.2.0-0052CC?style=for-the-badge" alt="Release v3.2.0"></a>
   <a href="https://github.com/vindeckyy/OpenBoxGL/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vindeckyy/OpenBoxGL/ci.yml?style=for-the-badge&label=CI" alt="CI"></a>
   <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Linux, Windows, and macOS"></a>
   <br>
-  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><strong>Latest stable: v3.1.0</strong></a>
+  <a href="https://github.com/vindeckyy/OpenBoxGL/releases/latest"><strong>Latest stable: v3.2.0</strong></a>
 </p>
 
 <p align="center">
@@ -96,11 +96,11 @@ Library data is stored locally at `~/.local/share/openbox-game-launcher/library.
 
 ## What's New in OpenBox 3.0 ("The Rust-y Box")
 
-> **Zero-friction upgrade from OpenBox 2.0 / 2.1:** Install 3.x over your existing copy and open it. Your `library.json` (schema 7), covers, saves, settings, themes, and playlists load untouched with **zero migration and zero re-scraping**, and OpenBox 2.1 can still open a 3.x library. Coming from 1.x? See [docs/upgrade-3.0.md](docs/upgrade-3.0.md), the [3.0.0 Release Notes](docs/archive/release-notes-3.0.0.md), and the latest [3.1.0 Release Notes](docs/RELEASE_NOTES.md).
+> **Zero-friction upgrade from OpenBox 3.1 / 3.0 / 2.x:** Install 3.2 over your existing copy and open it. Your `library.json` (schema 7), covers, saves, settings, themes, and playlists load untouched with **zero migration and zero re-scraping**, and 3.1 preserves `ui_state.continue_shelf` pins across a read/write round trip. See [docs/upgrade-3.2.md](docs/upgrade-3.2.md), the latest [3.2.0 Release Notes](docs/RELEASE_NOTES.md) ("Pick Up & Play"), or [docs/upgrade-3.0.md](docs/upgrade-3.0.md) if upgrading from 1.x.
 
 ### Native Rust Backend & 50,000-Game Scale
 
-OpenBox 3.0 replaces the Python backend with a standalone native Rust server (`openbox-server`, [ADR 0115](docs/adr/0115-rust-backend-migration.md)) spanning **15 workspace crates** (`crates/`), **170 migrated backend modules**, and all **417 HTTP endpoints** (**413** public `/api/v2/*` routes + **4** `/api/host/*` native-window routes) with zero bundled Python runtime:
+OpenBox 3.x replaces the Python backend with a standalone native Rust server (`openbox-server`, [ADR 0115](docs/adr/0115-rust-backend-migration.md)) spanning **15 workspace crates** (`crates/`), **170+ backend modules**, and all **418 HTTP endpoints** (**414** public `/api/v2/*` routes + **4** `/api/host/*` native-window routes) with zero bundled Python runtime (source checkouts retain `OPENBOX_BACKEND=python` and `scripts/diff_oracle.py` through 3.2 per [ADR 0118](docs/adr/0118-retain-python-fallback-through-3.2.md)):
 
 - **Formal scale graduates to 50,000 games** ([ADR 0116](docs/adr/0116-50k-scale-graduation.md)): The earlier CPython 50,000-game graduation run missed the 1,500 MB RSS budget (`2,163.3 MB` on Apple M4), and even the same-machine Linux Python 3.0 run below uses `1,281.9 MB`. On Rust, the full 50,000-game benchmark finishes at **468.8 MB RSS** (**31.3%** of the budget, **2.73x less RAM**) while keeping canonical `library.json` human-readable and 100% compatible with 2.1.
 - **Smaller self-contained releases:** Dropping embedded CPython shrinks the universal macOS download by **59.1%** (**17.4 MiB** down from 42.5 MiB), trims Linux AppImages to **9.7 MiB** (`x86_64`) and **9.0 MiB** (`aarch64`), keeps the Linux Flatpak at **7.1 MiB**, and bundles standalone `openbox-server.exe` inside Windows portable zips (**14.6 MiB** x86_64 / **13.8 MiB** ARM64).
@@ -239,7 +239,7 @@ LaunchBox has no native Linux build and charges Premium for workflows that OpenB
 | Backend & footprint | Standalone native Rust (`openbox-server`), 50k-game scale | Windows-first .NET runtime via compatibility layers |
 | Data | Local canonical `library.json`, no account | Cloud library (Premium) |
 | Linux-native | Steam, Heroic, Lutris, RetroArch, ROMs, Arcade | Windows-first, Linux via compatibility layers |
-| Automation | 417-route local REST API with token auth | Limited external automation surface |
+| Automation | 418-route local REST API with token auth | Limited external automation surface |
 | Handheld / couch use | Big Box mode with controller navigation, 9.7 MiB AppImage portability, Steam Game Mode guest (`--game-mode`) | Big Box exists, but Linux handheld workflows are secondary |
 
 Consider OpenBox if you:
@@ -290,13 +290,13 @@ Canonical `library.json` (schema 7) formally graduated to **50,000 games** on `o
 
 For review-first workflows, use the UI rather than editing files by hand:
 
-- **LaunchBox XML:** open **Tools → Artwork & details**, scroll down in the LaunchBox Games Database dialog to the **LaunchBox migration** section, choose one bounded XML export, review parsed entries, path mappings, exclusions, and emulator mappings, then apply the preview. Any file or library change invalidates the preview; XML never supplies executable commands.
+- **LaunchBox XML & ES-DE gamelist:** open **Add games → Import from LaunchBox** or **Import from ES-DE**, press `Ctrl/Cmd+K` (`>`), or open **Tools → Artwork & details**, choose one bounded XML export, review paginated 50-row operations, path mappings, exclusions, and emulator mappings, then apply the reviewed preview via a compact token-verified request. Any file, library, option, or exclusion change invalidates the preview; XML never supplies executable commands.
 - **Catalog sync:** configure a mounted folder in Settings, enable **library catalog sync**, preview incoming changes, resolve conflicts, apply the reviewed plan, and publish local changes explicitly. Paths, launch commands, credentials, media, and play statistics stay local.
 - **Shelf entries:** use **Add shelf entry** for titles without local files; convert to a playable entry only after choosing an existing absolute file.
 
 ### Extensibility
 
-**417-route** local REST API (`/api/v2/*` + `/api/host/*`) with token auth and RFC 9457 `application/problem+json` errors, **Plugin API v2** (`"api_version": 2` required — JSON Lines runner, 4 MiB output cap, versioned read-only host services, catalog browser, checksum-bound trust, permission prompts, `.py` plugins via on-demand host Python 3.11+ with bubblewrap sandboxing on Linux, plus native executable v2 plugin entrypoints; Plugin API v1 removed in 3.0), **6 stock CSS themes** (including High Contrast) + custom local themes with instant apply, reduced-motion switch, HMAC-signed webhooks, `openbox://` deep links, and **Steam Bridge** non-Steam shortcut management.
+**418-route** local REST API (`/api/v2/*` + `/api/host/*`) with token auth and RFC 9457 `application/problem+json` errors, **Plugin API v2** (`"api_version": 2` required — JSON Lines runner, 4 MiB output cap, versioned read-only host services, catalog browser, checksum-bound trust, permission prompts, `.py` plugins via on-demand host Python 3.11+ with bubblewrap sandboxing on Linux, plus native executable v2 plugin entrypoints; Plugin API v1 removed in 3.0), **6 stock CSS themes** (including High Contrast) + custom local themes with instant apply, reduced-motion switch, HMAC-signed webhooks, `openbox://` deep links, and **Steam Bridge** non-Steam shortcut management.
 
 [Full feature list in the documentation](https://openboxgl.github.io/)
 
@@ -372,7 +372,7 @@ For review-first workflows, use the UI rather than editing files by hand:
 
 ## Installation
 
-All v3.1.0 release packages bundle the native Rust `openbox-server` binary directly with **zero embedded Python runtime**:
+All v3.2.0 release packages bundle the native Rust `openbox-server` binary directly with **zero embedded Python runtime**:
 
 | Method | Platform & Size (v3.0.0 baseline) | Best for | Notes |
 | --- | --- | --- | --- |
@@ -389,7 +389,7 @@ All v3.1.0 release packages bundle the native Rust `openbox-server` binary direc
 Download the installer from a specific signed release, inspect it, then run it. The installer detects `uname -m` (override with `OPENBOX_ARCH=x86_64` or `OPENBOX_ARCH=aarch64`), selects the matching AppImage, and verifies the release public-key pin, SHA-256 checksum, and Ed25519 signature before installing to `~/.local/bin`:
 
 ```bash
-VERSION=3.1.0
+VERSION=3.2.0
 curl --proto '=https' --tlsv1.2 --fail --location \
   --output install.sh \
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v${VERSION}/install.sh"
@@ -424,7 +424,7 @@ Desktop integrators such as Gear Lever work with the AppImage. If an older pre-0
 
 ### Linux — Flatpak
 
-Install the prebuilt v3.1.0 Flatpak bundle directly (GNOME 51 runtime, bundles native Rust `openbox-server` and `native_host`):
+Install the prebuilt v3.2.0 Flatpak bundle directly (GNOME 51 runtime, bundles native Rust `openbox-server` and `native_host`):
 
 ```bash
 flatpak install --user OpenBox-x86_64.flatpak
@@ -449,7 +449,7 @@ Windows 10/11 releases ship signed portable zips for both **x86_64** (`OpenBox-x
 **Full verified install (Start Menu + `openbox://` links + user `PATH`):** Run the bundled installer from Windows PowerShell 5.1. Signature verification and desktop-entry registration in `install.ps1` use Python 3.11+ on `PATH` (or `OPENBOX_PYTHON`) via the same `updates.py` Ed25519 verifier as the in-app updater (no `curl` or OpenSSL needed):
 
 ```powershell
-$Version = '3.1.0'
+$Version = '3.2.0'
 Invoke-WebRequest -UseBasicParsing -OutFile OpenBox-x86_64-windows.zip `
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v$Version/OpenBox-x86_64-windows.zip"
 Expand-Archive OpenBox-x86_64-windows.zip -DestinationPath .
@@ -492,7 +492,7 @@ powershell -ExecutionPolicy Bypass `
 macOS 11 or newer on Apple Silicon and Intel installs from the signed universal `OpenBox-macos.zip` (**17.4 MiB** v3.0.0 baseline, 59.1% smaller than 2.1). The installer checks the pinned release public key, SHA-256 sidecar, and Ed25519 signature (using `python3` + `verify_release.py`), then installs `OpenBox.app` into `~/Applications` and symlinks `openbox` into `~/.local/bin`:
 
 ```bash
-VERSION=3.1.0
+VERSION=3.2.0
 curl --proto '=https' --tlsv1.2 --fail --location \
   --output install-macos.sh \
   "https://github.com/vindeckyy/OpenBoxGL/releases/download/v${VERSION}/install-macos.sh"
@@ -540,12 +540,15 @@ The full user documentation is at [openboxgl.github.io](https://openboxgl.github
 | --- | --- |
 | [Getting started](https://openboxgl.github.io/getting-started/) | First-run walkthrough with disposable folder |
 | [Installation](https://openboxgl.github.io/install/) | AppImage, Flatpak, Windows, macOS, source, troubleshooting |
-| [3.1.0 Release Notes](docs/RELEASE_NOTES.md) | 3.1.0 Rust server hardening, layout consolidation, platform fixes, and downloads |
+| [3.2.0 Release Notes](docs/RELEASE_NOTES.md) | 3.2.0 "Pick Up & Play": Continue shelf, real session boundary, Quick Resume, Save Vault on-close, direct imports & matching |
+| [Upgrading to 3.2](docs/upgrade-3.2.md) | Drop-in upgrade from 3.1/3.0/2.x, 3.1 round-trip compatibility, ADR 0118 fallback policy, safe rollback |
+| [3.1.0 Release Notes](docs/archive/release-notes-3.1.0.md) | 3.1.0 Rust server hardening, layout consolidation, platform fixes, and downloads |
 | [3.0.0 Release Notes](docs/archive/release-notes-3.0.0.md) | 3.0 benchmarks, UI redesign, 5 new features, download sizes |
 | [Upgrading to 3.0](docs/upgrade-3.0.md) | Upgrading from 2.x, 1.19 (schema 6), and 1.18 or earlier |
 | [Native Host Contract](docs/native-host-contract.md) | Linux/Windows/macOS host bridge, `/api/host/*`, IPC, persistence |
 | [ADR 0115 — Rust Backend](docs/adr/0115-rust-backend-migration.md) | 15-crate Rust workspace architecture and zero-regression invariants |
 | [ADR 0116 — 50k Scale](docs/adr/0116-50k-scale-graduation.md) | 50,000-game graduation benchmarks and storage invariants |
+| [ADR 0118 — Python Fallback Through 3.2](docs/adr/0118-retain-python-fallback-through-3.2.md) | Retaining `OPENBOX_BACKEND=python` and `diff_oracle.py` in source through 3.2 while keeping releases Rust-only |
 | [Library overview](https://openboxgl.github.io/guides/library/) | Browse, search, filters, health audit |
 | [Importing](https://openboxgl.github.io/guides/library/importing/) | Steam, Heroic, Lutris, Faugus, ROM folders, arcade, Gameyfin |
 | [Proton & Wine](https://openboxgl.github.io/guides/wine-and-proton/) | Windows game runners, Wine prefixes, and Proton runtimes |
@@ -557,7 +560,7 @@ The full user documentation is at [openboxgl.github.io](https://openboxgl.github
 | [REST API](https://openboxgl.github.io/reference/api/) | Full `/api/v2` endpoint documentation |
 | [PARITY.md](docs/PARITY.md) | LaunchBox capability matrix |
 | [docs/SUPPORT.md](docs/SUPPORT.md) | Supported platforms, runtimes, and reporting guidance |
-| [docs/reliability.md](docs/reliability.md) | Edge case catalog (182 scenarios) and expected behavior |
+| [docs/reliability.md](docs/reliability.md) | Edge case catalog (194 scenarios) and expected behavior |
 | [CHANGELOG.md](docs/CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](docs/CONTRIBUTING.md) | Development workflow and contribution guidelines |
 | [SECURITY.md](docs/SECURITY.md) | Security reporting process |
@@ -574,7 +577,7 @@ A portable library stores game and extra-app paths under one folder as `@library
 
 ## REST API
 
-`openbox-server` exposes **417 local HTTP endpoints** (**413** public `/api/v2/*` routes + **4** `/api/host/*` native-window routes) with RFC 9457 `application/problem+json` errors. Authenticate with `X-OpenBox-Token`:
+`openbox-server` exposes **418 local HTTP endpoints** (**414** public `/api/v2/*` routes + **4** `/api/host/*` native-window routes) with RFC 9457 `application/problem+json` errors. Authenticate with `X-OpenBox-Token`:
 
 ```bash
 # Find your token and port (present while OpenBox is running)
@@ -612,7 +615,7 @@ No OpenBox account is required. Optional integrations (RetroAchievements, EmuMov
 
 ### Do I need Python installed to run OpenBox 3.x?
 
-No. All prebuilt v3.1.0 releases (Linux AppImages, Linux Flatpak, Windows portable zips via `OpenBox\openbox.cmd`, and macOS universal `OpenBox.app`) run directly on the compiled native Rust `openbox-server` with zero bundled Python. Host Python 3.11+ is only needed if you run optional `.py` Plugin API v2 plugins, launch the legacy Python backend from source (`OPENBOX_BACKEND=python`), or run the signed release installer scripts (`install.ps1` / `install-macos.sh` / `install.sh`).
+No. All prebuilt v3.2.0 releases (Linux AppImages, Linux Flatpak, Windows portable zips via `OpenBox\openbox.cmd`, and macOS universal `OpenBox.app`) run directly on the compiled native Rust `openbox-server` with zero bundled Python. Host Python 3.11+ is only needed if you run optional `.py` Plugin API v2 plugins, launch the legacy Python backend from source (`OPENBOX_BACKEND=python`, retained through 3.2 per ADR 0118), or run the signed release installer scripts (`install.ps1` / `install-macos.sh` / `install.sh`).
 
 ### Can I upgrade safely from OpenBox 2.x (or 1.x)?
 
@@ -640,7 +643,7 @@ OpenBoxGL/
 ├── rust-toolchain.toml           Pinned Rust toolchain (1.99.1, rustfmt + clippy)
 ├── crates/                       Modular Rust backend (`openbox-server`, 15 workspace crates)
 │   ├── openbox-cli/              `openbox-server` binary entrypoint, CLI flags, library maintenance
-│   ├── openbox-http/             Axum/Hyper loopback server, auth middleware, 417-route registry
+│   ├── openbox-http/             Axum/Hyper loopback server, auth middleware, 418-route registry
 │   ├── openbox-core/             Domain types, RFC 9457 errors, 161 KNOWN_SETTINGS, state machines
 │   ├── openbox-platform/         Linux/Windows/macOS OS shims (sole crate permitted `unsafe` FFI)
 │   ├── openbox-io/               Bounded SSRF-safe HTTP (`rustls`), atomic FS, archive extraction
@@ -661,7 +664,7 @@ OpenBoxGL/
 ├── openbox.sh / openbox-native.sh    POSIX launchers (`--web`, backend & native-host resolution)
 ├── openbox.cmd / openbox.ps1 / openbox-native.ps1   Windows launchers
 ├── index.html                    Single-page UI shell
-├── static/                       60 vanilla ES-module frontend files, search worker, and `app.css`
+├── static/                       61 vanilla ES-module frontend files, search worker, and `app.css`
 ├── themes/                       6 stock CSS token themes (`:root` overrides only)
 ├── locales/                      5 JSON localization files (`en`, `es`, `de`, `fr`, `pt`)
 ├── emulator_defs/                44 bundled YAML emulator definitions
@@ -670,19 +673,19 @@ OpenBoxGL/
 ├── web_app.py                    Python fallback entry point (OPENBOX_BACKEND=python)
 ├── app/                          Flat runtime modules (28 files, imported by bare name via sys.path)
 ├── handlers/, pkg/               HTTP handlers + parity/state packages (170 modules in `runtime_modules.txt`)
-├── api_contracts.json            Frozen 417-route API contract (413 `/api/v2/*` + 4 `/api/host/*`)
+├── api_contracts.json            Frozen 418-route API contract (414 `/api/v2/*` + 4 `/api/host/*`)
 ├── Makefile                      Build (`build-rust`, `native-host`, `macos-app`), install, & check targets
 ├── scripts/build_appimage.sh     Linux AppImage builder (`x86_64` & `aarch64`, zero bundled Python)
 ├── packaging/                    Install metadata: `openbox.desktop`, `openbox.metainfo.xml`,
 │                                Flatpak manifest `io.openbox.GameLauncher.yml` (GNOME 51 runtime)
 ├── scripts/                      Build scripts, installers, contract ratchets, benchmarks, screenshots
 ├── docs/                         User docs, upgrade guides, OpenAPI spec, reliability catalog, ADRs
-└── tests/test_*.py               265 standalone Python test files (`./scripts/run_all_tests.sh`)
+└── tests/test_*.py               267 standalone Python test files (`./scripts/run_all_tests.sh`)
 ```
 
 ### Build, test, and verify
 
-**Rust backend & quality gates (64 Rust unit/integration/parity tests):**
+**Rust backend & quality gates (155 Rust unit/integration/parity tests):**
 
 ```bash
 make build-rust                   # cargo build --release -p openbox-cli
@@ -690,7 +693,7 @@ make rust-check                   # cargo fmt, clippy (-D warnings), cargo deny 
 OPENBOX_CONTRACT_SOURCE=rust make ratchets
 ```
 
-**Full Python & contract verification suite (265 test files):**
+**Full Python & contract verification suite (267 test files):**
 
 ```bash
 ./scripts/run_all_tests.sh

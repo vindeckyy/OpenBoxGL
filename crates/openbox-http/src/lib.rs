@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(PUBLIC_API_ROUTES.len(), 414);
         assert_eq!(HOST_API_ROUTES.len(), 4);
         let dump = dump_contracts_json();
-        assert_eq!(dump["app_version"], json!("3.1.0"));
+        assert_eq!(dump["app_version"], json!("3.2.0"));
         assert_eq!(dump["known_settings"].as_array().unwrap().len(), 161);
     }
 
@@ -240,7 +240,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let ver = body_json(resp).await;
-        assert_eq!(ver["version"], json!("3.1.0"));
+        assert_eq!(ver["version"], json!("3.2.0"));
         assert_eq!(ver["state_schema"], json!(7));
 
         // 9. Auth rate-limiting: 9 wrong -> 403, 10th wrong -> 429 RATE_LIMITED

@@ -3,7 +3,7 @@
 ## Scale and architecture
 
 - **Formal library scale:** 50,000 games on the Rust backend. The 2026-11-19 50,000-game run finished at 468.8 MB RSS after the benchmark, 560.4 ms favorite p95, and 345.9 ms bulk p95, all inside the ADR 0098 budgets (ADR 0116). Blocking performance gates still cover 10k and 20k. The optional SQLite read model (`OPENBOX_ENABLE_SQLITE_READ=1`) provides indexed search and facets while JSON remains canonical.
-- **CPU architecture:** OpenBox 3.1.0 publishes signed **x86_64 and aarch64 AppImages**, signed **x86_64 and arm64 Windows portable zips**, and a signed **universal macOS app bundle** (arm64 and x86_64 in one archive). The Flatpak bundle is **x86_64 only**. The in-app updater and the release installers select the artifact that matches the running architecture and refuse a mismatched or unsigned artifact.
+- **CPU architecture:** OpenBox 3.2.0 publishes signed **x86_64 and aarch64 AppImages**, signed **x86_64 and arm64 Windows portable zips**, and a signed **universal macOS app bundle** (arm64 and x86_64 in one archive). The Flatpak bundle is **x86_64 only**. The in-app updater and the release installers select the artifact that matches the running architecture and refuse a mismatched or unsigned artifact.
 
   The Windows native host is built per architecture against the WebView2 SDK pinned in `scripts/build_native_host_windows.ps1`: after downloading the SDK NuGet package the script verifies its SHA-256 against a committed hash (`$WEBVIEW2_SDK_SHA256`, overridable with the `WEBVIEW2_SDK_SHA256` environment variable when trying a new SDK version) and refuses to build when the hash does not match. To rotate the SDK, bump the script's default version, download the new package, and replace the pinned hash with the new package's SHA-256.
 
@@ -29,7 +29,7 @@ The aarch64 runner and emulated tests prove the build and packaged paths, not ba
 
 ## Supported runtimes
 
-- Python 3.11 or newer, only for the source launch and Python v2 plugins (CI runs 3.11 and 3.12). Packaged builds ship the Rust `openbox-server` with zero bundled CPython.
+- Python 3.11 or newer, only for the source-level Python fallback (`OPENBOX_BACKEND=python`, retained through 3.2 per ADR 0118), developer tests, and optional `.py` Plugin API v2 plugins (CI runs 3.11 and 3.12). Packaged builds ship the Rust `openbox-server` with zero bundled CPython.
 - Linux: the native window needs WebKitGTK 4.1; `--web` and `python3 web_app.py` need no host library
 - Windows: the native window needs the WebView2 runtime (shipped with Windows 11 and most Windows 10 systems); `openbox --web` and `python web_app.py` work without it
 - macOS: the app bundle carries the universal `openbox-server`, so nothing has to be installed. A source checkout needs Python 3.11 or newer; the system `python3` is older than that. The native window is WKWebView, which ships with macOS.
