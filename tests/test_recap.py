@@ -843,6 +843,17 @@ class RecapStoreTest(RecapBase):
         self.assertIsNotNone(jid_ok)
         _wait_all(jid_ok)
         self.assertEqual(self.sse.last_session_recap()["vault"]["status"], "saved")
+        from pkg.state.operations import get_operation_service
+        vault_op = get_operation_service().get(jid_ok)
+        self.assertEqual(vault_op["input"], {"game_id": gid, "trigger": "session_close", "launch_id": "lid-jm-ok"})
+        self.assertEqual(vault_op["current"], 1)
+        self.assertEqual(vault_op["total"], 1)
+        self.assertEqual(vault_op["message"], "Backing up saves to Vault")
+        hist_row = self.load_state()["history"][-1]
+        self.assertEqual(hist_row["outcome"], "clean")
+        self.assertFalse(hist_row["timed_out"])
+        self.assertIn("stopped", hist_row)
+        self.assertIn("platform", hist_row)
 
         # session_recap_from_history joins Vault snapshot strictly by (game_id, launch_id)
         rec_hist = self.sse.session_recap_from_history(self.load_state())
@@ -902,6 +913,23 @@ class RecapStoreTest(RecapBase):
         finally:
             hold_ev.set()
             _wait_all(existing["job_id"])
+
+        # 10. History outcome classification for non-zero failed, negative signaled, and timed_out exits
+        for code_ret, expected_outcome, expected_to in (
+            (1, "failed", False),
+            (-9, "signaled", False),
+            ((0, True), "timed_out", True),
+        ):
+            self._seed_running(launch_id=f"lid-out-{expected_outcome}", game_name="Edge Game")
+            with (
+                mock.patch("webapp_state.JOB_MANAGER", None),
+                mock.patch("webapp_state.wait_for_exit", return_value=code_ret),
+            ):
+                self._finish(launch_id=f"lid-out-{expected_outcome}")
+            row = self.load_state()["history"][-1]
+            self.assertEqual(row["outcome"], expected_outcome)
+            self.assertEqual(row["timed_out"], expected_to)
+            self.assertTrue(bool(row["stopped"]))
 
 
 if __name__ == "__main__":

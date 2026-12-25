@@ -497,12 +497,13 @@ class JobManager:
             raw = job.get("error")
             error = raw if isinstance(raw, dict) else {"code": "INTERNAL_ERROR", "message": str(raw or ""), "request_id": ""}
         try:
+            msg = str(job["message"]) if job.get("message") else None
             _get_operation_service().finish(
                 job_id,
                 state=op_state,
                 result=result,
                 error=error,
-                message=str(job.get("message") or ""),
+                message=msg,
             )
         except Exception:
             LOGGER.exception("Failed to finish operation %s", job_id)

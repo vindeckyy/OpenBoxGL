@@ -113,11 +113,31 @@ class MomentsTests(unittest.TestCase):
         self.assertIn(item["screenshot"], saved["screenshots"])
 
     def test_capture_failure_keeps_note_only_moment(self):
+        # Remove any screenshots key before creating a note-only moment
+        state = openbox.load_state()
+        state["games"][0].pop("screenshots", None)
+        openbox.STATE_STORE.save(state)
         with patch.object(moments, "capture_screenshot", side_effect=FileNotFoundError("no tool")):
             item = self._create(note="Keep this even without pixels", trigger="hotkey", capture=True)
         self.assertEqual(item["screenshot"], "")
         self.assertEqual(item["note"], "Keep this even without pixels")
         self.assertEqual(item["capture_error"], "SCREENSHOT_UNAVAILABLE")
+        # Note-only moment must NOT inject an empty screenshots: [] list on the game (Rust parity)
+        self.assertNotIn("screenshots", openbox.load_state()["games"][0])
+
+        # Non-list screenshots field is normalized when a real screenshot IS captured
+        state = openbox.load_state()
+        state["games"][0]["screenshots"] = "corrupt"
+        openbox.STATE_STORE.save(state)
+
+        def fake_cap(path, window_hint=""):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"png")
+            return str(path)
+
+        with patch.object(moments, "capture_screenshot", side_effect=fake_cap):
+            shot_item = self._create(note="With shot", trigger="manual", capture=True)
+        self.assertEqual(openbox.load_state()["games"][0]["screenshots"], [shot_item["screenshot"]])
 
     def test_list_update_and_delete_are_stable_by_moment_id(self):
         first = self._create(note="older", created_at="2026-09-12T00:00:00+00:00")

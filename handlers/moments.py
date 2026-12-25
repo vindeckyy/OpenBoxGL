@@ -564,12 +564,13 @@ def moments_create(handler, payload):
         if not isinstance(moments, list):
             moments = []
             target["moments"] = moments
-        screenshots = target.setdefault("screenshots", [])
-        if not isinstance(screenshots, list):
-            screenshots = []
-            target["screenshots"] = screenshots
-        if item["screenshot"] and item["screenshot"] not in screenshots:
-            screenshots.append(item["screenshot"])
+        if item["screenshot"]:
+            screenshots = target.setdefault("screenshots", [])
+            if not isinstance(screenshots, list):
+                screenshots = []
+                target["screenshots"] = screenshots
+            if item["screenshot"] not in screenshots:
+                screenshots.append(item["screenshot"])
         moments.append(copy.deepcopy(item))
         evicted = []
         while len(moments) > MAX_MOMENTS_PER_GAME:

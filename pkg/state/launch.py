@@ -1154,6 +1154,11 @@ def finish_session(launch_id, game_index, started, process, lease):
                                         snap = vault_create_snapshot(
                                             dp, g, trigger="session_close", include_shared=False,
                                             keep=kv, launch_id=vlid, cancel_event=ctx,
+                                            progress_cb=lambda current, total: ctx.progress(
+                                                current=current,
+                                                total=total,
+                                                message="Backing up saves to Vault",
+                                            ),
                                         )
                                         patch_session_recap_field(
                                             lid,
@@ -1201,9 +1206,21 @@ def finish_session(launch_id, game_index, started, process, lease):
                                     finally:
                                         _release_vault_worker()
 
+                                input_meta = {
+                                    "game_id": gid_close,
+                                    "trigger": "session_close",
+                                }
+                                if history_on and launch_id:
+                                    input_meta["launch_id"] = launch_id
                                 try:
                                     try:
-                                        submitted = jm.submit(job_name, _vault_worker, on_unscheduled=_mark_unscheduled)
+                                        submitted = jm.submit(
+                                            job_name,
+                                            _vault_worker,
+                                            operation_type="saves.backup",
+                                            input_data=input_meta,
+                                            on_unscheduled=_mark_unscheduled,
+                                        )
                                     except TypeError:
                                         submitted = jm.submit(job_name, _vault_worker)
                                 except Exception:
@@ -1303,12 +1320,25 @@ def finish_session(launch_id, game_index, started, process, lease):
                 game_name_local = game.get("name", "Untitled")
             else:
                 game_name_local = original_game_name
+            code_val = _history_exit_code(exit_code)
+            if settled_timed_out_early:
+                outcome_kind = "timed_out"
+            elif code_val == 0:
+                outcome_kind = "clean"
+            elif code_val < 0:
+                outcome_kind = "signaled"
+            else:
+                outcome_kind = "failed"
             session_local = {
                 "launch_id": launch_id,
                 "game": game_name_local,
+                "platform": str((game or {}).get("platform") or game_snapshot.get("platform") or running_snapshot.get("platform") or ""),
                 "started": started.isoformat(timespec="seconds"),
+                "stopped": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "seconds": seconds,
-                "exit_code": _history_exit_code(exit_code),
+                "exit_code": code_val,
+                "timed_out": bool(settled_timed_out_early),
+                "outcome": outcome_kind,
                 "game_id": str((game or {}).get("game_id") or identity.get("stable_game_id") or ""),
             }
             if settings.get("track_session_history", True):
