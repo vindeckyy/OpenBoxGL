@@ -1,8 +1,11 @@
-"""Quick Resume state schema, capture, and argv-injection tests (T1-core)."""
+"""Quick Resume state schema, capture, safety, and argv-injection tests (T1 + 3.2 Package B)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,10 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
 
-import webapp_state  # noqa: E402  # registers the parity_* flat finder + dep registry
+import webapp_state  # noqa: E402
+from pkg.parity import launch_tokens  # noqa: E402
 from pkg.parity import parity_emulator_defs as defs  # noqa: E402
 from pkg.parity import parity_resume  # noqa: E402
-from pkg.parity import launch_tokens  # noqa: E402
 from pkg.state import _deps  # noqa: E402
 
 # Adapter resolution requires the emulator binary to exist on this host, so the
@@ -45,7 +48,7 @@ def _write(path, data=b"state-bytes"):
 
 
 class StateSchemaTests(unittest.TestCase):
-    """emulator_defs `state:` blocks normalize per the M0a matrix."""
+    """emulator_defs `state:` blocks normalize per the M0a matrix and Package B2 rules."""
 
     def test_state_keys_are_safe_and_collision_resistant(self):
         root = Path(tempfile.mkdtemp())
@@ -70,20 +73,23 @@ class StateSchemaTests(unittest.TestCase):
 
     def test_every_def_carries_a_state_block(self):
         adapters = defs.load_adapters()
-        # 24 definitions at 1.16.0; 1.16.1 added 15 RetroArch systems and 3 standalone definitions;
-        # 1.18 adds PICO-8 and Amiga WHDLoad.
         self.assertEqual(len(adapters), 44)
         for adapter in adapters:
             self.assertIn(adapter["state"]["kind"], parity_resume.STATE_KINDS, adapter["adapter_id"])
 
-    def test_m0a_matrix_kinds(self):
+    def test_m0a_matrix_kinds_and_safe_retroarch_and_mame_templates(self):
         by_id = {a["adapter_id"]: a for a in defs.load_adapters()}
         retroarch_ids = [aid for aid in by_id if aid.startswith("retroarch-")]
-        # 8 RetroArch definitions at 1.16.0, plus the 15 system cores added in 1.16.1.
         self.assertEqual(len(retroarch_ids), 23)
         for aid in retroarch_ids:
             self.assertEqual(by_id[aid]["state"]["kind"], "retroarch")
-        self.assertEqual(by_id["mame-arcade"]["state"]["kind"], "adapter-cli")
+            self.assertIsNone(parity_resume.detect_unsafe_state_template(by_id[aid]), aid)
+            self.assertNotIn("-s", by_id[aid]["state"]["template"], aid)
+            self.assertIn("--appendconfig", by_id[aid]["state"]["template"], aid)
+        mame_state = by_id["mame-arcade"]["state"]
+        self.assertEqual(mame_state["kind"], "adapter-cli")
+        self.assertNotIn("-state", mame_state["capture"])
+        self.assertIn("-state", mame_state["template"])
         for aid in ("duckstation-psx", "pcsx2-ps2", "ppsspp-psp", "rpcs3-ps3", "scummvm-scummvm"):
             self.assertEqual(by_id[aid]["state"]["kind"], "adapter-cli", aid)
         for aid in ("dolphin-gamecube", "dolphin-wii", "dolphin-wiiware", "dolphin-iso"):
@@ -146,12 +152,12 @@ state:
             defs._normalize_adapter(bad_token)
         listed = dict(bare, state={
             "kind": "adapter-cli",
-            "template": ["-s", "{state_path}"],
+            "template": ["--state", "{state_path}"],
             "capture": ["--savepath={state_dir}"],
             "glob": ["*.s00", "*.s01"],
         })
         norm = defs._normalize_adapter(listed)["state"]
-        self.assertEqual(norm["template"], ["-s", "{state_path}"])
+        self.assertEqual(norm["template"], ["--state", "{state_path}"])
         self.assertEqual(norm["capture"], ["--savepath={state_dir}"])
         self.assertEqual(norm["glob"], ["*.s00", "*.s01"])
 
@@ -176,9 +182,9 @@ class LaunchTokenTests(unittest.TestCase):
         self.assertEqual(out, "--flag /s/resume.state /s slot0 /s/session.cfg")
 
     def test_state_tokens_validate_as_known(self):
-        self.assertEqual(launch_tokens.find_invalid_tokens("-s {state_path}"), [])
+        self.assertEqual(launch_tokens.find_invalid_tokens("--appendconfig {state_config}"), [])
         self.assertEqual(
-            launch_tokens.validate_startup_args(["-s", "{state_path}", "{state_dir}", "{state_name}", "{state_config}"]),
+            launch_tokens.validate_startup_args(["--state", "{state_path}", "{state_dir}", "{state_name}", "{state_config}"]),
             [],
         )
         self.assertEqual(launch_tokens.find_invalid_tokens("--x {state_typo}"), ["{state_typo}"])
@@ -186,6 +192,20 @@ class LaunchTokenTests(unittest.TestCase):
     def test_existing_tokens_unaffected(self):
         out = launch_tokens.apply_tokens("{path} {name} {DataDir}", {"name": "G"}, path="/rom/a.nes", data_dir="/d")
         self.assertEqual(out, "/rom/a.nes G /d")
+
+
+class BoundedGlobTests(unittest.TestCase):
+    def test_bounded_glob_wildcards_question_mark_compound_and_nested(self):
+        self.assertTrue(parity_resume.match_rel_path_glob("*.state*", "Super Mario.state.auto"))
+        self.assertTrue(parity_resume.match_rel_path_glob("*.state*", "星のカービィ.state.auto"))
+        self.assertFalse(parity_resume.match_rel_path_glob("*.state*", "sub/game.state"))
+        self.assertTrue(parity_resume.match_rel_path_glob("*.s??", "sky.s00"))
+        self.assertFalse(parity_resume.match_rel_path_glob("*.s??", "sky.s0"))
+        self.assertTrue(parity_resume.match_rel_path_glob("**/*.sta", "auto.sta"))
+        self.assertTrue(parity_resume.match_rel_path_glob("**/*.sta", "pacman/auto.sta"))
+        self.assertTrue(parity_resume.match_rel_path_glob("**/*.sta", "a/b/c/slot.sta"))
+        self.assertFalse(parity_resume.match_rel_path_glob("**/*.sta", "pacman/auto.png"))
+        self.assertTrue(parity_resume.match_rel_path_glob("*.p2s*", "SLUS.p2s.backup"))
 
 
 class AdapterResolutionTests(unittest.TestCase):
@@ -216,7 +236,9 @@ class AdapterResolutionTests(unittest.TestCase):
 
     def test_bound_adapter_wins_when_detected(self):
         game = _game(emulator_adapter_id="t1-fake")
-        adapter, precedence = parity_resume.adapter_for_launch(game, {}, which=lambda name: "/usr/bin/fakeemu" if name == "fakeemu" else None)
+        adapter, precedence = parity_resume.adapter_for_launch(
+            game, {}, which=lambda name: "/usr/bin/fakeemu" if name == "fakeemu" else None
+        )
         self.assertEqual(adapter["adapter_id"], "t1-fake")
         self.assertEqual(precedence, "game_adapter")
 
@@ -251,19 +273,21 @@ class InjectArgsTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data_parent = Path(self.tmp.name)
+        self.rom = _write(self.data_parent / "roms" / "Chrono Trigger.sfc", b"ROM")
         self.adapter = {
             "adapter_id": "t1-ra",
-            "emulator_id": "fake.ra",
+            "emulator_id": "org.libretro.RetroArch",
             "label": "FakeRA",
             "platform": "SNES",
             "extensions": ["sfc"],
             "native_exe": FAKE_EMULATOR,
             "flatpak_app_id": "",
-            "startup_args": ["{path}"],
+            "startup_args": ["-L", "{retroarch_core}", "{path}"],
+            "retroarch_core": "snes9x_libretro.so",
             "executable_patterns": [],
             "state": {
                 "kind": "retroarch",
-                "template": ["-s", "{state_path}", "--appendconfig", "{state_config}"],
+                "template": ["--appendconfig", "{state_config}"],
                 "capture": ["--appendconfig", "{state_config}"],
                 "glob": ["*.state*"],
             },
@@ -271,63 +295,153 @@ class InjectArgsTests(unittest.TestCase):
         registry = defs._registry()
         registry["by_adapter_id"]["t1-ra"] = self.adapter
         self.addCleanup(registry["by_adapter_id"].pop, "t1-ra", None)
-        self.game = _game(emulator_adapter_id="t1-ra")
+        self.game = _game(emulator_adapter_id="t1-ra", path=str(self.rom))
 
     def _sdir(self):
         return parity_resume.state_dir_for(self.game, self.data_parent)
 
-    def _meta(self):
+    def _meta(self, content=b"state-bytes", capture_id="capture-abc123", slot=""):
         sdir = self._sdir()
-        state_file = _write(sdir / "resume.state")
+        rel = f"{parity_resume.GENERATIONS_DIRNAME}/{capture_id}.state"
+        state_file = _write(sdir / rel, content)
         meta = {
+            "schema_version": 2,
+            "game_id": self.game["game_id"],
             "adapter_id": "t1-ra",
             "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
             "kind": "retroarch",
-            "file": "resume.state",
+            "slot": slot,
+            "capture_id": capture_id,
+            "file": rel,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size": len(content),
             "captured_at": datetime.now().isoformat(timespec="seconds"),
         }
         (sdir / "state.json").write_text(json.dumps(meta), encoding="utf-8")
         return state_file
 
-    def test_normal_launch_arms_capture_and_writes_cfg(self):
+    def test_normal_launch_arms_capture_and_writes_safe_cfg_without_network_cmd(self):
         args = parity_resume.inject_resume_args(
-            self.game, ["/bin/true", "/rom.sfc"],
+            self.game, ["/bin/retroarch", str(self.rom)],
             profiles={}, settings={"quick_resume_enabled": True},
-            resume=False, data_parent=self.data_parent,
+            resume=False, data_parent=self.data_parent, config_paths=[],
         )
-        self.assertEqual(args[:2], ["/bin/true", "/rom.sfc"])
-        self.assertIn("--appendconfig", args)
+        self.assertEqual(args.count("--appendconfig"), 1)
+        self.assertNotIn("-s", args)
         cfg = self._sdir() / parity_resume.RA_CONFIG_NAME
         self.assertTrue(cfg.is_file())
         text = cfg.read_text(encoding="utf-8")
         self.assertIn('savestate_auto_save = "true"', text)
         self.assertIn('savestate_auto_load = "false"', text)
         self.assertIn(f'savestate_directory = "{self._sdir()}"', text)
-        self.assertIn('network_cmd_enable = "true"', text)
+        self.assertIn('sort_savestates_by_content_enable = "false"', text)
+        self.assertNotIn("network_cmd_enable", text)
         self.assertIn(str(cfg), args)
 
-    def test_resume_launch_injects_state_path(self):
-        state_file = self._meta()
+    def test_resume_launch_stages_auto_state_and_enables_auto_load_only_on_resume(self):
+        self._meta(b"RESUME-BYTES")
         args = parity_resume.inject_resume_args(
-            self.game, ["/bin/true", "/rom.sfc"],
-            profiles={}, settings={}, resume=True, data_parent=self.data_parent,
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=True, data_parent=self.data_parent, config_paths=[],
         )
-        self.assertIn("-s", args)
-        self.assertIn(str(state_file), args)
-        self.assertIn("--appendconfig", args)
-        # resumed sessions re-arm capture via the same template (appendconfig present)
+        self.assertNotIn("-s", args)
+        self.assertEqual(args.count("--appendconfig"), 1)
+        cfg = self._sdir() / parity_resume.RA_CONFIG_NAME
+        text = cfg.read_text(encoding="utf-8")
+        self.assertIn('savestate_auto_load = "true"', text)
+        self.assertIn('savestate_auto_save = "true"', text)
+        self.assertNotIn("network_cmd_enable", text)
+        staged = self._sdir() / "Chrono Trigger.state.auto"
+        self.assertTrue(staged.is_file())
+        self.assertEqual(staged.read_bytes(), b"RESUME-BYTES")
+
+    def test_merges_existing_managed_appendconfig_into_single_flag(self):
+        managed_cfg = self.data_parent / "managed.cfg"
+        managed_cfg.write_text('video_fullscreen = "false"\nrun_ahead_enabled = "true"\n', encoding="utf-8")
+        args = parity_resume.inject_resume_args(
+            self.game, ["/bin/retroarch", "--appendconfig", str(managed_cfg), str(self.rom)],
+            profiles={}, settings={}, resume=False, data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertEqual(args.count("--appendconfig"), 1)
+        cfg = Path(args[args.index("--appendconfig") + 1])
+        text = cfg.read_text(encoding="utf-8")
+        self.assertIn('video_fullscreen = "false"', text)
+        self.assertIn('run_ahead_enabled = "true"', text)
+        self.assertIn('savestate_auto_save = "true"', text)
+        self.assertIn('savestate_auto_load = "false"', text)
+
+    def test_unsafe_legacy_dash_s_template_refused_without_overwriting(self):
+        unsafe = dict(self.adapter)
+        unsafe["adapter_id"] = "t1-unsafe-ra"
+        unsafe["state"] = {
+            "kind": "retroarch",
+            "template": ["-s", "{state_path}", "--appendconfig", "{state_config}"],
+            "capture": ["--appendconfig", "{state_config}"],
+            "glob": ["*.state*"],
+        }
+        registry = defs._registry()
+        registry["by_adapter_id"]["t1-unsafe-ra"] = unsafe
+        self.addCleanup(registry["by_adapter_id"].pop, "t1-unsafe-ra", None)
+        game = _game(emulator_adapter_id="t1-unsafe-ra", path=str(self.rom))
+
+        status = parity_resume.resume_status(game, {}, profiles={}, data_parent=self.data_parent, config_paths=[])
+        self.assertTrue(status["unsafe_template"])
+        self.assertFalse(status["capable"])
+        self.assertFalse(status["capture"])
+        self.assertEqual(status["reason"], "unsafe-legacy-template")
+
+        # Clean Play refuses capture without crashing or emitting -s.
+        clean_args = parity_resume.inject_resume_args(
+            game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=False, data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertEqual(clean_args, ["/bin/retroarch", str(self.rom)])
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.inject_resume_args(
+                game, ["/bin/retroarch", str(self.rom)],
+                profiles={}, settings={}, resume=True, data_parent=self.data_parent, config_paths=[],
+            )
+        self.assertEqual(ctx.exception.code, "RESUME_UNSAFE_TEMPLATE")
+
+    def test_manual_slot_isolation_and_readonly_user_cfg_leave_capture_off(self):
+        user_cfg_dir = self.data_parent / "ra_user"
+        user_states = user_cfg_dir / "states"
+        _write(user_states / "Chrono Trigger.state1", b"manual-1")
+        user_cfg = user_cfg_dir / "retroarch.cfg"
+        user_cfg.write_text(f'savestate_directory = "{user_states}"\n', encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(user_cfg, 0o444)
+            self.addCleanup(lambda: os.chmod(user_cfg, 0o600))
+
+        status = parity_resume.resume_status(
+            self.game, {}, profiles={}, data_parent=self.data_parent, config_paths=[user_cfg]
+        )
+        self.assertTrue(status["manual_slots_detected"])
+        self.assertFalse(status["capture"])
+        self.assertEqual(status["reason"], "manual-slots-isolated")
+
+        clean = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=False, data_parent=self.data_parent, config_paths=[user_cfg],
+        )
+        self.assertIsNone(clean["armed"])
+        self.assertEqual(clean["args"], ["/bin/retroarch", str(self.rom)])
+        self.assertTrue(clean["warnings"])
+        self.assertEqual((user_states / "Chrono Trigger.state1").read_bytes(), b"manual-1")
 
     def test_session_config_symlink_does_not_overwrite_external_file(self):
         outside = self.data_parent / "outside.cfg"
         outside.write_text("keep me", encoding="utf-8")
-        config = self._sdir() / parity_resume.RA_CONFIG_NAME
+        sdir = self._sdir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        config = sdir / parity_resume.RA_CONFIG_NAME
         try:
             config.symlink_to(outside)
         except OSError:
             self.skipTest("symlinks unavailable in this environment")
         args = parity_resume.inject_resume_args(
             self.game, ["/bin/true"], profiles={}, settings={}, resume=False,
-            data_parent=self.data_parent,
+            data_parent=self.data_parent, config_paths=[],
         )
         self.assertEqual(args, ["/bin/true"])
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep me")
@@ -336,7 +450,7 @@ class InjectArgsTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             parity_resume.inject_resume_args(
                 self.game, ["/bin/true"], profiles={}, settings={}, resume=True,
-                data_parent=self.data_parent,
+                data_parent=self.data_parent, config_paths=[],
             )
 
     def test_resume_on_unsupported_adapter_raises(self):
@@ -351,15 +465,33 @@ class InjectArgsTests(unittest.TestCase):
         args = parity_resume.inject_resume_args(
             self.game, ["/bin/true"], profiles={},
             settings={"quick_resume_enabled": False}, resume=False,
-            data_parent=self.data_parent,
+            data_parent=self.data_parent, config_paths=[],
         )
         self.assertEqual(args, ["/bin/true"])
         with self.assertRaises(ValueError):
             parity_resume.inject_resume_args(
                 self.game, ["/bin/true"], profiles={},
                 settings={"quick_resume_enabled": False}, resume=True,
-                data_parent=self.data_parent,
+                data_parent=self.data_parent, config_paths=[],
             )
+
+    def test_hardcore_mode_blocks_resume_and_capture(self):
+        self._meta()
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.inject_resume_args(
+                self.game, ["/bin/retroarch", str(self.rom)], profiles={},
+                settings={"ra_hardcore": True}, resume=True,
+                data_parent=self.data_parent, config_paths=[],
+            )
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "RESUME_HARDCORE_RESTRICTED")
+
+        clean = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)], profiles={},
+            settings={"ra_hardcore": True}, resume=False,
+            data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertIsNone(clean["armed"])
 
     def test_no_adapter_normal_launch_unchanged(self):
         game = _game(emulator_adapter_id="", emulator_id="", platform="Nope")
@@ -383,22 +515,45 @@ class InjectArgsTests(unittest.TestCase):
         )
         self.assertEqual(args, ["/bin/true"])
 
-    def test_stale_state_requires_allow_stale(self):
-        self._meta()
+    def test_stale_state_requires_allow_stale_and_expected_capture_id_checked(self):
+        self._meta(capture_id="capture-1")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.inject_resume_args(
+                self.game, ["/bin/retroarch", str(self.rom)], profiles={}, settings={}, resume=True,
+                expected_capture_id="capture-different",
+                data_parent=self.data_parent, config_paths=[],
+            )
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "RESUME_CAPTURE_CHANGED")
+
         meta_path = self._sdir() / "state.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta["emulator_version"] = "old-version"
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
             parity_resume.inject_resume_args(
-                self.game, ["/bin/true"], profiles={}, settings={}, resume=True,
-                data_parent=self.data_parent,
+                self.game, ["/bin/retroarch", str(self.rom)], profiles={}, settings={}, resume=True,
+                data_parent=self.data_parent, config_paths=[],
             )
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_STALE")
         args = parity_resume.inject_resume_args(
-            self.game, ["/bin/true"], profiles={}, settings={}, resume=True,
-            data_parent=self.data_parent, allow_stale=True,
+            self.game, ["/bin/retroarch", str(self.rom)], profiles={}, settings={}, resume=True,
+            data_parent=self.data_parent, allow_stale=True, config_paths=[],
         )
-        self.assertIn(str(self._sdir() / "resume.state"), args)
+        self.assertIn("--appendconfig", args)
+
+    def test_moment_resume_works_independently_when_rolling_state_is_deleted(self):
+        sdir = self._sdir()
+        moment_path = _write(sdir / "moments" / "moment-keep.state", b"MOMENT-SNAPSHOT")
+        self.assertFalse((sdir / "state.json").exists())
+        args = parity_resume.inject_resume_args(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume="moments/moment-keep.state",
+            data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertIn("--appendconfig", args)
+        self.assertEqual((sdir / "Chrono Trigger.state.auto").read_bytes(), b"MOMENT-SNAPSHOT")
+        self.assertTrue(moment_path.is_file())
 
 
 class CollectStateTests(unittest.TestCase):
@@ -406,19 +561,21 @@ class CollectStateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data_parent = Path(self.tmp.name)
+        self.rom = _write(self.data_parent / "roms" / "game.sfc", b"ROM")
         self.adapter = {
             "adapter_id": "t1-collect",
-            "emulator_id": "fake.emu",
-            "label": "Fake",
+            "emulator_id": "org.libretro.RetroArch",
+            "label": "FakeRA",
             "platform": "SNES",
             "extensions": ["sfc"],
             "native_exe": FAKE_EMULATOR,
             "flatpak_app_id": "",
-            "startup_args": ["{path}"],
+            "startup_args": ["-L", "{retroarch_core}", "{path}"],
+            "retroarch_core": "snes9x_libretro.so",
             "executable_patterns": [],
             "state": {
                 "kind": "retroarch",
-                "template": ["-s", "{state_path}"],
+                "template": ["--appendconfig", "{state_config}"],
                 "capture": ["--appendconfig", "{state_config}"],
                 "glob": ["*.state*"],
             },
@@ -426,93 +583,137 @@ class CollectStateTests(unittest.TestCase):
         registry = defs._registry()
         registry["by_adapter_id"]["t1-collect"] = self.adapter
         self.addCleanup(registry["by_adapter_id"].pop, "t1-collect", None)
-        self.game = _game(emulator_adapter_id="t1-collect")
+        self.game = _game(emulator_adapter_id="t1-collect", path=str(self.rom))
         self.sdir = parity_resume.state_dir_for(self.game, self.data_parent)
 
-    def test_collect_moves_newest_to_canonical_and_writes_meta(self):
-        _write(self.sdir / "game.sfc.state.auto", b"auto-state")
+    def test_collect_writes_generation_first_and_records_sha256_and_meta(self):
+        _write(self.sdir / "game.state.auto", b"auto-state")
         meta = parity_resume.collect_resume_state(
             self.game, {"quick_resume_enabled": True},
             profiles={}, data_parent=self.data_parent, launch_id="L1",
         )
         self.assertIsNotNone(meta)
-        canonical = self.sdir / "resume.state"
-        self.assertTrue(canonical.is_file())
-        self.assertEqual(canonical.read_bytes(), b"auto-state")
-        self.assertEqual(meta["file"], "resume.state")
+        self.assertTrue(meta["file"].startswith("generations/capture-"))
+        self.assertTrue(meta["file"].endswith(".state"))
+        gen_path = self.sdir / meta["file"]
+        self.assertTrue(gen_path.is_file())
+        self.assertEqual(gen_path.read_bytes(), b"auto-state")
+        self.assertEqual(meta["sha256"], hashlib.sha256(b"auto-state").hexdigest())
+        self.assertEqual(meta["size"], len(b"auto-state"))
         self.assertEqual(meta["adapter_id"], "t1-collect")
         self.assertEqual(meta["emulator_version"], parity_resume.emulator_fingerprint(self.adapter))
         self.assertEqual(meta["launch_id"], "L1")
         self.assertTrue(meta["capture_id"].startswith("capture-"))
+        # Scratch auto-state cleaned only after state.json commit succeeded.
+        self.assertFalse((self.sdir / "game.state.auto").exists())
         on_disk = json.loads((self.sdir / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["file"], "resume.state")
+        self.assertEqual(on_disk["file"], meta["file"])
 
-    def test_collect_picks_up_state_thumbnail(self):
-        _write(self.sdir / "game.state", b"state")
-        _write(self.sdir / "game.png", b"\x89png")
+    def test_thumbnail_newer_than_state_is_never_adopted_as_state(self):
+        _write(self.sdir / "game.state.auto", b"REAL-STATE")
+        time.sleep(0.02)
+        _write(self.sdir / "game.state.auto.png", b"\x89PNG-NEWER")
         meta = parity_resume.collect_resume_state(
             self.game, {}, profiles={}, data_parent=self.data_parent,
         )
-        self.assertEqual(meta["thumbnail"], "game.png")
+        self.assertIsNotNone(meta)
+        self.assertEqual((self.sdir / meta["file"]).read_bytes(), b"REAL-STATE")
+        self.assertEqual(meta["thumbnail"], "game.state.auto.png")
 
     def test_collect_falls_back_to_game_media_thumbnail(self):
         shot = _write(self.data_parent / "media" / "shot.png", b"\x89png")
         _write(self.sdir / "game.state", b"state")
         meta = parity_resume.collect_resume_state(
-            _game(emulator_adapter_id="t1-collect", screenshot=str(shot)),
+            _game(emulator_adapter_id="t1-collect", path=str(self.rom), screenshot=str(shot)),
             {}, profiles={}, data_parent=self.data_parent,
         )
         self.assertEqual(meta["thumbnail"], "thumb.png")
         self.assertTrue((self.sdir / "thumb.png").is_file())
 
-    def test_collect_retention_bounds_archives(self):
-        _write(self.sdir / "first.state", b"one")
-        parity_resume.collect_resume_state(self.game, {}, profiles={}, data_parent=self.data_parent)
+    def test_collect_retention_bounds_generations_without_pruning_moments(self):
+        moment = _write(self.sdir / "moments" / "moment-keep.state", b"IMMUTABLE")
+        _write(self.sdir / "game.state.auto", b"one")
+        m1 = parity_resume.collect_resume_state(
+            self.game, {"state_retention": 2}, profiles={}, data_parent=self.data_parent
+        )
         time.sleep(0.01)
-        _write(self.sdir / "second.state", b"two")
-        meta = parity_resume.collect_resume_state(
-            self.game, {"state_retention": 2}, profiles={}, data_parent=self.data_parent,
+        _write(self.sdir / "game.state.auto", b"two")
+        m2 = parity_resume.collect_resume_state(
+            self.game, {"state_retention": 2}, profiles={}, data_parent=self.data_parent
         )
-        self.assertEqual((self.sdir / "resume.state").read_bytes(), b"two")
-        archive = sorted((self.sdir / "archive").glob("*"))
-        self.assertEqual(len(archive), 1)
-        self.assertEqual(archive[0].read_bytes(), b"one")
-        # retention=1 keeps only the canonical file
+        gens = sorted((self.sdir / "generations").glob("*.state"))
+        self.assertEqual(len(gens), 2)
+        self.assertEqual((self.sdir / m2["file"]).read_bytes(), b"two")
+        self.assertTrue((self.sdir / m1["file"]).is_file())
+
+        # retention=1 keeps only the latest generation and NEVER deletes moments/.
         time.sleep(0.01)
-        _write(self.sdir / "third.state", b"three")
-        parity_resume.collect_resume_state(
-            self.game, {"state_retention": 1}, profiles={}, data_parent=self.data_parent,
+        _write(self.sdir / "game.state.auto", b"three")
+        m3 = parity_resume.collect_resume_state(
+            self.game, {"state_retention": 1}, profiles={}, data_parent=self.data_parent
         )
-        self.assertEqual(sorted((self.sdir / "archive").glob("*")), [])
-        self.assertEqual(meta["adapter_id"], "t1-collect")
+        gens = sorted((self.sdir / "generations").glob("*.state"))
+        self.assertEqual(len(gens), 1)
+        self.assertEqual((self.sdir / m3["file"]).read_bytes(), b"three")
+        self.assertTrue(moment.is_file())
+        self.assertEqual(moment.read_bytes(), b"IMMUTABLE")
 
-    def test_collect_does_not_archive_or_prune_through_symlink(self):
-        outside = self.data_parent / "outside"
-        outside.mkdir()
-        external_file = _write(outside / "keep.state", b"must remain untouched")
-        archive = self.sdir / parity_resume.ARCHIVE_DIRNAME
-        try:
-            archive.symlink_to(outside, target_is_directory=True)
-        except OSError:
-            self.skipTest("symlinks unavailable in this environment")
-
-        _write(self.sdir / "resume.state", b"old")
-        time.sleep(0.01)
-        _write(self.sdir / "new.state", b"new")
-        before = sorted((path.name, path.read_bytes()) for path in outside.iterdir())
-        parity_resume.collect_resume_state(
-            self.game, {"state_retention": 1}, profiles={}, data_parent=self.data_parent,
+    def test_collect_bounds_size_candidates_depth_and_preserves_previous(self):
+        _write(self.sdir / "game.state.auto", b"GOOD-1")
+        m1 = parity_resume.collect_resume_state(
+            self.game, {}, profiles={}, data_parent=self.data_parent,
         )
+        self.assertIsNotNone(m1)
 
-        self.assertEqual(
-            sorted((path.name, path.read_bytes()) for path in outside.iterdir()), before,
+        # Size limit exceeded preserves m1.
+        _write(self.sdir / "game.state.auto", b"X" * 64)
+        armed = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=False, data_parent=self.data_parent, config_paths=[],
+        )["armed"]
+        _write(self.sdir / "game.state.auto", b"X" * 64)
+        out = parity_resume.collect_resume_capture(
+            armed, {}, self.game, data_parent=self.data_parent,
+            limits=parity_resume.CaptureLimits(max_state_bytes=32, max_candidates=256, max_depth=4),
         )
-        self.assertEqual(external_file.read_bytes(), b"must remain untouched")
-        self.assertEqual((self.sdir / "resume.state").read_bytes(), b"new")
+        self.assertFalse(out["captured"])
+        self.assertEqual(out["reason"], "size-limit-exceeded")
+        self.assertEqual(parity_resume.load_meta(self.game, self.data_parent)["capture_id"], m1["capture_id"])
+        (self.sdir / "game.state.auto").unlink(missing_ok=True)
 
-    def test_collect_does_not_overwrite_external_meta_symlink(self):
+        # Candidate limit exceeded preserves m1.
+        for i in range(5):
+            _write(self.sdir / f"c{i}.state", b"cand")
+        out = parity_resume.collect_resume_capture(
+            armed, {}, self.game, data_parent=self.data_parent,
+            limits=parity_resume.CaptureLimits(max_state_bytes=1024, max_candidates=3, max_depth=4),
+        )
+        self.assertFalse(out["captured"])
+        self.assertEqual(out["reason"], "candidate-limit-exceeded")
+        for i in range(5):
+            (self.sdir / f"c{i}.state").unlink(missing_ok=True)
+
+        # Depth limit exceeded preserves m1.
+        _write(self.sdir / "a" / "b" / "c" / "deep.state", b"deep")
+        out = parity_resume.collect_resume_capture(
+            armed, {}, self.game, data_parent=self.data_parent,
+            limits=parity_resume.CaptureLimits(max_state_bytes=1024, max_candidates=256, max_depth=2),
+        )
+        self.assertFalse(out["captured"])
+        self.assertEqual(out["reason"], "depth-limit-exceeded")
+
+        # Unconfirmed session skips capture and preserves m1.
+        out = parity_resume.collect_resume_capture(
+            armed, {}, self.game, data_parent=self.data_parent, session_confirmed=False,
+        )
+        self.assertFalse(out["captured"])
+        self.assertEqual(out["reason"], "unconfirmed-session")
+        self.assertEqual(parity_resume.load_meta(self.game, self.data_parent)["capture_id"], m1["capture_id"])
+
+    def test_collect_does_not_overwrite_external_meta_symlink_or_erase_previous_on_commit_fail(self):
         outside = self.data_parent / "outside-meta.json"
         outside.write_text("keep me", encoding="utf-8")
+        self.sdir.mkdir(parents=True, exist_ok=True)
         meta_path = self.sdir / parity_resume.STATE_META
         try:
             meta_path.symlink_to(outside)
@@ -523,23 +724,26 @@ class CollectStateTests(unittest.TestCase):
             self.game, {}, profiles={}, data_parent=self.data_parent,
         ))
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep me")
+        # Uncommitted generation must have been cleaned up.
+        gen_dir = self.sdir / parity_resume.GENERATIONS_DIRNAME
+        if gen_dir.is_dir():
+            self.assertEqual(list(gen_dir.glob("*.state")), [])
 
-    def test_collect_preserves_both_states_when_archive_cannot_be_created(self):
-        _write(self.sdir / "resume.state", b"old")
-        archive = self.sdir / parity_resume.ARCHIVE_DIRNAME
-        _write(archive, b"not a directory")
-        time.sleep(0.01)
-        _write(self.sdir / "new.state", b"new")
-        meta = parity_resume.collect_resume_state(
-            self.game, {"state_retention": 2}, profiles={}, data_parent=self.data_parent,
-        )
-        self.assertIsNotNone(meta)
-        self.assertEqual(meta["file"], "new.state")
-        self.assertEqual((self.sdir / "resume.state").read_bytes(), b"old")
-        self.assertEqual((self.sdir / "new.state").read_bytes(), b"new")
-        self.assertEqual(archive.read_bytes(), b"not a directory")
+    def test_collect_preserves_previous_when_generations_dir_blocked_or_commit_fails(self):
+        _write(self.sdir / "game.state.auto", b"OLD-GOOD")
+        m1 = parity_resume.collect_resume_state(self.game, {}, profiles={}, data_parent=self.data_parent)
+        self.assertIsNotNone(m1)
 
-    def test_collect_disabled_or_no_files(self):
+        # Simulate atomic commit failure (e.g. disk full writing state.json): previous generation MUST survive!
+        _write(self.sdir / "game.state.auto", b"NEW-FAIL")
+        with patch.object(parity_resume, "_atomic_write_state_text", side_effect=OSError("disk full")):
+            res = parity_resume.collect_resume_state(self.game, {}, profiles={}, data_parent=self.data_parent)
+        self.assertIsNone(res)
+        after = parity_resume.load_meta(self.game, self.data_parent)
+        self.assertEqual(after["capture_id"], m1["capture_id"])
+        self.assertEqual((self.sdir / after["file"]).read_bytes(), b"OLD-GOOD")
+
+    def test_collect_disabled_empty_capture_or_no_files(self):
         self.assertIsNone(parity_resume.collect_resume_state(
             self.game, {"quick_resume_enabled": False}, profiles={}, data_parent=self.data_parent))
         self.assertIsNone(parity_resume.collect_resume_state(
@@ -548,39 +752,96 @@ class CollectStateTests(unittest.TestCase):
         self.assertIsNone(parity_resume.collect_resume_state(
             none_game, {}, profiles={}, data_parent=self.data_parent, which=lambda name: None))
 
-    def test_collect_mame_slot_canonicalization(self):
+        # Empty capture template is NOT auto-capture support.
+        empty_cap = dict(self.adapter)
+        empty_cap["adapter_id"] = "t1-no-cap"
+        empty_cap["state"] = {"kind": "adapter-cli", "template": ["--state={state_path}"], "capture": [], "glob": ["*.s??"]}
+        registry = defs._registry()
+        registry["by_adapter_id"]["t1-no-cap"] = empty_cap
+        self.addCleanup(registry["by_adapter_id"].pop, "t1-no-cap", None)
+        no_cap_game = _game(emulator_adapter_id="t1-no-cap", path=str(self.rom))
+        no_cap_sdir = parity_resume.state_dir_for(no_cap_game, self.data_parent)
+        _write(no_cap_sdir / "drop.s00", b"bytes")
+        self.assertIsNone(parity_resume.collect_resume_state(no_cap_game, {}, profiles={}, data_parent=self.data_parent))
+        status = parity_resume.resume_status(no_cap_game, {}, profiles={}, data_parent=self.data_parent)
+        self.assertTrue(status["capable"])
+        self.assertFalse(status["capture"])
+
+    def test_collect_mame_nested_and_clean_vs_resume_staging(self):
+        mame_rom = _write(self.data_parent / "roms" / "pacman.zip", b"ZIP")
         mame_adapter = dict(self.adapter)
         mame_adapter["adapter_id"] = "t1-mame"
+        mame_adapter["emulator_id"] = "org.mamedev.MAME"
         mame_adapter["state"] = {
             "kind": "adapter-cli",
             "template": ["-autosave", "-state_directory", "{state_dir}", "-state", "{state_name}"],
-            "capture": ["-autosave", "-state_directory", "{state_dir}", "-state", "{state_name}"],
+            "capture": ["-autosave", "-state_directory", "{state_dir}"],
             "glob": ["**/*.sta"],
         }
         registry = defs._registry()
         registry["by_adapter_id"]["t1-mame"] = mame_adapter
         self.addCleanup(registry["by_adapter_id"].pop, "t1-mame", None)
-        game = _game(emulator_adapter_id="t1-mame")
+        game = _game(emulator_adapter_id="t1-mame", path=str(mame_rom))
         sdir = parity_resume.state_dir_for(game, self.data_parent)
-        _write(sdir / "pacman" / "openbox-session.sta", b"mame-state")
-        meta = parity_resume.collect_resume_state(game, {}, profiles={}, data_parent=self.data_parent)
-        self.assertEqual(meta["file"], "pacman/openbox-resume.sta")
-        self.assertTrue((sdir / "pacman" / "openbox-resume.sta").is_file())
-        self.assertFalse((sdir / "pacman" / "openbox-session.sta").exists())
+
+        clean = parity_resume.arm_resume_launch(
+            game, ["/bin/mame", "pacman"], profiles={}, settings={}, resume=False, data_parent=self.data_parent
+        )
+        self.assertNotIn("-state", clean["args"])
+        _write(sdir / "pacman" / "auto.sta", b"mame-state")
+        out = parity_resume.collect_resume_capture(clean["armed"], {}, game, data_parent=self.data_parent)
+        self.assertTrue(out["captured"])
+        meta = out["meta"]
+        self.assertEqual(meta["machine"], "pacman")
+        self.assertTrue(meta["file"].startswith("generations/capture-"))
+        self.assertTrue(meta["file"].endswith(".sta"))
+        self.assertFalse((sdir / "pacman" / "auto.sta").exists())
+
+        resumed = parity_resume.arm_resume_launch(
+            game, ["/bin/mame", "pacman"], profiles={}, settings={}, resume=True, data_parent=self.data_parent
+        )
+        self.assertIn("-state", resumed["args"])
+        self.assertEqual(resumed["args"][resumed["args"].index("-state") + 1], parity_resume.RESUME_SLOT)
+        self.assertEqual((sdir / "pacman" / f"{parity_resume.RESUME_SLOT}.sta").read_bytes(), b"mame-state")
+        # If MAME exits without saving (e.g. driver without savestate support), staged file is NOT re-promoted!
+        no_save = parity_resume.collect_resume_capture(resumed["armed"], {}, game, data_parent=self.data_parent)
+        self.assertFalse(no_save["captured"])
+        self.assertEqual(no_save["reason"], "no-new-state")
+
+        # Legacy pre-3.2 state.json pointing directly to pacman/auto.sta: Clean Play omits -autosave
+        # so clean boot never silently auto-loads or clobbers the legacy file.
+        _write(sdir / "pacman" / "auto.sta", b"LEGACY-MAME-AUTO")
+        (sdir / "state.json").write_text(json.dumps({
+            "schema_version": 1,
+            "game_id": game["game_id"],
+            "adapter_id": "t1-mame",
+            "emulator_version": parity_resume.emulator_fingerprint(mame_adapter),
+            "kind": "adapter-cli",
+            "file": "pacman/auto.sta",
+            "capture_id": "legacy-mame",
+        }), encoding="utf-8")
+        leg = parity_resume.arm_resume_launch(
+            game, ["/bin/mame", "pacman"], profiles={}, settings={}, resume=False, data_parent=self.data_parent
+        )
+        self.assertIsNone(leg["armed"])
+        self.assertNotIn("-autosave", leg["args"])
+        self.assertTrue(leg["warnings"])
+        self.assertEqual((sdir / "pacman" / "auto.sta").read_bytes(), b"LEGACY-MAME-AUTO")
 
     def test_scummvm_style_files_stay_in_place(self):
         scumm_adapter = dict(self.adapter)
         scumm_adapter["adapter_id"] = "t1-scumm"
+        scumm_adapter["emulator_id"] = "org.scummvm.ScummVM"
         scumm_adapter["state"] = {
             "kind": "adapter-cli",
             "template": ["--savepath={state_dir}", "--save-slot=0"],
             "capture": ["--savepath={state_dir}"],
-            "glob": ["*.s00"],
+            "glob": ["*.s??"],
         }
         registry = defs._registry()
         registry["by_adapter_id"]["t1-scumm"] = scumm_adapter
         self.addCleanup(registry["by_adapter_id"].pop, "t1-scumm", None)
-        game = _game(emulator_adapter_id="t1-scumm")
+        game = _game(emulator_adapter_id="t1-scumm", path=str(self.rom))
         sdir = parity_resume.state_dir_for(game, self.data_parent)
         _write(sdir / "sky.s00", b"scumm")
         meta = parity_resume.collect_resume_state(game, {}, profiles={}, data_parent=self.data_parent)
@@ -611,16 +872,20 @@ class StatusAndStaleTests(unittest.TestCase):
         self.game = _game(emulator_adapter_id="t1-status")
         self.sdir = parity_resume.state_dir_for(self.game, self.data_parent)
 
-    def _write_meta(self, version=None):
-        _write(self.sdir / "resume.bin")
+    def _write_meta(self, version=None, data=b"state-bytes", slot=None):
+        _write(self.sdir / "resume.bin", data)
         meta = {
             "adapter_id": "t1-status",
             "emulator_version": version or parity_resume.emulator_fingerprint(self.adapter),
             "kind": "adapter-cli",
             "file": "resume.bin",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
             "captured_at": "2026-09-12T00:00:00",
             "capture_id": "capture-test",
         }
+        if slot is not None:
+            meta["slot"] = slot
         (self.sdir / "state.json").write_text(json.dumps(meta), encoding="utf-8")
         return meta
 
@@ -628,6 +893,7 @@ class StatusAndStaleTests(unittest.TestCase):
         self._write_meta()
         status = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent)
         self.assertTrue(status["capable"])
+        self.assertFalse(status["capture"])
         self.assertTrue(status["available"])
         self.assertFalse(status["stale"])
         self.assertEqual(status["state"]["file"], "resume.bin")
@@ -640,12 +906,29 @@ class StatusAndStaleTests(unittest.TestCase):
         self.assertFalse(status["available"])
         self.assertIsNone(status["state"])
 
+    def test_status_swapped_file_marked_corrupt(self):
+        self._write_meta(data=b"original-bytes")
+        _write(self.sdir / "resume.bin", b"swapped-tampered")
+        status = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent)
+        self.assertFalse(status["available"])
+        self.assertTrue(status["corrupt"])
+        self.assertEqual(status["reason"], "corrupt-state")
+
+    def test_status_changed_slot_marked_stale(self):
+        self._write_meta(slot="slot_a")
+        changed_game = dict(self.game, resume_slot="slot_b")
+        status = parity_resume.resume_status(changed_game, {}, profiles={}, data_parent=self.data_parent)
+        self.assertTrue(status["available"])
+        self.assertTrue(status["slot_changed"])
+        self.assertTrue(status["stale"])
+        self.assertEqual(status["reason"], "slot-changed")
+
     def test_status_stale_on_version_or_adapter_drift(self):
         self._write_meta(version="old")
         status = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent)
         self.assertTrue(status["available"])
         self.assertTrue(status["stale"])
-        self.assertTrue(status["adapter_changed"] is False)
+        self.assertFalse(status["adapter_changed"])
         meta = json.loads((self.sdir / "state.json").read_text(encoding="utf-8"))
         meta["adapter_id"] = "other-adapter"
         (self.sdir / "state.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -686,7 +969,7 @@ class StatusAndStaleTests(unittest.TestCase):
         self.assertTrue(parity_resume.discard_resume_state(self.game, self.data_parent))
         self.assertTrue(outside.is_file())
 
-    def test_status_unsupported_and_disabled(self):
+    def test_status_unsupported_custom_and_disabled(self):
         game = _game(emulator_adapter_id="", emulator_id="", platform="Nope", path="/missing/rom.nes")
         status = parity_resume.resume_status(game, {}, profiles={}, data_parent=self.data_parent, which=lambda name: None)
         self.assertFalse(status["capable"])
@@ -695,6 +978,10 @@ class StatusAndStaleTests(unittest.TestCase):
         status = parity_resume.resume_status(game2, {}, profiles={}, data_parent=self.data_parent, which=lambda name: None)
         self.assertFalse(status["capable"])
         self.assertEqual(status["reason"], "unsupported-adapter")
+        custom = _game(launch="/bin/custom {path}")
+        status = parity_resume.resume_status(custom, {}, profiles={}, data_parent=self.data_parent)
+        self.assertFalse(status["capable"])
+        self.assertEqual(status["reason"], "custom-launch")
         status = parity_resume.resume_status(
             self.game, {"quick_resume_enabled": False}, profiles={}, data_parent=self.data_parent)
         self.assertTrue(status["capable"])
@@ -706,6 +993,535 @@ class StatusAndStaleTests(unittest.TestCase):
         self.assertFalse((self.sdir / "state.json").exists())
         self.assertFalse((self.sdir / "resume.bin").exists())
         self.assertFalse(parity_resume.discard_resume_state(self.game, self.data_parent))
+
+
+class ControlledEmulatorRoundTripTests(unittest.TestCase):
+    """Proves real clean Play vs explicit Resume argv & file bytes via controlled fixture."""
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell fixture")
+    def test_retroarch_clean_vs_resume_roundtrip_and_unicode_rom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_parent = root / "data"
+            rom = _write(root / "roms" / "星のカービィ.sfc", b"ROM")
+            sram = _write(root / "roms" / "星のカービィ.srm", b"ORIG-SRAM")
+            log_file = root / "ra.log"
+            fake_ra = root / "fake_ra.sh"
+            fake_ra.write_text(
+                f"""#!/bin/sh
+LOG={str(log_file)!r}
+CFG=""
+ROM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|--save) echo "HAZARD_S=$2" >> "$LOG"; exit 99 ;;
+    --appendconfig) CFG="$2"; shift 2 ;;
+    -L) shift 2 ;;
+    *) ROM="$1"; shift ;;
+  esac
+done
+AUTO_SAVE=$(sed -n 's/^savestate_auto_save = "\\(.*\\)"/\\1/p' "$CFG")
+AUTO_LOAD=$(sed -n 's/^savestate_auto_load = "\\(.*\\)"/\\1/p' "$CFG")
+STATE_DIR=$(sed -n 's/^savestate_directory = "\\(.*\\)"/\\1/p' "$CFG")
+STEM=$(basename "$ROM" .sfc)
+AUTO="$STATE_DIR/$STEM.state.auto"
+LOADED="CLEAN"
+if [ "$AUTO_LOAD" = "true" ] && [ -f "$AUTO" ]; then
+  LOADED=$(cat "$AUTO")
+fi
+echo "LOAD=$LOADED AUTO_LOAD=$AUTO_LOAD AUTO_SAVE=$AUTO_SAVE" >> "$LOG"
+if [ "$AUTO_SAVE" = "true" ]; then
+  printf '%s->SAVED' "$LOADED" > "$AUTO"
+fi
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_ra, 0o755)
+
+            adapter = {
+                "adapter_id": "t1-ra-rt",
+                "emulator_id": "org.libretro.RetroArch",
+                "label": "FakeRA",
+                "platform": "SNES",
+                "extensions": ["sfc"],
+                "native_exe": str(fake_ra),
+                "flatpak_app_id": "",
+                "startup_args": ["-L", "{retroarch_core}", "{path}"],
+                "retroarch_core": "snes9x_libretro.so",
+                "executable_patterns": [],
+                "state": {
+                    "kind": "retroarch",
+                    "template": ["--appendconfig", "{state_config}"],
+                    "capture": ["--appendconfig", "{state_config}"],
+                    "glob": ["*.state*"],
+                },
+            }
+            registry = defs._registry()
+            registry["by_adapter_id"]["t1-ra-rt"] = adapter
+            self.addCleanup(registry["by_adapter_id"].pop, "t1-ra-rt", None)
+            game = _game(emulator_adapter_id="t1-ra-rt", path=str(rom), game_id="g-ra-py-rt")
+
+            # Run 1: Clean Play
+            plan1 = defs.resolve_launch(game, {}, data_dir=str(data_parent))
+            arm1 = parity_resume.arm_resume_launch(
+                game, plan1["args"], adapter=plan1["adapter"], precedence=plan1["precedence"],
+                settings={}, resume=False, data_parent=data_parent, launch_id="L1", config_paths=[],
+            )
+            subprocess.run(arm1["args"], check=True)
+            cap1 = parity_resume.collect_resume_capture(arm1["armed"], {}, game, data_parent=data_parent)
+            self.assertTrue(cap1["captured"])
+            cid1 = cap1["meta"]["capture_id"]
+
+            # Run 2: Explicit Resume of cid1
+            plan2 = defs.resolve_launch(game, {}, data_dir=str(data_parent))
+            arm2 = parity_resume.arm_resume_launch(
+                game, plan2["args"], adapter=plan2["adapter"], precedence=plan2["precedence"],
+                settings={}, resume=True, expected_capture_id=cid1,
+                data_parent=data_parent, launch_id="L2", config_paths=[],
+            )
+            subprocess.run(arm2["args"], check=True)
+            cap2 = parity_resume.collect_resume_capture(arm2["armed"], {}, game, data_parent=data_parent)
+            self.assertTrue(cap2["captured"])
+
+            # Run 3: Clean Play again
+            plan3 = defs.resolve_launch(game, {}, data_dir=str(data_parent))
+            arm3 = parity_resume.arm_resume_launch(
+                game, plan3["args"], adapter=plan3["adapter"], precedence=plan3["precedence"],
+                settings={}, resume=False, data_parent=data_parent, launch_id="L3", config_paths=[],
+            )
+            subprocess.run(arm3["args"], check=True)
+
+            self.assertEqual(
+                log_file.read_text(encoding="utf-8").splitlines(),
+                [
+                    "LOAD=CLEAN AUTO_LOAD=false AUTO_SAVE=true",
+                    "LOAD=CLEAN->SAVED AUTO_LOAD=true AUTO_SAVE=true",
+                    "LOAD=CLEAN AUTO_LOAD=false AUTO_SAVE=true",
+                ],
+            )
+            self.assertEqual(sram.read_bytes(), b"ORIG-SRAM")
+
+
+class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):
+    """Covers Moment validation, corrupt/ambiguous states, manual-slot config variants, and fallbacks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_parent = Path(self.tmp.name)
+        self.rom = _write(self.data_parent / "roms" / "Chrono.sfc", b"ROM")
+        self.adapter = {
+            "adapter_id": "t1-edge-ra",
+            "emulator_id": "org.libretro.RetroArch",
+            "label": "FakeRA",
+            "platform": "SNES",
+            "extensions": ["sfc"],
+            "native_exe": FAKE_EMULATOR,
+            "flatpak_app_id": "",
+            "startup_args": ["-L", "{retroarch_core}", "{path}"],
+            "retroarch_core": "snes9x_libretro.so",
+            "executable_patterns": [],
+            "state": {
+                "kind": "retroarch",
+                "template": ["--appendconfig", "{state_config}"],
+                "capture": ["--appendconfig", "{state_config}"],
+                "glob": ["*.state*"],
+            },
+        }
+        registry = defs._registry()
+        registry["by_adapter_id"]["t1-edge-ra"] = self.adapter
+        self.addCleanup(registry["by_adapter_id"].pop, "t1-edge-ra", None)
+        self.game = _game(emulator_adapter_id="t1-edge-ra", path=str(self.rom))
+        self.sdir = parity_resume.state_dir_for(self.game, self.data_parent)
+
+    def test_state_key_and_dir_and_eligibility_edge_cases(self):
+        self.assertEqual(parity_resume.state_key({"game_id": ".."})[:5], "game-")
+        self.assertEqual(len(parity_resume.state_key({"name": "A", "path": "/p"})), 16)
+        self.assertEqual(parity_resume.adapter_state(None)["kind"], "none")
+        self.assertFalse(parity_resume._is_mame_adapter(None))
+        self.assertIsNotNone(parity_resume.detect_unsafe_state_template({
+            "adapter_id": "retroarch-x",
+            "state": {"kind": "retroarch", "template": ["--save={state_path}"], "capture": [], "glob": []},
+        }))
+        self.assertTrue(parity_resume.is_hardcore_restricted({"ra_game_id": "99"}, None, {"ra_hardcore": True}))
+        self.assertFalse(parity_resume.is_hardcore_restricted({}, None, {"ra_hardcore": True}))
+        self.assertTrue(parity_resume.is_hardcore_restricted(
+            {}, {"adapter_id": "dolphin-gc", "emulator_id": "org.dolphinemu.dolphin-emu", "state": {"kind": "adapter-cli"}},
+            {"ra_hardcore": True},
+        ))
+        self.assertEqual(parity_resume._safe_single_component("../bad"), "")
+        self.assertEqual(parity_resume._rom_stem_for({}), "")
+        self.assertTrue(parity_resume._is_manual_ra_slot_name("foo.state", "foo"))
+        self.assertEqual(parity_resume.emulator_fingerprint(None), "uninstalled")
+        self.assertEqual(defs.effective_core_for_adapter(None), "")
+        self.assertFalse(parity_resume.match_rel_path_glob("", "a.sta"))
+        self.assertFalse(parity_resume.match_segment_glob("a*b", "a_c"))
+        self.assertTrue(parity_resume._is_excluded_filename("save.srm", "retroarch"))
+        self.assertFalse(parity_resume.is_stale(None, self.adapter))
+
+        # Flatpak fingerprint + version fallback
+        fp_adapter = dict(self.adapter, native_exe="", flatpak_app_id="org.libretro.RetroArch")
+        with patch("pkg.parity.parity_resume.subprocess.run", side_effect=OSError("no flatpak")):
+            fp = parity_resume.emulator_fingerprint(
+                fp_adapter, which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None
+            )
+        self.assertIn("flatpak:org.libretro.RetroArch:unknown", fp)
+        with patch("pkg.parity.parity_resume.subprocess.run", return_value=MagicMock(stdout="1.22.2\n")):
+            self.assertEqual(parity_resume._flatpak_version("org.libretro.RetroArch"), "1.22.2")
+
+        # Armed launch cache eviction
+        for i in range(parity_resume._MAX_ARMED_CACHE + 2):
+            parity_resume._record_armed_launch(f"lid-{i}", {"i": i})
+        self.assertIsNone(parity_resume.pop_armed_launch("lid-0"))
+        self.assertIsNotNone(parity_resume.pop_armed_launch(f"lid-{parity_resume._MAX_ARMED_CACHE + 1}"))
+        self.assertIsNone(parity_resume.pop_armed_launch(""))
+
+    def test_manual_slot_detection_variants(self):
+        self.assertIsNone(parity_resume.detect_retroarch_manual_slots_with_configs({}, self.sdir, []))
+        # Beside-ROM manual slot detected
+        beside = _write(self.rom.parent / "Chrono.state", b"manual")
+        self.assertEqual(
+            parity_resume.detect_retroarch_manual_slots_with_configs(self.game, self.sdir, []),
+            beside.resolve(),
+        )
+        beside.unlink()
+
+        # Config variants: default, :/, ~/, sorted subdir, missing config, pointing at own state_dir
+        cfg_dir = self.data_parent / "ra_cfg"
+        cfg_dir.mkdir()
+        states_sub = cfg_dir / "states" / "snes9x"
+        slot_sub = _write(states_sub / "Chrono.state2", b"manual-sub")
+        cfg_sorted = cfg_dir / "sorted.cfg"
+        cfg_sorted.write_text('# comment\nsavestate_directory = "default"\nsort_savestates_enable = "true"\n', encoding="utf-8")
+        self.assertEqual(
+            parity_resume.detect_retroarch_manual_slots_with_configs(
+                self.game, self.sdir, [cfg_dir / "missing.cfg", cfg_sorted]
+            ),
+            slot_sub.resolve(),
+        )
+        cfg_colon = cfg_dir / "colon.cfg"
+        cfg_colon.write_text('savestate_directory = ":/states"\nsort_savestates_by_content_enable = "true"\n', encoding="utf-8")
+        self.assertEqual(
+            parity_resume.detect_retroarch_manual_slots_with_configs(self.game, self.sdir, [cfg_colon]),
+            slot_sub.resolve(),
+        )
+        cfg_own = cfg_dir / "own.cfg"
+        cfg_own.write_text(f'savestate_directory = "{self.sdir}"\n', encoding="utf-8")
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(
+            parity_resume.detect_retroarch_manual_slots_with_configs(self.game, self.sdir, [cfg_own])
+        )
+        # Default config path resolver with XDG_CONFIG_HOME and Flatpak
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_dir)}):
+            paths = parity_resume._default_ra_config_paths(self.adapter)
+            self.assertEqual(paths[0], cfg_dir / "retroarch" / "retroarch.cfg")
+        fp_adapter = dict(self.adapter, native_exe="", flatpak_app_id="org.libretro.RetroArch")
+        fp_paths = parity_resume._default_ra_config_paths(
+            fp_adapter, which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None
+        )
+        self.assertIn("org.libretro.RetroArch", str(fp_paths[0]))
+
+    def test_validate_moment_resume_target_and_arm_dict_resume(self):
+        # Missing/non-immutable/bad-prefix/stale/missing-file/size-mismatch/sha-mismatch
+        for bad_link, code in [
+            (None, "MOMENT_RESUME_MISSING"),
+            ({"immutable": False}, "MOMENT_RESUME_MISSING"),
+            ({"immutable": True, "file": "other.state"}, "MOMENT_RESUME_INVALID"),
+            ({"immutable": True, "file": "moments/m.state", "adapter_id": "wrong"}, "MOMENT_RESUME_STALE"),
+            ({"immutable": True, "file": "moments/m.state", "adapter_id": "t1-edge-ra", "emulator_version": "old"}, "MOMENT_RESUME_STALE"),
+            ({"immutable": True, "file": "moments/missing.state", "adapter_id": "t1-edge-ra", "emulator_version": parity_resume.emulator_fingerprint(self.adapter)}, "MOMENT_RESUME_MISSING"),
+        ]:
+            with self.assertRaises(parity_resume.ResumeError) as ctx:
+                parity_resume.validate_moment_resume_target(
+                    self.game, self.adapter, {}, bad_link, data_parent=self.data_parent
+                )
+            self.assertEqual(ctx.exception.code, code)
+
+        snap = _write(self.sdir / "moments" / "m1.state", b"MOMENT-DATA")
+        good_sha = hashlib.sha256(b"MOMENT-DATA").hexdigest()
+        fp = parity_resume.emulator_fingerprint(self.adapter)
+
+        # Empty file rejected
+        empty_snap = _write(self.sdir / "moments" / "empty.state", b"")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_moment_resume_target(
+                self.game, self.adapter, {},
+                {"immutable": True, "file": "moments/empty.state", "adapter_id": "t1-edge-ra", "emulator_version": fp},
+                data_parent=self.data_parent,
+            )
+        self.assertEqual(ctx.exception.code, "MOMENT_RESUME_INVALID")
+        empty_snap.unlink()
+
+        # Size mismatch & sha mismatch
+        for bad_extra in ({"size": 999}, {"sha256": "0" * 64}):
+            link = {
+                "immutable": True, "file": "moments/m1.state", "adapter_id": "t1-edge-ra",
+                "emulator_version": fp, "size": len(b"MOMENT-DATA"), "sha256": good_sha, **bad_extra,
+            }
+            with self.assertRaises(parity_resume.ResumeError) as ctx:
+                parity_resume.validate_moment_resume_target(
+                    self.game, self.adapter, {}, link, data_parent=self.data_parent
+                )
+            self.assertEqual(ctx.exception.code, "MOMENT_RESUME_INVALID")
+
+        # Valid Moment dict armed directly via arm_resume_launch (without any state.json!)
+        valid_link = {
+            "immutable": True, "file": "moments/m1.state", "adapter_id": "t1-edge-ra",
+            "emulator_version": fp, "size": len(b"MOMENT-DATA"), "sha256": good_sha,
+        }
+        armed = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=valid_link,
+            data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertTrue(armed["resumed_from_state"])
+        self.assertEqual((self.sdir / "Chrono.state.auto").read_bytes(), b"MOMENT-DATA")
+        self.assertTrue(snap.is_file())
+
+    def test_corrupt_meta_game_id_mismatch_ambiguous_capture_and_merged_managed_settings(self):
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        # Corrupt JSON & non-object JSON
+        (self.sdir / "state.json").write_text("{bad json", encoding="utf-8")
+        st = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent, config_paths=[])
+        self.assertTrue(st["corrupt"])
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+
+        (self.sdir / "state.json").write_text("[]", encoding="utf-8")
+        self.assertEqual(parity_resume._load_meta_checked(self.sdir)[0], "corrupt")
+
+        # game_id mismatch
+        (self.sdir / "state.json").write_text(json.dumps({"game_id": "other-game", "file": "x.state"}), encoding="utf-8")
+        st = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent, config_paths=[])
+        self.assertEqual(st["reason"], "game-id-mismatch")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.reason, "game-id-mismatch")
+
+        # Empty file reference
+        (self.sdir / "state.json").write_text(json.dumps({"game_id": self.game["game_id"], "file": ""}), encoding="utf-8")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+
+        # Empty state file rejected in status & validate
+        _write(self.sdir / "empty.state", b"")
+        (self.sdir / "state.json").write_text(json.dumps({"file": "empty.state"}), encoding="utf-8")
+        st = parity_resume.resume_status(self.game, {}, profiles={}, data_parent=self.data_parent, config_paths=[])
+        self.assertTrue(st["corrupt"])
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+        (self.sdir / "empty.state").unlink()
+        (self.sdir / "state.json").unlink()
+
+        # Managed state_root + unreadable --appendconfig= chaining
+        state_root = {"emulator_settings": {"retroarch": {"managed": True, "global": {"run_ahead": 2}}}}
+        res = parity_resume.arm_resume_launch(
+            self.game,
+            ["/bin/retroarch", "--appendconfig=/nonexistent/user.cfg", str(self.rom)],
+            profiles={}, settings={}, state_root=state_root,
+            resume=False, data_parent=self.data_parent, launch_id="L-merge", config_paths=[],
+        )
+        cfg_arg = res["args"][res["args"].index("--appendconfig") + 1]
+        self.assertIn("/nonexistent/user.cfg|", cfg_arg)
+        session_cfg_text = (self.sdir / parity_resume.RA_CONFIG_NAME).read_text(encoding="utf-8")
+        self.assertIn('run_ahead_enabled = "true"', session_cfg_text)
+
+        # Pop armed launch via collect_resume_state(launch_id="L-merge") + legacy archive pruning
+        _write(self.sdir / "archive" / "1-old.state", b"old1")
+        _write(self.sdir / "archive" / "2-old.state", b"old2")
+        _write(self.sdir / "Chrono.state.auto", b"FRESH-MERGED")
+        meta = parity_resume.collect_resume_state(
+            self.game, {"state_retention": 1}, profiles={}, data_parent=self.data_parent, launch_id="L-merge"
+        )
+        self.assertIsNotNone(meta)
+        self.assertEqual(list((self.sdir / "archive").glob("*")), [])
+
+        # Ambiguous tied state files (same mtime_ns, different bytes, neither matches expected)
+        armed = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=False, data_parent=self.data_parent, config_paths=[],
+        )["armed"]
+        p1 = _write(self.sdir / "other1.state", b"AAA")
+        p2 = _write(self.sdir / "other2.state", b"BBB")
+        ts = time.time_ns() + 10_000_000
+        os.utime(p1, ns=(ts, ts))
+        os.utime(p2, ns=(ts, ts))
+        amb = parity_resume.collect_resume_capture(armed, {}, self.game, data_parent=self.data_parent)
+        self.assertFalse(amb["captured"])
+        self.assertEqual(amb["reason"], "ambiguous-state")
+
+        # Effective launch inputs (emulator_platform_settings + launch_profile)
+        eff_g, eff_p = parity_resume._effective_launch_inputs(
+            {"platform": "SNES", "launch_profile": "alt"},
+            {"alt": "custom-alt {path}"},
+            {"emulator_platform_settings": {"SNES": {"adapter_id": "t1-edge-ra", "retroarch_core": "bsnes_libretro.so"}}},
+        )
+        self.assertEqual(eff_g["emulator_adapter_id"], "t1-edge-ra")
+        self.assertEqual(eff_g["retroarch_core"], "bsnes_libretro.so")
+        self.assertEqual(eff_p, {"SNES": "custom-alt {path}"})
+
+        # Fallback collect_resume_state with started_at rejects older file
+        p1.unlink()
+        p2.unlink()
+        old = _write(self.sdir / "Chrono.state.auto", b"OLD")
+        old_ts = 1_000_000_000
+        os.utime(old, (old_ts, old_ts))
+        self.assertIsNone(parity_resume.collect_resume_state(
+            self.game, {}, profiles={}, data_parent=self.data_parent, started_at=old_ts + 100
+        ))
+        old.unlink()
+
+        # Disabled / state-dir mismatch / streaming errors
+        self.assertEqual(
+            parity_resume.collect_resume_capture(armed, {"quick_resume_enabled": False}, self.game, data_parent=self.data_parent)["reason"],
+            "disabled",
+        )
+        bad_armed = dict(armed, state_dir=str(self.data_parent / "wrong"))
+        self.assertEqual(
+            parity_resume.collect_resume_capture(bad_armed, {}, self.game, data_parent=self.data_parent)["reason"],
+            "state-dir-mismatch",
+        )
+        with self.assertRaises(ValueError):
+            parity_resume.streaming_sha256_bounded(self.sdir / "does-not-exist")
+        big = _write(self.sdir / "big.state", b"0" * 64)
+        with self.assertRaises(ValueError):
+            parity_resume.streaming_sha256_bounded(big, max_bytes=16)
+        big.unlink()
+
+        # resolve_launch adapter fallback when build_adapter_argv raises FileNotFoundError
+        with patch.object(defs, "build_adapter_argv", side_effect=FileNotFoundError("no emu")):
+            resolved = defs.resolve_launch(self.game, {}, data_dir=str(self.data_parent))
+        self.assertEqual(resolved["precedence"], "direct_exe")
+        self.assertIsNone(resolved["adapter"])
+
+    def test_security_cleanup_eligibility_and_legacy_upgrade_branches(self):
+        # _require_resume_eligible direct refusal checks
+        for game_arg, adp_arg, set_arg, code in [
+            (self.game, self.adapter, {"quick_resume_enabled": False}, "QUICK_RESUME_DISABLED"),
+            ({**self.game, "path": "/nonexistent/rom.sfc"}, self.adapter, {}, "RESUME_PATH_MISSING"),
+            (self.game, {**self.adapter, "state": {"kind": "retroarch", "template": ["-s", "{state_path}"], "capture": [], "glob": []}}, {}, "RESUME_UNSAFE_TEMPLATE"),
+            (self.game, {**self.adapter, "state": {"kind": "none", "template": [], "capture": [], "glob": []}}, {}, "RESUME_UNSUPPORTED"),
+            (self.game, self.adapter, {"ra_hardcore": True}, "RESUME_HARDCORE_RESTRICTED"),
+        ]:
+            with self.assertRaises(parity_resume.ResumeError) as ctx:
+                parity_resume._require_resume_eligible(game_arg, adp_arg, set_arg)
+            self.assertEqual(ctx.exception.code, code)
+
+        # validate_resume_action size mismatch & sha256 mismatch
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        _write(self.sdir / "resume.state", b"ACTUAL")
+        (self.sdir / "state.json").write_text(json.dumps({
+            "adapter_id": "t1-edge-ra",
+            "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
+            "file": "resume.state",
+            "size": 999,
+        }), encoding="utf-8")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+
+        (self.sdir / "state.json").write_text(json.dumps({
+            "adapter_id": "t1-edge-ra",
+            "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
+            "file": "resume.state",
+            "size": len(b"ACTUAL"),
+            "sha256": "0" * 64,
+        }), encoding="utf-8")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(self.game, self.adapter, {}, data_parent=self.data_parent)
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+
+        # Upgrade from legacy 3.1 state.json (no `generations` list) preserves legacy entry under retention=2
+        (self.sdir / "state.json").write_text(json.dumps({
+            "adapter_id": "t1-edge-ra",
+            "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
+            "file": "resume.state",
+            "capture_id": "capture-legacy",
+            "size": len(b"ACTUAL"),
+            "sha256": hashlib.sha256(b"ACTUAL").hexdigest(),
+        }), encoding="utf-8")
+        _write(self.sdir / "zero.state", b"")  # empty file ignored during capture
+        _write(self.sdir / "Chrono.state.auto", b"UPGRADED-GEN")
+        meta = parity_resume.collect_resume_state(
+            self.game, {"state_retention": 2}, profiles={}, data_parent=self.data_parent
+        )
+        self.assertEqual(len(meta["generations"]), 2)
+        self.assertEqual(meta["generations"][1]["file"], "resume.state")
+
+        # Explicit resume with existing manual slot beside ROM loads checkpoint but leaves auto-save off
+        beside = _write(self.rom.parent / "Chrono.state0", b"manual")
+        self.addCleanup(lambda: beside.unlink(missing_ok=True))
+        resumed = parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=True, data_parent=self.data_parent, config_paths=[],
+        )
+        self.assertTrue(resumed["resumed_from_state"])
+        self.assertFalse(resumed["armed"]["capture_armed"])
+        self.assertIn('savestate_auto_save = "false"', (self.sdir / parity_resume.RA_CONFIG_NAME).read_text(encoding="utf-8"))
+        beside.unlink()
+
+        # Missing explicit moments/... path raises FileNotFoundError (never falls back to rolling)
+        with self.assertRaises(FileNotFoundError):
+            parity_resume.arm_resume_launch(
+                self.game, ["/bin/retroarch", str(self.rom)],
+                profiles={}, settings={}, resume="moments/does-not-exist.state",
+                data_parent=self.data_parent, config_paths=[],
+            )
+
+        # CleanPlay with empty capture template is a safe no-op
+        no_cap = dict(self.adapter, adapter_id="t1-edge-nocap", state={"kind": "adapter-cli", "template": ["--s={state_path}"], "capture": [], "glob": ["*.s??"]})
+        clean_nocap = parity_resume.arm_resume_launch(
+            self.game, ["/bin/emu", str(self.rom)], adapter=no_cap, precedence="game_adapter",
+            settings={}, resume=False, data_parent=self.data_parent,
+        )
+        self.assertIsNone(clean_nocap["armed"])
+
+        # collect_resume_capture skips when capture_armed=False
+        self.assertEqual(
+            parity_resume.collect_resume_capture({"capture_armed": False, "kind": "retroarch", "capture": []}, {}, self.game, data_parent=self.data_parent)["reason"],
+            "capture-unsupported",
+        )
+
+        # Helper edge cases: _mame_machine_for from target_rel, _apply_rendered_state_args extra flag, non-regular & temp cleanup
+        self.assertEqual(parity_resume._mame_machine_for({}, None, "galaga/slot.sta"), "galaga")
+        self.assertIn("--extra", parity_resume._apply_rendered_state_args(
+            ["ra", "rom.sfc"], ["--appendconfig", "/tmp/c.cfg", "--extra"],
+            is_retroarch=True, session_cfg=Path("/tmp/c.cfg"), unreadable_cfgs=[],
+        ))
+        self.assertFalse(parity_resume._is_excluded_filename("noext", "adapter-cli"))
+        self.assertEqual(parity_resume._safe_state_file(self.sdir, "/abs/path"), None)
+        self.assertEqual(parity_resume._safe_state_path(self.sdir, self.data_parent / "other"), None)
+        with self.assertRaises(ValueError):
+            parity_resume.streaming_sha256_bounded(self.sdir)  # directory is not regular file
+        with self.assertRaises(ValueError):
+            parity_resume._atomic_copy_state_file(self.sdir / "zero.state", self.sdir / "out.state")
+        with patch.object(parity_resume, "_write_state_text", side_effect=OSError("fail")):
+            with self.assertRaises(OSError):
+                parity_resume._atomic_write_state_text(self.sdir / "tmp_fail.json", "{}")
+
+        # Symlink guards on root, generations dir, streaming, and atomic write
+        sym_root = self.data_parent / "sym_base"
+        outside = self.data_parent / "outside_dir"
+        outside.mkdir()
+        sym_root.mkdir()
+        try:
+            (sym_root / parity_resume.RESUME_DIRNAME).symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                parity_resume.state_dir_for(self.game, sym_root)
+            sym_file = self.sdir / "sym.state"
+            sym_file.symlink_to(self.rom)
+            with self.assertRaises(ValueError):
+                parity_resume.streaming_sha256_bounded(sym_file)
+            with self.assertRaises(ValueError):
+                parity_resume._atomic_copy_state_file(self.rom, sym_file)
+            with self.assertRaises(OSError):
+                parity_resume._atomic_write_state_text(sym_file, "{}")
+            sym_file.unlink()
+        except OSError:
+            pass
 
 
 class LaunchPipelineTests(unittest.TestCase):
@@ -729,7 +1545,7 @@ class LaunchPipelineTests(unittest.TestCase):
         self.process = MagicMock(pid=4321)
         self.process.poll.return_value = None
 
-    def test_start_game_threads_resume_flag(self):
+    def test_start_game_threads_resume_and_expected_capture_id(self):
         spy = MagicMock(side_effect=lambda game, args, **kwargs: list(args))
         _deps.register("inject_resume_args", spy)
         self.addCleanup(_deps._REGISTRY.pop, "inject_resume_args", None)
@@ -751,10 +1567,11 @@ class LaunchPipelineTests(unittest.TestCase):
             "pkg.state.launch.subprocess",
             MagicMock(Popen=MagicMock(return_value=self.process)),
         ), patch("pkg.state.launch.threading.Thread"):
-            entry = webapp_state.start_game(0, resume=True)
+            entry = webapp_state.start_game(0, resume=True, expected_capture_id="capture-xyz")
         self.assertTrue(entry["launch_id"])
         self.assertTrue(entry["resumed_from_state"])
         self.assertEqual(spy.call_args.kwargs.get("resume"), True)
+        self.assertEqual(spy.call_args.kwargs.get("expected_capture_id"), "capture-xyz")
 
     def test_start_game_clean_by_default(self):
         spy = MagicMock(side_effect=lambda game, args, **kwargs: list(args))
@@ -786,8 +1603,6 @@ class LaunchPipelineTests(unittest.TestCase):
         spy = MagicMock(return_value=None)
         _deps.register("collect_resume_state", spy)
         self.addCleanup(_deps._REGISTRY.pop, "collect_resume_state", None)
-        # webapp_state re-exports only part of the launch deps; the remaining
-        # _ns fallbacks resolve through the _deps registry instead.
         for name in ("backup_saves", "enforce_backup_limit",
                      "auto_attach_obs_recording", "close_store_client"):
             _deps.register(name, MagicMock())
@@ -862,14 +1677,8 @@ class DeeplinkTests(unittest.TestCase):
 
 class WriteStateTextTests(unittest.TestCase):
     def test_write_error_does_not_close_descriptor_twice(self):
-        # Regression: a failed write closed the fd via the file object and then
-        # os.close()d the same number again, which can hit another thread's file.
         import os as _os
 
-        # The fake file closes its descriptor the way a real file object does.
-        # It must use the real close: patch.object below replaces os.close
-        # globally, and a close made by the fake would be counted as the code
-        # under test closing the descriptor.
         real_os_close = _os.close
 
         class FailingFile:
@@ -898,15 +1707,16 @@ class WriteStateTextTests(unittest.TestCase):
 
 
 class ResumeSlotTests(unittest.TestCase):
-    """Per-game resume slots (P7.3) keep the default behavior untouched."""
+    """Per-game resume slots (P7.3 + B3/B4) keep default behavior and reject slot drift."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data_parent = Path(self.tmp.name)
+        self.rom = _write(self.data_parent / "roms" / "pacman.zip", b"ZIP")
         self.adapter = {
             "adapter_id": "t1-slot",
-            "emulator_id": "fake.slot",
+            "emulator_id": "org.mamedev.MAME",
             "label": "Slot Emulator",
             "platform": "Arcade",
             "extensions": ["zip"],
@@ -926,7 +1736,7 @@ class ResumeSlotTests(unittest.TestCase):
         self.addCleanup(registry["by_adapter_id"].pop, "t1-slot", None)
 
     def _game(self, **extra):
-        return _game(emulator_adapter_id="t1-slot", **extra)
+        return _game(emulator_adapter_id="t1-slot", path=str(self.rom), **extra)
 
     def _sdir(self, game):
         return parity_resume.state_dir_for(game, self.data_parent)
@@ -953,52 +1763,57 @@ class ResumeSlotTests(unittest.TestCase):
     def test_capture_uses_custom_slot(self):
         game = self._game(resume_slot="myslot")
         args = parity_resume.inject_resume_args(
-            game, ["/bin/true", "/rom.zip"],
+            game, ["/bin/true", str(self.rom)],
             profiles={}, settings={}, resume=False, data_parent=self.data_parent,
         )
-        self.assertEqual(args[:2], ["/bin/true", "/rom.zip"])
         self.assertEqual(args[-1], "myslot")
         default = parity_resume.inject_resume_args(
-            self._game(), ["/bin/true", "/rom.zip"],
+            self._game(), ["/bin/true", str(self.rom)],
             profiles={}, settings={}, resume=False, data_parent=self.data_parent,
         )
         self.assertEqual(default[-1], parity_resume.CAPTURE_SLOT)
 
-    def test_resume_loads_custom_slot(self):
+    def test_resume_loads_custom_slot_and_stages_copy(self):
         game = self._game(resume_slot="myslot")
         sdir = self._sdir(game)
-        state_file = _write(sdir / "myslot.sta", b"slot-state")
+        gen_rel = "generations/capture-slot1.sta"
+        _write(sdir / gen_rel, b"slot-state")
         meta = {
             "adapter_id": "t1-slot",
             "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
             "kind": "adapter-cli",
-            "file": "myslot.sta",
+            "slot": "myslot",
+            "machine": "pacman",
+            "file": gen_rel,
+            "sha256": hashlib.sha256(b"slot-state").hexdigest(),
+            "size": len(b"slot-state"),
         }
         (sdir / parity_resume.STATE_META).write_text(json.dumps(meta), encoding="utf-8")
         args = parity_resume.inject_resume_args(
-            game, ["/bin/true", "/rom.zip"],
+            game, ["/bin/true", str(self.rom)],
             profiles={}, settings={}, resume=True, data_parent=self.data_parent,
         )
-        self.assertTrue(state_file.is_file())
         self.assertEqual(args[args.index("-state") + 1], "myslot")
         self.assertNotIn(parity_resume.RESUME_SLOT, args)
+        self.assertEqual((sdir / "pacman" / "myslot.sta").read_bytes(), b"slot-state")
 
-    def test_collect_keeps_custom_slot_name(self):
+    def test_collect_records_custom_slot_and_machine(self):
         game = self._game(resume_slot="myslot")
         sdir = self._sdir(game)
         _write(sdir / "pacman" / "myslot.sta", b"slot-state")
         meta = parity_resume.collect_resume_state(
             game, {}, profiles={}, data_parent=self.data_parent,
         )
-        self.assertEqual(meta["file"], "pacman/myslot.sta")
-        self.assertTrue((sdir / "pacman" / "myslot.sta").is_file())
-        self.assertFalse((sdir / "pacman" / f"{parity_resume.RESUME_SLOT}.sta").exists())
+        self.assertEqual(meta["slot"], "myslot")
+        self.assertEqual(meta["machine"], "pacman")
+        self.assertTrue(meta["file"].startswith("generations/capture-"))
+        self.assertEqual((sdir / meta["file"]).read_bytes(), b"slot-state")
 
     def test_invalid_slot_rejected_before_launch(self):
         game = self._game(resume_slot="bad slot")
         with self.assertRaises(ValueError):
             parity_resume.inject_resume_args(
-                game, ["/bin/true", "/rom.zip"],
+                game, ["/bin/true", str(self.rom)],
                 profiles={}, settings={}, resume=False, data_parent=self.data_parent,
             )
 

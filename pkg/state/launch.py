@@ -781,7 +781,7 @@ def _publish_start_events(game, entry):
     }))
 
 
-def start_game(index=None, stable_game_id="", resume=False, allow_stale=False):
+def start_game(index=None, stable_game_id="", resume=False, allow_stale=False, expected_capture_id=""):
     # Explicit launch phases: reserve the stable game ID before validation or
     # spawn, then release it on every failure path.
     load_fn = _ns("load_state", load_state)
@@ -836,11 +836,15 @@ def start_game(index=None, stable_game_id="", resume=False, allow_stale=False):
         args, plugin_emulator_env = _apply_plugin_emulator_launch(args, game)
         if extra_platform_args:
             args = [*args, *extra_platform_args]
-        # Quick Resume (T1): arm state capture on clean starts and inject the
-        # stored state file on resume, through the same atomic reservation.
+        # Quick Resume (T1 / Package B): arm state capture on clean starts and
+        # revalidate + inject the stored state file under the launch reservation
+        # before Gamescope or other wrappers run.
         args = inj_resume(
             game, args, profiles=profiles, settings=state.get("settings"),
             resume=resume, allow_stale=allow_stale,
+            expected_capture_id=expected_capture_id,
+            launch_id=launch_id,
+            state_root=state,
             data_parent=_ns("DATA", DATA).parent,
         )
         effective_profile = eff_prof_fn(game, state.get("profiles") or {})

@@ -20,5 +20,5 @@ executable_patterns:
 state:
   kind: adapter-cli
   template: "-autosave -state_directory {state_dir} -state {state_name}"
-  capture: "-autosave -state_directory {state_dir} -state {state_name}"
+  capture: "-autosave -state_directory {state_dir}"
   glob: "**/*.sta"
