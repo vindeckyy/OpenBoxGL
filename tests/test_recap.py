@@ -707,6 +707,31 @@ class RecapStoreTest(RecapBase):
             cp_none = self.sse._build_checkpoint_outcome(Path(DATA).parent, "g1", "lid-1", game={"game_id": "g1"}, settings={"quick_resume_enabled": True})
             self.assertEqual(cp_none["status"], "no_saves")
 
+        # 1b. exit_kind & timed_out parity across clean/failed/signaled/timed_out/explicit outcomes
+        base_kw = dict(
+            launch_id="lid-k",
+            session={"game": "G", "started": "2026-01-01T00:00:00"},
+            game={"game_id": "g1", "name": "G", "platform": "PC"},
+            game_before=None,
+            seconds=1,
+            stopped_at="2026-01-01T00:00:01",
+            data_parent=Path(DATA).parent,
+            baseline=None,
+        )
+        r_clean = self.sse.build_session_recap(exit_code=0, **base_kw)
+        self.assertEqual(r_clean["exit_kind"], "clean")
+        self.assertFalse(r_clean["timed_out"])
+        r_fail = self.sse.build_session_recap(exit_code=2, **base_kw)
+        self.assertEqual(r_fail["exit_kind"], "failed")
+        r_sig = self.sse.build_session_recap(exit_code=-9, **base_kw)
+        self.assertEqual(r_sig["exit_kind"], "signaled")
+        r_to = self.sse.build_session_recap(exit_code=-1, timed_out=True, **base_kw)
+        self.assertEqual(r_to["exit_kind"], "timed_out")
+        self.assertTrue(r_to["timed_out"])
+        self.assertTrue(r_to["partial"])
+        r_exp = self.sse.build_session_recap(exit_code=0, exit_kind="tracked_close", **base_kw)
+        self.assertEqual(r_exp["exit_kind"], "tracked_close")
+
         # 2. _reserve_launch blocks relaunch while finalizing_backup is held (409 SAVE_OPERATION_IN_PROGRESS)
         tok_blk, _ = try_reserve_save_op("g-blk", "finalizing_backup", launch_id="lid-fin", label="Finishing backup")
         try:
