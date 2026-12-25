@@ -7,10 +7,10 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use jiff::Timestamp;
 use openbox_core::ApiError;
-use openbox_emulators::{load_adapters, start_game_with_extra_args};
-use openbox_integrations::resume::{
-    adapter_for_launch, emulator_fingerprint, inject_resume_args, resume_status, state_dir_for,
+use openbox_emulators::resume::{
+    ResumeRequest, adapter_for_launch, emulator_fingerprint, resume_status, state_dir_for,
 };
+use openbox_emulators::{LaunchOptions, load_adapters, start_game_with_resume};
 use openbox_metadata::media::capture_screenshot;
 use openbox_runtime::AppState;
 use serde_json::{Map, Value, json};
@@ -615,88 +615,6 @@ fn capture_for_moment(
     Ok((String::new(), "SCREENSHOT_UNAVAILABLE".to_owned()))
 }
 
-fn validate_snapshot_path(
-    data_dir: &Path,
-    game: &Value,
-    link: Option<&Value>,
-) -> Result<String, ApiError> {
-    let Some(obj) = link.and_then(Value::as_object) else {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment has no immutable resume snapshot.",
-        ));
-    };
-    if obj.get("immutable") != Some(&Value::Bool(true)) {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment has no immutable resume snapshot.",
-        ));
-    }
-    let rel = obj.get("file").and_then(Value::as_str).unwrap_or("");
-    if rel.is_empty() || !rel.replace('\\', "/").starts_with("moments/") {
-        return Err(ApiError::new(
-            400,
-            "MOMENT_RESUME_INVALID",
-            "Moment resume reference is invalid.",
-        ));
-    }
-    let sdir = state_dir_for(game, data_dir)
-        .map_err(|e| ApiError::new(400, "MOMENT_RESUME_INVALID", e))?;
-    let cand = sdir.join(rel);
-    if fs::symlink_metadata(&cand)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment's resume snapshot is missing.",
-        ));
-    }
-    let Ok(resolved) = fs::canonicalize(&cand) else {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment's resume snapshot is missing.",
-        ));
-    };
-    let Ok(root) = fs::canonicalize(&sdir) else {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment's resume snapshot is missing.",
-        ));
-    };
-    if !resolved.starts_with(&root) || !resolved.is_file() {
-        return Err(ApiError::new(
-            404,
-            "MOMENT_RESUME_MISSING",
-            "This moment's resume snapshot is missing.",
-        ));
-    }
-    let expected = obj.get("sha256").and_then(Value::as_str).unwrap_or("");
-    if !expected.is_empty() {
-        let bytes = fs::read(&resolved).map_err(|_| {
-            ApiError::new(
-                404,
-                "MOMENT_RESUME_MISSING",
-                "This moment's resume snapshot is missing.",
-            )
-        })?;
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if actual != expected {
-            return Err(ApiError::new(
-                400,
-                "MOMENT_RESUME_INVALID",
-                "Moment resume snapshot failed its integrity check.",
-            ));
-        }
-    }
-    Ok(rel.to_owned())
-}
-
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     if ctx.path != "/api/v2/moments" {
         return None;
@@ -1144,138 +1062,31 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(triple) => triple,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
-            let settings = state
-                .get("settings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let profiles = state
-                .get("profiles")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let adapters = load_adapters(&ctx.app.root_dir, Some(&ctx.app.data_dir));
-            let status = resume_status(&game, &settings, &profiles, &adapters, &ctx.app.data_dir);
-            if !status
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return Some(api_error_response(
-                    &ApiError::new(
-                        400,
-                        "QUICK_RESUME_DISABLED",
-                        "Quick Resume is disabled in Settings.",
-                    ),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            if !status
-                .get("capable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return Some(api_error_response(
-                    &ApiError::new(
-                        400,
-                        "RESUME_UNSUPPORTED",
-                        "This launch path cannot resume from a saved state.",
-                    ),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            let (Some(adapter), _) = adapter_for_launch(&game, &profiles, &adapters) else {
-                return Some(api_error_response(
-                    &ApiError::new(
-                        400,
-                        "RESUME_UNSUPPORTED",
-                        "This launch path cannot resume from a saved state.",
-                    ),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            };
-            let link = item.get("resume_state");
-            if !link
-                .and_then(Value::as_object)
-                .is_some_and(|o| o.get("immutable") == Some(&Value::Bool(true)))
-            {
-                return Some(api_error_response(
-                    &ApiError::new(
-                        404,
-                        "MOMENT_RESUME_MISSING",
-                        "This moment has no immutable resume snapshot.",
-                    ),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            if let Some(lobj) = link.and_then(Value::as_object) {
-                if lobj.get("adapter_id").and_then(Value::as_str).unwrap_or("")
-                    != adapter.adapter_id
-                {
-                    return Some(api_error_response(
-                        &ApiError::new(
-                            400,
-                            "MOMENT_RESUME_STALE",
-                            "The moment was captured by a different adapter.",
-                        ),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-                if lobj
-                    .get("emulator_version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    != emulator_fingerprint(Some(&adapter))
-                {
-                    return Some(api_error_response(
-                        &ApiError::new(
-                            400,
-                            "MOMENT_RESUME_STALE",
-                            "The moment was captured by a different emulator build.",
-                        ),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            }
-            let relative = match validate_snapshot_path(&ctx.app.data_dir, &game, link) {
-                Ok(r) => r,
-                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-            };
-            let extra_args = match inject_resume_args(
-                &game,
-                &[],
-                &profiles,
-                &settings,
-                &adapters,
-                Some(&relative),
-                &ctx.app.data_dir,
-                true,
-            ) {
-                Ok(a) => a,
-                Err(e) => {
-                    return Some(api_error_response(
-                        &ApiError::bad_request(e),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            };
             let stable_id = game.get("game_id").and_then(Value::as_str).unwrap_or("");
-            match start_game_with_extra_args(&ctx.app, idx, stable_id, &extra_args) {
+            let moment_id = item
+                .get("moment_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let resume_state = item.get("resume_state").cloned().unwrap_or(Value::Null);
+            match start_game_with_resume(
+                &ctx.app,
+                idx,
+                stable_id,
+                ResumeRequest::Moment {
+                    moment_id: moment_id.clone(),
+                    resume_state,
+                },
+                LaunchOptions::default(),
+            ) {
                 Ok(entry) => Some(json_response(
                     StatusCode::OK,
                     &json!({
                         "ok": true,
                         "resumed_from_state": true,
-                        "moment_id": item.get("moment_id").and_then(Value::as_str).unwrap_or(""),
+                        "moment_id": moment_id,
                         "launch_id": entry.get("launch_id").and_then(Value::as_str).unwrap_or(""),
-                        "state_file": relative,
+                        "state_file": entry.get("state_file").and_then(Value::as_str).unwrap_or(""),
                     }),
                     ctx.instance,
                 )),

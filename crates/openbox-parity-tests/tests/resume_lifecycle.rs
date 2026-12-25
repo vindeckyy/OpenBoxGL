@@ -846,6 +846,147 @@ async fn b1_b4_moment_resume_prearmed_and_direct_independent_of_rolling_state() 
     )
     .unwrap_err();
     assert_eq!(err.code, "MOMENT_RESUME_MISSING");
+
+    // 4. Full HTTP `POST /api/v2/moments/resume` unified through `launch_engine::start_game_with_resume`:
+    //    - Valid Moment resumes even with rolling state discarded
+    //    - Note-only Moment returns 404 MOMENT_RESUME_MISSING without spawning
+    //    - Stale Moment returns 409 MOMENT_RESUME_STALE without spawning
+    //    - Tampered SHA-256 Moment returns 400 MOMENT_RESUME_INVALID without spawning
+    let router = build_router(HttpState::new(Arc::clone(&app), None));
+    let moment_sha = openbox_emulators::resume::streaming_sha256_bounded(
+        &sdir.join(MOMENTS_DIRNAME).join("m1.state"),
+        1024 * 1024,
+    )
+    .unwrap()
+    .0;
+    app.transact_state(|st| {
+        st["games"][0]["moments"] = json!([
+            {
+                "moment_id": "mom-http-valid",
+                "title": "Before Boss",
+                "note": "Check gear",
+                "trigger": "manual",
+                "created_at": "2026-12-25T00:00:00Z",
+                "resume_state": {
+                    "immutable": true,
+                    "adapter_id": "test-ra-life",
+                    "emulator_version": emulator_fingerprint(Some(adapter)),
+                    "file": "moments/m1.state",
+                    "sha256": moment_sha,
+                    "size": moment_bytes.len(),
+                }
+            },
+            {
+                "moment_id": "mom-http-note",
+                "title": "Note Only",
+                "note": "No state attached",
+                "trigger": "manual",
+                "created_at": "2026-12-25T00:00:00Z",
+                "resume_state": Value::Null,
+            },
+            {
+                "moment_id": "mom-http-stale",
+                "title": "Old Build",
+                "note": "",
+                "trigger": "manual",
+                "created_at": "2026-12-25T00:00:00Z",
+                "resume_state": {
+                    "immutable": true,
+                    "adapter_id": "test-ra-life",
+                    "emulator_version": "older-core-fingerprint",
+                    "file": "moments/m1.state",
+                    "sha256": moment_sha,
+                    "size": moment_bytes.len(),
+                }
+            },
+            {
+                "moment_id": "mom-http-corrupt",
+                "title": "Corrupt Hash",
+                "note": "",
+                "trigger": "manual",
+                "created_at": "2026-12-25T00:00:00Z",
+                "resume_state": {
+                    "immutable": true,
+                    "adapter_id": "test-ra-life",
+                    "emulator_version": emulator_fingerprint(Some(adapter)),
+                    "file": "moments/m1.state",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "size": moment_bytes.len(),
+                }
+            }
+        ]);
+        Ok(())
+    })
+    .unwrap();
+    let _ = discard_resume_state(&game, &app.data_dir);
+    assert!(load_meta(&game, &app.data_dir).is_none());
+
+    let (ok_code, ok_body) = http_json(
+        &router,
+        Method::POST,
+        "/api/v2/moments/resume",
+        Some(json!({"game_id": gid, "moment_id": "mom-http-valid"})),
+    )
+    .await;
+    assert_eq!(ok_code, StatusCode::OK, "moment resume ok: {ok_body}");
+    assert_eq!(ok_body["resumed_from_state"], json!(true));
+    assert_eq!(ok_body["moment_id"], json!("mom-http-valid"));
+    assert_eq!(ok_body["state_file"], json!("moments/m1.state"));
+    let lid_http = ok_body["launch_id"].as_str().unwrap().to_owned();
+    assert!(wait_until(Duration::from_secs(5), || {
+        app.is_session_finalized(&lid_http)
+    }));
+    assert_eq!(
+        fs::read(ctrl.join("loaded_state.txt")).unwrap(),
+        moment_bytes
+    );
+
+    let spawns_before = fs::read_to_string(ctrl.join("spawn_count.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    let (note_code, note_body) = http_json(
+        &router,
+        Method::POST,
+        "/api/v2/moments/resume",
+        Some(json!({"game_id": gid, "moment_id": "mom-http-note"})),
+    )
+    .await;
+    assert_eq!(note_code, StatusCode::NOT_FOUND, "note body: {note_body}");
+    assert_eq!(note_body["code"], json!("MOMENT_RESUME_MISSING"));
+
+    let (stale_code, stale_body) = http_json(
+        &router,
+        Method::POST,
+        "/api/v2/moments/resume",
+        Some(json!({"game_id": gid, "moment_id": "mom-http-stale"})),
+    )
+    .await;
+    assert_eq!(stale_code, StatusCode::CONFLICT, "stale body: {stale_body}");
+    assert_eq!(stale_body["code"], json!("MOMENT_RESUME_STALE"));
+
+    let (corrupt_code, corrupt_body) = http_json(
+        &router,
+        Method::POST,
+        "/api/v2/moments/resume",
+        Some(json!({"game_id": gid, "moment_id": "mom-http-corrupt"})),
+    )
+    .await;
+    assert_eq!(
+        corrupt_code,
+        StatusCode::BAD_REQUEST,
+        "corrupt body: {corrupt_body}"
+    );
+    assert_eq!(corrupt_body["code"], json!("MOMENT_RESUME_INVALID"));
+
+    let spawns_after = fs::read_to_string(ctrl.join("spawn_count.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        spawns_after, spawns_before,
+        "refused Moment resumes must never spawn the emulator"
+    );
 }
 
 #[tokio::test]

@@ -83,7 +83,7 @@ blake2 = "0.10"
 hmac = "0.12"
 subtle = "2"
 rand = "0.8"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 base64 = "0.23"
 hex = "0.4"
 crc32fast = "1"
