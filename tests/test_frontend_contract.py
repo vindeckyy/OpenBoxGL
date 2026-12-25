@@ -1428,6 +1428,19 @@ def test_home_hero_surface():
     assert "/api/v2/library/pins" in library
     assert "resolveDiscoveryContinueIds" in library
     assert "show-continue" in palette
+    assert "t('continue.title')" in body and "getLocale()" in body, (
+        "Continue shelf renderKey must track loaded locale state so first paint updates after loadLocale()"
+    )
+    assert "invalidateContinueShelfCache();" in library[library.index("localechange"):library.index("localechange") + 160], (
+        "localechange must invalidate the Continue shelf render cache before re-rendering"
+    )
+    css = APP.read_text(encoding="utf-8")
+    assert ".check[hidden] { display:none; }" in css, (
+        ".check display:flex must not override [hidden] (e.g. PC recapKeepCheckpointWrap)"
+    )
+    assert ".continue-reminder-box[hidden]" in css and ".recap-outcomes[hidden]" in css, (
+        "flex/grid reminder and recap containers must respect [hidden]"
+    )
     assert "recapBookmarkNote" in recap and "recapKeepCheckpoint" in recap and "recapRetryPin" in recap
     assert 'id="bigBoxContinue"' in html and 'id="bigBoxContinueMenuButton"' in html
     assert "openBigBoxContinue" in bigbox and "consumeGamepadButtons" in bigbox

@@ -26,7 +26,7 @@ import { watchSteamAppFromGame } from './deals.js';
 import { installGameyfin, uninstallGameyfin, ludusaviAction, hoardAction } from './storefront.js';
 import { openReader } from './reader.js';
 import { applyMoodForGame, clearMood } from './mood.js';
-import { t } from './i18n.js';
+import { t, getLocale } from './i18n.js';
 import { mountMomentsPanel, mountResumeAffordance } from './moments.js';
 import { openSetupCenter, setupDismissedPersisted } from './setup.js';
 import { initDnaSearch, dnaMoreLikeThis, dnaSearchMode } from './dna.js';
@@ -1613,6 +1613,7 @@ function markFilterAria() {
     let _continueProbeController = null;
     let _continueProbeTimer = 0;
     let _continueProbeGen = 0;
+    let _continueLocaleGen = 0;
 
     function isRestrictedContext() {
       if (AppState.appSettings?.museum_kiosk_enabled) return true;
@@ -2083,6 +2084,9 @@ function markFilterAria() {
       const activeIdx = Math.max(0, items.findIndex(entry => entry.gameId === _continueActiveGameId));
       const active = items[activeIdx];
       const renderKey = [
+        _continueLocaleGen,
+        getLocale(),
+        t('continue.title'),
         derived.revision,
         derived.hideRecency ? '1' : '0',
         derived.serverSupportsPins ? '1' : '0',
@@ -3205,7 +3209,12 @@ function markFilterAria() {
       });
     }
     ensureTrashViewOption();
-    document.addEventListener('localechange', () => { ensureTrashViewOption(); render(); });
+    document.addEventListener('localechange', () => {
+      _continueLocaleGen += 1;
+      invalidateContinueShelfCache();
+      ensureTrashViewOption();
+      render();
+    });
     $('sidebarSearch').oninput = () => {
       if (dnaSearchMode() === 'smart') return; // Smart mode is handled by dna.js
       leaveActivePreset();
