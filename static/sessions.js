@@ -97,7 +97,7 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
               method: 'POST',
               body: JSON.stringify({ job_id }),
             })));
-            notify('info', 'Backup cancellation requested. Launch again once it finishes cancelling.');
+            notify('info', t('notify.sessions.backup_cancel_requested'));
           }
           return false;
         }

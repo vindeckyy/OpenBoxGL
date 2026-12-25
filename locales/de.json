@@ -1859,7 +1859,8 @@
     "sessions": {
       "backup_created": "Erstellt: {name}",
       "save_restored": "Spielstand wiederhergestellt",
-      "save_location_added": "Speicherort hinzugefügt"
+      "save_location_added": "Speicherort hinzugefügt",
+      "backup_cancel_requested": "Abbruch der Sicherung angefordert. Starte erneut, sobald der Abbruch abgeschlossen ist."
     },
     "media": {
       "bulk_finished": "Massen-Medien-Download abgeschlossen",

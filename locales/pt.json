@@ -1859,7 +1859,8 @@
     "sessions": {
       "backup_created": "Criado {name}",
       "save_restored": "Save restaurado",
-      "save_location_added": "Local de saves adicionado"
+      "save_location_added": "Local de saves adicionado",
+      "backup_cancel_requested": "Cancelamento do backup solicitado. Inicie novamente quando o cancelamento terminar."
     },
     "media": {
       "bulk_finished": "Download em massa de mídia concluído",

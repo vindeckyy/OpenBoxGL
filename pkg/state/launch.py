@@ -1040,7 +1040,8 @@ def finish_session(launch_id, game_index, started, process, lease):
             history_on = settings.get("track_session_history", True) is not False
             # Re-resolve game by stable ID from fresh state and verify save_paths unchanged
             fresh_state = load_fn()
-            fresh_game = res_game(fresh_state, identity, fallback_index=None) if gid_close else res_game(fresh_state, identity, fallback_index=game_index)
+            close_identity = {**identity, "stable_game_id": gid_close} if gid_close else identity
+            fresh_game = res_game(fresh_state, close_identity, fallback_index=None) if gid_close else res_game(fresh_state, identity, fallback_index=game_index)
             orig_paths = sorted({str(p).strip() for p in (game_snapshot.get("save_paths") or []) if str(p).strip()})
             fresh_paths = sorted({str(p).strip() for p in ((fresh_game or {}).get("save_paths") or []) if str(p).strip()})
             if settled_timed_out_early:
