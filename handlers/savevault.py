@@ -158,7 +158,9 @@ def vault_snapshot(handler, payload):
                 keep=keep,
                 launch_id=launch_id or None,
                 cancel_event=ctx,
-                progress_cb=lambda current, total: ctx.progress(current=current, total=total),
+                progress_cb=lambda current, total: ctx.progress(
+                    current=current, total=total, message="Snapshotting saves"
+                ),
             )
         finally:
             if game_id and token_id is not None:
@@ -255,7 +257,9 @@ def vault_restore(handler, payload):
                 include_removals=include_removals,
                 expected_preview_digest=expected_preview_digest,
                 cancel_event=ctx,
-                progress_cb=lambda current, total: ctx.progress(current=current, total=total),
+                progress_cb=lambda current, total: ctx.progress(
+                    current=current, total=total, message="Restoring saves"
+                ),
             )
         finally:
             if game_id and token_id is not None:

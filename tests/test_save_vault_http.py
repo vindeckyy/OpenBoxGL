@@ -84,6 +84,10 @@ class SaveVaultHttpTests(unittest.TestCase):
             job = self._wait_job("save-vault-snapshot:g-1")
             self.assertEqual(job["state"], "done")
             snap_id = job["snapshot_id"]
+            snap_op = get_operation_service().get(job["job_id"])
+            self.assertEqual(snap_op["current"], 1)
+            self.assertEqual(snap_op["total"], 1)
+            self.assertEqual(snap_op["message"], "Snapshotting saves")
 
             h_list = MockHandler()
             savevault.vault_list(h_list, SimpleNamespace(query="game_id=g-1"))
@@ -292,6 +296,10 @@ class SaveVaultHttpTests(unittest.TestCase):
             self.assertEqual(r_job["counts"]["restored"], 1)
             self.assertEqual(r_job["counts"]["error"], 0)
             self.assertIsNotNone(r_job["safety_snapshot_id"])
+            res_op = get_operation_service().get(r_job["job_id"])
+            self.assertEqual(res_op["current"], 1)
+            self.assertEqual(res_op["total"], 1)
+            self.assertEqual(res_op["message"], "Restoring saves")
             self.assertEqual((self.save_dir / "save.dat").read_bytes(), b"SAVE-STATE-1")
 
     def test_large_restore_result_over_64kib_preserves_counts_failure_sample_and_partial_state(self):
