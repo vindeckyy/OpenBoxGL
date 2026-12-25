@@ -2,7 +2,7 @@
 //! process registry, webhooks, media probe, and graceful shutdown.
 //! Mirrors `webapp_state.py` + `openbox.py`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -31,6 +31,7 @@ use crate::webhooks::{WebhookDispatcher, build_event};
 
 pub type CaptureBeforeHook = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 pub type PostCommitHook = Arc<dyn Fn(&Value, &mut Value) + Send + Sync>;
+pub type CacheInvalidateHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Classification of how a supervised game session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +339,7 @@ pub struct AppState {
     capture_before_hook: Mutex<Option<CaptureBeforeHook>>,
     sync_hook: Mutex<Option<PostCommitHook>>,
     post_session_hook: Mutex<Option<PostSessionHook>>,
+    cache_invalidate_hooks: Mutex<BTreeMap<&'static str, CacheInvalidateHook>>,
     session_finalizers: Mutex<SessionFinalizerTracker>,
 }
 
@@ -380,6 +382,7 @@ impl AppState {
             capture_before_hook: Mutex::new(None),
             sync_hook: Mutex::new(None),
             post_session_hook: Mutex::new(None),
+            cache_invalidate_hooks: Mutex::new(BTreeMap::new()),
             session_finalizers: Mutex::new(SessionFinalizerTracker::default()),
         })
     }
@@ -399,6 +402,10 @@ impl AppState {
 
     pub fn clear_post_session_hook(&self) {
         *self.post_session_hook.lock() = None;
+    }
+
+    pub fn register_cache_invalidate_hook(&self, name: &'static str, hook: CacheInvalidateHook) {
+        self.cache_invalidate_hooks.lock().insert(name, hook);
     }
 
     /// Invoke the registered post-session hook outside all locks. Panics inside the
@@ -466,6 +473,15 @@ impl AppState {
     pub fn invalidate_caches(&self) {
         self.cache.invalidate_all();
         self.media_probe.clear_caches();
+        let hooks: Vec<CacheInvalidateHook> = self
+            .cache_invalidate_hooks
+            .lock()
+            .values()
+            .cloned()
+            .collect();
+        for hook in hooks {
+            hook();
+        }
     }
 
     pub fn bump_media_epoch(&self) {
@@ -505,8 +521,8 @@ impl AppState {
             .map(Vec::len)
             .unwrap_or(0);
         if self.read_model.enabled() || self.read_model.should_auto_enable(game_count) {
-            let sig = self.store.signature();
-            self.read_model.schedule_rebuild(Arc::clone(&state), sig);
+            self.read_model
+                .schedule_rebuild_from_store(Arc::clone(&self.store));
         }
         Ok((
             state,
@@ -530,8 +546,8 @@ impl AppState {
             .map(Vec::len)
             .unwrap_or(0);
         if self.read_model.enabled() || self.read_model.should_auto_enable(game_count) {
-            let sig = self.store.signature();
-            self.read_model.schedule_rebuild(Arc::clone(&state), sig);
+            self.read_model
+                .schedule_rebuild_from_store(Arc::clone(&self.store));
         }
         Ok((state, out))
     }

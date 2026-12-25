@@ -179,12 +179,13 @@ pub fn merge_plugin_discovery(
     let Some(root_obj) = payload.as_object_mut() else {
         return;
     };
-    if !root_obj
-        .get("discovery_names")
-        .is_some_and(Value::is_object)
-    {
-        root_obj.insert("discovery_names".to_owned(), json!({}));
-    }
+    let mut merged_names = root_obj
+        .remove("discovery_names")
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
 
     let manifests = list_plugins(plugins_dir);
     for item in manifests {
@@ -240,16 +241,15 @@ pub fn merge_plugin_discovery(
                 }
             }
         }
-        if let Some(names) = result.get("names").and_then(Value::as_object)
-            && let Some(dest_names) = root_obj
-                .get_mut("discovery_names")
-                .and_then(Value::as_object_mut)
-        {
+        if let Some(names) = result.get("names").and_then(Value::as_object) {
             for (k, name) in names {
                 if name.is_string() {
-                    dest_names.insert(k.clone(), name.clone());
+                    merged_names.insert(k.clone(), name.clone());
                 }
             }
         }
+    }
+    if !merged_names.is_empty() {
+        root_obj.insert("discovery_names".to_owned(), Value::Object(merged_names));
     }
 }

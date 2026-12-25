@@ -39,6 +39,10 @@ pub struct HttpState {
 
 impl HttpState {
     pub fn new(app: Arc<AppState>, strangler: Option<Arc<StranglerProxy>>) -> Arc<Self> {
+        app.register_cache_invalidate_hook(
+            "discovery",
+            Arc::new(openbox_discovery::discovery::clear_discovery_cache),
+        );
         Arc::new(Self {
             app,
             auth: AuthRateLimiter::new(),
