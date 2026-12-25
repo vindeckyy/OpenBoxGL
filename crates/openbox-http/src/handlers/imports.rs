@@ -23,6 +23,58 @@ use serde_json::{Map, Value, json};
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response};
 
+fn extract_import_options(
+    payload: &Map<String, Value>,
+    supplied_plan: Option<&Value>,
+    invalid_code: Option<&str>,
+) -> Result<Value, ApiError> {
+    if let Some(val) = payload.get("options") {
+        match val {
+            Value::Null => {}
+            Value::Object(_) => return Ok(val.clone()),
+            _ => {
+                let mut err = ApiError::bad_request("options must be an object.");
+                if let Some(code) = invalid_code {
+                    err = err.with_code(code);
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Some(plan_opts) = supplied_plan.and_then(|p| p.get("options")) {
+        match plan_opts {
+            Value::Null => {}
+            Value::Object(_) => return Ok(plan_opts.clone()),
+            _ => {
+                let mut err = ApiError::bad_request("plan.options must be an object.");
+                if let Some(code) = invalid_code {
+                    err = err.with_code(code);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(json!({}))
+}
+
+fn optional_non_empty_str_field(
+    payload: &Map<String, Value>,
+    key: &str,
+    invalid_code: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+        Some(_) => {
+            let mut err = ApiError::bad_request(format!("{key} must be a non-empty string."));
+            if let Some(code) = invalid_code {
+                err = err.with_code(code);
+            }
+            Err(err)
+        }
+    }
+}
+
 fn required_folder_path(payload: &Map<String, Value>) -> Result<String, ApiError> {
     let val = payload
         .get("folder")
@@ -905,6 +957,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let options = match extract_import_options(payload, None, None) {
+                Ok(o) => o,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
             let state = match ctx.app.load_state_view() {
                 Ok(s) => s,
                 Err(err) => {
@@ -915,7 +971,6 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let options = payload.get("options").cloned().unwrap_or_else(|| json!({}));
             match launchbox_import::preview_import(Path::new(xml_path), &state, &options) {
                 Ok(report) => Some(json_response(StatusCode::OK, &report, ctx.instance)),
                 Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
@@ -937,52 +992,150 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let parsed = match launchbox_import::parse_launchbox_xml(Path::new(xml_path)) {
-                Ok(p) => p,
+            let has_plan_key = payload.contains_key("plan");
+            let has_review_keys = payload.contains_key("preview_token")
+                || payload.contains_key("source_digest")
+                || payload.contains_key("state_revision");
+            let supplied_plan = if has_plan_key {
+                match payload.get("plan") {
+                    Some(Value::Object(m))
+                        if m.get("preview_token")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()) =>
+                    {
+                        Some(Value::Object(m.clone()))
+                    }
+                    _ => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request("A valid LaunchBox import plan is required."),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let options = match extract_import_options(payload, supplied_plan.as_ref(), None) {
+                Ok(o) => o,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
-            let supplied_plan = payload.get("plan").cloned();
-            let options = payload
-                .get("options")
-                .cloned()
-                .or_else(|| {
-                    supplied_plan
-                        .as_ref()
-                        .and_then(|p| p.get("options").cloned())
-                })
-                .unwrap_or_else(|| json!({}));
-            if let Some(ref sp) = supplied_plan
-                && parsed.get("source_digest") != sp.get("source_digest")
+            let req_token = match optional_non_empty_str_field(payload, "preview_token", None) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            let req_digest = match optional_non_empty_str_field(payload, "source_digest", None) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            let req_revision = match optional_non_empty_str_field(payload, "state_revision", None) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            if supplied_plan.is_none()
+                && has_review_keys
+                && (req_token.is_none() || req_digest.is_none())
             {
                 return Some(api_error_response(
                     &ApiError::bad_request(
-                        "LaunchBox XML changed since the preview; review it again.",
+                        "Compact LaunchBox apply requires both preview_token and source_digest.",
                     ),
                     ctx.request_id,
                     ctx.instance,
                 ));
             }
-            let req_token = payload
-                .get("preview_token")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let parsed = match launchbox_import::parse_launchbox_xml(Path::new(xml_path)) {
+                Ok(p) => p,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            let parsed_digest = parsed.get("source_digest").and_then(Value::as_str);
+            if let Some(ref sp) = supplied_plan {
+                if let Some(sp_digest) = sp.get("source_digest").and_then(Value::as_str)
+                    && Some(sp_digest) != parsed_digest
+                {
+                    return Some(api_error_response(
+                        &ApiError::conflict(
+                            "LaunchBox XML changed since the preview; review it again.",
+                        )
+                        .with_code("LAUNCHBOX_STALE_PLAN"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if let Some(ref sd) = req_digest
+                    && Some(sd.as_str()) != parsed_digest
+                {
+                    return Some(api_error_response(
+                        &ApiError::conflict(
+                            "LaunchBox XML changed since the preview; review it again.",
+                        )
+                        .with_code("LAUNCHBOX_STALE_PLAN"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            } else if let Some(ref sd) = req_digest
+                && Some(sd.as_str()) != parsed_digest
+            {
+                return Some(api_error_response(
+                    &ApiError::conflict(
+                        "LaunchBox XML changed since the preview; review it again.",
+                    )
+                    .with_code("LAUNCHBOX_STALE_PLAN"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             let mut apply_res: Result<Value, ApiError> = Ok(Value::Null);
             let tx = ctx.app.transact_state(|state| {
-                let plan_to_use = match &supplied_plan {
-                    Some(p) => p.clone(),
-                    None => launchbox_import::build_import_plan(&parsed, state, &options),
-                };
-                let token = req_token
-                    .as_deref()
-                    .or_else(|| plan_to_use.get("preview_token").and_then(Value::as_str));
-                apply_res = launchbox_import::apply_import_plan(
-                    &plan_to_use,
-                    state,
-                    token,
-                    parsed.get("source_digest").and_then(Value::as_str),
-                    Some(&parsed),
-                    &options,
-                );
+                if let Some(ref sp) = supplied_plan {
+                    if let Some(ref rev) = req_revision {
+                        let canonical =
+                            launchbox_import::build_import_plan(&parsed, state, &options);
+                        if canonical.get("state_revision").and_then(Value::as_str)
+                            != Some(rev.as_str())
+                        {
+                            apply_res = Err(ApiError::conflict(
+                                "OpenBox library or exclusions changed since the LaunchBox preview; review it again.",
+                            )
+                            .with_code("LAUNCHBOX_STALE_PLAN"));
+                            return Err(openbox_store::StateError::Corrupt(
+                                "stale state_revision".into(),
+                            ));
+                        }
+                    }
+                    let token = req_token
+                        .as_deref()
+                        .or_else(|| sp.get("preview_token").and_then(Value::as_str));
+                    apply_res = launchbox_import::apply_import_plan(
+                        sp,
+                        state,
+                        token,
+                        req_digest.as_deref().or(parsed_digest),
+                        Some(&parsed),
+                        &options,
+                    );
+                } else if has_review_keys {
+                    apply_res = launchbox_import::apply_compact_import_plan(
+                        &parsed,
+                        state,
+                        req_token.as_deref().unwrap_or(""),
+                        req_digest.as_deref().unwrap_or(""),
+                        req_revision.as_deref(),
+                        &options,
+                    );
+                } else {
+                    let canonical = launchbox_import::build_import_plan(&parsed, state, &options);
+                    let token = canonical.get("preview_token").and_then(Value::as_str);
+                    apply_res = launchbox_import::apply_import_plan(
+                        &canonical,
+                        state,
+                        token,
+                        parsed_digest,
+                        None,
+                        &options,
+                    );
+                }
                 if let Err(ref err) = apply_res {
                     return Err(openbox_store::StateError::Corrupt(err.message.clone()));
                 }
@@ -1028,6 +1181,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let options = match extract_import_options(payload, None, Some("ESDE_INVALID_PLAN")) {
+                Ok(o) => o,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
             let parsed = match esde_import::parse_gamelist(Path::new(xml_path)) {
                 Ok(p) => p,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
@@ -1042,7 +1199,6 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let options = payload.get("options").cloned().unwrap_or_else(|| json!({}));
             let plan = esde_import::build_import_plan(&parsed, &state, &options);
             Some(json_response(StatusCode::OK, &plan, ctx.instance))
         }
@@ -1069,21 +1225,113 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let has_plan_key = payload.contains_key("plan");
+            let has_review_keys = payload.contains_key("preview_token")
+                || payload.contains_key("source_digest")
+                || payload.contains_key("state_revision");
+            let submitted = if has_plan_key {
+                match payload.get("plan") {
+                    Some(Value::Object(m))
+                        if m.get("preview_token")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()) =>
+                    {
+                        Some(Value::Object(m.clone()))
+                    }
+                    _ => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request("A valid ES-DE import plan is required.")
+                                .with_code("ESDE_INVALID_PLAN"),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let options = match extract_import_options(
+                payload,
+                submitted.as_ref(),
+                Some("ESDE_INVALID_PLAN"),
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                }
+            };
+            let req_token = match optional_non_empty_str_field(
+                payload,
+                "preview_token",
+                Some("ESDE_INVALID_PLAN"),
+            ) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            let req_digest = match optional_non_empty_str_field(
+                payload,
+                "source_digest",
+                Some("ESDE_INVALID_PLAN"),
+            ) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            let req_revision = match optional_non_empty_str_field(
+                payload,
+                "state_revision",
+                Some("ESDE_INVALID_PLAN"),
+            ) {
+                Ok(v) => v,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
+            if submitted.is_none()
+                && has_review_keys
+                && (req_token.is_none() || req_digest.is_none())
+            {
+                return Some(api_error_response(
+                    &ApiError::bad_request(
+                        "Compact ES-DE apply requires both preview_token and source_digest.",
+                    )
+                    .with_code("ESDE_INVALID_PLAN"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             let parsed = match esde_import::parse_gamelist(Path::new(xml_path)) {
                 Ok(p) => p,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
-            let submitted = payload.get("plan").cloned();
-            let options = payload
-                .get("options")
-                .cloned()
-                .or_else(|| submitted.as_ref().and_then(|p| p.get("options").cloned()))
-                .unwrap_or_else(|| json!({}));
-            if let Some(ref sp) = submitted
-                && sp.get("source_digest") != parsed.get("source_digest")
+            let parsed_digest = parsed.get("source_digest").and_then(Value::as_str);
+            if let Some(ref sp) = submitted {
+                if let Some(sp_digest) = sp.get("source_digest").and_then(Value::as_str)
+                    && Some(sp_digest) != parsed_digest
+                {
+                    return Some(api_error_response(
+                        &ApiError::conflict(
+                            "ES-DE gamelist changed since the preview; review it again.",
+                        )
+                        .with_code("ESDE_STALE_PLAN"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if let Some(ref sd) = req_digest
+                    && Some(sd.as_str()) != parsed_digest
+                {
+                    return Some(api_error_response(
+                        &ApiError::conflict(
+                            "ES-DE gamelist changed since the preview; review it again.",
+                        )
+                        .with_code("ESDE_STALE_PLAN"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            } else if let Some(ref sd) = req_digest
+                && Some(sd.as_str()) != parsed_digest
             {
                 return Some(api_error_response(
-                    &ApiError::bad_request(
+                    &ApiError::conflict(
                         "ES-DE gamelist changed since the preview; review it again.",
                     )
                     .with_code("ESDE_STALE_PLAN"),
@@ -1091,27 +1339,55 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let req_token = payload
-                .get("preview_token")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
             let mut apply_res: Result<Value, ApiError> = Ok(Value::Null);
             let tx = ctx.app.transact_state(|state| {
-                let plan_to_use = match &submitted {
-                    Some(p) => p.clone(),
-                    None => esde_import::build_import_plan(&parsed, state, &options),
-                };
-                let token = req_token
-                    .as_deref()
-                    .or_else(|| plan_to_use.get("preview_token").and_then(Value::as_str));
-                apply_res = esde_import::apply_import_plan(
-                    &plan_to_use,
-                    state,
-                    token,
-                    parsed.get("source_digest").and_then(Value::as_str),
-                    Some(&parsed),
-                    &options,
-                );
+                if let Some(ref sp) = submitted {
+                    if let Some(ref rev) = req_revision {
+                        let canonical = esde_import::build_import_plan(&parsed, state, &options);
+                        if canonical.get("state_revision").and_then(Value::as_str)
+                            != Some(rev.as_str())
+                        {
+                            apply_res = Err(ApiError::conflict(
+                                "OpenBox library or exclusions changed since the ES-DE preview; review it again.",
+                            )
+                            .with_code("ESDE_STALE_PLAN"));
+                            return Err(openbox_store::StateError::Corrupt(
+                                "stale state_revision".into(),
+                            ));
+                        }
+                    }
+                    let token = req_token
+                        .as_deref()
+                        .or_else(|| sp.get("preview_token").and_then(Value::as_str));
+                    apply_res = esde_import::apply_import_plan(
+                        sp,
+                        state,
+                        token,
+                        req_digest.as_deref().or(parsed_digest),
+                        Some(&parsed),
+                        &options,
+                    );
+                } else if has_review_keys {
+                    apply_res = esde_import::apply_compact_import_plan(
+                        &parsed,
+                        state,
+                        req_token.as_deref().unwrap_or(""),
+                        req_digest.as_deref().unwrap_or(""),
+                        req_revision.as_deref(),
+                        &options,
+                    );
+                } else {
+                    let canonical = esde_import::build_import_plan(&parsed, state, &options);
+                    let token = canonical.get("preview_token").and_then(Value::as_str);
+                    apply_res = esde_import::apply_import_plan(
+                        &canonical,
+                        state,
+                        token,
+                        parsed_digest,
+                        None,
+                        &options,
+                    );
+                }
                 if let Err(ref err) = apply_res {
                     return Err(openbox_store::StateError::Corrupt(err.message.clone()));
                 }

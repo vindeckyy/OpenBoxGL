@@ -238,6 +238,40 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("skipped_malformed", result)
         self.assertEqual(result["skipped_malformed"], 2)
 
+    def test_apply_compact_import_plan_validation_and_stale(self):
+        from pkg.parity.parity_launchbox_import import (
+            StaleImportPlan,
+            apply_compact_import_plan,
+            build_import_plan,
+            parse_launchbox_xml,
+        )
+
+        parsed = parse_launchbox_xml(self.xml)
+        state = {"games": [], "settings": {}}
+        plan = build_import_plan(parsed, state)
+        with self.assertRaises(ValueError):
+            apply_compact_import_plan(parsed, state, preview_token="", source_digest=plan["source_digest"])
+        with self.assertRaises(ValueError):
+            apply_compact_import_plan(parsed, state, preview_token=plan["preview_token"], source_digest="")
+        with self.assertRaises(StaleImportPlan):
+            apply_compact_import_plan(parsed, state, preview_token=plan["preview_token"], source_digest="0" * 64)
+        with self.assertRaises(StaleImportPlan):
+            apply_compact_import_plan(
+                parsed,
+                state,
+                preview_token=plan["preview_token"],
+                source_digest=plan["source_digest"],
+                state_revision="0" * 64,
+            )
+        with self.assertRaises(StaleImportPlan):
+            apply_compact_import_plan(
+                parsed,
+                state,
+                preview_token="0" * 64,
+                source_digest=plan["source_digest"],
+                state_revision=plan["state_revision"],
+            )
+
 
 class RouteRegistrationTest(unittest.TestCase):
     def test_routes_in_post_table(self):

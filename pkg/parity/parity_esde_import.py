@@ -242,6 +242,38 @@ def _overwrite(options: dict[str, Any]) -> set[str]:
     return {str(item) for item in value} if isinstance(value, (list, tuple, set)) else set()
 
 
+def _exclusions(options: dict[str, Any], settings: dict[str, Any]) -> list[Any]:
+    for key in ("import_exclusions", "exclusions"):
+        if isinstance(options.get(key), (list, tuple, set)):
+            return list(options[key])
+    value = settings.get("import_exclusions", [])
+    return value if isinstance(value, list) else []
+
+
+def _is_excluded(game: dict[str, Any], exclusions: list[Any]) -> bool:
+    ident = str(game.get("source_identity") or "").strip()
+    esde_id = str(game.get("esde_source_id") or "").strip()
+    path_norm = _path_key(game.get("path"))
+    for item in exclusions:
+        if isinstance(item, str):
+            text = item.strip()
+            if text and (text == ident or (esde_id and text == esde_id)):
+                return True
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            source = str(item[0]).strip().casefold()
+            ext = str(item[1]).strip()
+            if source in {"esde", "es-de", "esde_xml", "esde_gamelist", "esde_source"} and ext:
+                if ext == ident or (esde_id and ext == esde_id) or (path_norm and _path_key(ext) == path_norm):
+                    return True
+        elif isinstance(item, dict):
+            source = str(item.get("source", "")).strip().casefold()
+            ext = str(item.get("external_id", item.get("esde_source_id", ""))).strip()
+            if source in {"esde", "es-de", "esde_xml", "esde_gamelist", "esde_source"} and ext:
+                if ext == ident or (esde_id and ext == esde_id) or (path_norm and _path_key(ext) == path_norm):
+                    return True
+    return False
+
+
 def build_import_plan(
     source: dict[str, Any] | str | bytes | Path,
     existing_games: Any,
@@ -259,6 +291,7 @@ def build_import_plan(
     parsed.setdefault("errors", [])
     games, settings = _games_and_settings(existing_games)
     opts = dict(options or {})
+    exclusions = _exclusions(opts, settings)
     existing_by_identity = {
         str(game.get("source_identity")): game
         for game in games if str(game.get("source_identity") or "").startswith("esde:")
@@ -267,12 +300,21 @@ def build_import_plan(
     overwrite = _overwrite(opts)
     normalized = []
     operations = []
+    seen_identities: set[str] = set()
     for row in parsed["games"]:
         imported = _normalized_game(row, opts)
         normalized.append(imported)
-        target = existing_by_identity.get(imported["source_identity"]) or existing_by_path.get(_path_key(imported.get("path")))
+        ident = imported["source_identity"]
+        if _is_excluded(imported, exclusions):
+            operations.append({"action": "exclude", "reason": "import_exclusion", "source_id": ident, "game": imported})
+            continue
+        if ident in seen_identities:
+            operations.append({"action": "skip", "reason": "duplicate_source", "source_id": ident, "game": imported})
+            continue
+        seen_identities.add(ident)
+        target = existing_by_identity.get(ident) or existing_by_path.get(_path_key(imported.get("path")))
         if target is None:
-            operations.append({"action": "add", "game": imported, "changes": copy.deepcopy(imported)})
+            operations.append({"action": "add", "source_id": ident, "game": imported, "changes": copy.deepcopy(imported)})
             continue
         changes = {}
         review = []
@@ -285,31 +327,88 @@ def build_import_plan(
                 review.append(field)
                 continue
             changes[field] = copy.deepcopy(value)
+        target_index = next((idx for idx, candidate in enumerate(games) if candidate is target), -1)
         operations.append({
-            "action": "merge", "target_game_id": str(target.get("game_id") or target.get("id") or ""),
+            "action": "merge", "source_id": ident,
+            "target_game_id": str(target.get("game_id") or target.get("id") or ""),
+            "target_index": target_index,
             "game": imported, "changes": changes, "review_fields": sorted(set(review)),
         })
     base_digest = _digest(games)
     options_digest = _digest(opts)
+    exclusions_digest = _digest(exclusions)
+    state_revision = _digest({"base_digest": base_digest, "exclusions_digest": exclusions_digest})
     source_games_digest = _digest(parsed["games"])
     token = _digest({
         "source_digest": parsed["source_digest"], "source_games_digest": source_games_digest,
         "base_digest": base_digest, "options_digest": options_digest,
+        "exclusions_digest": exclusions_digest,
     })
+    excluded_count = sum(item["action"] == "exclude" for item in operations)
+    duplicate_count = sum(item.get("reason") == "duplicate_source" for item in operations)
+    skipped_count = sum(item["action"] == "skip" for item in operations)
     counts = {
         "total_in_xml": len(parsed["games"]), "skipped_malformed": int(parsed.get("skipped", 0) or 0),
+        "excluded": excluded_count, "duplicates": duplicate_count, "skipped": skipped_count,
         "added": sum(item["action"] == "add" for item in operations),
         "merged": sum(item["action"] == "merge" for item in operations),
     }
-    counts["found"] = counts["total_in_xml"]
+    counts["found"] = counts["total_in_xml"] - counts["excluded"]
     return {
         "schema_version": 1, "source": {"digest": parsed["source_digest"], "bytes": parsed["source_bytes"], "label": parsed["source_label"]},
         "source_digest": parsed["source_digest"], "source_games_digest": source_games_digest,
         "base_digest": base_digest, "options": _jsonable(opts),
-        "options_digest": options_digest, "preview_token": token, "counts": counts, "operations": operations,
+        "options_digest": options_digest, "exclusions_digest": exclusions_digest,
+        "state_revision": state_revision, "preview_token": token, "counts": counts, "operations": operations,
         "errors": list(parsed.get("errors") or []), "normalized_games": normalized,
         "settings": copy.deepcopy(settings),
     }
+
+
+def _find_target(games: list[dict[str, Any]], operation: dict[str, Any]) -> dict[str, Any] | None:
+    target_id = str(operation.get("target_game_id") or "")
+    source_id = str(operation.get("source_id") or "")
+    for game in games:
+        if target_id and str(game.get("game_id") or game.get("id") or "") == target_id:
+            return game
+        if source_id and str(game.get("source_identity") or "") == source_id:
+            return game
+    if target_id:
+        return None
+    target_index = operation.get("target_index")
+    if isinstance(target_index, int) and 0 <= target_index < len(games):
+        return games[target_index]
+    return None
+
+
+def apply_compact_import_plan(
+    parsed: dict[str, Any],
+    current: Any,
+    *,
+    preview_token: str,
+    source_digest: str,
+    state_revision: str | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Apply a compact reviewed ES-DE submission after recomputing from source."""
+    if not isinstance(preview_token, str) or not preview_token.strip():
+        raise ValueError("preview_token is required for compact ES-DE apply.")
+    if not isinstance(source_digest, str) or not source_digest.strip():
+        raise ValueError("source_digest is required for compact ES-DE apply.")
+    if str(source_digest) != str(parsed.get("source_digest") or ""):
+        raise StaleESDEPlan("ES-DE gamelist changed since the preview; review it again.")
+    canonical = build_import_plan(parsed, current, options=options)
+    if state_revision is not None and str(state_revision) != str(canonical.get("state_revision") or ""):
+        raise StaleESDEPlan("OpenBox library or exclusions changed since the ES-DE preview; review it again.")
+    if str(preview_token) != str(canonical.get("preview_token") or ""):
+        raise StaleESDEPlan("ES-DE preview decisions changed; review them again.")
+    return apply_import_plan(
+        canonical,
+        current,
+        preview_token=preview_token,
+        source_digest=source_digest,
+        options=options,
+    )
 
 
 def apply_import_plan(
@@ -331,19 +430,29 @@ def apply_import_plan(
     if _digest(games) != str(canonical.get("base_digest")):
         raise StaleESDEPlan("OpenBox library changed since the ES-DE preview.")
     result_games = copy.deepcopy(games)
-    by_id = {str(game.get("game_id") or game.get("id") or ""): game for game in result_games}
-    added = merged = 0
+    added = merged = skipped = excluded = 0
     for operation in canonical.get("operations", []):
-        if operation.get("action") == "add":
+        action = operation.get("action")
+        if action == "add":
             result_games.append(copy.deepcopy(operation.get("game") or {}))
             added += 1
-        elif operation.get("action") == "merge":
-            target = by_id.get(str(operation.get("target_game_id") or ""))
+        elif action == "merge":
+            target = _find_target(result_games, operation)
             if target is None:
                 raise StaleESDEPlan("An ES-DE merge target changed since the preview.")
             target.update(copy.deepcopy(operation.get("changes") or {}))
             merged += 1
-    result = {"games": result_games, "counts": {"added": added, "merged": merged, "found": int(canonical.get("counts", {}).get("found", 0))}}
+        elif action == "exclude":
+            excluded += 1
+        elif action == "skip":
+            skipped += 1
+    result = {
+        "games": result_games,
+        "counts": {
+            "added": added, "merged": merged, "skipped": skipped, "excluded": excluded,
+            "found": int(canonical.get("counts", {}).get("found", 0)),
+        },
+    }
     if isinstance(current, dict):
         result_state = copy.deepcopy(current)
         result_state["games"] = result_games
@@ -359,5 +468,6 @@ apply_plan = apply_import_plan
 
 __all__ = [
     "ESDEImportError", "StaleESDEPlan", "MAX_XML_BYTES", "parse_gamelist",
-    "parse_esde_gamelist", "build_import_plan", "plan_import", "apply_import_plan", "apply_plan",
+    "parse_esde_gamelist", "build_import_plan", "plan_import",
+    "apply_compact_import_plan", "apply_import_plan", "apply_plan",
 ]

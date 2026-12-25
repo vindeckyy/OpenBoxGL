@@ -224,4 +224,205 @@ mod tests {
         assert_eq!(state["games"].as_array().unwrap().len(), 0);
         assert_eq!(state["trash"].as_array().unwrap().len(), 2);
     }
+
+    #[test]
+    fn launchbox_and_esde_compact_stale_duplicates_exclusions_and_no_launch_cmd() {
+        // LaunchBox: malformed rows, duplicates (no double count), exclusions, explicit mappings,
+        // user field preservation, launch command ignored, unchanged reimport, and compact stale checks.
+        let lb_xml = br#"<LaunchBox>
+          <Game>
+            <ID>lb-1</ID>
+            <Title>Chrono Trigger</Title>
+            <ApplicationPath>C:\Games\SNES\Chrono.sfc</ApplicationPath>
+            <Platform>SNES</Platform>
+            <EmulatorId>lb-snes</EmulatorId>
+            <CommandLine>evil --rm-rf</CommandLine>
+            <Notes>Original LB note</Notes>
+          </Game>
+          <Game>
+            <ID>lb-1</ID>
+            <Title>Chrono Trigger Duplicate</Title>
+            <ApplicationPath>C:\Games\SNES\Chrono.sfc</ApplicationPath>
+          </Game>
+          <Game>
+            <ID>lb-excluded</ID>
+            <Title>Excluded Title</Title>
+          </Game>
+          <Game>
+            <ID></ID>
+            <Title>Missing ID Row</Title>
+          </Game>
+        </LaunchBox>"#;
+        let parsed = launchbox_import::parse_launchbox_xml_bytes(lb_xml, "<mem>").unwrap();
+        assert_eq!(parsed["skipped"], json!(1));
+        let mut state = json!({
+            "games": [],
+            "settings": {
+                "import_exclusions": [{"source": "launchbox", "external_id": "lb-excluded"}]
+            }
+        });
+        let opts = json!({
+            "path_mappings": [{"source": "C:\\Games", "destination": "/roms"}],
+            "emulator_profile_map": {"lb-snes": "retroarch-snes"}
+        });
+        let plan = launchbox_import::build_import_plan(&parsed, &state, &opts);
+        // Duplicate is counted in skipped ONCE (skipped == 1, duplicates == 1, excluded == 1, malformed == 1).
+        assert_eq!(plan["counts"]["added"], json!(1));
+        assert_eq!(plan["counts"]["duplicates"], json!(1));
+        assert_eq!(plan["counts"]["skipped"], json!(1));
+        assert_eq!(plan["counts"]["excluded"], json!(1));
+        assert_eq!(plan["counts"]["skipped_malformed"], json!(1));
+        assert!(
+            plan["unsupported_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("CommandLine"))
+        );
+
+        let token = plan["preview_token"].as_str().unwrap().to_owned();
+        let digest = plan["source_digest"].as_str().unwrap().to_owned();
+        let state_rev = plan["state_revision"].as_str().unwrap().to_owned();
+
+        // Stale options -> 409
+        let err_opts = launchbox_import::apply_compact_import_plan(
+            &parsed,
+            &mut state,
+            &token,
+            &digest,
+            Some(&state_rev),
+            &json!({"overwrite_fields": true}),
+        )
+        .unwrap_err();
+        assert_eq!(err_opts.status, 409);
+        assert_eq!(err_opts.code, "LAUNCHBOX_STALE_PLAN");
+
+        // Stale exclusions in state.settings -> 409 (even with identical games & options!)
+        let mut state_excl = state.clone();
+        state_excl["settings"]["import_exclusions"] = json!([]);
+        let err_excl = launchbox_import::apply_compact_import_plan(
+            &parsed,
+            &mut state_excl,
+            &token,
+            &digest,
+            Some(&state_rev),
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err_excl.status, 409);
+        assert_eq!(err_excl.code, "LAUNCHBOX_STALE_PLAN");
+
+        // Stale source file digest -> 409
+        let err_digest = launchbox_import::apply_compact_import_plan(
+            &parsed,
+            &mut state,
+            &token,
+            "deadbeef",
+            Some(&state_rev),
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err_digest.status, 409);
+
+        // Malformed empty token -> 400
+        let err_malformed = launchbox_import::apply_compact_import_plan(
+            &parsed, &mut state, "", &digest, None, &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err_malformed.status, 400);
+
+        // Valid compact apply succeeds, maps path & emulator, and NEVER sets launch from XML.
+        let res = launchbox_import::apply_compact_import_plan(
+            &parsed,
+            &mut state,
+            &token,
+            &digest,
+            Some(&state_rev),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(res["added"], json!(1));
+        assert_eq!(res["skipped"], json!(1));
+        assert_eq!(res["excluded"], json!(1));
+        let added_game = &state["games"][0];
+        assert_eq!(added_game["path"], json!("/roms/SNES/Chrono.sfc"));
+        assert_eq!(added_game["emulator_adapter_id"], json!("retroarch-snes"));
+        assert!(added_game.get("launch").is_none());
+
+        // Unchanged reimport preserves user fields and produces empty changes.
+        state["games"][0]["notes"] = json!("My personal note");
+        state["games"][0]["favorite"] = json!(true);
+        let plan2 = launchbox_import::build_import_plan(&parsed, &state, &opts);
+        assert_eq!(plan2["counts"]["added"], json!(0));
+        assert_eq!(plan2["counts"]["merged"], json!(1));
+        assert_eq!(plan2["operations"][0]["changes"], json!({}));
+        let res2 = launchbox_import::apply_compact_import_plan(
+            &parsed,
+            &mut state,
+            plan2["preview_token"].as_str().unwrap(),
+            plan2["source_digest"].as_str().unwrap(),
+            plan2["state_revision"].as_str(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(res2["added"], json!(0));
+        assert_eq!(res2["merged"], json!(1));
+        assert_eq!(state["games"][0]["notes"], json!("My personal note"));
+        assert_eq!(state["games"][0]["favorite"], json!(true));
+
+        // ES-DE: duplicates, exclusions, malformed rows, no launch command, compact stale checks.
+        let esde_xml = br#"<gameList>
+          <game><id>e1</id><path>/roms/metroid.sfc</path><name>Super Metroid</name><command>evil</command></game>
+          <game><id>e1</id><path>/roms/metroid.sfc</path><name>Super Metroid Dup</name></game>
+          <game><id>e-excl</id><path>/roms/excl.sfc</path><name>Excluded ESDE</name></game>
+          <game><path>/roms/noname.sfc</path></game>
+        </gameList>"#;
+        let eparsed = esde_import::parse_gamelist_bytes(esde_xml, "<mem>", None).unwrap();
+        assert_eq!(eparsed["skipped"], json!(1));
+        let mut estate = json!({
+            "games": [],
+            "settings": {
+                "import_exclusions": [{"source": "esde", "external_id": "e-excl"}]
+            }
+        });
+        let eplan = esde_import::build_import_plan(&eparsed, &estate, &json!({}));
+        assert_eq!(eplan["counts"]["added"], json!(1));
+        assert_eq!(eplan["counts"]["duplicates"], json!(1));
+        assert_eq!(eplan["counts"]["skipped"], json!(1));
+        assert_eq!(eplan["counts"]["excluded"], json!(1));
+        assert_eq!(eplan["counts"]["skipped_malformed"], json!(1));
+        let etoken = eplan["preview_token"].as_str().unwrap().to_owned();
+        let edigest = eplan["source_digest"].as_str().unwrap().to_owned();
+        let erev = eplan["state_revision"].as_str().unwrap().to_owned();
+
+        // Stale ES-DE exclusions -> 409 ESDE_STALE_PLAN
+        let mut estate_changed = estate.clone();
+        estate_changed["settings"]["import_exclusions"] = json!([]);
+        let eerr = esde_import::apply_compact_import_plan(
+            &eparsed,
+            &mut estate_changed,
+            &etoken,
+            &edigest,
+            Some(&erev),
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(eerr.status, 409);
+        assert_eq!(eerr.code, "ESDE_STALE_PLAN");
+
+        // Valid ES-DE compact apply
+        let eres = esde_import::apply_compact_import_plan(
+            &eparsed,
+            &mut estate,
+            &etoken,
+            &edigest,
+            Some(&erev),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(eres["added"], json!(1));
+        assert_eq!(eres["skipped"], json!(1));
+        assert_eq!(eres["excluded"], json!(1));
+        assert!(estate["games"][0].get("launch").is_none());
+        assert!(estate["games"][0].get("command").is_none());
+    }
 }

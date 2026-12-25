@@ -14,10 +14,11 @@ use openbox_metadata::igdb::{
     is_configured as igdb_configured, search_games as search_igdb_games,
 };
 use openbox_metadata::lbdb::{
-    DEFAULT_MATCH_ITEMS_LIMIT, MAX_MATCH_ITEMS_LIMIT, MAX_REJECTED_IDS, apply_game_metadata,
-    apply_match_decisions, apply_preview_fields, batch_match, create_match_preview_record,
-    lbdb_media_candidates, list_match_preview_items, load_match_preview, load_metadata_record,
-    match_preview_document, run_match_preview_job, save_match_preview, search_games, sync_database,
+    DEFAULT_MATCH_ITEMS_LIMIT, MATCH_COMMIT_BATCH_SIZE, MAX_MATCH_ITEMS_LIMIT, MAX_REJECTED_IDS,
+    MatchPreviewJobOptions, apply_game_metadata, apply_match_decisions, apply_preview_fields,
+    batch_match, commit_staged_auto_matches, create_match_preview_record, lbdb_media_candidates,
+    list_match_preview_items, load_match_preview, load_metadata_record, match_preview_document,
+    run_match_preview_job_batched, save_match_preview, search_games, sync_database,
 };
 use openbox_metadata::media::update_steam_metadata;
 use openbox_metadata::providers::{APPLY_FIELDS, apply_candidate, search_all};
@@ -261,8 +262,10 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             };
             let mut doc = match_preview_document(&preview);
             let mut st = preview_state_for_job(ctx, preview.get("job_id").and_then(Value::as_str));
-            if preview.get("state").and_then(Value::as_str) == Some("ready") {
-                st = "ready".to_owned();
+            match preview.get("state").and_then(Value::as_str) {
+                Some("ready") => st = "ready".to_owned(),
+                Some("cancelled") => st = "cancelled".to_owned(),
+                _ => {}
             }
             doc["state"] = Value::String(st);
             Some(json_response(StatusCode::OK, &doc, ctx.instance))
@@ -299,12 +302,16 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             }
+            let undecided_only = ctx.query_first("undecided").is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
             match list_match_preview_items(
                 &ctx.app.data_dir,
                 pid,
                 cursor.as_deref(),
                 limit,
                 match_class.as_deref(),
+                undecided_only,
             ) {
                 Ok(payload) => Some(json_response(StatusCode::OK, &payload, ctx.instance)),
                 Err(e) => Some(api_error_response(&e, ctx.request_id, ctx.instance)),
@@ -1117,6 +1124,27 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let scope: Option<String> = match payload.get("scope") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed != "library" {
+                        return Some(api_error_response(
+                            &ApiError::bad_request("scope must be 'library'."),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                    Some(trimmed.to_owned())
+                }
+                _ => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("scope must be 'library'."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             let game_ids: Option<Vec<String>> = match payload.get("game_ids") {
                 None | Some(Value::Null) => None,
                 Some(Value::Array(a)) => Some(
@@ -1133,6 +1161,45 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             };
             let batch_id = str_field(payload, "import_batch_id");
+            let resolved_library_ids: Option<Vec<String>> = if scope.as_deref() == Some("library") {
+                if game_ids.is_some() || !batch_id.is_empty() {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(
+                            "scope='library' is mutually exclusive with game_ids and import_batch_id.",
+                        ),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                let state_view = match ctx.app.load_state_view() {
+                    Ok(s) => s,
+                    Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                };
+                let mut seen = HashSet::new();
+                let ids: Vec<String> = state_view
+                    .get("games")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|g| {
+                                g.get("game_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .filter(|id| seen.insert(id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(ids)
+            } else {
+                None
+            };
+            let target_count = resolved_library_ids
+                .as_ref()
+                .map(Vec::len)
+                .or_else(|| game_ids.as_ref().map(Vec::len));
             let preview = match create_match_preview_record(
                 &ctx.app.data_dir,
                 game_ids,
@@ -1141,6 +1208,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 } else {
                     Some(batch_id)
                 },
+                scope.as_deref(),
+                target_count,
             ) {
                 Ok(p) => p,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
@@ -1148,36 +1217,29 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let pid = preview["preview_id"].as_str().unwrap_or("").to_owned();
             let app = Arc::clone(&ctx.app);
             let pid_c = pid.clone();
-            let target = json!({"preview_id": pid});
+            let target = json!({"preview_id": pid, "scope": scope, "target_count": target_count});
             let job = match ctx.app.jobs.submit(
                 &format!("metadata-match-preview:{pid}"),
                 true,
                 Some("metadata.match_preview"),
                 Some(&target),
                 move |jctx| {
-                    let st = app.load_state().map_err(|e| e.to_string())?;
-                    run_match_preview_job(
+                    let st = app.load_state_view().map_err(|e| e.to_string())?;
+                    run_match_preview_job_batched(
                         &app.data_dir,
                         &db_path,
                         &pid_c,
                         &st,
-                        Some(jctx.cancel_flag()),
-                        |gid, aid| {
-                            let gid_s = gid.to_owned();
-                            let aid_s = aid.to_owned();
-                            let _ = app.transact_state(|cur| {
-                                if let Some(games) =
-                                    cur.get_mut("games").and_then(Value::as_array_mut)
-                                    && let Some(g) = games.iter_mut().find(|x| {
-                                        x.get("game_id").and_then(Value::as_str) == Some(&gid_s)
-                                    })
-                                    && g.get("launchbox_db_id")
-                                        .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
-                                {
-                                    g["launchbox_db_id"] = Value::String(aid_s);
-                                }
-                                Ok(())
-                            });
+                        MatchPreviewJobOptions {
+                            resolved_game_ids: resolved_library_ids.as_deref(),
+                            cancel: Some(jctx.cancel_flag()),
+                            batch_size: MATCH_COMMIT_BATCH_SIZE,
+                        },
+                        |batch| {
+                            let (_, committed) = app
+                                .transact_state(|cur| Ok(commit_staged_auto_matches(cur, batch)))
+                                .map_err(|e| e.to_string())?;
+                            Ok(committed)
                         },
                     )
                     .map_err(|e| e.message)
@@ -1199,7 +1261,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .to_owned();
             if let Ok(mut reloaded) = load_match_preview(&ctx.app.data_dir, &pid, true) {
                 reloaded["job_id"] = Value::String(job_id.clone());
-                reloaded["state"] = Value::String("queued".to_owned());
+                if reloaded.get("state").and_then(Value::as_str) == Some("queued") {
+                    reloaded["state"] = Value::String("queued".to_owned());
+                }
                 let _ = save_match_preview(&ctx.app.data_dir, &reloaded);
             }
             let st = preview_state_for_job(ctx, Some(&job_id));
@@ -1210,6 +1274,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     "revision": preview["revision"],
                     "job_id": job_id,
                     "state": st,
+                    "scope": scope,
+                    "target_count": target_count.unwrap_or(0),
                 }),
                 ctx.instance,
             ))
@@ -1223,6 +1289,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let expected_revision = match payload.get("revision") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+                _ => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("revision must be an integer."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             let Some(items) = payload
                 .get("items")
                 .and_then(Value::as_array)
@@ -1235,7 +1312,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             };
             let (mut result, rejections) =
-                match apply_match_decisions(&ctx.app.data_dir, pid, items) {
+                match apply_match_decisions(&ctx.app.data_dir, pid, items, expected_revision) {
                     Ok(pair) => pair,
                     Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
                 };
@@ -1371,6 +1448,44 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default();
+                    let mut pending_records: Vec<(String, String, Value)> = Vec::new();
+                    let flush_apply_batch =
+                        |batch: &mut Vec<(String, String, Value)>| -> Result<(), String> {
+                            if batch.is_empty() {
+                                return Ok(());
+                            }
+                            let allow_c = field_allow_list.clone();
+                            let batch_items = std::mem::take(batch);
+                            app.transact_state(|st| {
+                                if let Some(games) =
+                                    st.get_mut("games").and_then(Value::as_array_mut)
+                                {
+                                    let mut by_id: HashMap<String, usize> =
+                                        HashMap::with_capacity(games.len());
+                                    for (i, g) in games.iter().enumerate() {
+                                        if let Some(id) = g.get("game_id").and_then(Value::as_str) {
+                                            by_id.entry(id.to_owned()).or_insert(i);
+                                        }
+                                    }
+                                    for (gid_c, db_id_owned, record) in &batch_items {
+                                        if let Some(&idx) = by_id.get(gid_c)
+                                            && let Some(gm) = games[idx].as_object_mut()
+                                        {
+                                            let _ = apply_preview_fields(
+                                                gm,
+                                                record,
+                                                db_id_owned,
+                                                allow_c.as_deref(),
+                                                replace_existing,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .map_err(|e| e.to_string())?;
+                            Ok(())
+                        };
                     for (gid, dec) in decisions {
                         if jctx.is_cancelled() {
                             break;
@@ -1395,26 +1510,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             continue;
                         };
                         let record = load_metadata_record(&db_path, db_id)?;
-                        let gid_c = gid.clone();
-                        let db_id_owned = db_id_s.to_owned();
-                        let allow_c = field_allow_list.clone();
-                        let _ = app.transact_state(|st| {
-                            if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
-                                && let Some(g) = games.iter_mut().find(|x| {
-                                    x.get("game_id").and_then(Value::as_str) == Some(&gid_c)
-                                })
-                                && let Some(gm) = g.as_object_mut()
-                            {
-                                let _ = apply_preview_fields(
-                                    gm,
-                                    &record,
-                                    &db_id_owned,
-                                    allow_c.as_deref(),
-                                    replace_existing,
-                                );
-                            }
-                            Ok(())
-                        });
+                        pending_records.push((gid.clone(), db_id_s.to_owned(), record));
+                        if pending_records.len() >= MATCH_COMMIT_BATCH_SIZE {
+                            flush_apply_batch(&mut pending_records)?;
+                        }
+                    }
+                    if !jctx.is_cancelled() {
+                        flush_apply_batch(&mut pending_records)?;
                     }
                     Ok(preview)
                 },
@@ -1494,7 +1596,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let overwrite = bool_field(payload, "overwrite");
             let db_path = metadata_db_path(&ctx.app);
             let preview_id = if db_path.is_file() {
-                create_match_preview_record(&ctx.app.data_dir, None, Some(&batch))
+                create_match_preview_record(&ctx.app.data_dir, None, Some(&batch), None, None)
                     .ok()
                     .and_then(|p| p["preview_id"].as_str().map(ToOwned::to_owned))
             } else {
@@ -1516,31 +1618,24 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     if db1.is_file()
                         && let Some(ref pid) = pid1
                     {
-                        if let Ok(st) = app1.load_state()
-                            && let Ok(prev) = run_match_preview_job(
+                        if let Ok(st) = app1.load_state_view()
+                            && let Ok(prev) = run_match_preview_job_batched(
                                 &app1.data_dir,
                                 &db1,
                                 pid,
                                 &st,
-                                Some(jctx.cancel_flag()),
-                                |gid, aid| {
-                                    let gid_s = gid.to_owned();
-                                    let aid_s = aid.to_owned();
-                                    let _ = app1.transact_state(|cur| {
-                                        if let Some(games) =
-                                            cur.get_mut("games").and_then(Value::as_array_mut)
-                                            && let Some(g) = games.iter_mut().find(|x| {
-                                                x.get("game_id").and_then(Value::as_str)
-                                                    == Some(&gid_s)
-                                            })
-                                            && g.get("launchbox_db_id").is_none_or(|v| {
-                                                v.is_null() || v.as_str() == Some("")
-                                            })
-                                        {
-                                            g["launchbox_db_id"] = Value::String(aid_s);
-                                        }
-                                        Ok(())
-                                    });
+                                MatchPreviewJobOptions {
+                                    resolved_game_ids: None,
+                                    cancel: Some(jctx.cancel_flag()),
+                                    batch_size: MATCH_COMMIT_BATCH_SIZE,
+                                },
+                                |batch_items| {
+                                    let (_, committed) = app1
+                                        .transact_state(|cur| {
+                                            Ok(commit_staged_auto_matches(cur, batch_items))
+                                        })
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(committed)
                                 },
                             )
                         {

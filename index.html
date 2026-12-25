@@ -50,6 +50,10 @@
             <button class="menu-button" role="menuitem" data-add-action="lutris" data-feature="lutris" data-i18n="nav.add_menu_lutris">Lutris</button>
             <button class="menu-button" role="menuitem" data-add-action="store" data-i18n="nav.add_menu_store">More game stores…</button>
           </div>
+          <div role="group" aria-label="Import from another launcher" data-tool-group="migration" data-i18n-aria-label="nav.add_group_migration">
+            <button class="menu-button" role="menuitem" data-add-action="launchbox" data-i18n="nav.add_menu_launchbox">Import from LaunchBox</button>
+            <button class="menu-button" role="menuitem" data-add-action="esde" data-i18n="nav.add_menu_esde">Import from ES-DE</button>
+          </div>
         </div>
       </div>
     </nav>
@@ -385,9 +389,9 @@
       <button class="icon-button" id="searchSteamgrid" type="button" data-i18n="metadata.steamgrid_search" hidden>Search SteamGridDB</button>
       <button class="icon-button" id="bulkSteamgrid" type="button" data-i18n="metadata.steamgrid_bulk" hidden>Fill missing art via SteamGridDB</button>
       <button class="primary" type="submit">Search</button>
-      <button class="icon-button" id="autoMatchMetadata" type="button">Auto-match library</button>
-      <div class="wide section-title" data-i18n="metadata.launchbox_heading">LaunchBox migration</div>
-      <div class="wide detail-card">
+      <button class="icon-button" id="autoMatchMetadata" type="button" data-i18n="metadata.match_entire_library">Match entire library</button>
+      <div class="wide section-title" id="launchboxMigrationSection" data-i18n="metadata.launchbox_heading">LaunchBox migration</div>
+      <div class="wide detail-card" id="launchboxMigrationCard">
         <p class="description" data-i18n="metadata.launchbox_description">Preview a LaunchBox XML export before adding or merging games. The preview is bound to this file and your current library.</p>
         <label class="field wide"><span data-i18n="metadata.launchbox_xml">LaunchBox XML file</span><span class="path-input-row"><input id="launchboxXmlPath" type="text" data-i18n-placeholder="metadata.launchbox_xml_placeholder" placeholder="/path/to/Platforms.xml"><button type="button" class="path-browse" id="browseLaunchBoxXml" data-i18n="common.browse">Browse</button></span></label>
         <div class="form-grid">
@@ -400,8 +404,8 @@
         <p class="wide description" id="launchboxStatus" aria-live="polite"></p>
         <div class="wide metadata-results" id="launchboxReport" hidden></div>
       </div>
-      <div class="wide section-title" data-i18n="metadata.esde_heading">ES-DE import</div>
-      <div class="wide detail-card">
+      <div class="wide section-title" id="esdeImportSection" data-i18n="metadata.esde_heading">ES-DE import</div>
+      <div class="wide detail-card" id="esdeImportCard">
         <p class="description" data-i18n="metadata.esde_description">Preview an ES-DE gamelist.xml before adding or merging games. Paths remain local references.</p>
         <label class="field wide"><span data-i18n="metadata.esde_xml">ES-DE gamelist.xml</span><span class="path-input-row"><input id="esdeXmlPath" type="text" data-i18n-placeholder="metadata.esde_xml_placeholder" placeholder="/path/to/gamelist.xml"><button type="button" class="path-browse" id="browseEsdeXml" data-i18n="common.browse">Browse</button></span></label>
         <div class="extras"><button type="button" class="icon-button" id="previewEsde" data-i18n="metadata.esde_preview">Preview ES-DE import</button><button type="button" class="primary" id="applyEsde" data-i18n="metadata.esde_apply" hidden disabled>Apply preview</button></div>
