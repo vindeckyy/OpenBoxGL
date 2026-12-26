@@ -299,6 +299,9 @@ mod tests {
 
     fn setup_http(dir: &Path, template: &str) -> (axum::Router, Arc<AppState>, PathBuf, String) {
         fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        #[cfg(windows)]
+        let exe = dir.join("fake_emu.cmd");
+        #[cfg(not(windows))]
         let exe = dir.join("fake_emu");
         let spawn_marker = dir.join("spawned.txt");
         #[cfg(unix)]
@@ -316,7 +319,14 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            fs::write(&exe, "@echo off\r\nexit /b 0\r\n").unwrap();
+            fs::write(
+                &exe,
+                format!(
+                    "@echo off\r\necho %* >> \"{}\"\r\nexit /b 0\r\n",
+                    spawn_marker.display()
+                ),
+            )
+            .unwrap();
         }
         make_fake_ra_def(dir, &exe, template);
         let rom = dir.join("chrono.sfc");

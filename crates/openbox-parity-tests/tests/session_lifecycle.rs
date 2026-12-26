@@ -191,8 +191,7 @@ fn touch_signal(path: &Path) {
 }
 
 fn shell_quote(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    openbox_platform::join_command(&[path.to_string_lossy().into_owned()])
 }
 
 fn fast_tracking_policy(

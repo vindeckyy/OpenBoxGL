@@ -410,6 +410,23 @@ mod tests {
     #[test]
     fn start_game_rejects_same_game_during_save_finalization_but_allows_other_games() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let noop_exe = {
+            let p = dir.path().join("noop.cmd");
+            std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let noop_exe = {
+            let p = dir.path().join("noop.sh");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
         let app = openbox_runtime::AppState::new(
             Some(dir.path().join("data")),
             dir.path().to_path_buf(),
@@ -417,7 +434,7 @@ mod tests {
         );
         let mut st = openbox_core::default_state();
         st["games"] = json!([
-            {"game_id": "g-1", "name": "Game One", "platform": "PC", "path": "/bin/true"},
+            {"game_id": "g-1", "name": "Game One", "platform": "PC", "path": noop_exe.to_string_lossy()},
             {"game_id": "g-2", "name": "Game Two", "platform": "PC", "path": "/nonexistent-bin"}
         ]);
         app.store.save(&st).unwrap();
@@ -461,7 +478,7 @@ mod tests {
             *seen_fp_w.lock() = Some(ev.save_paths_fingerprint.clone());
             None
         }));
-        let _started = start_game(&app, 0, "g-1").expect("launch /bin/true");
+        let _started = start_game(&app, 0, "g-1").expect("launch noop_exe");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let captured = loop {
             if let Some(fp) = seen_fp.lock().clone() {

@@ -1159,12 +1159,13 @@ class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):
         self.assertTrue(parity_resume._is_excluded_filename("save.srm", "retroarch"))
         self.assertFalse(parity_resume.is_stale(None, self.adapter))
 
-        # Flatpak fingerprint + version fallback
+        # Flatpak fingerprint + version fallback (force Flatpak prefix so macOS/Windows also cover it)
         fp_adapter = dict(self.adapter, native_exe="", flatpak_app_id="org.libretro.RetroArch")
-        with patch("pkg.parity.parity_resume.subprocess.run", side_effect=OSError("no flatpak")):
-            fp = parity_resume.emulator_fingerprint(
-                fp_adapter, which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None
-            )
+        with patch(
+            "pkg.parity.parity_resume.detect_adapter_prefix",
+            return_value=["flatpak", "run", "org.libretro.RetroArch"],
+        ), patch("pkg.parity.parity_resume.subprocess.run", side_effect=OSError("no flatpak")):
+            fp = parity_resume.emulator_fingerprint(fp_adapter)
         self.assertIn("flatpak:org.libretro.RetroArch:unknown", fp)
         with patch("pkg.parity.parity_resume.subprocess.run", return_value=MagicMock(stdout="1.22.2\n")):
             self.assertEqual(parity_resume._flatpak_version("org.libretro.RetroArch"), "1.22.2")
@@ -1216,9 +1217,11 @@ class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):
             paths = parity_resume._default_ra_config_paths(self.adapter)
             self.assertEqual(paths[0], cfg_dir / "retroarch" / "retroarch.cfg")
         fp_adapter = dict(self.adapter, native_exe="", flatpak_app_id="org.libretro.RetroArch")
-        fp_paths = parity_resume._default_ra_config_paths(
-            fp_adapter, which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None
-        )
+        with patch(
+            "pkg.parity.parity_resume.detect_adapter_prefix",
+            return_value=["flatpak", "run", "org.libretro.RetroArch"],
+        ):
+            fp_paths = parity_resume._default_ra_config_paths(fp_adapter)
         self.assertIn("org.libretro.RetroArch", str(fp_paths[0]))
 
     def test_validate_moment_resume_target_and_arm_dict_resume(self):
@@ -1325,7 +1328,7 @@ class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):
             resume=False, data_parent=self.data_parent, launch_id="L-merge", config_paths=[],
         )
         cfg_arg = res["args"][res["args"].index("--appendconfig") + 1]
-        self.assertIn("/nonexistent/user.cfg|", cfg_arg)
+        self.assertIn(f"{Path('/nonexistent/user.cfg')}|", cfg_arg)
         session_cfg_text = (self.sdir / parity_resume.RA_CONFIG_NAME).read_text(encoding="utf-8")
         self.assertIn('run_ahead_enabled = "true"', session_cfg_text)
 

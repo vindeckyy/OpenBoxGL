@@ -3812,6 +3812,9 @@ mod tests {
     }
 
     fn fake_exe_path(dir: &Path, name: &str) -> PathBuf {
+        #[cfg(windows)]
+        let p = dir.join(format!("{name}.cmd"));
+        #[cfg(not(windows))]
         let p = dir.join(name);
         #[cfg(unix)]
         {
@@ -3861,6 +3864,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn make_mame_adapter(exe: &Path) -> Adapter {
         Adapter {
             adapter_id: "mame-arcade".to_owned(),
@@ -3968,6 +3972,7 @@ mod tests {
         let local_defs = dir.path().join("data").join("emulator_defs");
         fs::create_dir_all(&local_defs).unwrap();
         let local_yaml = local_defs.join("retroarch-snes.yaml");
+        let exe_yaml = exe.to_string_lossy().replace('\\', "\\\\");
         let old_yaml_content = format!(
             concat!(
                 "schema_version: 2\n",
@@ -3976,9 +3981,9 @@ mod tests {
                 "label: RetroArch\n",
                 "platform: SNES\n",
                 "extensions: [sfc]\n",
-                "native_exe: \"{}\"\n",
-                "native_exe_windows: retroarch.exe\n",
-                "native_exe_macos: RetroArch.app\n",
+                "native_exe: \"{exe}\"\n",
+                "native_exe_windows: \"{exe}\"\n",
+                "native_exe_macos: \"{exe}\"\n",
                 "flatpak_app_id: org.libretro.RetroArch\n",
                 "retroarch_core: snes9x_libretro.so\n",
                 "startup_args: [\"-L\", \"{{retroarch_core}}\", \"{{path}}\"]\n",
@@ -3991,7 +3996,7 @@ mod tests {
                 "  capture: \"--appendconfig {{state_config}}\"\n",
                 "  glob: \"*.state*\"\n",
             ),
-            exe.to_string_lossy().replace('\\', "\\\\")
+            exe = exe_yaml
         );
         fs::write(&local_yaml, &old_yaml_content).unwrap();
 

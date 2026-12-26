@@ -1213,6 +1213,8 @@ class MatchPreviewV2Tests(unittest.TestCase):
                     worker(None)
                 except Exception as exc:
                     worker_errors.append(exc)
+                finally:
+                    close_db_connections()
             t = threading.Thread(target=run)
             t.start()
             worker_threads.append(t)
