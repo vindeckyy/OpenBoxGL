@@ -1517,11 +1517,13 @@ pub fn control_game_session(
                     entry["paused"] = Value::Bool(false);
                 }
             }
-            if owned_alive {
-                let _ = terminate_process_tree(pid, force, pgid);
-            }
+            // Record stop/force-kill BEFORE signaling so a concurrent watcher cannot
+            // observe process exit first and misclassify a force-kill as clean close.
             if let Some(ref rt) = runtime {
                 rt.control.request_stop(force);
+            }
+            if owned_alive {
+                let _ = terminate_process_tree(pid, force, pgid);
             }
             Ok(json!({"ok": true, "launch_id": launch_id, "action": action}))
         }
@@ -1710,7 +1712,11 @@ pub fn spawn_reattached_session_watcher(app: &Arc<AppState>, sess: &Value) {
                     mark_done(&done_sup);
                     return;
                 }
-                let _ = control_sup.sleep_interruptible(Duration::from_millis(250));
+                if control_sup.sleep_interruptible(Duration::from_millis(250))
+                    && !control_sup.is_shutdown()
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             };
 
             let paused_dur = pause_tracker_take_duration(&lid_sup);

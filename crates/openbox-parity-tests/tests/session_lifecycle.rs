@@ -61,8 +61,11 @@ fn copy_controlled_bin(dest: &Path) -> PathBuf {
     #[cfg(not(windows))]
     let dest = dest.to_path_buf();
 
-    // Prefer hard-linking (no writable FD opened on the target inode, avoiding Linux ETXTBSY
-    // under parallel test `fork()`/`execve()`). Fall back to atomic tmp-copy + rename across mounts.
+    // On Linux, prefer hard-linking (no writable FD opened on the target inode, avoiding ETXTBSY
+    // under parallel test `fork()`/`execve()`). On macOS, hard links share one XNU vnode whose
+    // cached path aliases across parallel tests in `proc_pidpath()`, so always copy to a distinct
+    // inode off Linux.
+    #[cfg(target_os = "linux")]
     if fs::hard_link(CONTROLLED_GAME_BIN, &dest).is_ok() {
         return dest;
     }
@@ -1577,12 +1580,21 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
         wait_for_file(&rst_ready, Duration::from_secs(5)),
         "restart action must spawn a fresh session after finalizing the first"
     );
+    // The restarted child can write `rst_ready` while `start_game` is still finishing Phase 6
+    // state persistence, just before Phase 7 registers the new launch_id in `running`.
+    assert!(
+        wait_until(
+            || app.registry.lock().running.keys().any(|k| k != &rst_lid1),
+            Duration::from_secs(5),
+        ),
+        "restarted session should be registered as running"
+    );
     let restarted_lid = app
         .registry
         .lock()
         .running
         .keys()
-        .next()
+        .find(|k| *k != &rst_lid1)
         .cloned()
         .expect("restarted session should be running");
     assert_ne!(restarted_lid, rst_lid1);
