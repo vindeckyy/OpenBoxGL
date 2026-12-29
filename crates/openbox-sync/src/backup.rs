@@ -62,6 +62,16 @@ pub fn backup_item_path(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Retention for scheduled backups: the user's `backup_auto_keep` setting
+/// (validated 1..=52 on write), falling back to AUTO_BACKUP_KEEP.
+pub fn auto_backup_keep(settings: &Value) -> usize {
+    settings
+        .get("backup_auto_keep")
+        .and_then(Value::as_i64)
+        .map(|keep| keep.clamp(1, 52) as usize)
+        .unwrap_or(AUTO_BACKUP_KEEP)
+}
+
 pub fn auto_backup_due(settings: &Value) -> bool {
     let Some(cfg) = settings.as_object() else {
         return false;

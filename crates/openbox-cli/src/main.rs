@@ -25,7 +25,7 @@ use openbox_plugins::host::emit_plugin_event;
 use openbox_runtime::AppState;
 use openbox_runtime::commands::run_configured_commands;
 use openbox_sync::backup::{
-    AUTO_BACKUP_ITEMS, AUTO_BACKUP_KEEP, auto_backup_due, create_backup, restore_backup,
+    AUTO_BACKUP_ITEMS, auto_backup_due, auto_backup_keep, create_backup, restore_backup,
 };
 use openbox_sync::library_health::{normalize_rescan_setting, rescan_due};
 use openbox_sync::save_vault::{auto_vault_due, run_auto_vault_pass_with_registry};
@@ -651,7 +651,7 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
             &app.data_dir,
             &state,
             Some(&items),
-            AUTO_BACKUP_KEEP,
+            auto_backup_keep(&settings),
             false,
             2,
         ) {

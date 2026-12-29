@@ -24,6 +24,29 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn auto_backup_keep_honors_setting_with_clamp_and_default() {
+        assert_eq!(backup::auto_backup_keep(&json!({})), 4);
+        assert_eq!(
+            backup::auto_backup_keep(&json!({"backup_auto_keep": 12})),
+            12
+        );
+        assert_eq!(backup::auto_backup_keep(&json!({"backup_auto_keep": 1})), 1);
+        assert_eq!(
+            backup::auto_backup_keep(&json!({"backup_auto_keep": 52})),
+            52
+        );
+        assert_eq!(backup::auto_backup_keep(&json!({"backup_auto_keep": 0})), 1);
+        assert_eq!(
+            backup::auto_backup_keep(&json!({"backup_auto_keep": 999})),
+            52
+        );
+        assert_eq!(
+            backup::auto_backup_keep(&json!({"backup_auto_keep": "12"})),
+            4
+        );
+    }
+
+    #[test]
     fn backup_v2_roundtrip_v1_read_and_format_retired_410() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
