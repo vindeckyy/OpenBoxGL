@@ -26,7 +26,7 @@ from pkg.parity.parity_steam_achievements import (
     merge_steam_stats,
     save_steam_credentials,
 )
-from webapp_state import DATA, JOB_MANAGER, LOGGER, MEDIA_TYPES_ALL, STATE_LOCK, clean_commands, game_from_payload, load_state_view, public_settings, transact_state
+from webapp_state import DATA, JOB_MANAGER, LOGGER, MEDIA_TYPES_ALL, STATE_LOCK, approved_media_path, clean_commands, game_from_payload, load_state_view, public_settings, transact_state
 
 
 def _safe_int(value, default, message):
@@ -448,6 +448,19 @@ def _clean_reader(merged):
     return theme, spread
 
 
+def _clean_media_video(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        path = approved_media_path(text, must_exist=True)
+    except ValueError:
+        raise ValueError("Startup video must be inside an approved media directory.") from None
+    if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
+        raise ValueError("Startup video must be an existing video file.")
+    return str(path)
+
+
 def _clean_video_settings(merged):
     controls = _clean_bool(merged, "bigbox_video_controls", True)
     volume = _clean_float_bounded(merged, "bigbox_video_volume", 0.8, 0.0, 1.0,
@@ -460,8 +473,13 @@ def _clean_video_settings(merged):
         if not text:
             del videos[platform]
             continue
-        candidate = Path(text).expanduser()
-        if not candidate.is_absolute() or not candidate.is_file():
+        try:
+            candidate = approved_media_path(text, must_exist=True)
+        except ValueError:
+            raise ValueError(
+                f"Platform video must be inside an approved media directory: {text}"
+            ) from None
+        if not candidate.is_file():
             raise ValueError(f"Platform video does not exist: {text}")
         videos[platform] = str(candidate)
     return controls, volume, backdrop, loop, videos
@@ -565,9 +583,17 @@ def _clean_priority_lists(merged):
 
 def _clean_library_music(merged):
     library_music = str(merged.get("library_music", "")).strip()
-    if library_music and not Path(library_music).expanduser().is_file():
+    if not library_music:
+        return ""
+    try:
+        path = approved_media_path(library_music, must_exist=True)
+    except ValueError:
+        raise ValueError(
+            "Library music path must be inside an approved media directory."
+        ) from None
+    if not path.is_file():
         raise ValueError("Library music path must point to an existing audio file.")
-    return library_music
+    return str(path)
 
 
 def _clean_currency(merged):
@@ -946,7 +972,7 @@ def clean_settings(merged):
             "locale": str(merged.get("locale", "en"))[:5],
             "attract_mode_seconds": _safe_int(merged.get("attract_mode_seconds", seconds or 90), seconds or 90,
                                                "Attract mode delay must be between 0 and 3600 seconds."),
-            "bigbox_startup_video": str(merged.get("bigbox_startup_video", "")).strip(),
+            "bigbox_startup_video": _clean_media_video(merged.get("bigbox_startup_video")),
             "bigbox_shutdown_commands": clean_commands(merged.get("bigbox_shutdown_commands", [])),
             "tray_enabled": bool(merged.get("tray_enabled", False)),
             "minimize_to_tray": bool(merged.get("minimize_to_tray", False)),

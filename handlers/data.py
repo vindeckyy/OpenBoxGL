@@ -154,7 +154,10 @@ class DataHandlers:
         path_text = str(
             load_state_view().get("settings", {}).get("bigbox_startup_video", "") or ""
         ).strip()
-        path = Path(path_text).expanduser()
+        try:
+            path = approved_media_path(path_text, must_exist=True)
+        except ValueError:
+            raise PlatformDocumentNotFound("Startup video not found") from None
         if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
             raise PlatformDocumentNotFound("Startup video not found") from None
         self.send_file(
@@ -177,7 +180,10 @@ class DataHandlers:
         path_text = load_state_view().get("settings", {}).get("platform_videos", {}).get(platform, "")
         if not path_text:
             raise PlatformDocumentNotFound("Platform video not found") from None
-        path = Path(path_text).expanduser()
+        try:
+            path = approved_media_path(path_text, must_exist=True)
+        except ValueError:
+            raise PlatformDocumentNotFound("Platform video not found") from None
         if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
             raise PlatformDocumentNotFound("Platform video not found") from None
         self.send_file(200, path, content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
@@ -195,8 +201,11 @@ class DataHandlers:
             self.send_json(200, {"platform": platform, "path": ""})
             return
         path_text = str(payload.get("path", "")).strip()
-        path = Path(path_text).expanduser()
-        if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"}:
+        try:
+            path = approved_media_path(path_text, must_exist=True)
+        except ValueError:
+            raise BadRequest("Platform video must be an approved media file.") from None
+        if not path.is_file() or path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"}:
             raise BadRequest("Platform video must be an existing video file.")
         def save(state):
             state.setdefault("settings", {}).setdefault("platform_videos", {})[platform] = str(path)

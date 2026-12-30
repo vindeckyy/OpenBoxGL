@@ -15,7 +15,7 @@ use openbox_integrations::gameyfin::{
     test_gameyfin_connection, uninstall_gameyfin_game, validate_gameyfin_id,
 };
 use openbox_integrations::misc::{export_highscores, import_highscores, read_local_highscores};
-use openbox_platform::{open_path, user_symlink_component};
+use openbox_platform::open_path;
 use openbox_runtime::SaveOperationConflict;
 use openbox_sync::save_tools::{run_hoard, run_ludusavi, save_tool_status};
 use openbox_sync::saves::{
@@ -92,16 +92,17 @@ fn game_from_payload(state: &Value, payload: &Map<String, Value>) -> Option<(usi
     Some((idx, g))
 }
 
-fn safe_document_file(raw_path: &str) -> Result<PathBuf, ApiError> {
+fn safe_document_file(raw_path: &str, ctx: &RequestCtx<'_>) -> Result<PathBuf, ApiError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(ApiError::document_not_found("Document not found"));
     }
-    let p = expand_user_path(trimmed);
-    if user_symlink_component(&p).is_some() || !p.is_file() {
-        return Err(ApiError::document_not_found("Document not found"));
-    }
-    Ok(p)
+    // Serving must stay inside an approved media root; a registered path from
+    // outside it is a read primitive for arbitrary local files (RH-01).
+    ctx.app
+        .media_probe
+        .approved_media_path(trimmed, true)
+        .map_err(|_| ApiError::document_not_found("Document not found"))
 }
 
 fn sanitize_document_records(items: Option<&Value>) -> Vec<Value> {
@@ -137,7 +138,10 @@ fn sanitize_document_records(items: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-fn clean_document_extras(raw: Option<&Value>) -> Result<Vec<Value>, ApiError> {
+fn clean_document_extras(
+    raw: Option<&Value>,
+    ctx: &RequestCtx<'_>,
+) -> Result<Vec<Value>, ApiError> {
     let Some(arr) = raw.and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -154,12 +158,13 @@ fn clean_document_extras(raw: Option<&Value>) -> Result<Vec<Value>, ApiError> {
         if path_raw.is_empty() {
             continue;
         }
-        let expanded = expand_user_path(path_raw);
-        if user_symlink_component(&expanded).is_some() {
-            return Err(ApiError::bad_request(
-                "Document path may not contain symlinks.",
-            ));
-        }
+        let expanded = ctx
+            .app
+            .media_probe
+            .approved_media_path(path_raw, false)
+            .map_err(|_| {
+                ApiError::bad_request("Document path must be inside an approved media directory.")
+            })?;
         let name = obj
             .get("name")
             .and_then(Value::as_str)
@@ -391,7 +396,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(|d| d.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match safe_document_file(doc_path) {
+            match safe_document_file(doc_path, ctx) {
                 Ok(p) => Some(inline_document_response(ctx, &p)),
                 Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             }
@@ -449,7 +454,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(|d| d.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match safe_document_file(doc_path) {
+            match safe_document_file(doc_path, ctx) {
                 Ok(p) => Some(inline_document_response(ctx, &p)),
                 Err(_) => Some(api_error_response(
                     &ApiError::platform_document_not_found("Platform document not found"),
@@ -469,7 +474,16 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let p = expand_user_path(raw);
+            let p = match ctx.app.media_probe.approved_media_path(raw, true) {
+                Ok(path) => path,
+                Err(_) => {
+                    return Some(api_error_response(
+                        &ApiError::platform_document_not_found("Startup video not found"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             if !is_video_file(&p) {
                 return Some(api_error_response(
                     &ApiError::platform_document_not_found("Startup video not found"),
@@ -525,7 +539,16 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             }
-            let p = expand_user_path(raw);
+            let p = match ctx.app.media_probe.approved_media_path(raw, true) {
+                Ok(path) => path,
+                Err(_) => {
+                    return Some(api_error_response(
+                        &ApiError::platform_document_not_found("Platform video not found"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             if !is_video_file(&p) {
                 return Some(api_error_response(
                     &ApiError::platform_document_not_found("Platform video not found"),
@@ -1170,7 +1193,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let docs = match clean_document_extras(payload.get("documents")) {
+            let docs = match clean_document_extras(payload.get("documents"), ctx) {
                 Ok(d) => d,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
