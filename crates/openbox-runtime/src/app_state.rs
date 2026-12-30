@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use openbox_platform::resolved_data_dir;
-use openbox_store::{JsonStateStore, OperationService, PRIMARY_NAME, SqliteReadModel, StateError};
+use openbox_store::{
+    JsonStateStore, OperationService, PRIMARY_NAME, SqliteReadModel, StateError,
+    normalize_game_ids_in_place,
+};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde_json::Value;
@@ -507,6 +510,11 @@ impl AppState {
                 None
             };
             let out = mutator(current)?;
+            if hook.is_some() {
+                // Transaction hooks must observe canonical identities; the store assigns
+                // them only after this closure returns.
+                normalize_game_ids_in_place(current);
+            }
             if let (Some(h), Some(prev)) = (&hook, &before) {
                 h(prev, current);
             }

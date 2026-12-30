@@ -574,6 +574,31 @@ def _restore_report(package, verified, restore_items):
 
 
 
+def _existing_local_settings(root):
+    """Existing runtime settings: ``library.json["settings"]`` first, legacy ``settings.json`` second."""
+    settings = {}
+    library_file = root / "library.json"
+    if library_file.is_file():
+        try:
+            with library_file.open(encoding="utf-8") as handle:
+                library = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            library = None
+        if isinstance(library, dict) and isinstance(library.get("settings"), dict):
+            settings.update(library["settings"])
+    legacy_file = root / "settings.json"
+    if legacy_file.is_file():
+        try:
+            with legacy_file.open(encoding="utf-8") as handle:
+                legacy = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            legacy = None
+        if isinstance(legacy, dict):
+            for key, value in legacy.items():
+                settings.setdefault(key, value)
+    return settings
+
+
 def restore_backup(archive_path, data_dir, items=None, running_map=None, force=False):
     if running_map is not None and games_running(running_map):
         raise ValueError("Close running games before restoring a backup.")
@@ -599,18 +624,11 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
                 if not isinstance(archived_settings, dict):
                     raise ValueError("Backup settings are invalid.")
             
+            # Credentials live in library.json["settings"]; settings.json is legacy and usually
+            # absent, so reading only settings.json silently wiped every secret on restore.
+            existing_settings = _existing_local_settings(root) if manifest.get("redacted_secrets") else {}
             # One central redacted-secrets handling for Days 0-14, Task 4: preserve local credentials when archive omits them.
             if manifest.get("redacted_secrets"):
-                existing_settings = {}
-                settings_file = root / "settings.json"
-                if settings_file.is_file():
-                    try:
-                        with settings_file.open(encoding="utf-8") as f:
-                            existing_settings = json.load(f)
-                    except json.JSONDecodeError:
-                        pass
-                if not isinstance(existing_settings, dict):
-                    existing_settings = {}
                 if archived_settings is not None:
                     archived_settings = merge_preserved_credentials(archived_settings, existing_settings)
                 if restored_state is not None:
@@ -624,6 +642,30 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
                     settings = {}
                     restored_state["settings"] = settings
                 settings.update(archived_settings)
+            # A settings-only restore must update library.json, the file OpenBox reads at runtime.
+            if (
+                archived_settings is not None
+                and restored_state is None
+                and "settings" in restore_items
+            ):
+                target_library = root / "library.json"
+                if target_library.is_file():
+                    try:
+                        with target_library.open(encoding="utf-8") as handle:
+                            current_state = json.load(handle)
+                    except (OSError, json.JSONDecodeError):
+                        current_state = None
+                    if isinstance(current_state, dict):
+                        current_settings = current_state.get("settings")
+                        if not isinstance(current_settings, dict):
+                            current_settings = {}
+                            current_state["settings"] = current_settings
+                        current_settings.update(archived_settings)
+                        atomic_write_text(
+                            target_library,
+                            json.dumps(current_state, indent=2),
+                            mode=0o600,
+                        )
             import io
             if restored_state is not None:
                 if manifest.get("redacted_secrets"):

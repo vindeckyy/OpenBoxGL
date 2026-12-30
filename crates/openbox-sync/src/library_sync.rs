@@ -2100,6 +2100,15 @@ pub fn apply_sync(
             append_event(meta, item, false)?;
         }
     }
+    let combined: HashMap<String, Value> = {
+        let mut map = known.clone();
+        for item in &supplied {
+            if let Some(id) = item.get("event_id").and_then(Value::as_str) {
+                map.insert(id.to_owned(), item.clone());
+            }
+        }
+        map
+    };
     let local_device = ensure_device_id(state)?;
     let changes = reviewed
         .get("changes")
@@ -2184,6 +2193,14 @@ pub fn apply_sync(
                 parent_ids.push(rid.clone());
             }
         }
+        // Drop causal ancestors: the ancestor already implies its descendant, so a
+        // fast-forward update/delete has a single parent and must not mint a merge event.
+        let candidates = parent_ids.clone();
+        parent_ids.retain(|ident| {
+            !candidates
+                .iter()
+                .any(|other| other != ident && is_ancestor(ident, other, &combined))
+        });
         let merged = change.get("merged").filter(|v| !v.is_null());
         if merged.is_none() {
             if let Some(idx) = local_idx
@@ -2273,4 +2290,65 @@ pub fn apply_sync(
         "conflicts": unresolved,
         "changed": !applied.is_empty(),
     }))
+}
+
+#[cfg(test)]
+mod apply_sync_tests {
+    use super::*;
+
+    fn event(device: &str, sequence: i64, parents: &[String], name: &str) -> Value {
+        make_event(
+            device,
+            sequence,
+            "game:g1",
+            parents,
+            Some(&json!({"game_id": "g1", "name": name})),
+            false,
+            Some("2026-01-01T00:00:00+00:00"),
+        )
+        .expect("event")
+    }
+
+    fn event_id(item: &Value) -> String {
+        item.get("event_id")
+            .and_then(Value::as_str)
+            .expect("event id")
+            .to_owned()
+    }
+
+    #[test]
+    fn fast_forward_update_does_not_mint_merge_event() {
+        let mut state = json!({"games": []});
+        let first = event("one", 1, &[], "one");
+        let plan = preview_sync(&state, std::slice::from_ref(&first), None).expect("preview");
+        apply_sync(&mut state, &plan, None, None).expect("apply");
+        assert_eq!(
+            state["library_sync"]["heads"]["game:g1"],
+            json!([event_id(&first)])
+        );
+        let outbox_before = state["library_sync"]
+            .get("outbox")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+
+        let update = event("two", 1, &[event_id(&first)], "two");
+        let plan =
+            preview_sync(&state, std::slice::from_ref(&update), None).expect("preview update");
+        apply_sync(&mut state, &plan, None, None).expect("apply update");
+
+        assert_eq!(
+            state["library_sync"]["heads"]["game:g1"],
+            json!([event_id(&update)])
+        );
+        let outbox_after = state["library_sync"]
+            .get("outbox")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        assert_eq!(
+            outbox_after, outbox_before,
+            "a fast-forward must not enqueue a synthetic merge event"
+        );
+    }
 }

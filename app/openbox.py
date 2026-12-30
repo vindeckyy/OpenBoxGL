@@ -17,7 +17,7 @@ from archives import extract_game
 from pkg.parity.parity_import import EXTENSIONS_EXTRA, PLATFORM_BY_EXTENSION_EXTRA
 from pkg.parity.parity_emulator_defs import build_platform_by_extension, register_import_snapshot as _register_import_snapshot, resolve_launch
 from pkg.platform_compat import IS_WINDOWS, join_command, python_command, resolved_data_dir, split_command
-from state_store import JsonStateStore
+from state_store import JsonStateStore, normalize_game_ids_in_place
 
 CUSTOM_DATA_DIR = os.environ.get("OPENBOX_DATA_DIR")
 APP_DIR = resolved_data_dir()
@@ -140,6 +140,9 @@ def _sync_wrapped_mutator(mutator):
         catalog_unchanged = bool(getattr(mutator, "_openbox_catalog_unchanged", False))
         before = capture_sync_snapshot(state) if before_enabled and not catalog_unchanged else None
         result = mutator(state)
+        # Hooks run before the store's post-write normalization; give new games their
+        # canonical identity first so recording never drops the transaction (RC-04).
+        normalize_game_ids_in_place(state)
         metadata = state.get("library_sync")
         suppress = isinstance(metadata, dict) and bool(metadata.pop("_suppress_local_recording", False))
         recording = sync_enabled(state) or journal_enabled(state)

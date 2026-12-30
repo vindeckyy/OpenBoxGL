@@ -49,7 +49,8 @@ pub use webhooks::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
 
     #[test]
     fn play_queue_skip_persistence_matches_python() {
@@ -192,6 +193,43 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
         assert_eq!(op["state"], json!("done"));
+    }
+
+    #[tokio::test]
+    async fn transact_state_normalizes_game_ids_before_sync_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        let saw_id = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_id);
+        app.set_sync_hooks(
+            Arc::new(|state: &Value| Some(state.clone())),
+            Arc::new(move |_before: &Value, after: &mut Value| {
+                let has_id = after
+                    .get("games")
+                    .and_then(Value::as_array)
+                    .and_then(|games| games.last())
+                    .and_then(|game| game.get("game_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
+                flag.store(has_id, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        app.transact_state(|state| {
+            state["games"]
+                .as_array_mut()
+                .expect("games array")
+                .push(json!({"name": "Brand New", "platform": "PC"}));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            saw_id.load(std::sync::atomic::Ordering::SeqCst),
+            "post-commit hook must see a canonical game_id"
+        );
     }
 
     #[tokio::test]

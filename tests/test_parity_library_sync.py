@@ -243,7 +243,7 @@ class LibrarySyncTests(unittest.TestCase):
         self.assertEqual(applied["applied"], 1)
         self.assertEqual(state["games"][0]["name"], "Trusted")
 
-    def test_causal_multi_head_merge_preserves_parents_and_pending_conflicts(self):
+    def test_causal_multi_head_merge_prunes_redundant_ancestors_and_preserves_conflicts(self):
         base = {"games": [game(name="base")]}
         record_local_changes(base, [], base["games"], device="base", now="2026-01-01T00:00:00+00:00")
         parent = base["library_sync"]["outbox"][0]
@@ -267,7 +267,29 @@ class LibrarySyncTests(unittest.TestCase):
         self.assertEqual(resolved["applied"], 1)
         head = base["library_sync"]["heads"]["game:g1"][0]
         resolution = base["library_sync"]["events"][head]
-        self.assertEqual(set(resolution["parents"]), {first["event_id"], second["event_id"], parent["event_id"]})
+        self.assertEqual(set(resolution["parents"]), {first["event_id"], second["event_id"]})
+
+    def test_fast_forward_update_does_not_mint_merge_event(self):
+        state = {"games": []}
+        first = make_event(
+            device_id="one", sequence=1, sync_key="game:g1",
+            catalog={"game_id": "g1", "name": "one"},
+        )
+        apply_sync(state, preview_sync(state, [first]))
+        self.assertEqual(state["library_sync"]["heads"]["game:g1"], [first["event_id"]])
+        outbox_before = len(state["library_sync"].get("outbox") or [])
+        update = make_event(
+            device_id="two", sequence=1, sync_key="game:g1",
+            parents=[first["event_id"]], catalog={"game_id": "g1", "name": "two"},
+        )
+        result = apply_sync(state, preview_sync(state, [update]))
+        self.assertEqual(result["applied"], 1)
+        self.assertEqual(state["library_sync"]["heads"]["game:g1"], [update["event_id"]])
+        self.assertEqual(
+            len(state["library_sync"].get("outbox") or []),
+            outbox_before,
+            "a fast-forward must not enqueue a synthetic merge event",
+        )
 
     def test_common_base_uses_causal_maximum_over_timestamp(self):
         root = make_event(

@@ -609,6 +609,18 @@ def _normalize_game_ids(games: list[dict[str, Any]]) -> bool:
     return changed
 
 
+
+def normalize_game_ids_in_place(state: dict[str, Any]) -> bool:
+    """Assign canonical ``game_id``s before transaction hooks record a change (RC-04).
+
+    The store normalizes identities only after the mutator returns; hooks run inside the
+    transaction, so they must see the same stable ids the committed state will have.
+    """
+    games = state.get("games")
+    if not isinstance(games, list):
+        return False
+    return _normalize_game_ids(games)
+
 def _apply_migrations(state: dict[str, Any], version: int) -> bool:
     changed = False
     while version < STATE_SCHEMA_VERSION:

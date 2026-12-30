@@ -1226,6 +1226,7 @@ def apply_sync(state: dict[str, Any], plan: dict[str, Any], *, conflicts: Any = 
     reviewed = preview_sync(state, supplied, conflicts=conflicts)
     for item in validated:
         _append_event(metadata, item, outbox=False)
+    combined = {**known, **{item["event_id"]: item for item in supplied}}
     if not isinstance(state.get("games", []), list):
         raise SyncValidationError("Library games must be a list.")
     games = state["games"]
@@ -1258,6 +1259,15 @@ def apply_sync(state: dict[str, Any], plan: dict[str, Any], *, conflicts: Any = 
         for ident in [local_head, *remote_ids]:
             if ident and ident not in parent_ids:
                 parent_ids.append(ident)
+        # Drop causal ancestors: the ancestor already implies its descendant, so a
+        # fast-forward update/delete has a single parent and must not mint a merge event.
+        parent_ids = [
+            ident for ident in parent_ids
+            if not any(
+                other != ident and _is_ancestor(ident, other, combined)
+                for other in parent_ids
+            )
+        ]
         if merged is None:
             if local is not None:
                 games.remove(local)

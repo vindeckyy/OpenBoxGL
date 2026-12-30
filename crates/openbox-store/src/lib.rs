@@ -10,8 +10,9 @@ pub mod sqlite_readmodel;
 
 pub use json_store::{
     FileSignature, JsonStateStore, NOTIFICATIONS_CAP, QUEUE_CAP, StateError, TRASH_CAP,
-    freeze_library_writes, is_library_frozen, normalize_state, prune_trash, raw_schema_version,
-    read_sessions_file, schema_too_old_detail, secure_text_write, state_digest, sync_envelope,
+    freeze_library_writes, is_library_frozen, normalize_game_ids_in_place, normalize_state,
+    prune_trash, raw_schema_version, read_sessions_file, schema_too_old_detail, secure_text_write,
+    state_digest, sync_envelope,
 };
 pub use library_v7::{
     MOVE_PLAN_FORMAT, PRIMARY_NAME, ROLLBACK_REMOVED, V6_BACKUP_NAME, apply_move, check_library,

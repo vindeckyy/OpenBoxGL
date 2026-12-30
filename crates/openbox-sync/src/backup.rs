@@ -811,6 +811,28 @@ fn member_item(name: &str) -> &'static str {
     "other"
 }
 
+fn existing_local_settings(data_dir: &Path) -> Map<String, Value> {
+    let mut settings = Map::new();
+    if let Ok(text) = fs::read_to_string(data_dir.join("library.json"))
+        && let Ok(value) = serde_json::from_str::<Value>(&text)
+        && let Some(local) = value
+            .as_object()
+            .and_then(|library| library.get("settings"))
+            .and_then(Value::as_object)
+    {
+        settings.extend(local.clone());
+    }
+    if let Ok(text) = fs::read_to_string(data_dir.join("settings.json"))
+        && let Ok(value) = serde_json::from_str::<Value>(&text)
+        && let Some(legacy) = value.as_object()
+    {
+        for (key, value) in legacy {
+            settings.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    settings
+}
+
 pub fn restore_backup(
     archive_path: &Path,
     data_dir: &Path,
@@ -944,13 +966,14 @@ pub fn restore_backup(
         archived_settings = Some(obj.clone());
     }
 
+    // Credentials live in library.json["settings"]; settings.json is legacy and usually
+    // absent, so reading only settings.json silently wiped every secret on restore.
+    let existing_settings = if redacted_secrets {
+        existing_local_settings(data_dir)
+    } else {
+        Map::new()
+    };
     if redacted_secrets {
-        let existing_settings: Map<String, Value> =
-            fs::read_to_string(data_dir.join("settings.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
         if let Some(arch) = archived_settings {
             archived_settings = Some(merge_preserved_credentials(&arch, &existing_settings));
         }
@@ -1006,6 +1029,33 @@ pub fn restore_backup(
     }
 
     if let Some(ref arch_set) = archived_settings {
+        // A settings-only restore must update library.json, which is what the runtime reads.
+        if !restore_items.iter().any(|item| item == "library")
+            && let Ok(text) = fs::read_to_string(&library_file)
+            && let Ok(mut current) = serde_json::from_str::<Value>(&text)
+            && let Some(object) = current.as_object_mut()
+        {
+            let entry = object
+                .entry("settings".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(Map::new());
+            }
+            if let Some(settings) = entry.as_object_mut() {
+                for (key, value) in arch_set {
+                    settings.insert(key.clone(), value.clone());
+                }
+            }
+            let data = serde_json::to_string_pretty(&current)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            atomic_copy_stream(
+                Cursor::new(data.as_bytes()),
+                &library_file,
+                0o600,
+                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
         let settings_file = data_dir.join("settings.json");
         if redacted_secrets {
             let data = serde_json::to_string_pretty(&Value::Object(arch_set.clone()))
@@ -1332,4 +1382,123 @@ pub fn diff_manifests(
             "total": current_games.len(),
         },
     }))
+}
+
+#[cfg(test)]
+mod restore_credentials_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-backup-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn write_backup(path: &Path, manifest: Value, files: &[(&str, &str)]) {
+        let file = File::create(path).expect("create archive");
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer
+            .start_file("manifest.json", options)
+            .expect("manifest entry");
+        writer
+            .write_all(manifest.to_string().as_bytes())
+            .expect("manifest contents");
+        for (name, contents) in files {
+            writer.start_file(*name, options).expect("member entry");
+            writer
+                .write_all(contents.as_bytes())
+                .expect("member contents");
+        }
+        writer.finish().expect("finish archive");
+    }
+
+    #[test]
+    fn redacted_restore_preserves_credentials_from_library_json() {
+        let data = temp_dir("redacted");
+        fs::write(
+            data.join("library.json"),
+            json!({
+                "games": [],
+                "settings": {
+                    "gameyfin_password": "local-secret",
+                    "obs_websocket_password": "local-obs"
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed library");
+        let archive = data.join("backup.zip");
+        write_backup(
+            &archive,
+            json!({"format": 1, "items": ["library", "settings"], "redacted_secrets": true}),
+            &[
+                (
+                    "library.json",
+                    r#"{"games":[],"settings":{"gameyfin_password":"","obs_websocket_password":""}}"#,
+                ),
+                ("settings.json", r#"{"gameyfin_password":""}"#),
+            ],
+        );
+
+        restore_backup(&archive, &data, None, false, true).expect("restore");
+
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("library.json")).expect("read"))
+                .expect("json");
+        let settings = restored.get("settings").and_then(Value::as_object);
+        assert_eq!(
+            settings
+                .and_then(|s| s.get("gameyfin_password"))
+                .and_then(Value::as_str),
+            Some("local-secret"),
+            "local credential must survive a redacted restore"
+        );
+        assert_eq!(
+            settings
+                .and_then(|s| s.get("obs_websocket_password"))
+                .and_then(Value::as_str),
+            Some("local-obs")
+        );
+        fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn settings_only_restore_updates_library_json() {
+        let data = temp_dir("settings-only");
+        fs::write(
+            data.join("library.json"),
+            json!({"games": [], "settings": {"igdb_client_id": "old"}}).to_string(),
+        )
+        .expect("seed library");
+        let archive = data.join("backup.zip");
+        write_backup(
+            &archive,
+            json!({"format": 1, "items": ["settings"], "redacted_secrets": false}),
+            &[("settings.json", r#"{"igdb_client_id":"restored"}"#)],
+        );
+
+        restore_backup(&archive, &data, None, false, true).expect("restore");
+
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("library.json")).expect("read"))
+                .expect("json");
+        assert_eq!(
+            restored
+                .get("settings")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("igdb_client_id"))
+                .and_then(Value::as_str),
+            Some("restored"),
+            "settings-only restore must update the live library.json"
+        );
+        fs::remove_dir_all(&data).ok();
+    }
 }

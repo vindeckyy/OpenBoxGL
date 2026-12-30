@@ -203,6 +203,17 @@ pub fn sync_envelope(state: &mut Map<String, Value>) -> bool {
     changed
 }
 
+/// Assign canonical `game_id`s to games missing or carrying duplicate IDs, in place.
+///
+/// Transaction hooks run before the store's post-write normalization; calling this first
+/// lets them see the same stable identities the committed state will have.
+pub fn normalize_game_ids_in_place(state: &mut Value) -> bool {
+    match state.get_mut("games").and_then(Value::as_array_mut) {
+        Some(games) => normalize_game_ids(games),
+        None => false,
+    }
+}
+
 fn normalize_game_ids(games: &mut [Value]) -> bool {
     // Fast path: check if every game already has a unique, trimmed, non-legacy game_id
     // and valid legacy_game_ids without allocating any String.
