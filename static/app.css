@@ -702,6 +702,9 @@
     .jewel-3d { transform:perspective(900px) rotateY(-18deg); box-shadow:12px 8px 24px var(--shadow-elevated); }
     .bigbox-startup-video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; opacity:1; pointer-events:none; transition:opacity var(--dur-slow) var(--ease-out); z-index:var(--z-popover); }
     .bigbox-startup-video.startup-video-done { opacity:0; }
+    /* Looping startup videos never end: keep them behind the Big Box chrome so
+       the UI stays usable instead of being covered forever (FE-09). */
+    .bigbox-startup-video.startup-video-loop { z-index:var(--z-content); }
     .bigbox-video-backdrop { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; filter:blur(28px) saturate(1.1); opacity:.45; pointer-events:none; }
     .bigbox-head,.bigbox-stage,.bigbox-foot { position:relative; z-index:var(--z-content); }
     .bigbox-video-controls { position:absolute; left:var(--space-xs); right:var(--space-xs); bottom:var(--space-xs); display:flex; gap:var(--space-2xs); align-items:center; padding:var(--space-2xs); border-radius:var(--radius-pill-large); background:var(--surface-sheet); opacity:0; transition:opacity var(--dur-fast) var(--ease-out); z-index:var(--z-chrome); }

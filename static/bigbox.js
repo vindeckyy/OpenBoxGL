@@ -83,7 +83,7 @@ function releaseBigBoxBack() {
     // Undo button that vanishes because Big Box opened is B2's bug returning by
     // another route. `#gamepadHint` and `#errorBanner` are announced content
     // and must not be pulled out of the accessibility tree either.
-    const INERT_KEEP_VISIBLE = new Set(['bigBox', 'toasts', 'toastLive', 'gamepadHint', 'errorBanner']);
+    const INERT_KEEP_VISIBLE = new Set(['bigBox', 'toasts', 'toastLive', 'gamepadHint', 'errorBanner', 'lifecycle']);
     let inertedNodes = [];
     function setBackgroundInert(inert) {
       if (!inert) {
@@ -97,7 +97,10 @@ function releaseBigBoxBack() {
       inertedNodes = [];
       for (const el of document.body.children) {
         if (el.id && INERT_KEEP_VISIBLE.has(el.id)) continue;
-        if (el.tagName === 'DIALOG') continue;   // a native modal manages its own
+        // Native modals and the un-ID'd wrappers that dialogs.js puts around
+        // them manage their own modality; inerting the wrapper makes every
+        // prompt (confirm/input/choice/trophy) dead (FE-07).
+        if (el.tagName === 'DIALOG' || el.querySelector?.('dialog')) continue;
         if (el.contains($('bigBox'))) continue;
         el.setAttribute('inert', '');
         el.setAttribute('aria-hidden', 'true');
@@ -186,15 +189,15 @@ function releaseBigBoxBack() {
         .catch(() => {});
       $('bigBox').focus();
       const startup = $('bigBoxStartupVideo');
-      if (startup && AppState.appSettings.bigbox_startup_video) {
+      if (startup && AppState.appSettings.bigbox_startup_video && !prefersReducedMotion()) {
         startup.src = apiPath(`/api/bigbox/startup-video?token=${encodeURIComponent(token)}`);
         startup.classList.remove('startup-video-done');
         startup.loop = AppState.appSettings.bigbox_startup_video_loop === true;
+        startup.classList.toggle('startup-video-loop', startup.loop);
         startup.hidden = false;
-        startup.play().catch(() => {});
+        startup.play().catch(() => dismissStartupVideo());
       } else if (startup) {
-        startup.hidden = true;
-        startup.pause();
+        dismissStartupVideo();
         startup.removeAttribute('src');
       }
       renderBigBox();
@@ -202,6 +205,18 @@ function releaseBigBoxBack() {
       nativeFullscreen().catch(() => {});
       ensureGamepadLoop();
     }
+    // FE-09: `ended` never fires for a looping video, a 404, a rejected
+    // play(), or reduced motion, and the overlay covers the whole UI. Every
+    // terminal path hides it, and any user input skips it immediately.
+    function dismissStartupVideo() {
+      const video = $('bigBoxStartupVideo');
+      if (!video) return;
+      video.classList.add('startup-video-done');
+      video.classList.remove('startup-video-loop');
+      video.pause();
+      video.hidden = true;
+    }
+
     async function closeBigBox() {
       stopScreenSaver();
       closeBigBoxContinue({ restoreFocus: false });
@@ -1266,6 +1281,13 @@ function releaseBigBoxBack() {
         video.classList.add('startup-video-done');
         setTimeout(() => { if (video.classList.contains('startup-video-done')) video.hidden = true; }, 300);
       });
+      $('bigBoxStartupVideo')?.addEventListener('error', () => dismissStartupVideo());
+      document.addEventListener('keydown', () => {
+        if ($('bigBoxStartupVideo') && !$('bigBoxStartupVideo').hidden) dismissStartupVideo();
+      }, true);
+      document.addEventListener('pointerdown', () => {
+        if ($('bigBoxStartupVideo') && !$('bigBoxStartupVideo').hidden) dismissStartupVideo();
+      }, true);
       $('bigBoxHybridSearch')?.addEventListener('input', event => {
         AppState.bigBoxHybridQuery = event.target.value.trim();
         if (dnaSearchMode() === 'smart' && AppState.bigBoxHybridQuery) {
