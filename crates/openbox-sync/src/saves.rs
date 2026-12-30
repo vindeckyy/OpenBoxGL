@@ -127,18 +127,9 @@ fn open_regular_nofollow(path: &Path) -> Result<(File, fs::Metadata), SaveError>
 
 #[cfg(unix)]
 pub(crate) fn libc_o_nofollow() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0x20000
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
+    // Use the platform constant so Linux ARM64 (0x8000) and other Unix targets keep
+    // O_NOFOLLOW protection instead of silently receiving the x86_64 value.
+    libc::O_NOFOLLOW
 }
 
 #[cfg(unix)]
@@ -1818,4 +1809,28 @@ pub fn games_with_saves(games: &mut [Value], home: Option<&Path>) -> Vec<usize> 
     cache.signature = sig;
     cache.indices = result.clone();
     result
+}
+
+#[cfg(test)]
+mod nofollow_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_flag_matches_platform_constant() {
+        assert_eq!(libc_o_nofollow(), libc::O_NOFOLLOW);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!("openbox-nofollow-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("target.bin");
+        fs::write(&target, b"save").expect("write target");
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(open_regular_nofollow(&link).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
 }
