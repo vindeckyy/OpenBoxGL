@@ -85,6 +85,17 @@ fn canonical_json_digest(val: &Value) -> String {
     hex::encode(Sha256::digest(&bytes))
 }
 
+/// Windows drive/UNC prefix test. Only whole prefixes are compared: slicing
+/// `&text[1..3]` panics whenever byte 3 lands inside a multi-byte UTF-8
+/// character (e.g. `<path>a日本語.sfc</path>`).
+fn windows_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.get(1..3) == Some(b":/".as_slice()))
+        || text.starts_with("//")
+}
+
 fn path_key(raw: &str) -> String {
     let text = raw.trim().replace('\\', "/");
     if text.is_empty() {
@@ -93,9 +104,7 @@ fn path_key(raw: &str) -> String {
     let norm = resolve_non_strict(Path::new(&text))
         .to_string_lossy()
         .replace('\\', "/");
-    let windows =
-        (norm.len() >= 3 && norm.as_bytes()[0].is_ascii_alphabetic() && &norm[1..3] == ":/")
-            || norm.starts_with("//");
+    let windows = windows_prefix(&norm);
     if windows { norm.to_lowercase() } else { norm }
 }
 
@@ -867,4 +876,65 @@ pub fn apply_import_plan(
         obj.insert("import_counts".into(), counts.clone());
     }
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn windows_prefix_never_slices_inside_a_multibyte_character() {
+        // Each of these used to panic with `byte index 3 is not a char boundary`.
+        for raw in ["a日本語.sfc", "e—dash.iso", "m🎮.rom", "aé.sfc"] {
+            assert!(!windows_prefix(raw), "{raw} has no Windows prefix");
+        }
+        assert!(windows_prefix("C:/Roms/日本語"));
+        assert!(windows_prefix("c:/Roms"));
+        assert!(windows_prefix("//server/share"));
+        assert!(!windows_prefix("/roms/日本語"));
+        assert!(!windows_prefix("C:"));
+        assert!(!windows_prefix(""));
+    }
+
+    #[test]
+    fn path_key_keeps_non_ascii_paths_intact() {
+        assert!(path_key("/roms/日本語/Pokémon.sfc").ends_with("/roms/日本語/Pokémon.sfc"));
+        assert!(path_key("a日本語.sfc").ends_with("a日本語.sfc"));
+        assert!(
+            path_key("C:/Roms/Pokémon/日本.sfc")
+                .to_lowercase()
+                .ends_with("c:/roms/pokémon/日本.sfc")
+        );
+    }
+
+    #[test]
+    fn map_path_strips_non_ascii_roots_without_panicking() {
+        let opts = json!({"path_mappings": {"C:/Roms/日本語": "/games"}});
+        assert_eq!(
+            map_path("C:/Roms/日本語/ゲーム.sfc", &opts),
+            "/games/ゲーム.sfc"
+        );
+        assert_eq!(map_path("C:/Roms/日本語", &opts), "/games");
+    }
+
+    #[test]
+    fn gamelist_with_non_ascii_paths_plans_without_panicking() {
+        let xml = r#"<gameList>
+          <game>
+            <id>rh09</id>
+            <path>a日本語.sfc</path>
+            <name>日本語ゲーム</name>
+            <system>SNES</system>
+          </game>
+        </gameList>"#;
+        let parsed = parse_gamelist_bytes(xml.as_bytes(), "<mem>", None).unwrap();
+        let plan = build_import_plan(
+            &parsed,
+            &json!({"games": [], "settings": {}}),
+            &json!({"path_mappings": {"D:/Roms": "/games"}}),
+        );
+        assert_eq!(plan["counts"]["added"], json!(1));
+        assert_eq!(plan["normalized_games"][0]["path"], json!("a日本語.sfc"));
+    }
 }

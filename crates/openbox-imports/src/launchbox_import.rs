@@ -338,14 +338,23 @@ pub fn parse_launchbox_xml(path: &Path) -> Result<Value, ApiError> {
     parse_launchbox_xml_bytes(&data, &expanded.to_string_lossy())
 }
 
+/// Windows drive/UNC prefix test. Only whole prefixes are compared: slicing
+/// `&text[1..3]` panics whenever byte 3 lands inside a multi-byte UTF-8
+/// character (e.g. `<ApplicationPath>a日本語.sfc</ApplicationPath>`).
+fn windows_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.get(1..3) == Some(b":/".as_slice()))
+        || text.starts_with("//")
+}
+
 fn path_key(raw: &str) -> String {
     let text = raw.trim().replace('\\', "/");
     if text.is_empty() {
         return String::new();
     }
-    let windows =
-        (text.len() >= 3 && text.as_bytes()[0].is_ascii_alphabetic() && &text[1..3] == ":/")
-            || text.starts_with("//");
+    let windows = windows_prefix(&text);
     let norm = resolve_non_strict(Path::new(&text))
         .to_string_lossy()
         .replace('\\', "/");
@@ -415,6 +424,32 @@ fn mapping_entries(options: &Value) -> Vec<(String, String)> {
     entries
 }
 
+/// Strip `prefix` from `candidate` ignoring case, but only when the match ends
+/// on a path-component boundary.
+///
+/// Whole characters are walked instead of slicing at `prefix.len()`, so a match
+/// can never cut a multi-byte UTF-8 character in half.
+fn strip_path_prefix_ignore_case<'a>(candidate: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut rest = candidate;
+    for want in prefix.trim_end_matches('/').chars() {
+        let mut chars = rest.chars();
+        let got = chars.next()?;
+        if !chars_eq_ignore_case(got, want) {
+            return None;
+        }
+        rest = chars.as_str();
+    }
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix('/')
+        .map(|tail| tail.trim_start_matches('/'))
+}
+
+fn chars_eq_ignore_case(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
 fn map_path(raw: &str, options: &Value) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -437,10 +472,8 @@ fn map_path(raw: &str, options: &Value) -> String {
             String::new()
         } else if cand_key.starts_with(&format!("{}/", src_key.trim_end_matches('/'))) {
             let prefix = src_norm.trim_end_matches('/');
-            if candidate.len() >= prefix.len()
-                && candidate[..prefix.len()].to_lowercase() == prefix.to_lowercase()
-            {
-                candidate[prefix.len()..].trim_start_matches('/').to_owned()
+            if let Some(rest) = strip_path_prefix_ignore_case(&candidate, prefix) {
+                rest.to_owned()
             } else {
                 cand_key[src_key.trim_end_matches('/').len()..]
                     .trim_start_matches('/')
@@ -1095,4 +1128,121 @@ pub fn apply_import_plan(
         obj.insert("import_counts".into(), counts.clone());
     }
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mapping(source: &str, destination: &str) -> Value {
+        json!({"path_mappings": [{"source": source, "destination": destination}]})
+    }
+
+    #[test]
+    fn windows_prefix_never_slices_inside_a_multibyte_character() {
+        // Each of these used to panic with `byte index 3 is not a char boundary`.
+        for raw in ["a日本語.sfc", "e—dash.iso", "m🎮.rom", "aé.sfc"] {
+            assert!(!windows_prefix(raw), "{raw} has no Windows prefix");
+        }
+        assert!(windows_prefix("C:/Roms/日本語"));
+        assert!(windows_prefix("c:/Roms"));
+        assert!(windows_prefix("//server/share"));
+        assert!(!windows_prefix("/roms/日本語"));
+        assert!(!windows_prefix("C:"));
+        assert!(!windows_prefix(""));
+    }
+
+    #[test]
+    fn path_key_handles_multibyte_characters_after_the_first_byte() {
+        assert!(path_key("a日本語.sfc").ends_with("a日本語.sfc"));
+        assert!(path_key("e—dash.iso").ends_with("e—dash.iso"));
+        assert!(path_key("m🎮.rom").ends_with("m🎮.rom"));
+        assert!(
+            path_key("C:/Roms/Pokémon/日本.sfc")
+                .to_lowercase()
+                .ends_with("c:/roms/pokémon/日本.sfc")
+        );
+    }
+
+    #[test]
+    fn strip_path_prefix_ignore_case_stops_at_component_boundaries() {
+        assert_eq!(strip_path_prefix_ignore_case("A/B/c", "a/b"), Some("c"));
+        assert_eq!(strip_path_prefix_ignore_case("A/B", "a/b"), Some(""));
+        assert_eq!(strip_path_prefix_ignore_case("A/BC/d", "a/b"), None);
+        assert_eq!(strip_path_prefix_ignore_case("A/日本/d", "a/日本語"), None);
+        assert_eq!(
+            strip_path_prefix_ignore_case("A/日本語/d", "a/日本語"),
+            Some("d")
+        );
+    }
+
+    #[test]
+    fn map_path_strips_roots_without_byte_slicing_or_panicking() {
+        let opts = mapping("C:/Roms/Foo", "/games");
+        // `..` collapses in the path key while the raw path keeps a multibyte
+        // segment before the mapped root: this used to panic.
+        assert_eq!(
+            map_path("C:/日本語/../Roms/Foo/bar.sfc", &opts),
+            "/games/bar.sfc"
+        );
+        assert_eq!(
+            map_path("C:/é/../Roms/Foo/bar.sfc", &opts),
+            "/games/bar.sfc"
+        );
+        let non_ascii = mapping("D:/Roms/日本", "/games");
+        assert_eq!(
+            map_path("D:/Roms/日本語/../日本/ゲーム.sfc", &non_ascii),
+            "/games/ゲーム.sfc"
+        );
+    }
+
+    #[test]
+    fn map_path_matches_prefixes_case_insensitively_and_keeps_casing() {
+        let opts = mapping("D:/Roms/Foo", "/games");
+        assert_eq!(
+            map_path("d:/rOMs/foo/Chrono.sfc", &opts),
+            "/games/Chrono.sfc"
+        );
+        let unicode = mapping("D:/Roms/Föö", "/games");
+        assert_eq!(
+            map_path("D:/ROMS/FÖÖ/Méga.sfc", &unicode),
+            "/games/Méga.sfc"
+        );
+        assert_eq!(map_path("D:/Roms/Föö", &unicode), "/games");
+    }
+
+    #[test]
+    fn map_path_only_strips_at_path_component_boundaries() {
+        let opts = mapping("D:/Roms/Fo", "/games");
+        assert_eq!(
+            map_path("D:/Roms/Foo/Chrono.sfc", &opts),
+            "D:/Roms/Foo/Chrono.sfc"
+        );
+        let non_ascii = mapping("D:/Roms/日本語", "/games");
+        assert_eq!(
+            map_path("D:/Roms/日本語版/ゲーム.sfc", &non_ascii),
+            "D:/Roms/日本語版/ゲーム.sfc"
+        );
+    }
+
+    #[test]
+    fn launchbox_xml_with_non_ascii_application_path_plans_without_panicking() {
+        let xml = r#"<LaunchBox>
+          <Game>
+            <ID>rh-09</ID>
+            <Title>日本語ゲーム</Title>
+            <ApplicationPath>a日本語.sfc</ApplicationPath>
+            <Platform>SNES</Platform>
+          </Game>
+        </LaunchBox>"#;
+        let parsed = parse_launchbox_xml_bytes(xml.as_bytes(), "<mem>").unwrap();
+        let plan = build_import_plan(
+            &parsed,
+            &json!({"games": [], "settings": {}}),
+            &mapping("D:/Roms", "/games"),
+        );
+        assert_eq!(plan["counts"]["added"], json!(1));
+        assert_eq!(plan["normalized_games"][0]["path"], json!("a日本語.sfc"));
+    }
 }
