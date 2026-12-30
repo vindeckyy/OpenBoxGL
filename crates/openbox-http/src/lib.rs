@@ -306,6 +306,7 @@ mod tests {
             "127.0.0.1:0",
             "localhost:",
             "[::1",
+            "[localhost]evil.com",
         ] {
             let resp = router
                 .clone()

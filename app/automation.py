@@ -161,8 +161,14 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
     def __init__(self, host, *, resolved_address, **kwargs):
         self._resolved_address = resolved_address
         super().__init__(host, **kwargs)
+        # ``http.client.HTTPConnection.__init__`` stores ``socket.create_connection``
+        # as the instance attribute ``_create_connection``, shadowing any subclass
+        # method of that name. Rebinding after ``super()`` is what keeps the
+        # validated address in use (otherwise a rebinding domain resolves again
+        # here and dials anything it likes).
+        self._create_connection = self._connect_pinned
 
-    def _create_connection(self, _address, timeout, source_address):
+    def _connect_pinned(self, _address, timeout, source_address):
         return socket.create_connection((self._resolved_address, self.port), timeout, source_address)
 
 
@@ -172,8 +178,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, *, resolved_address, **kwargs):
         self._resolved_address = resolved_address
         super().__init__(host, **kwargs)
+        # See ``_PinnedHTTPConnection.__init__``: the base class clobbers the name.
+        self._create_connection = self._connect_pinned
 
-    def _create_connection(self, _address, timeout, source_address):
+    def _connect_pinned(self, _address, timeout, source_address):
         return socket.create_connection((self._resolved_address, self.port), timeout, source_address)
 
 

@@ -131,6 +131,14 @@ def _sanitize_error_message(error):
 # 127.0.0.1 and carries the attacker's hostname in the Host header.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+
+def _valid_host_port(port: str) -> bool:
+    """A ``Host`` port is ASCII digits only, present, and in 1..65535."""
+    if not port or not port.isascii() or not port.isdigit():
+        return False
+    return 1 <= int(port) <= 65535
+
+
 # Rate limiting for authentication failures (per client IP, loopback only).
 # 10 failures in 60s triggers 429 with Retry-After; success resets the window.
 _AUTH_FAILURES: dict[str, list[float]] = {}
@@ -350,7 +358,14 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
     def send_json(self, status, payload, extra_headers=None):
         if status >= 400 and isinstance(payload, dict):
             # Errors are RFC 9457-shaped problem documents; `error` stays for one major cycle.
-            body = problem_payload(status, payload, request_id=str(payload.get("request_id") or ""), instance=self.path)
+            # `instance` is the path alone: the raw request target can carry ?token=<secret>,
+            # which must never appear in an error body.
+            body = problem_payload(
+                status,
+                payload,
+                request_id=str(payload.get("request_id") or ""),
+                instance=urlparse(self.path).path,
+            )
             self.send_bytes(status, json.dumps(body).encode(), "application/problem+json; charset=utf-8", extra_headers=extra_headers)
             return
         data = json.dumps(payload).encode()
@@ -621,38 +636,29 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
         if not host:
             LOGGER.warning("Rejecting request with missing or empty Host header")
             return False
-        # Normalize Host: strip port, handle IPv6 brackets, lower-case.
-        # "LOCALHOST:8080" -> "localhost", "[::1]:8080" -> "::1", "::1" -> "::1"
+        # Strict parse, mirroring crates/openbox-http/src/middleware.rs: trailing
+        # junk, an empty/non-numeric/zero/out-of-range port all disqualify the
+        # header. "LOCALHOST:8080" -> "localhost", "[::1]:8080" -> "::1", "::1" -> "::1"
         host = host.strip()
-        # Extract host part without port; IPv6 in brackets
+        if not host:
+            LOGGER.warning("Rejecting request with empty Host header")
+            return False
         if host.startswith("["):
-            end = host.find("]")
-            if end != -1:
-                hostname = host[1:end]
-            else:
-                hostname = host.strip("[]")
+            hostname, separator, remainder = host[1:].partition("]")
+            if not separator:
+                return False
+            if remainder and not (remainder.startswith(":") and _valid_host_port(remainder[1:])):
+                return False
+        elif host == "::1":
+            # Bare IPv6 loopback without brackets and without a port.
+            hostname = host
+        elif ":" in host:
+            hostname, _, port = host.partition(":")
+            if not _valid_host_port(port):
+                return False
         else:
-            # Split on last colon only if the part after colon is numeric port
-            # and there is only one colon (avoid breaking bare IPv6 ::1 without brackets)
-            if host.count(":") == 1:
-                hostname = host.rsplit(":", 1)[0]
-            elif "::" in host and host.count(":") > 1:
-                # Bare IPv6 like ::1 without brackets and without port (rare)
-                hostname = host
-            else:
-                # Normal host or host:port with multiple colons (already handled bracket case)
-                # Fallback: if last segment after colon is digits and host looks like host:port
-                try:
-                    last = host.rsplit(":", 1)[1]
-                    if last.isdigit():
-                        hostname = host.rsplit(":", 1)[0]
-                    else:
-                        hostname = host
-                except IndexError:
-                    hostname = host
-                hostname = hostname.strip("[]")
-        hostname = hostname.lower().strip()
-        return hostname in LOOPBACK_HOSTS
+            hostname = host
+        return hostname.lower() in LOOPBACK_HOSTS
 
     def _handle_request(self, method):
         path = urlparse(self.path).path
