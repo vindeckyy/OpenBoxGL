@@ -774,11 +774,19 @@ pub fn validate_record_set(
         }
     }
 
+    check_record_dag(&combined)?;
+    Ok(order
+        .into_iter()
+        .filter_map(|id| result.remove(&id))
+        .collect())
+}
+
+fn check_record_dag(records: &HashMap<String, Value>) -> Result<(), SyncError> {
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     fn visit(
         id: &str,
-        combined: &HashMap<String, Value>,
+        records: &HashMap<String, Value>,
         visiting: &mut HashSet<String>,
         visited: &mut HashSet<String>,
     ) -> Result<(), SyncError> {
@@ -791,24 +799,21 @@ pub fn validate_record_set(
             return Ok(());
         }
         visiting.insert(id.to_owned());
-        if let Some(r) = combined.get(id)
+        if let Some(r) = records.get(id)
             && let Some(ps) = r["parents"].as_array()
         {
             for p in ps.iter().filter_map(Value::as_str) {
-                visit(p, combined, visiting, visited)?;
+                visit(p, records, visiting, visited)?;
             }
         }
         visiting.remove(id);
         visited.insert(id.to_owned());
         Ok(())
     }
-    for id in combined.keys() {
-        visit(id, &combined, &mut visiting, &mut visited)?;
+    for id in records.keys() {
+        visit(id, records, &mut visiting, &mut visited)?;
     }
-    Ok(order
-        .into_iter()
-        .filter_map(|id| result.remove(&id))
-        .collect())
+    Ok(())
 }
 
 fn ancestors(ident: &str, records: &HashMap<String, Value>) -> HashSet<String> {
@@ -899,6 +904,10 @@ pub fn converge_records(
     for item in incoming {
         combined.insert(item["event_id"].as_str().unwrap_or("").to_owned(), item);
     }
+    Ok(head_records(combined))
+}
+
+fn head_records(combined: HashMap<String, Value>) -> Vec<Value> {
     let mut selected = Vec::new();
     for ids in compute_heads(&combined).values() {
         if let Some(best) = ids
@@ -926,7 +935,55 @@ pub fn converge_records(
         );
         ka.cmp(&kb)
     });
-    Ok(selected)
+    selected
+}
+
+/// Return one latest record per logical key from whatever is available.
+///
+/// Read paths hold either the complete record history or an already converged
+/// head-only slice (see [`converge_records`] and [`household_records`]).  A
+/// head slice drops the ancestors of every selected record by construction, so
+/// re-validating it as a complete DAG would reject a harmless read.  Ancestry
+/// is therefore validated across the records that are actually present: an
+/// available parent must belong to the same logical key, and duplicate
+/// identities and cycles are still rejected.  Ingestion keeps using
+/// [`validate_record_set`], which requires every parent to be supplied.
+pub fn latest_records(records: &[Value]) -> Result<Vec<Value>, SyncError> {
+    if records.len() > MAX_RECORDS {
+        return Err(SyncError::Validation(
+            "Too many household records.".to_owned(),
+        ));
+    }
+    let mut values: HashMap<String, Value> = HashMap::new();
+    for item in records {
+        let checked = validate_record(item)?;
+        let id = checked["event_id"].as_str().unwrap_or("").to_owned();
+        if let Some(prev) = values.get(&id)
+            && *prev != checked
+        {
+            return Err(SyncError::Validation(
+                "Duplicate household record identity.".to_owned(),
+            ));
+        }
+        values.insert(id, checked);
+    }
+    for checked in values.values() {
+        let sk = checked["sync_key"].as_str().unwrap_or("");
+        if let Some(parents) = checked["parents"].as_array() {
+            for p in parents.iter().filter_map(Value::as_str) {
+                let Some(parent) = values.get(p) else {
+                    continue;
+                };
+                if parent["sync_key"].as_str().unwrap_or("") != sk {
+                    return Err(SyncError::Validation(
+                        "Household parent belongs to another record key.".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    check_record_dag(&values)?;
+    Ok(head_records(values))
 }
 
 pub fn stats_sharing_enabled(state: &Value) -> bool {
@@ -1758,6 +1815,17 @@ pub fn household_records(state: &Value, include_tombstones: bool) -> Result<Vec<
     }
 }
 
+/// Return every stored record, ancestors included.
+///
+/// Derived views need the whole DAG: [`household_records`] returns converged
+/// heads and therefore drops the ancestors those heads point at.
+pub fn household_record_history(state: &Value) -> Result<Vec<Value>, SyncError> {
+    let (_, records) = state_bucket(state)?;
+    let mut values: Vec<Value> = records.into_values().collect();
+    values.sort_by_key(record_order_key);
+    Ok(values)
+}
+
 pub fn merge_records(state: &mut Value, incoming: &[Value]) -> Result<Value, SyncError> {
     let (mut bucket, mut records) = state_bucket(state)?;
     let known_vec: Vec<Value> = records.values().cloned().collect();
@@ -2138,7 +2206,10 @@ pub fn challenge_progress(
     let Some(ch_p) = ch_payload else {
         return Ok(Value::Null);
     };
-    let converged = converge_records(records, &[])?;
+    // Callers may hand over the complete history or an already converged head
+    // slice; requiring the pruned ancestors back would reject every updated
+    // result record.
+    let converged = latest_records(records)?;
     let mut latest: BTreeMap<String, (Value, Value)> = BTreeMap::new();
     for rec in converged {
         if rec.get("kind").and_then(Value::as_str) != Some("challenge_result") {

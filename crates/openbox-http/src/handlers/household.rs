@@ -5,9 +5,9 @@ use axum::response::Response;
 use openbox_core::ApiError;
 use openbox_sync::household::{
     HOUSEHOLD_FORMAT, acknowledge_outbox, challenge_progress, compute_leaderboard,
-    household_records, household_state_token, merge_records, publish_household_outbox,
-    read_household_records, record_challenge, record_challenge_result, record_member,
-    record_stats_share, stats_sharing_enabled,
+    household_record_history, household_records, household_state_token, merge_records,
+    publish_household_outbox, read_household_records, record_challenge, record_challenge_result,
+    record_member, record_stats_share, stats_sharing_enabled,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -125,14 +125,13 @@ fn sync_folder(state: &Value) -> Result<String, ApiError> {
 fn build_snapshot(state: &Value, period: Option<&str>) -> Result<Map<String, Value>, ApiError> {
     let records = household_records(state, true)
         .map_err(|e| ApiError::bad_request(e.to_string()).with_code("HOUSEHOLD_INVALID_RECORD"))?;
+    // Derived challenge views need the ancestors the converged head slice above
+    // has already dropped, so they read the full history instead.
+    let history = household_record_history(state)
+        .map_err(|e| ApiError::bad_request(e.to_string()).with_code("HOUSEHOLD_INVALID_RECORD"))?;
     let visible: Vec<Value> = records
         .iter()
         .filter(|r| r.get("payload").is_some())
-        .cloned()
-        .collect();
-    let results: Vec<Value> = visible
-        .iter()
-        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("challenge_result"))
         .cloned()
         .collect();
     let mut challenges = Vec::new();
@@ -140,15 +139,16 @@ fn build_snapshot(state: &Value, period: Option<&str>) -> Result<Map<String, Val
         if item.get("kind").and_then(Value::as_str) != Some("challenge") {
             continue;
         }
-        if let Ok(mut prog) = challenge_progress(item, &results, None) {
-            if let Some(m) = prog.as_object_mut() {
-                m.insert(
-                    "record_id".into(),
-                    item.get("event_id").cloned().unwrap_or(Value::Null),
-                );
-            }
-            challenges.push(prog);
+        let mut prog = challenge_progress(item, &history, None).map_err(|e| {
+            ApiError::bad_request(e.to_string()).with_code("HOUSEHOLD_INVALID_RECORD")
+        })?;
+        if let Some(m) = prog.as_object_mut() {
+            m.insert(
+                "record_id".into(),
+                item.get("event_id").cloned().unwrap_or(Value::Null),
+            );
         }
+        challenges.push(prog);
     }
     let lb = compute_leaderboard(state, period, 50)
         .map_err(|e| ApiError::bad_request(e.to_string()).with_code("HOUSEHOLD_INVALID_RECORD"))?;
@@ -735,5 +735,66 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openbox_core::default_state;
+    use openbox_sync::household::{
+        record_challenge, record_challenge_result, record_member, record_stats_share,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_keeps_every_challenge_after_records_are_updated() {
+        let mut state = default_state();
+        state["settings"]["household_stats_sharing"] = json!(true);
+        // Every second write keeps its ancestor in the record DAG while the
+        // converged head slice handed to the challenge views drops it.
+        record_member(&mut state, "alice", "Alice", "#ff0000", true).unwrap();
+        record_member(&mut state, "alice", "Alicia", "#ff0000", true).unwrap();
+        record_challenge(
+            &mut state,
+            "ch1",
+            "Beat 2 RPGs",
+            Some("alice"),
+            "completions",
+            2,
+            "",
+            None,
+            None,
+            &["alice".to_owned()],
+            "open",
+        )
+        .unwrap();
+        record_challenge_result(&mut state, "ch1", "alice", 1, false, None, None, None).unwrap();
+        record_challenge_result(&mut state, "ch1", "alice", 2, true, None, None, None).unwrap();
+        record_stats_share(
+            &mut state,
+            "alice",
+            "all_time",
+            Some(&json!({"completions": 5})),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let snapshot = super::build_snapshot(&state, None).expect("snapshot must stay readable");
+        let challenges = snapshot["challenges"].as_array().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["current"], json!(2));
+        assert_eq!(challenges[0]["completed"], json!(true));
+        assert!(challenges[0]["record_id"].is_string());
+        assert_eq!(snapshot["leaderboard"]["available"], json!(true));
+        assert_eq!(
+            snapshot["leaderboard"]["entries"][0]["display_name"],
+            "Alicia"
+        );
+        assert_eq!(
+            snapshot["leaderboard"]["entries"][0]["completions"],
+            json!(5)
+        );
+        assert_eq!(snapshot["records"].as_array().unwrap().len(), 4);
     }
 }

@@ -16,6 +16,7 @@ from pkg.parity.parity_household import (
     append_record,
     challenge_progress,
     compute_leaderboard,
+    household_record_history,
     household_records,
     merge_records,
     publish_household_outbox,
@@ -96,11 +97,13 @@ def _snapshot(state, *, period=None):
     records = household_records(state)
     visible = [item for item in records if "payload" in item]
     challenges = []
-    results = [item for item in visible if item.get("kind") == "challenge_result"]
+    # Derived challenge views need the ancestors the converged head slice above
+    # has already dropped, so they read the full history instead.
+    history = household_record_history(state)
     for item in visible:
         if item.get("kind") != "challenge":
             continue
-        progress = challenge_progress(item, results)
+        progress = challenge_progress(item, history)
         progress["record_id"] = item.get("event_id")
         challenges.append(progress)
     settings = state.get("settings", {}) if isinstance(state, dict) else {}

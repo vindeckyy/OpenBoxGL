@@ -278,6 +278,75 @@ mod tests {
     }
 
     #[test]
+    fn household_updates_keep_challenges_and_leaderboard() {
+        let mut state = default_state();
+        state["settings"]["household_stats_sharing"] = json!(true);
+        // Every second write keeps its ancestor in the record DAG while the
+        // converged views hand out heads only.
+        household::record_member(&mut state, "alice", "Alice", "#ff0000", true).unwrap();
+        household::record_member(&mut state, "alice", "Alicia", "#ff0000", true).unwrap();
+        household::record_challenge(
+            &mut state,
+            "ch1",
+            "Beat 2 RPGs",
+            Some("alice"),
+            "completions",
+            2,
+            "",
+            None,
+            None,
+            &["alice".to_owned()],
+            "open",
+        )
+        .unwrap();
+        household::record_challenge_result(&mut state, "ch1", "alice", 1, false, None, None, None)
+            .unwrap();
+        household::record_challenge_result(&mut state, "ch1", "alice", 2, true, None, None, None)
+            .unwrap();
+        household::record_stats_share(
+            &mut state,
+            "alice",
+            "all_time",
+            Some(&json!({"completions": 5})),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let history = household::household_record_history(&state).unwrap();
+        assert_eq!(history.len(), 6);
+        let ch_rec = history.iter().find(|r| r["kind"] == "challenge").unwrap();
+        let prog = household::challenge_progress(ch_rec, &history, Some("alice")).unwrap();
+        assert_eq!(prog["current"], 2);
+        assert_eq!(prog["completed"], true);
+        assert_eq!(prog["winner"]["member_id"], "alice");
+
+        // A pruned head slice must stay just as readable.
+        let heads = household::household_records(&state, true).unwrap();
+        assert_eq!(heads.len(), 4);
+        let ch_head = heads.iter().find(|r| r["kind"] == "challenge").unwrap();
+        let head_prog = household::challenge_progress(ch_head, &heads, Some("alice")).unwrap();
+        assert_eq!(head_prog["current"], 2);
+        assert_eq!(head_prog["completed"], true);
+
+        let lb = household::compute_leaderboard(&state, Some("all_time"), 10).unwrap();
+        assert_eq!(lb["available"], true);
+        assert_eq!(lb["entries"][0]["display_name"], "Alicia");
+        assert_eq!(lb["entries"][0]["completions"], 5);
+
+        // Ingestion still requires the complete DAG.
+        let orphan = history
+            .iter()
+            .find(|r| r["kind"] == "challenge_result" && r["payload"]["value"] == json!(2))
+            .unwrap();
+        assert!(
+            household::validate_record_set(std::slice::from_ref(orphan), &[]).is_err(),
+            "a pruned ancestor must still be rejected at ingestion"
+        );
+        assert!(household::latest_records(std::slice::from_ref(orphan)).is_ok());
+    }
+
+    #[test]
     fn health_repair_duplicates_and_export() {
         let dir = tempfile::tempdir().unwrap();
         let rom_dir = dir.path().join("roms");

@@ -443,6 +443,27 @@ def validate_record(record: Any) -> dict[str, Any]:
     return copy.deepcopy(checked)
 
 
+def _check_record_dag(records: dict[str, dict[str, Any]]) -> None:
+    """Reject cycles in the parent graph reachable from ``records``."""
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(ident: str) -> None:
+        if ident in visiting:
+            raise SyncValidationError("Household record DAG contains a cycle.")
+        if ident in visited:
+            return
+        visiting.add(ident)
+        for parent in records[ident]["parents"]:
+            if parent in records:
+                visit(parent)
+        visiting.remove(ident)
+        visited.add(ident)
+
+    for ident in records:
+        visit(ident)
+
+
 def validate_record_set(records: Iterable[dict[str, Any]], known_records: Iterable[dict[str, Any]] = ()) -> list[dict[str, Any]]:
     """Validate a bounded record set, duplicate identities, and its DAG."""
     values = _bounded_records(records, "Household records")
@@ -475,22 +496,7 @@ def validate_record_set(records: Iterable[dict[str, Any]], known_records: Iterab
             if combined[parent]["sync_key"] != checked["sync_key"]:
                 raise SyncValidationError("Household parent belongs to another record key.")
 
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(ident: str) -> None:
-        if ident in visiting:
-            raise SyncValidationError("Household record DAG contains a cycle.")
-        if ident in visited:
-            return
-        visiting.add(ident)
-        for parent in combined[ident]["parents"]:
-            visit(parent)
-        visiting.remove(ident)
-        visited.add(ident)
-
-    for ident in combined:
-        visit(ident)
+    _check_record_dag(combined)
     return list(result.values())
 
 
@@ -917,6 +923,40 @@ def converge_records(records: Iterable[dict[str, Any]], known_records: Iterable[
     selected = []
     for _key, identifiers in _heads(combined).items():
         selected.append(copy.deepcopy(max((combined[ident] for ident in identifiers), key=_record_order_key)))
+    selected.sort(key=lambda item: (item["sync_key"], _record_order_key(item)))
+    return selected
+
+
+def latest_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one latest record per logical key from whatever is available.
+
+    Read paths hold either the complete record history or an already converged
+    head-only slice (see :func:`converge_records` and
+    :func:`household_records`).  A head slice drops the ancestors of every
+    selected record by construction, so re-validating it as a complete DAG
+    would reject a harmless read.  Ancestry is therefore validated across the
+    records that are actually present: an available parent must belong to the
+    same logical key, and duplicate identities and cycles are still rejected.
+    Ingestion keeps using :func:`validate_record_set`, which requires every
+    parent to be supplied.
+    """
+    values: dict[str, dict[str, Any]] = {}
+    for item in _bounded_records(records, "Household records"):
+        checked = validate_record(item)
+        ident = checked["event_id"]
+        if ident in values and values[ident] != checked:
+            raise SyncValidationError("Duplicate household record identity.")
+        values[ident] = checked
+    for checked in values.values():
+        for parent in checked["parents"]:
+            known = values.get(parent)
+            if known is not None and known["sync_key"] != checked["sync_key"]:
+                raise SyncValidationError("Household parent belongs to another record key.")
+    _check_record_dag(values)
+    selected = [
+        copy.deepcopy(max((values[ident] for ident in identifiers), key=_record_order_key))
+        for identifiers in _heads(values).values()
+    ]
     selected.sort(key=lambda item: (item["sync_key"], _record_order_key(item)))
     return selected
 
@@ -1593,6 +1633,16 @@ def household_records(state: dict[str, Any], *, include_tombstones: bool = True)
     return [item for item in result if "payload" in item]
 
 
+def household_record_history(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return every stored record, ancestors included.
+
+    Derived views need the whole DAG: :func:`household_records` returns
+    converged heads and therefore drops the ancestors those heads point at.
+    """
+    _, records = _state_bucket(state)
+    return sorted(records.values(), key=_record_order_key)
+
+
 def merge_records(state: dict[str, Any], incoming: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Ingest remote records atomically and return the converged view."""
     bucket, records = _state_bucket(state)
@@ -1665,7 +1715,9 @@ def _result_rows(results: Any, challenge_id: str, challenge: dict[str, Any] | No
     if results is None:
         return []
     if isinstance(results, dict) and HOUSEHOLD_STATE_KEY in results:
-        results = household_records(results)
+        # A state dict still stores the whole history; converging its pruned
+        # head slice would reject every record that was updated at least once.
+        results = household_record_history(results)
     if isinstance(results, dict) and ("event_id" in results or "record_id" in results or "challenge_id" in results):
         values = [results]
     elif isinstance(results, dict):
@@ -1674,13 +1726,14 @@ def _result_rows(results: Any, challenge_id: str, challenge: dict[str, Any] | No
         values = _bounded_records(results, "Challenge results")
     # Reduce immutable record candidates before dropping tombstones.  A
     # deleted result must not reveal an older progress value merely because
-    # both the tombstone and its ancestor were supplied by a peer.
+    # both the tombstone and its ancestor were supplied by a peer.  Callers may
+    # hand over the full DAG or an already converged head-only slice.
     record_values = [
         value for value in values
         if isinstance(value, dict) and ("event_id" in value or "record_id" in value)
     ]
     if record_values and len(record_values) == len(values):
-        values = converge_records(record_values)
+        values = latest_records(record_values)
     rows = []
     for value in values:
         if isinstance(value, dict) and ("event_id" in value or "record_id" in value):
@@ -1696,6 +1749,17 @@ def _result_rows(results: Any, challenge_id: str, challenge: dict[str, Any] | No
             continue
         rows.append((payload, checked))
     return rows
+
+
+def _completion_key(payload: dict[str, Any], checked: dict[str, Any] | None,
+                    member: str) -> tuple[Any, Any, str]:
+    """Order completions by time, then immutable record order, then member."""
+    completed_at = payload.get("completed_at") or (checked or {}).get("created_at") or ""
+    return (
+        _timestamp_key(completed_at),
+        _record_order_key(checked) if checked else (datetime.min.replace(tzinfo=timezone.utc), 0, "", ""),
+        member,
+    )
 
 
 def challenge_progress(challenge: Any, results: Any = None, *, member_id: str | None = None,
@@ -1749,12 +1813,20 @@ def challenge_progress(challenge: Any, results: Any = None, *, member_id: str | 
         check_at = _timestamp(now, "progress check") if now is not None else _utc_now()
         expired = _timestamp_key(check_at) >= _timestamp_key(deadline) and not completed
     status = "complete" if completed else "expired" if expired else str(challenge_payload.get("status") or "open")
-    # Keep the validated records for winner selection.  The payload projection
-    # used by the UI intentionally omits the record envelope, but its
-    # ``created_at`` is the deterministic completion fallback when a synced
-    # result has no explicit ``completed_at``.
-    winner_inputs = [checked if checked is not None else payload for payload, checked in latest.values()]
-    winner = challenge_winner(challenge_payload, winner_inputs, now=now)
+    # Winner selection runs over the already reduced per-member records.  The
+    # payload projection used by the UI intentionally omits the record
+    # envelope, but its ``created_at`` is the deterministic completion fallback
+    # when a synced result has no explicit ``completed_at``.  Those records are
+    # heads, so they are compared here instead of being re-converged.
+    winner = None
+    winner_key = None
+    for payload, checked in latest.values():
+        if not (bool(payload.get("completed")) or payload["value"] >= target):
+            continue
+        key = _completion_key(payload, checked, payload["member_id"])
+        if winner_key is None or key < winner_key:
+            winner_key = key
+            winner = {"member_id": payload["member_id"], "result": copy.deepcopy(payload)}
     ratio = min(1.0, current / target) if target else 0.0
     return {
         "challenge_id": challenge_id,
@@ -1779,17 +1851,11 @@ def challenge_winner(challenge: Any, results: Any = None, *, now: str | None = N
     candidates = []
     for payload, checked in _result_rows(results, challenge_id, challenge_payload):
         if bool(payload.get("completed")) or payload["value"] >= target:
-            completed_at = payload.get("completed_at") or (checked or {}).get("created_at") or ""
-            candidates.append((
-                _timestamp_key(completed_at),
-                _record_order_key(checked) if checked else (datetime.min.replace(tzinfo=timezone.utc), 0, "", ""),
-                payload["member_id"],
-                payload,
-            ))
+            candidates.append((_completion_key(payload, checked, payload["member_id"]), payload))
     if not candidates:
         return None
-    _, _, member, payload = min(candidates, key=lambda item: (item[0], item[1], item[2]))
-    return {"member_id": member, "result": copy.deepcopy(payload)}
+    _, payload = min(candidates, key=lambda item: item[0])
+    return {"member_id": payload["member_id"], "result": copy.deepcopy(payload)}
 
 
 def compute_leaderboard(records: Any, *, stats_sharing: bool = True, period: str | None = None,
@@ -1813,7 +1879,9 @@ def compute_leaderboard(records: Any, *, stats_sharing: bool = True, period: str
         limit = max(1, min(100, int(limit)))
     except (TypeError, ValueError):
         limit = 50
-    selected = converge_records(values)
+    # Converged heads from ``household_records`` and raw record lists are both
+    # accepted, so a state read never re-validates the pruned ancestors.
+    selected = latest_records(values)
     members = {
         item["payload"]["member_id"]: item["payload"]
         for item in selected if item["kind"] == "member" and "payload" in item

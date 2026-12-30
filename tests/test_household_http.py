@@ -119,6 +119,31 @@ class HouseholdRouteTests(unittest.TestCase):
             self.assertEqual(repeated_handler.responses[-1][1]["sync"]["applied"], 0)
             self.assertEqual(next(iter(self.state["household"]["records"].values()))["payload"]["member_id"], "m1")
 
+    def test_status_snapshot_survives_second_update_of_a_record(self):
+        with mock.patch.object(household, "load_state_view", return_value=self.state), mock.patch.object(
+            household, "transact_state", side_effect=self._transact
+        ), mock.patch.object(household, "broadcast_event"):
+            household.household_member(Handler(), {"member_id": "m1", "display_name": "Alice"})
+            household.household_member(Handler(), {"member_id": "m1", "display_name": "Alicia"})
+            household.household_challenge(Handler(), {"challenge_id": "c1", "title": "Beat two", "target": 2})
+            household.household_result(Handler(), {
+                "challenge_id": "c1", "member_id": "m1", "value": 1,
+            })
+            household.household_result(Handler(), {
+                "challenge_id": "c1", "member_id": "m1", "value": 2,
+            })
+            status_handler = Handler()
+            household.household_status(status_handler, SimpleNamespace(query=""))
+
+        self.assertEqual(status_handler.responses[0][0], 200)
+        snapshot = status_handler.responses[0][1]
+        self.assertEqual(len(snapshot["records"]), 3)
+        self.assertEqual(len(self.state["household"]["records"]), 5)
+        self.assertEqual(len(snapshot["challenges"]), 1)
+        self.assertEqual(snapshot["challenges"][0]["current"], 2)
+        self.assertTrue(snapshot["challenges"][0]["completed"])
+        self.assertFalse(snapshot["leaderboard"]["available"])
+
     def test_validation_errors_are_stable_and_bounded(self):
         with self.assertRaises(BadRequest) as raised:
             household.household_member(Handler(), {"member_id": "", "display_name": "Alice"})

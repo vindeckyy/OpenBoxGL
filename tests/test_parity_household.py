@@ -25,6 +25,7 @@ from pkg.parity.parity_household import (  # noqa: E402
     compute_leaderboard,
     converge_records,
     current_records,
+    household_record_history,
     household_records,
     make_challenge_record,
     make_challenge_result_record,
@@ -32,6 +33,7 @@ from pkg.parity.parity_household import (  # noqa: E402
     make_member_record,
     make_share_record,
     make_tombstone_record,
+    latest_records,
     latest_valid,
     materialize_records,
     merge_records,
@@ -270,6 +272,67 @@ class HouseholdRecordTests(unittest.TestCase):
         progress = challenge_progress(challenge, [result, deleted])
         self.assertFalse(progress["completed"])
         self.assertEqual(progress["members"], [])
+
+    def test_updated_records_keep_derived_reads_working(self):
+        # A second local write keeps its ancestor in the record DAG, but every
+        # converged view holds only the heads.  Re-validating those heads as a
+        # complete DAG used to make leaderboards and progress unreadable for
+        # good once any household record was edited.
+        state = {"settings": {"household_stats_sharing": True}}
+        record_member(state, "m1", "Alice", device_id="a", created_at="2026-01-01T00:00:00+00:00")
+        record_member(state, "m1", "Alicia", device_id="a", created_at="2026-01-02T00:00:00+00:00")
+        record_share(state, "m1", "all_time", {"completions": 1}, device_id="a", created_at="2026-01-03T00:00:00+00:00")
+        record_share(state, "m1", "all_time", {"completions": 4}, device_id="a", created_at="2026-01-04T00:00:00+00:00")
+
+        board = compute_leaderboard(state)
+        self.assertTrue(board["available"])
+        self.assertEqual(board["entries"][0]["display_name"], "Alicia")
+        self.assertEqual(board["entries"][0]["completions"], 4)
+
+        heads = household_records(state)
+        self.assertEqual(len(heads), 2)
+        self.assertEqual(len(household_record_history(state)), 4)
+        # The converged head slice is as read-safe as the full history.
+        self.assertEqual(compute_leaderboard(heads), board)
+        self.assertEqual(latest_records(heads), heads)
+
+    def test_updated_challenge_result_keeps_progress_and_winner(self):
+        challenge = make_challenge_record(
+            "c1", "Beat", created_by="m1", target=3, created_at="2026-01-01T00:00:00+00:00",
+        )
+        partial = make_challenge_result_record(
+            "c1", "m1", 1, device_id="a", created_at="2026-01-02T00:00:00+00:00",
+        )
+        finished = make_challenge_result_record(
+            "c1", "m1", 3, device_id="a", completed=True, completed_at="2026-01-03T00:00:00+00:00",
+            parents=[partial["event_id"]], created_at="2026-01-03T00:00:00+00:00",
+        )
+        progress = challenge_progress(challenge, [challenge, partial, finished])
+        self.assertEqual(progress["current"], 3)
+        self.assertTrue(progress["completed"])
+        self.assertEqual(progress["winner"]["member_id"], "m1")
+
+        heads = converge_records([challenge, partial, finished])
+        head_challenge = next(item for item in heads if item["kind"] == "challenge")
+        head_results = [item for item in heads if item["kind"] == "challenge_result"]
+        self.assertEqual(challenge_progress(head_challenge, head_results)["current"], 3)
+        state = {"settings": {}}
+        merge_records(state, [challenge, partial, finished])
+        self.assertEqual(challenge_progress(challenge, state)["current"], 3)
+
+    def test_converged_head_slices_do_not_bypass_record_validation(self):
+        other = make_member_record("m2", "Bob", device_id="a")
+        stray = make_member_record(
+            "m1", "Alice again", device_id="a", sequence=2, parents=[other["event_id"]],
+        )
+        # A pruned ancestor is a read-path property, not a licence to mix keys.
+        with self.assertRaises(SyncValidationError):
+            latest_records([other, stray])
+        # Ingestion still requires every parent of a genuinely new record.
+        with self.assertRaises(SyncValidationError):
+            validate_record_set([stray])
+        with self.assertRaises(SyncValidationError):
+            validate_record_set([other, stray])
 
     def test_explicit_stats_opt_in_and_honest_leaderboard(self):
         off = {"settings": {}}
