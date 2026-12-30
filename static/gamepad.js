@@ -21,6 +21,7 @@ let gamepadFrame = 0;
 let consumeUntilRelease = false;
 let lastConsumedState = {};
 let modalPrevState = {};
+let gamepadLoopStopped = false;
 
 /** Register a surface's gamepad handling. Lower priority number wins. */
 export function registerGamepadSurface({ priority, isActive, tick, wantsLoop = false }) {
@@ -90,6 +91,15 @@ function safeActive(surface) {
 
 function loopWanted() {
   if (typeof document !== 'undefined' && document.hidden) return false;
+  // A visible but unfocused window (another app/game is active) must not let
+  // its controller drive OpenBox in the background.
+  if (
+    typeof document !== 'undefined'
+    && typeof document.hasFocus === 'function'
+    && !document.hasFocus()
+  ) {
+    return false;
+  }
   if (anyGamepadConnected()) return true;
   return surfaces.some(surface => {
     const wants = typeof surface.wantsLoop === 'function' ? surface.wantsLoop() : Boolean(surface.wantsLoop);
@@ -209,18 +219,27 @@ function tick() {
       }
     }
   }
+  // A surface (or a blur/focus change) may have stopped the loop inside
+  // `surface.tick()`; clearing `gamepadFrame` at entry made cancelAnimationFrame
+  // a no-op, so honour the stop flag before re-arming.
+  if (gamepadLoopStopped || !loopWanted()) {
+    gamepadLoopStopped = false;
+    return;
+  }
   gamepadFrame = requestAnimationFrame(tick);
 }
 
 /** Start the loop if something needs it; safe to call from any lifecycle event. */
 export function ensureGamepadLoop() {
   if (!gamepadFrame && loopWanted() && typeof requestAnimationFrame === 'function') {
+    gamepadLoopStopped = false;
     gamepadFrame = requestAnimationFrame(tick);
   }
 }
 
 /** Stop the loop unconditionally. */
 export function stopGamepadLoop() {
+  gamepadLoopStopped = true;
   if (gamepadFrame) cancelAnimationFrame(gamepadFrame);
   gamepadFrame = 0;
 }

@@ -2,7 +2,13 @@
    the game's existing box art and the spine/back fall back to it. */
 import { $, escapeHtml } from './util.js';
 import { clampAngle } from './pure.js';
-import { registerGamepadSurface, ensureGamepadLoop, syncGamepadLoop } from './gamepad.js';
+import {
+  consumeGamepadButtons,
+  ensureGamepadLoop,
+  readGamepadState,
+  registerGamepadSurface,
+  syncGamepadLoop,
+} from './gamepad.js';
 
 export { clampAngle };
 import { AppState, media, coverSource } from './state.js';
@@ -146,11 +152,17 @@ function pollFullscreenModelGamepad() {
   const model = fullscreenModelElement();
   const pad = model && navigator.getGamepads ? [...navigator.getGamepads()].find(Boolean) : null;
   if (!model || !pad) { fullscreenPadPrev = {}; return; }
-  const left = Boolean(pad.buttons[14]?.pressed || pad.axes[0] < -0.6);
-  const right = Boolean(pad.buttons[15]?.pressed || pad.axes[0] > 0.6);
-  if (left && !fullscreenPadPrev.left) rotateFullscreenModel(-15);
-  else if (right && !fullscreenPadPrev.right) rotateFullscreenModel(15);
-  fullscreenPadPrev = { left, right };
+  const state = readGamepadState(pad);
+  if (state.back && !fullscreenPadPrev.back) {
+    // Back exits fullscreen (and must not also fire on the surface below).
+    consumeGamepadButtons();
+    document.exitFullscreen?.();
+    fullscreenPadPrev = {};
+    return;
+  }
+  if (state.left && !fullscreenPadPrev.left) rotateFullscreenModel(-15);
+  else if (state.right && !fullscreenPadPrev.right) rotateFullscreenModel(15);
+  fullscreenPadPrev = { left: state.left, right: state.right, back: state.back };
 }
 registerGamepadSurface({
   priority: 5,
