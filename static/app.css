@@ -244,6 +244,9 @@
       --measure-narrow:50ch; --measure-default:60ch; --measure-wide:70ch;
     }
     * { box-sizing:border-box; }
+    /* FE-04: author display rules on panels would otherwise beat the UA
+       [hidden] rule and leave closed tabs/panes visible. */
+    [hidden] { display:none !important; }
     html {
       height:100%;
       font-size:100%;
