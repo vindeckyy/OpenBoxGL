@@ -232,26 +232,45 @@ fn resolve_contained_target(
     Ok(target)
 }
 
+fn valid_snapshot_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+        && !value.contains(':')
+        && value != "."
+        && value != ".."
+}
+
 fn safe_snapshot_dir(
     vault_dir: &Path,
     game_key: &str,
     folder_name: &str,
 ) -> Result<PathBuf, ApiError> {
-    if folder_name.is_empty()
-        || folder_name.contains('/')
-        || folder_name.contains('\\')
-        || folder_name == "."
-        || folder_name == ".."
-    {
+    // Both names come from the on-disk index; each must stay one component,
+    // and the result must remain inside the vault (PP-01).
+    if !valid_snapshot_component(folder_name) {
         return Err(ApiError::vault_path_escape("Invalid snapshot folder name."));
     }
-    let base = resolve_non_strict(&vault_dir.join(game_key));
+    if !valid_snapshot_component(game_key) {
+        return Err(ApiError::vault_path_escape("Invalid snapshot game key."));
+    }
+    reject_symlinks(vault_dir)?;
+    let resolved_vault = resolve_non_strict(vault_dir);
+    let base = resolve_non_strict(&resolved_vault.join(game_key));
+    if base == resolved_vault || !base.starts_with(&resolved_vault) {
+        return Err(ApiError::vault_path_escape(
+            "Snapshot game key escapes vault directory.",
+        ));
+    }
     let candidate = resolve_non_strict(&base.join(folder_name));
     if !candidate.starts_with(&base) || candidate == base {
         return Err(ApiError::vault_path_escape(
             "Snapshot path escapes vault directory.",
         ));
     }
+    reject_symlinks(&base)?;
+    reject_symlinks(&candidate)?;
     Ok(candidate)
 }
 
@@ -1278,6 +1297,24 @@ pub fn diff_snapshot_with_options(
     include_removals: bool,
     home: Option<&Path>,
 ) -> Result<Value, ApiError> {
+    diff_snapshot_inner(
+        data_dir,
+        game,
+        snapshot_id,
+        include_removals,
+        home,
+        Some(PREVIEW_BUCKET_LIMIT),
+    )
+}
+
+fn diff_snapshot_inner(
+    data_dir: &Path,
+    game: &Value,
+    snapshot_id: &str,
+    include_removals: bool,
+    home: Option<&Path>,
+    preview_limit: Option<usize>,
+) -> Result<Value, ApiError> {
     let (_entry, _snap_dir, manifest) = locate_snapshot(data_dir, Some(game), snapshot_id)?;
     verify_manifest_roots_match_game(game, &manifest, home)?;
     let mut roots: HashMap<i64, &Value> = HashMap::new();
@@ -1428,10 +1465,10 @@ pub fn diff_snapshot_with_options(
             "removed": removed.len(),
             "unchanged": unchanged.len(),
         },
-        "added": &added[..added.len().min(PREVIEW_BUCKET_LIMIT)],
-        "changed": &changed[..changed.len().min(PREVIEW_BUCKET_LIMIT)],
-        "removed": &removed[..removed.len().min(PREVIEW_BUCKET_LIMIT)],
-        "unchanged": &unchanged[..unchanged.len().min(PREVIEW_BUCKET_LIMIT)],
+        "added": &added[..added.len().min(preview_limit.unwrap_or(usize::MAX))],
+        "changed": &changed[..changed.len().min(preview_limit.unwrap_or(usize::MAX))],
+        "removed": &removed[..removed.len().min(preview_limit.unwrap_or(usize::MAX))],
+        "unchanged": &unchanged[..unchanged.len().min(preview_limit.unwrap_or(usize::MAX))],
     }))
 }
 
@@ -1547,12 +1584,13 @@ pub fn restore_snapshot_with_options(
         }
     }
 
-    let diff = diff_snapshot_with_options(
+    let diff = diff_snapshot_inner(
         data_dir,
         game,
         snapshot_id,
         opts.include_removals,
         opts.home,
+        None,
     )?;
     let preview_digest = diff
         .get("preview_digest")
@@ -1810,9 +1848,12 @@ pub fn restore_snapshot_with_options(
                 .symlink_metadata()
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
-            if p.is_file() && !is_sym {
+            if p.is_file() && !is_sym && user_symlink_component(&p).is_none() {
                 match fs::remove_file(&p) {
                     Ok(()) => {
+                        if let Some(parent) = p.parent() {
+                            fsync_directory(parent);
+                        }
                         removed_cnt += 1;
                         results.push(json!({"path": p.to_string_lossy(), "relpath": relpath, "status": "removed"}));
                     }
@@ -2010,4 +2051,63 @@ pub fn run_auto_vault_pass_with_registry(
         Value::Array(errors.into_iter().take(20).map(Value::String).collect()),
     );
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_dir_rejects_escaping_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        for bad_key in ["", ".", "..", "/tmp/victim", "../outside", "g1/nested"] {
+            assert!(
+                safe_snapshot_dir(&vault, bad_key, "snap1").is_err(),
+                "game key {bad_key:?} must be rejected"
+            );
+        }
+        for bad_folder in ["", ".", "..", "../snap", "snap:1"] {
+            assert!(
+                safe_snapshot_dir(&vault, "g1", bad_folder).is_err(),
+                "folder {bad_folder:?} must be rejected"
+            );
+        }
+        let ok = safe_snapshot_dir(&vault, "g1", "snap1").unwrap();
+        assert_eq!(ok, resolve_non_strict(&vault.join("g1").join("snap1")));
+    }
+
+    #[test]
+    fn restore_removes_every_extra_file_beyond_the_preview_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let save_dir = tmp.path().join("saves");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(save_dir.join("slot1.srm"), b"SAVE").unwrap();
+        let game = json!({
+            "game_id": "g1",
+            "name": "Game",
+            "save_paths": [save_dir.to_string_lossy()],
+        });
+        let created = create_snapshot(&data_dir, &game, "manual", None, None, None, None).unwrap();
+        let snapshot_id = created["snapshot_id"].as_str().unwrap().to_owned();
+        for index in 0..250 {
+            std::fs::write(save_dir.join(format!("extra-{index:03}.bin")), b"new").unwrap();
+        }
+        let diff = diff_snapshot_with_options(&data_dir, &game, &snapshot_id, true, None).unwrap();
+        assert_eq!(
+            diff["removed"].as_array().unwrap().len(),
+            PREVIEW_BUCKET_LIMIT
+        );
+        let result =
+            restore_snapshot(&data_dir, &game, &snapshot_id, false, true, true, None).unwrap();
+        assert_eq!(result["counts"]["removed"].as_u64(), Some(250));
+        assert_eq!(
+            std::fs::read_dir(&save_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+    }
 }

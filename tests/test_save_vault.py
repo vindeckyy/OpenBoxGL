@@ -190,6 +190,51 @@ class SaveVaultUnitTests(unittest.TestCase):
         self.assertEqual(st["settings"]["save_vault_keep"], 12)
         self.assertNotIn(sv.VAULT_DIR_NAME, BACKUP_ITEMS)
 
+    def test_snapshot_dir_rejects_escaping_game_keys_and_symlinks(self):
+        vault = self.data_dir / "vault"
+        with self.assertRaises(VaultPathEscape):
+            sv._safe_snapshot_dir(vault, "/tmp/victim", "snap1")
+        with self.assertRaises(VaultPathEscape):
+            sv._safe_snapshot_dir(vault, "../../outside", "snap1")
+        with self.assertRaises(VaultPathEscape):
+            sv._safe_snapshot_dir(vault, "g1", "../snap1")
+        with self.assertRaises(VaultPathEscape):
+            sv._safe_snapshot_dir(vault, "g1", "snap:1")
+        ok = sv._safe_snapshot_dir(vault, "g1", "snap1")
+        self.assertEqual(ok, (vault / "g1" / "snap1").resolve(strict=False))
+
+    def test_restore_include_removals_deletes_every_extra_file(self):
+        created = sv.create_snapshot(self.data_dir, self.game, trigger="manual")
+        snap_id = created["snapshot_id"]
+        for index in range(250):
+            (self.save_dir / f"extra-{index:03d}.bin").write_bytes(b"new")
+        diff = sv.diff_snapshot(self.data_dir, self.game, snap_id, include_removals=True)
+        self.assertEqual(len(diff["removed"]), 200)  # preview stays bounded
+        result = sv.restore_snapshot(
+            self.data_dir, self.game, snap_id,
+            include_removals=True, skip_safety=True,
+        )
+        self.assertEqual(result["counts"]["removed"], 250)
+        self.assertFalse(list(self.save_dir.glob("extra-*.bin")))
+
+    def test_restore_removals_never_follow_a_symlinked_target(self):
+        created = sv.create_snapshot(self.data_dir, self.game, trigger="manual")
+        snap_id = created["snapshot_id"]
+        victim = self.tmp / "victim.txt"
+        victim.write_bytes(b"safe")
+        link = self.save_dir / "extra-link.bin"
+        try:
+            link.symlink_to(victim)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        with self.assertRaises(VaultPathEscape):
+            sv.restore_snapshot(
+                self.data_dir, self.game, snap_id,
+                include_removals=True, skip_safety=True,
+            )
+        self.assertEqual(victim.read_bytes(), b"safe")
+        self.assertTrue(link.is_symlink())
+
     def test_auto_vault_schedule_and_pass(self):
         t0 = datetime(2026, 10, 10, 9, 0, tzinfo=timezone.utc)
         state = {

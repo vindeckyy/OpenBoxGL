@@ -140,12 +140,33 @@ def _resolve_contained_target(root: Path, relpath: str, *, is_file_root: bool) -
 
 
 def _safe_snapshot_dir(vault_dir: Path, game_key: str, folder_name: str) -> Path:
-    if not folder_name or "/" in folder_name or "\\" in folder_name or folder_name in (".", ".."):
-        raise VaultPathEscape("Invalid snapshot folder name.")
-    base = (vault_dir / game_key).resolve(strict=False)
+    """Resolve one snapshot directory strictly inside the vault (PP-01).
+
+    Both path components come from the on-disk index, so each must be a single
+    harmless name; canonical containment is re-checked against the vault root
+    so a ``..``/absolute game key cannot delete or read anything outside it.
+    """
+    for label, value in (("game key", game_key), ("folder name", folder_name)):
+        text = str(value or "")
+        if (
+            not text
+            or text in (".", "..")
+            or "/" in text
+            or "\\" in text
+            or "\x00" in text
+            or ":" in text
+        ):
+            raise VaultPathEscape(f"Invalid snapshot {label}.")
+    _reject_symlinks(vault_dir)
+    resolved_vault = vault_dir.resolve(strict=False)
+    base = (resolved_vault / game_key).resolve(strict=False)
+    if base == resolved_vault or not base.is_relative_to(resolved_vault):
+        raise VaultPathEscape("Snapshot game key escapes vault directory.")
     candidate = (base / folder_name).resolve(strict=False)
     if not candidate.is_relative_to(base) or candidate == base:
         raise VaultPathEscape("Snapshot path escapes vault directory.")
+    _reject_symlinks(base)
+    _reject_symlinks(candidate)
     return candidate
 
 
@@ -707,6 +728,26 @@ def diff_snapshot(
     home: Path | None = None,
 ) -> dict[str, Any]:
     """Compare *snapshot_id* against current live save files under its declared roots."""
+    return _diff_snapshot_with_limit(
+        data_dir,
+        game,
+        snapshot_id,
+        include_removals=include_removals,
+        home=home,
+        limit=PREVIEW_BUCKET_LIMIT,
+    )
+
+
+def _diff_snapshot_with_limit(
+    data_dir: Path | str,
+    game: dict[str, Any],
+    snapshot_id: str,
+    *,
+    include_removals: bool = False,
+    home: Path | None = None,
+    limit: int | None = PREVIEW_BUCKET_LIMIT,
+) -> dict[str, Any]:
+    """Full diff used by restore (``limit=None``) and the capped preview route."""
     _entry, _snap_dir, manifest = _locate_snapshot(data_dir, game, snapshot_id)
     _verify_manifest_roots_match_game(game, manifest, home=home)
     roots = {int(r["index"]): r for r in manifest.get("roots") or [] if isinstance(r, dict)}
@@ -786,10 +827,10 @@ def diff_snapshot(
             "removed": len(removed),
             "unchanged": len(unchanged),
         },
-        "added": added[:PREVIEW_BUCKET_LIMIT],
-        "changed": changed[:PREVIEW_BUCKET_LIMIT],
-        "removed": removed[:PREVIEW_BUCKET_LIMIT],
-        "unchanged": unchanged[:PREVIEW_BUCKET_LIMIT],
+        "added": added[:limit] if limit is not None else added,
+        "changed": changed[:limit] if limit is not None else changed,
+        "removed": removed[:limit] if limit is not None else removed,
+        "unchanged": unchanged[:limit] if limit is not None else unchanged,
     }
 
 
@@ -841,7 +882,14 @@ def restore_snapshot(
                 raise VaultPathEscape(f"Snapshot source path escapes vault: {archive_rel}")
             planned.append((item, src, dest, relpath))
 
-        diff = diff_snapshot(data_dir, game, snapshot_id, include_removals=include_removals, home=home)
+        diff = _diff_snapshot_with_limit(
+            data_dir,
+            game,
+            snapshot_id,
+            include_removals=include_removals,
+            home=home,
+            limit=None,
+        )
         preview_digest = str(diff.get("preview_digest") or "")
         would_change = bool(diff.get("would_change"))
         if dry_run:
@@ -982,8 +1030,11 @@ def restore_snapshot(
                 target = Path(str(item["path"]))
                 relpath = str(item.get("relpath") or "")
                 try:
-                    if target.is_file() and not target.is_symlink():
+                    if target.is_symlink() or user_symlink_component(target) is not None:
+                        continue
+                    if target.is_file():
                         target.unlink()
+                        fsync_directory(target.parent)
                         counts["removed"] += 1
                         results.append({"path": str(target), "relpath": relpath, "status": "removed"})
                 except OSError as error:
