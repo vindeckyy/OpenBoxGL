@@ -184,6 +184,7 @@ fn download_limits(kind: &str) -> (usize, &'static [&'static str], &'static str)
     (IMAGE_MAX_BYTES, &["image/"], ".bin")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn download_plugin_media(
     plugin_id: &str,
     game: &Value,
@@ -191,10 +192,14 @@ pub fn download_plugin_media(
     candidate: &Value,
     destination_root: &Path,
     timeout: u64,
+    plugins_dir: &Path,
 ) -> Result<String, String> {
     let Some(clean_kind) = clean_media_kind(kind) else {
         return Err(format!("Unsupported media kind: '{kind}'."));
     };
+    // A queued URL must not outlive the plugin or a revoked network grant.
+    let manifest = plugin_manifest(plugins_dir, plugin_id)?;
+    require_network_grant(&manifest, plugins_dir)?;
     let raw_url = candidate
         .as_object()
         .and_then(|o| o.get("url"))

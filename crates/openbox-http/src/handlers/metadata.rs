@@ -843,12 +843,45 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if let Err(e) = apply_candidate(&mut target, candidate, overwrite, None) {
-                return Some(api_error_response(
-                    &ApiError::bad_request(e),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
+            let plugin_id = candidate
+                .get("plugin_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if plugin_id.is_empty() {
+                if let Err(e) = apply_candidate(&mut target, candidate, overwrite, None) {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(e),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            } else {
+                // Plugin candidates go through the plugin hook so media stays
+                // queued and the manifest/grant are re-checked (PP-19).
+                let candidate_id = candidate.get("id").and_then(Value::as_str).unwrap_or("");
+                let plugins_dir = ctx.app.data_dir.join("plugins");
+                let queue_path = ctx.app.data_dir.join("media-queue.json");
+                let db_path = metadata_db_path(&ctx.app);
+                if let Err(e) = openbox_plugins::providers::plugin_metadata_apply(
+                    &plugins_dir,
+                    &plugin_id,
+                    &mut target,
+                    candidate_id,
+                    overwrite,
+                    &queue_path,
+                    None,
+                    Some(&state),
+                    Some(&db_path),
+                    Some(&ctx.app.root_dir),
+                ) {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(e),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
             }
             if let Err(e) = ctx.app.transact_state(|st| {
                 if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
