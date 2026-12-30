@@ -803,8 +803,12 @@ def preflight_batch(payload, *, state=None, profiles=None, data_dir="", games=No
             else:
                 platform = None
         results.append(result)
-        bucket = by_platform_map.setdefault(platform, {"platform": platform, "ready": 0, "warning": 0, "blocked": 0})
+        bucket = by_platform_map.setdefault(
+            platform,
+            {"platform": platform, "ready": 0, "warning": 0, "blocked": 0, "total": 0},
+        )
         bucket[result["status"]] += 1
+        bucket["total"] += 1
     totals = {"ready": 0, "warning": 0, "blocked": 0}
     for result in results:
         totals[result["status"]] += 1

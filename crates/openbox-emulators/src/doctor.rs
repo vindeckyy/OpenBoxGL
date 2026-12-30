@@ -1,7 +1,6 @@
 //! Launch Doctor: validate launch readiness without spawning.
 //! Mirrors `pkg/parity/parity_launch_doctor.py`.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -499,7 +498,9 @@ pub fn preflight_batch(
     let mut ready = 0usize;
     let mut warning = 0usize;
     let mut blocked = 0usize;
-    let mut by_platform: HashMap<String, [usize; 3]> = HashMap::new();
+    // Python returns a list of rows in first-seen order; the frontend maps over
+    // it, so the order is kept here too.
+    let mut by_platform: Vec<(String, [usize; 3])> = Vec::new();
 
     for item in items {
         let req_obj = if let Some(s) = item.as_str() {
@@ -528,25 +529,131 @@ pub fn preflight_batch(
                 }
             };
             let plat = req_obj
-                .get("platform")
+                .get("candidate")
+                .and_then(|candidate| candidate.get("platform"))
                 .and_then(Value::as_str)
                 .unwrap_or("Other")
                 .to_owned();
-            by_platform.entry(plat).or_insert([0, 0, 0])[idx] += 1;
+            match by_platform.iter_mut().find(|(name, _)| name == &plat) {
+                Some((_, counts)) => counts[idx] += 1,
+                None => {
+                    let mut counts = [0usize; 3];
+                    counts[idx] = 1;
+                    by_platform.push((plat, counts));
+                }
+            }
             results.push(res);
         }
     }
 
-    let mut bp_map = Map::new();
-    for (p, counts) in by_platform {
-        bp_map.insert(
-            p,
-            json!({"ready": counts[0], "warning": counts[1], "blocked": counts[2]}),
-        );
-    }
+    let by_platform: Vec<Value> = by_platform
+        .into_iter()
+        .map(|(platform, counts)| {
+            json!({
+                "platform": platform,
+                "ready": counts[0],
+                "warning": counts[1],
+                "blocked": counts[2],
+                "total": counts[0] + counts[1] + counts[2],
+            })
+        })
+        .collect();
     Ok(json!({
         "totals": {"ready": ready, "warning": warning, "blocked": blocked},
-        "by_platform": bp_map,
+        "by_platform": by_platform,
         "results": results,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate_item(rom: &Path, candidate_id: &str, platform: &str) -> Value {
+        json!({
+            "game_id": null,
+            "candidate": {
+                "candidate_id": candidate_id,
+                "path": rom.to_string_lossy(),
+                "platform": platform,
+            },
+        })
+    }
+
+    fn assert_rows_agree(row: &Value) {
+        let sum = row["ready"].as_u64().unwrap()
+            + row["warning"].as_u64().unwrap()
+            + row["blocked"].as_u64().unwrap();
+        assert_eq!(row["total"].as_u64().unwrap(), sum, "{row}");
+    }
+
+    #[test]
+    fn preflight_batch_emits_by_platform_array_with_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = dir.path().join("game.nes");
+        std::fs::write(&rom, b"NES").unwrap();
+        // The top-level platform is a decoy: only candidate.platform counts.
+        let mut decoy = candidate_item(&rom, "cand-nes", "NES");
+        decoy["platform"] = json!("Arcade");
+        let payload = json!({
+            "items": [
+                decoy,
+                candidate_item(&rom, "cand-snes", "SNES"),
+                candidate_item(&rom, "cand-nes-2", "NES"),
+            ],
+        });
+        let state = json!({"games": [], "profiles": {}});
+        let report =
+            preflight_batch(payload.as_object().unwrap(), &state, &[], dir.path()).unwrap();
+
+        assert_eq!(report["results"].as_array().unwrap().len(), 3);
+        let rows = report["by_platform"]
+            .as_array()
+            .expect("by_platform must be an array like Python's; Step 5 maps over it");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["platform"], json!("NES"));
+        assert_eq!(rows[1]["platform"], json!("SNES"));
+        assert_eq!(rows[0]["total"], json!(2));
+        assert_eq!(rows[1]["total"], json!(1));
+        for row in rows {
+            assert_rows_agree(row);
+        }
+    }
+
+    #[test]
+    fn preflight_batch_platform_rows_cover_every_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = dir.path().join("game.nes");
+        std::fs::write(&rom, b"NES").unwrap();
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "name": "Missing ROM", "platform": "SNES", "path": "/nonexistent/missing.sfc"},
+            ],
+            "profiles": {},
+        });
+        let payload = json!({
+            "items": [
+                {"game_id": "g1", "candidate": null},
+                candidate_item(&rom, "cand-nes", "NES"),
+            ],
+        });
+        let report =
+            preflight_batch(payload.as_object().unwrap(), &state, &[], dir.path()).unwrap();
+
+        let results = report["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        let rows = report["by_platform"].as_array().unwrap();
+        let summed: u64 = rows.iter().map(|row| row["total"].as_u64().unwrap()).sum();
+        assert_eq!(summed as usize, results.len());
+        let totals = &report["totals"];
+        assert_eq!(
+            totals["ready"].as_u64().unwrap()
+                + totals["warning"].as_u64().unwrap()
+                + totals["blocked"].as_u64().unwrap(),
+            results.len() as u64
+        );
+        for row in rows {
+            assert_rows_agree(row);
+        }
+    }
 }

@@ -97,6 +97,22 @@ def test_moments_autocapture_skips_newly_added_games():
     assert skip < body.index("autoMomentTrigger("), "new games must be skipped before diffing"
 
 
+def test_setup_readiness_normalizes_by_platform_shapes():
+    # FE-11: Rust sent `by_platform` as an object keyed by platform while Python
+    # sent an array, and pre-3.2.1 rows carry no `total`, so Step 5 threw on
+    # `.map`. The normalizer must accept both shapes and derive the total.
+    src = _src("setup.js")
+    body = _braced_body(src, src.index("function byPlatformRows("))
+    assert "Array.isArray(" in body, "the Python array shape must be accepted"
+    assert "Object.entries(" in body, "the legacy Rust object shape must be accepted"
+    assert "row.total" in body and "ready + " in body, (
+        "a row without `total` must sum ready + warning + blocked"
+    )
+    readiness = _braced_body(src, src.index("function renderReadiness("))
+    assert "byPlatformRows(preflight)" in readiness, "renderReadiness must use the normalizer"
+    assert "by_platform" not in readiness, "renderReadiness must not map the raw field"
+
+
 if __name__ == "__main__":
     tests = sorted((name, obj) for name, obj in list(globals().items()) if name.startswith("test_") and callable(obj))
     failures = 0

@@ -463,10 +463,25 @@ function renderDecisions() {
   `;
 }
 
+// Rust sends by_platform as an object keyed by platform, Python as an array of
+// rows, and pre-3.2.1 payloads omit `total`; accept all three so Step 5 renders
+// instead of throwing on `.map`.
+function byPlatformRows(preflight) {
+  const raw = preflight?.by_platform;
+  const rows = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' ? Object.entries(raw).map(([platform, row]) => ({...row, platform: row?.platform || platform})) : []);
+  return rows.filter(row => row && typeof row === 'object').map(row => {
+    const ready = Number(row.ready) || 0;
+    const total = Number(row.total ?? ready + (Number(row.warning) || 0) + (Number(row.blocked) || 0)) || 0;
+    return {platform: row.platform || 'Unknown', ready, total};
+  });
+}
+
 function renderReadiness() {
   const preflight = state.preflight || {};
   const totals = preflight.totals || {};
-  const byPlatform = (preflight.by_platform || []).map(row => `${escapeHtml(row.platform || 'Unknown')}: ${row.ready ?? 0}/${row.total ?? 0}`).join(' · ');
+  const byPlatform = byPlatformRows(preflight).map(row => `${escapeHtml(row.platform)}: ${row.ready}/${row.total}`).join(' · ');
   const progressCopy = state.previewDoc?.message ? `<p class="setup-readiness-progress">${escapeHtml(state.previewDoc.message)}</p>` : '';
   const results = (preflight.results || []).map(result => {
     const checks = (result.checks || []).map(check => `

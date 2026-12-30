@@ -263,11 +263,55 @@ class LaunchDoctorCoreTests(unittest.TestCase):
         self.assertEqual(payload["totals"]["blocked"], 1)
         self.assertEqual(len(payload["results"]), 2)
         self.assertTrue(payload["by_platform"])
+        for row in payload["by_platform"]:
+            for key in ("platform", "ready", "warning", "blocked", "total"):
+                self.assertIn(key, row)
+            self.assertEqual(row["total"], row["ready"] + row["warning"] + row["blocked"])
+        self.assertEqual(sum(row["total"] for row in payload["by_platform"]), 2)
         for result in payload["results"]:
             for key in ("status", "game_id", "candidate_id", "resolved", "checks"):
                 self.assertIn(key, result)
             for key in ("emulator_id", "adapter_id", "argv_preview", "cwd", "precedence"):
                 self.assertIn(key, result["resolved"])
+
+    def test_batch_by_platform_rows_include_total_for_a_candidate(self):
+        # Setup Center Step 5 maps over by_platform and prints ready/total, so
+        # every row needs `total` and the platform must come from
+        # candidate.platform (a top-level platform is not part of the identity).
+        preview_dir = self.data_dir / "previews"
+        preview_dir.mkdir(parents=True)
+        preview_id = "preview-step5"
+        (preview_dir / f"{preview_id}.json").write_text(
+            json.dumps({"preview_id": preview_id, "expires_at": "2099-01-01T00:00:00"}),
+            encoding="utf-8",
+        )
+        candidate = {
+            "candidate_id": "cand-step5",
+            "preview_id": preview_id,
+            "path": str(self.rom),
+            "platform": "NES",
+            "emulator_id": None,
+            "adapter_id": "no-such-adapter",
+            "archive_member": None,
+        }
+        payload = preflight_batch(
+            {
+                "items": [{"game_id": None, "platform": "Arcade", "candidate": candidate}],
+                "fail_on_blocked": False,
+            },
+            state={"games": []},
+            profiles={},
+            data_dir=str(self.data_dir),
+        )
+        self.assertEqual(len(payload["results"]), 1)
+        rows = payload["by_platform"]
+        self.assertIsInstance(rows, list, "Step 5 maps over by_platform, so it must be a list")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["platform"], "NES")
+        self.assertEqual(row["blocked"], 1)
+        self.assertEqual(row["total"], 1)
+        self.assertEqual(row["total"], row["ready"] + row["warning"] + row["blocked"])
 
     def test_empty_batch_raises(self):
         with self.assertRaises(BadRequest):
@@ -403,6 +447,9 @@ class LaunchDoctorHandlerTests(unittest.TestCase):
         self.assertIn("totals", payload)
         self.assertIn("by_platform", payload)
         self.assertEqual(len(payload["results"]), 1)
+        row = payload["by_platform"][0]
+        self.assertEqual(row["total"], 1)
+        self.assertEqual(row["total"], row["ready"] + row["warning"] + row["blocked"])
 
     def test_route_methods_delegate(self):
         handler = DummyLaunchHandler()
@@ -728,6 +775,14 @@ class LaunchDoctorEdgeCaseTests(unittest.TestCase):
             ],
         }, data_dir=str(self.data_dir))
         self.assertEqual(len(payload["by_platform"]), 2)
+        self.assertEqual(
+            {row["platform"] for row in payload["by_platform"]},
+            {"SNES", "NES"},
+            "the candidate row must use candidate.platform, the game row the game's platform",
+        )
+        for row in payload["by_platform"]:
+            self.assertEqual(row["total"], 1)
+            self.assertEqual(row["total"], row["ready"] + row["warning"] + row["blocked"])
 
     def test_remaining_branches(self):
         from pkg.parity import parity_launch_doctor as doctor
