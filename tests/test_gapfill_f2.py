@@ -895,6 +895,16 @@ class SteamgridHygieneGapTests(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.root = Path(self.tempdir.name)
+        previous = os.environ.get("OPENBOX_MEDIA_ROOTS")
+        os.environ["OPENBOX_MEDIA_ROOTS"] = str(self.root)
+
+        def restore_media_roots():
+            if previous is None:
+                os.environ.pop("OPENBOX_MEDIA_ROOTS", None)
+            else:
+                os.environ["OPENBOX_MEDIA_ROOTS"] = previous
+
+        self.addCleanup(restore_media_roots)
         self.cache = self.root / "cache"
         self.state = {
             "games": [{"game_id": "g1", "name": "One", "cover": ""}],

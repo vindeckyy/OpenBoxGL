@@ -1816,6 +1816,8 @@ class SteambridgeTests(unittest.TestCase):
             path = str(Path(tmp) / "shortcuts.vdf")
             plan = {"path": path}
             with mock.patch.object(
+                steambridge, "_path", return_value=Path(path)
+            ), mock.patch.object(
                 steambridge, "apply_shortcuts", return_value={"applied": 1}
             ), mock.patch.object(
                 steambridge, "_apply_grid_art", side_effect=RuntimeError("boom")
