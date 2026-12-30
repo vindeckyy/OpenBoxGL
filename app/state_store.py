@@ -1021,9 +1021,9 @@ class JsonStateStore:
             # leave untouched: every additive block is checked, so a ``null``
             # or wrong-typed block falls through to the repair pass instead of
             # reaching callers as ``None``/str/int and crashing them.
-            and (raw.get("deals") is None or _fast_path_deals_valid(raw.get("deals")))
+            and ("deals" not in raw or _fast_path_deals_valid(raw["deals"]))
             and (
-                raw.get("time_capsules") is None
+                "time_capsules" not in raw
                 or (
                     isinstance(raw["time_capsules"], list)
                     and all(isinstance(capsule, dict) for capsule in raw["time_capsules"])
@@ -1031,25 +1031,25 @@ class JsonStateStore:
             )
             and _fast_path_itinerary_valid(raw.get("itinerary"))
             and (
-                raw.get("trash") is None
+                "trash" not in raw
                 or (
                     isinstance(raw["trash"], list)
                     and all(isinstance(entry, dict) for entry in raw["trash"])
                 )
             )
             and (
-                raw.get("party_decks") is None
+                "party_decks" not in raw
                 or (
                     isinstance(raw["party_decks"], list)
                     and all(isinstance(deck, dict) for deck in raw["party_decks"])
                 )
             )
             and (
-                raw.get("emulator_settings") is None
+                "emulator_settings" not in raw
                 or isinstance(raw.get("emulator_settings"), dict)
             )
             and (
-                raw.get("achievement_overrides") is None
+                "achievement_overrides" not in raw
                 or isinstance(raw.get("achievement_overrides"), dict)
             )
             and all(

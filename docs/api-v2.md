@@ -25,6 +25,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | GET | `/api/v2/backups` | `_api_get_api_backups` |
 | POST | `/api/v2/bezels/download` | `_api_post_api_bezels_download` |
 | POST | `/api/v2/bigbox/mode` | `_api_post_api_bigbox_mode` |
+| GET | `/api/v2/bigbox/music` | `_api_get_api_bigbox_music` |
 | GET | `/api/v2/bigbox/startup-video` | `_api_get_api_bigbox_startup_video` |
 | POST | `/api/v2/bulk/find-replace` | `_api_post_api_v2_bulk_find_replace` |
 | GET | `/api/v2/capsules` | `handlers.playerlog.capsules_list` |
@@ -427,7 +428,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | GET | `/api/v2/wine/prefixes` | `_api_get_api_wine_prefixes` |
 | GET | `/api/v2/wine/protons` | `_api_get_api_wine_protons` |
 
-_414 routes._
+_415 routes._
 
 ## API host channel
 
