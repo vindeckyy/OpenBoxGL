@@ -603,6 +603,69 @@ class RouteWiringTests(unittest.TestCase):
         ):
             self.assertIn(path, paths)
 
+    @staticmethod
+    def _handler():
+        """Minimal handler double that records what the route writes."""
+
+        class _Handler:
+            def __init__(self):
+                self.responses = []
+                self.headers = {}
+
+            def authorized(self):
+                return True
+
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        return _Handler()
+
+    def test_status_route_writes_a_response(self):
+        # dispatch_get() discards a handler's return value, so returning the
+        # payload instead of sending it drops the connection: the route must
+        # answer through send_json().
+        from urllib.parse import urlparse
+        from unittest import mock
+
+        import handlers.defs  # noqa: F401  (import side effect registers routes)
+        from routes import dispatch_get
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "emulator_defs"
+            local.mkdir(parents=True)
+            (local / "pcsx2-ps2.yaml").write_text(VALID_DEF, encoding="utf-8")
+            handler = self._handler()
+            with mock.patch.object(handlers.defs.openbox, "DATA", Path(directory) / "library.json"):
+                dispatch_get(handler, urlparse("/api/v2/emulators/defs/status"))
+
+        self.assertEqual(1, len(handler.responses), "the status route sent nothing")
+        status_code, payload = handler.responses[0]
+        self.assertEqual(200, status_code)
+        self.assertTrue(payload["ok"])
+        self.assertEqual([], payload["installed"])
+        self.assertIn("pcsx2-ps2.yaml", payload["bundled_definitions"])
+        self.assertIn("pcsx2-ps2.yaml", payload["locally_modified"])
+
+    def test_update_route_writes_the_check_payload(self):
+        from urllib.parse import urlparse
+        from unittest import mock
+
+        import handlers.defs  # noqa: F401  (import side effect registers routes)
+        from routes import dispatch_get
+
+        canned = {
+            "ok": False,
+            "error": "Could not reach the definition index: HTTP 404 Not Found",
+            "installed_version": "",
+        }
+        handler = self._handler()
+        with mock.patch.object(handlers.defs, "_check", return_value=canned) as check:
+            dispatch_get(handler, urlparse("/api/v2/emulators/defs/update"))
+
+        self.assertEqual(1, check.call_count)
+        # Bytes the browser can parse, not a dropped connection.
+        self.assertEqual([(200, canned)], handler.responses)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

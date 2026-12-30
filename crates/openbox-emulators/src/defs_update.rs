@@ -222,11 +222,47 @@ pub fn validate_pack_defs(defs: &BTreeMap<String, String>) -> Result<(), DefsUpd
 }
 
 pub fn status(root_dir: &Path, data_dir: &Path) -> Value {
-    let bundled_dir = root_dir.join("emulator_defs");
     let local_dir = local_defs_dir(data_dir);
     let state = read_state(data_dir);
-    let installed_set: HashSet<String> = state
-        .get("installed")
+    let channel_owned = state_list(&state, "installed");
+    let kept_local = state_list(&state, "kept_local");
+    let local_definitions = yaml_names(&local_dir);
+    let bundled_definitions = yaml_names(&root_dir.join("emulator_defs"));
+    // Files the user shadowed by hand: local files matching a bundled name that
+    // the channel did not install (channel-owned files are not user edits).
+    let locally_modified: Vec<String> = local_definitions
+        .iter()
+        .filter(|name| bundled_definitions.contains(name) && !channel_owned.contains(name))
+        .cloned()
+        .collect();
+    json!({
+        "ok": true,
+        "version": state_version(&state),
+        "dir": local_dir.to_string_lossy(),
+        "installed": channel_owned,
+        "kept_local": kept_local,
+        "local_definitions": local_definitions,
+        "bundled_definitions": bundled_definitions,
+        "locally_modified": locally_modified,
+    })
+}
+
+fn yaml_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("yaml"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn state_list(state: &Value, key: &str) -> Vec<String> {
+    let mut values: Vec<String> = state
+        .get(key)
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -234,61 +270,49 @@ pub fn status(root_dir: &Path, data_dir: &Path) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    values.sort();
+    values
+}
 
-    let bundled_count = fs::read_dir(&bundled_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("yaml"))
-                .count()
-        })
-        .unwrap_or(0);
+/// The installed pack version. `version` is the key the Python channel writes;
+/// earlier Rust builds recorded the same field as `pack_version`, so both read.
+fn state_version(state: &Value) -> String {
+    state
+        .get("version")
+        .or_else(|| state.get("pack_version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
 
-    let mut installed = Vec::new();
-    let mut user_owned = Vec::new();
-    if let Ok(rd) = fs::read_dir(&local_dir) {
-        let mut names: Vec<String> = rd
-            .flatten()
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("yaml"))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for name in names {
-            if installed_set.contains(&name) {
-                installed.push(name);
-            } else {
-                user_owned.push(name);
-            }
-        }
-    }
-
+/// `GET /update` answer for an index that was fetched and parsed.
+fn check_payload(installed: &str, index: &Value) -> Value {
+    let latest = index.get("version").and_then(Value::as_str).unwrap_or("");
+    let notes: String = index
+        .get("notes")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(500)
+        .collect();
     json!({
-        "bundled_count": bundled_count,
-        "installed": installed,
-        "user_owned": user_owned,
-        "pack_version": state.get("pack_version").and_then(Value::as_str).unwrap_or(""),
-        "installed_at": state.get("installed_at").and_then(Value::as_str).unwrap_or(""),
-        "can_rollback": !installed.is_empty(),
-        "local_dir": local_dir.to_string_lossy(),
+        "ok": true,
+        "version": latest,
+        "installed_version": installed,
+        "update_available": !latest.is_empty() && latest != installed,
+        "notes": notes,
     })
 }
 
-pub async fn check(data_dir: &Path) -> Value {
-    let state = read_state(data_dir);
-    let current = state
-        .get("pack_version")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let Ok(client) = build_public_http_client(20) else {
-        return json!({
-            "available": false,
-            "current": current,
-            "latest": "",
-            "published": false,
-            "error": "Could not initialize HTTP client.",
-        });
-    };
+fn check_failure(installed: &str, error: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": error,
+        "installed_version": installed,
+    })
+}
+
+async fn fetch_index(client: &reqwest::Client) -> Result<Value, String> {
     let resp = client
         .get(PACK_INDEX)
         .header(
@@ -296,44 +320,48 @@ pub async fn check(data_dir: &Path) -> Value {
             format!("OpenBox/{APP_VERSION} definition channel"),
         )
         .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().as_u16() == 404 => json!({
-            "available": false,
-            "current": current,
-            "latest": "",
-            "published": false,
-            "message": "No community definition pack has been published yet.",
-        }),
-        Ok(r) if r.status().is_success() => {
-            let doc = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
-            let latest = doc
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let available = !latest.is_empty() && latest != current;
-            json!({
-                "available": available,
-                "current": current,
-                "latest": latest,
-                "published": true,
-            })
-        }
-        Ok(r) => json!({
-            "available": false,
-            "current": current,
-            "latest": "",
-            "published": false,
-            "error": format!("HTTP {}", r.status().as_u16()),
-        }),
-        Err(err) => json!({
-            "available": false,
-            "current": current,
-            "latest": "",
-            "published": false,
-            "error": err.to_string(),
-        }),
+        .await
+        .map_err(|e| format!("Could not reach the definition index: {e}"))?;
+    if !resp.status().is_success() {
+        // The reason phrase travels with the code so a 404 stays recognizable
+        // as "nothing published yet" rather than a failed check.
+        return Err(format!(
+            "Could not reach the definition index: HTTP {} {}",
+            resp.status().as_u16(),
+            resp.status().canonical_reason().unwrap_or("")
+        ));
+    }
+    match resp.json::<Value>().await {
+        Ok(doc) if doc.is_object() => Ok(doc),
+        Ok(_) => Err("The definition index is not an object.".to_owned()),
+        Err(e) => Err(format!("Could not reach the definition index: {e}")),
+    }
+}
+
+/// Best-effort index version for the ownership ledger; an unreachable index
+/// leaves the recorded version alone instead of failing a verified install.
+async fn fetch_index_version(client: &reqwest::Client) -> String {
+    match fetch_index(client).await {
+        Ok(index) => index
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+pub async fn check(data_dir: &Path) -> Value {
+    let installed = state_version(&read_state(data_dir));
+    let Ok(client) = build_public_http_client(20) else {
+        return check_failure(
+            &installed,
+            "Could not reach the definition index: no HTTP client.",
+        );
+    };
+    match fetch_index(&client).await {
+        Ok(index) => check_payload(&installed, &index),
+        Err(error) => check_failure(&installed, &error),
     }
 }
 
@@ -401,30 +429,78 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
                 .collect()
         })
         .unwrap_or_default();
+    // The ledger version is the published one; an unreachable index leaves the
+    // previous version recorded instead of failing a pack that already verified.
+    let previous_version = state_version(&prev);
+    let index_version = fetch_index_version(&client).await;
+    let version = if index_version.is_empty() {
+        previous_version.clone()
+    } else {
+        index_version
+    };
 
     let mut installed = Vec::new();
-    let mut skipped_user = Vec::new();
+    let mut updated = Vec::new();
+    let mut kept_local = Vec::new();
     for (fname, text) in &defs {
         let dst = target_dir.join(fname);
-        if dst.exists() && !prev_owned.contains(fname) {
-            skipped_user.push(fname.clone());
+        let existed = dst.exists();
+        if existed && !prev_owned.contains(fname) {
+            // A user's own definition wins: never clobber a deliberate edit.
+            kept_local.push(fname.clone());
             continue;
         }
         atomic_write_text(&dst, text, 0o644)
             .map_err(|e| DefsUpdateError::Definition(e.to_string()))?;
-        installed.push(fname.clone());
+        // The two lists are what the UI reports as new versus refreshed.
+        if existed {
+            updated.push(fname.clone());
+        } else {
+            installed.push(fname.clone());
+        }
     }
+    installed.sort();
+    updated.sort();
+    kept_local.sort();
+    let mut channel_owned: Vec<String> = installed.iter().chain(updated.iter()).cloned().collect();
+    channel_owned.sort();
     let state_payload = json!({
-        "installed": installed,
+        "version": version,
+        "installed": channel_owned,
+        "kept_local": kept_local,
+        "previous_version": previous_version,
         "installed_at": jiff::Timestamp::now().to_string(),
-        "pack_version": hex::encode(&Sha256::digest(&archive_bytes)[..8]),
     });
     write_state(data_dir, &state_payload)?;
-    Ok(json!({
+    Ok(install_payload(
+        &version,
+        &installed,
+        &updated,
+        &kept_local,
+        &target_dir,
+    ))
+}
+
+/// `POST /update` answer, shaped like the Python channel so `static/defs.js`
+/// reads the same fields from either backend.
+fn install_payload(
+    version: &str,
+    installed: &[String],
+    updated: &[String],
+    kept_local: &[String],
+    target_dir: &Path,
+) -> Value {
+    json!({
         "ok": true,
+        "version": version,
         "installed": installed,
-        "skipped_user_owned": skipped_user,
-    }))
+        "updated": updated,
+        "kept_local": kept_local,
+        // Earlier builds named this list `skipped_user_owned`; keep answering
+        // to that name so no consumer of the old shape breaks.
+        "skipped_user_owned": kept_local,
+        "dir": target_dir.to_string_lossy(),
+    })
 }
 
 pub fn rollback(data_dir: &Path) -> Value {
@@ -453,5 +529,159 @@ pub fn rollback(data_dir: &Path) -> Value {
         "ok": true,
         "removed": removed,
         "count": removed.len(),
+        "dir": local_dir.to_string_lossy(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// Root with a bundled `emulator_defs` set plus an empty data directory.
+    fn fixture() -> (TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("root");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(root.join("emulator_defs")).expect("bundled dir");
+        fs::create_dir_all(&data).expect("data dir");
+        for name in ["dolphin-gamecube.yaml", "pcsx2-ps2.yaml"] {
+            fs::write(root.join("emulator_defs").join(name), "emulator_id: test\n")
+                .expect("bundled definition");
+        }
+        (tmp, root, data)
+    }
+
+    fn write_def(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).expect("defs dir");
+        fs::write(dir.join(name), "emulator_id: test\n").expect("definition");
+    }
+
+    #[test]
+    fn status_reports_the_shape_static_defs_js_reads() {
+        let (_tmp, root, data) = fixture();
+        let local = local_defs_dir(&data);
+        write_def(&local, "community.yaml");
+        write_def(&local, "dolphin-gamecube.yaml");
+        write_def(&local, "extra.yaml");
+        // A local file shadowing a bundled name the channel does not own.
+        write_def(&local, "pcsx2-ps2.yaml");
+        write_state(
+            &data,
+            &json!({
+                "version": "2026.02",
+                "installed": ["community.yaml", "dolphin-gamecube.yaml"],
+                "kept_local": ["extra.yaml"],
+            }),
+        )
+        .expect("state file");
+
+        let value = status(&root, &data);
+
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["version"], json!("2026.02"));
+        assert_eq!(value["dir"], json!(local.to_string_lossy()));
+        assert_eq!(
+            value["installed"],
+            json!(["community.yaml", "dolphin-gamecube.yaml"])
+        );
+        assert_eq!(value["kept_local"], json!(["extra.yaml"]));
+        assert_eq!(
+            value["local_definitions"],
+            json!([
+                "community.yaml",
+                "dolphin-gamecube.yaml",
+                "extra.yaml",
+                "pcsx2-ps2.yaml"
+            ])
+        );
+        assert_eq!(
+            value["bundled_definitions"],
+            json!(["dolphin-gamecube.yaml", "pcsx2-ps2.yaml"])
+        );
+        // Only a local file that shadows a bundled name and is not channel
+        // owned counts as a hand edit.
+        assert_eq!(value["locally_modified"], json!(["pcsx2-ps2.yaml"]));
+        // The pre-3.2.1 keys the frontend never read are gone.
+        assert!(value.get("pack_version").is_none());
+        assert!(value.get("user_owned").is_none());
+    }
+
+    #[test]
+    fn status_reads_the_legacy_pack_version_key() {
+        let (_tmp, root, data) = fixture();
+        write_state(&data, &json!({ "pack_version": "abc123", "installed": [] }))
+            .expect("state file");
+
+        assert_eq!(status(&root, &data)["version"], json!("abc123"));
+    }
+
+    #[test]
+    fn check_payload_flags_a_newer_pack() {
+        let value = check_payload("2.0.0", &json!({"version": "3.0.0", "notes": "hi"}));
+
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["version"], json!("3.0.0"));
+        assert_eq!(value["installed_version"], json!("2.0.0"));
+        assert_eq!(value["update_available"], json!(true));
+        assert_eq!(value["notes"], json!("hi"));
+    }
+
+    #[test]
+    fn check_payload_reports_an_installed_pack_as_up_to_date() {
+        let value = check_payload("3.0.0", &json!({"version": "3.0.0"}));
+
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["installed_version"], json!("3.0.0"));
+        assert_eq!(value["update_available"], json!(false));
+        assert_eq!(value["notes"], json!(""));
+    }
+
+    #[test]
+    fn check_payload_truncates_notes_to_the_python_limit() {
+        let long = "x".repeat(600);
+        let value = check_payload("2.0.0", &json!({"version": "3.0.0", "notes": long}));
+
+        assert_eq!(value["notes"].as_str().map(str::len), Some(500));
+    }
+
+    #[test]
+    fn check_failure_carries_the_message_the_frontend_renders() {
+        let value = check_failure(
+            "2.0.0",
+            "Could not reach the definition index: HTTP 404 Not Found",
+        );
+
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["installed_version"], json!("2.0.0"));
+        assert!(
+            value["error"]
+                .as_str()
+                .expect("error string")
+                .contains("404"),
+            "a 404 must stay recognizable as an unpublished channel"
+        );
+        // `message` was the key JS never read, which left #defsInstall stuck.
+        assert!(value.get("message").is_none());
+    }
+
+    #[test]
+    fn install_payload_carries_the_lists_the_frontend_counts() {
+        let value = install_payload(
+            "3.0.0",
+            &["new.yaml".to_owned()],
+            &["refreshed.yaml".to_owned()],
+            &["mine.yaml".to_owned()],
+            Path::new("/data/emulator_defs"),
+        );
+
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["version"], json!("3.0.0"));
+        assert_eq!(value["installed"], json!(["new.yaml"]));
+        assert_eq!(value["updated"], json!(["refreshed.yaml"]));
+        assert_eq!(value["kept_local"], json!(["mine.yaml"]));
+        // Backwards-compatible alias of kept_local.
+        assert_eq!(value["skipped_user_owned"], json!(["mine.yaml"]));
+        assert_eq!(value["dir"], json!("/data/emulator_defs"));
+    }
 }

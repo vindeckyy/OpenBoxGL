@@ -42,13 +42,15 @@ def _data_parent():
 
 @route("GET", "/api/v2/emulators/defs/status", spec="handlers.defs._api_get_api_v2_emulators_defs_status")
 def _api_get_api_v2_emulators_defs_status(handler, parsed):
-    return _status(_data_parent())
+    # dispatch_get() drops the return value, so a handler that returns its
+    # payload instead of writing it leaves the client with an empty response.
+    handler.send_json(200, _status(_data_parent()))
 
 
 @route("GET", "/api/v2/emulators/defs/update", spec="handlers.defs._api_get_api_v2_emulators_defs_update")
 def _api_get_api_v2_emulators_defs_update(handler, parsed):
     """Report whether an update is available, without fetching the pack."""
-    return _check(data_dir=_data_parent())
+    handler.send_json(200, _check(data_dir=_data_parent()))
 
 
 @route("POST", "/api/v2/emulators/defs/update", spec="handlers.defs._api_post_api_v2_emulators_defs_update")
