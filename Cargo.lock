@@ -1495,6 +1495,7 @@ dependencies = [
  "csv",
  "hex",
  "jiff",
+ "libc",
  "openbox-core",
  "openbox-imports",
  "openbox-io",
