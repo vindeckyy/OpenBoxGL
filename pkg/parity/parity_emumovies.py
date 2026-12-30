@@ -53,23 +53,30 @@ KIND_MAP = {
 EMUMOVIES_KINDS = frozenset(KIND_MAP)
 ENDPOINT_KINDS = frozenset(KIND_MAP.values())
 
-# Aliases accepted by the existing manual route, which historically used
-# endpoint spellings (``snap``, ``boxback``) and library field names.
+# Incoming media type -> canonical OpenBox kind (always a ``KIND_MAP`` key).
+# Every canonical kind maps to itself because the manual route defaults to
+# ``"box"`` and the media queue worker passes canonical kinds straight through;
+# the remaining keys are the endpoint spellings and library field names the
+# route historically accepted (``snap``, ``boxback``, ``cartfront``, ...).
 _COMPAT_ALIASES = {
-    **KIND_MAP,
-    "snap": "screenshots",
-    "screenshot": "screenshots",
-    "titlescreen": "title_screen",
-    "title": "title_screen",
-    "marquee": "banner",
-    "video": "video_snap",
+    **{kind: kind for kind in KIND_MAP},
+    "box": "cover",
+    "boxfront": "cover",
     "boxback": "box_back",
     "boxspine": "box_spine",
     "box3d": "box_3d",
-    "boxfront": "cover",
+    "snap": "screenshots",
+    "screenshot": "screenshots",
+    "title": "title_screen",
+    "titlescreen": "title_screen",
+    "marquee": "banner",
     "cart": "cart_front",
+    "cartfront": "cart_front",
     "cartback": "cart_back",
     "logo": "clear_logo",
+    "clearlogo": "clear_logo",
+    "video": "video_snap",
+    "snapvideo": "video_snap",
 }
 
 _IMAGE_TYPES = (
@@ -329,7 +336,12 @@ def download(candidate, destination_root, *, opener=urlopen, timeout=EMUMOVIES_T
 
 
 def download_emumovies_media(game, credentials, media_root, media_type="box", *, opener=urlopen, sleep=time.sleep):
-    """Compatibility entry point for the existing manual EmuMovies route."""
+    """Compatibility entry point for the manual EmuMovies route.
+
+    ``media_type`` is a route media type (``"box"``, ``"snap"``, ``"cartfront"``,
+    ...) or a canonical kind; ``_COMPAT_ALIASES`` resolves either to the
+    canonical kind the provider searches for.
+    """
     canonical = _COMPAT_ALIASES.get(str(media_type or "").strip().casefold())
     if canonical is None:
         raise ValueError(f"Unsupported EmuMovies media type: {media_type}")

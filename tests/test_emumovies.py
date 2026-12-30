@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pkg" / "parity"
 
 from pkg.parity.parity_emumovies import (
     KIND_MAP,
+    _COMPAT_ALIASES,
     destination_for,
     download,
     download_emumovies_media,
@@ -81,6 +82,39 @@ class EmuMoviesTests(unittest.TestCase):
         self.assertEqual(candidate["players"], "2")
         self.assertEqual(candidate["release_year"], "1994")
         self.assertEqual(candidate["region"], "USA")
+
+    def test_search_reads_no_body_on_success(self):
+        """The media endpoint answers with the asset; headers must suffice."""
+        reads = []
+
+        class CountingResponse(Response):
+            def read(self, *args, **kwargs):
+                reads.append(args)
+                return super().read(*args, **kwargs)
+
+        candidate = search(
+            {"name": "Game", "platform": "SNES"}, "cover", CREDENTIALS,
+            opener=lambda request, timeout=0: CountingResponse(content_type="image/png"),
+            sleep=lambda _seconds: None, clock=lambda: 0.0,
+        )
+        self.assertEqual(candidate["content_type"], "image/png")
+        self.assertEqual(reads, [])
+
+    def test_4xx_excerpt_read_is_bounded(self):
+        reads = []
+
+        class CountingResponse(Response):
+            def read(self, *args, **kwargs):
+                reads.append(args)
+                return super().read(*args, **kwargs)
+
+        with self.assertRaises(ValueError):
+            search(
+                {"name": "Game", "platform": "SNES"}, "cover", CREDENTIALS,
+                opener=lambda request, timeout=0: CountingResponse(b"nope", status=404),
+                sleep=lambda _seconds: None, clock=lambda: 0.0,
+            )
+        self.assertEqual(reads, [(300,)])
 
     def test_4xx_is_permanent_without_retry(self):
         calls = []
@@ -214,6 +248,101 @@ class EmuMoviesTests(unittest.TestCase):
         self.assertEqual(result, "/media/out.png")
         self.assertEqual(search_mock.call_args.args[1], "screenshots")
         download_mock.assert_called_once()
+
+    def _resolved_kind(self, *media_type):
+        """Return the canonical kind ``download_emumovies_media`` resolves."""
+        candidate = {"kind": "cover", "url": "https://api.emumovies.com/v1/media/box"}
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch("pkg.parity.parity_emumovies.search", return_value=candidate) as search_mock, \
+             mock.patch("pkg.parity.parity_emumovies.download", return_value="/media/out.png"):
+            download_emumovies_media({"name": "Game"}, CREDENTIALS, folder, *media_type)
+        return search_mock.call_args.args[1]
+
+    def test_default_media_type_is_box_and_resolves_to_cover(self):
+        # ``handlers/media.py`` defaults the route to ``"box"``, so both the
+        # default argument and the explicit spelling must resolve.
+        self.assertEqual(_COMPAT_ALIASES["box"], "cover")
+        self.assertEqual(self._resolved_kind(), "cover")
+        self.assertEqual(self._resolved_kind("box"), "cover")
+
+    def test_every_canonical_kind_resolves_to_itself(self):
+        for kind in KIND_MAP:
+            with self.subTest(kind=kind):
+                self.assertEqual(self._resolved_kind(kind), kind)
+
+    def test_compat_aliases_only_target_canonical_kinds(self):
+        # The map is media type -> canonical kind, never canonical -> endpoint
+        # slug: every target must be a ``KIND_MAP`` key.
+        for alias, canonical in _COMPAT_ALIASES.items():
+            with self.subTest(alias=alias):
+                self.assertEqual(alias, alias.casefold())
+                self.assertIn(canonical, KIND_MAP)
+                self.assertEqual(self._resolved_kind(alias), canonical)
+
+    def test_route_aliases_resolve_to_canonical_kinds(self):
+        expected = {
+            "box": "cover",
+            "boxfront": "cover",
+            "box_front": "box_front",
+            "boxback": "box_back",
+            "boxspine": "box_spine",
+            "box3d": "box_3d",
+            "snap": "screenshots",
+            "screenshot": "screenshots",
+            "title": "title_screen",
+            "titlescreen": "title_screen",
+            "marquee": "banner",
+            "cart": "cart_front",
+            "cartfront": "cart_front",
+            "cartback": "cart_back",
+            "logo": "clear_logo",
+            "clearlogo": "clear_logo",
+            "video": "video_snap",
+            "snapvideo": "video_snap",
+        }
+        for media_type, canonical in expected.items():
+            with self.subTest(media_type=media_type):
+                self.assertEqual(self._resolved_kind(media_type), canonical)
+
+    def test_case_and_whitespace_tolerated(self):
+        self.assertEqual(self._resolved_kind("  BOX  "), "cover")
+        self.assertEqual(self._resolved_kind("Screenshots"), "screenshots")
+
+    def test_unsupported_media_type_rejected_before_search(self):
+        with mock.patch("pkg.parity.parity_emumovies.search") as search_mock, \
+             self.assertRaises(ValueError):
+            download_emumovies_media({"name": "Game"}, CREDENTIALS, "/tmp", "hologram")
+        search_mock.assert_not_called()
+
+    def test_media_queue_worker_resolves_every_canonical_kind(self):
+        """The queue worker passes canonical kinds straight through (PP-09)."""
+        from pkg.parity import parity_media
+
+        candidate = {"kind": "cover", "url": "https://api.emumovies.com/v1/media/box"}
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch("pkg.parity.parity_emumovies.search", return_value=candidate) as search_mock, \
+             mock.patch("pkg.parity.parity_emumovies.download", return_value="/media/out.png"), \
+             mock.patch("pkg.parity.parity_integrations.load_emumovies_credentials", return_value=CREDENTIALS):
+            for kind in KIND_MAP:
+                with self.subTest(kind=kind):
+                    parity_media.download_media_for_item(
+                        {"game_id": "g1", "name": "Game", "platform": "SNES"},
+                        kind,
+                        {"source": "emumovies"},
+                        {},
+                        data_dir=Path(folder),
+                    )
+                    self.assertEqual(search_mock.call_args.args[1], kind)
+
+    def test_route_type_fields_match_provider_kinds(self):
+        """Every type the manual route accepts must be downloadable (PP-09)."""
+        from handlers.media import EMUMOVIES_TYPE_FIELDS
+
+        self.assertEqual(set(EMUMOVIES_TYPE_FIELDS), set(_COMPAT_ALIASES))
+        for media_type, field in EMUMOVIES_TYPE_FIELDS.items():
+            with self.subTest(media_type=media_type):
+                canonical = _COMPAT_ALIASES[media_type]
+                self.assertEqual(field, "cover" if canonical == "box_front" else canonical)
 
 
 if __name__ == "__main__":

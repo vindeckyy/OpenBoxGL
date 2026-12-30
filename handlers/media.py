@@ -37,9 +37,12 @@ def _record_media_manifest(path: Path, source: str) -> None:
 
 
 # EmuMovies media type -> library game field.  Unknown types are rejected so a
-# download can never silently overwrite ``cover`` with the wrong asset.
+# download can never silently overwrite ``cover`` with the wrong asset.  The
+# accepted keys are exactly the types ``download_emumovies_media`` resolves, so
+# the field is always the canonical EmuMovies kind (PP-09).
 EMUMOVIES_TYPE_FIELDS = {
     "box": "cover",
+    "boxfront": "cover",
     "box_front": "cover",
     "cover": "cover",
     "boxback": "box_back",
@@ -65,15 +68,12 @@ EMUMOVIES_TYPE_FIELDS = {
     "logo": "clear_logo",
     "clearlogo": "clear_logo",
     "clear_logo": "clear_logo",
-    "fanart": "fanart",
-    "background": "background",
-    "icon": "icon",
     "manual": "manual",
     "music": "music",
     "video": "video_snap",
     "video_snap": "video_snap",
     "snapvideo": "video_snap",
-    "advertisement": "advertisement",
+    "video_theme": "video_theme",
 }
 
 # Bulk media downloads at or below this many targets keep the historical

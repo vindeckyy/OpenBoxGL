@@ -122,6 +122,36 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Status line and normalized headers of a response, read before its body.
+struct ResponseHead {
+    status: u16,
+    content_type: String,
+    retry_after: String,
+}
+
+fn response_head(resp: &reqwest::Response) -> ResponseHead {
+    ResponseHead {
+        status: resp.status().as_u16(),
+        content_type: resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        retry_after: resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+    }
+}
+
 pub fn http_get_raw(
     url: &str,
     headers: &[(&str, String)],
@@ -153,24 +183,7 @@ pub fn http_get_raw_with_client(
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req.send().await.map_err(reqwest_error)?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let head = response_head(&resp);
         if let Some(len) = resp.content_length()
             && u64::try_from(opts.max_bytes).is_ok_and(|max| len > max)
         {
@@ -186,9 +199,9 @@ pub fn http_get_raw_with_client(
             buf.extend_from_slice(&bytes);
         }
         Ok(HttpResponse {
-            status,
-            content_type,
-            retry_after,
+            status: head.status,
+            content_type: head.content_type,
+            retry_after: head.retry_after,
             body: buf,
         })
     })
@@ -216,24 +229,7 @@ pub fn http_post_raw(
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req.send().await.map_err(reqwest_error)?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let head = response_head(&resp);
         if let Some(len) = resp.content_length()
             && u64::try_from(opts.max_bytes).is_ok_and(|max| len > max)
         {
@@ -249,10 +245,62 @@ pub fn http_post_raw(
             buf.extend_from_slice(&bytes);
         }
         Ok(HttpResponse {
-            status,
-            content_type,
-            retry_after,
+            status: head.status,
+            content_type: head.content_type,
+            retry_after: head.retry_after,
             body: buf,
+        })
+    })
+}
+
+/// GET that keeps only the status line and headers (RH-12).
+///
+/// A provider that answers a search with the media itself (EmuMovies
+/// `/v1/media/<kind>`) must never have that body buffered just to learn the
+/// content type: on a 2xx the response is dropped unread, exactly like the
+/// Python provider. A 4xx body is still read, bounded by `opts.max_bytes`, so
+/// the caller can quote a diagnostic excerpt. Streaming the asset itself is
+/// `download_file_sync`'s job.
+pub fn http_probe_raw(
+    url: &str,
+    headers: &[(&str, String)],
+    opts: HttpRequestOpts,
+) -> Result<HttpResponse, String> {
+    let client = public_client()?;
+    let url_s = url.to_owned();
+    let hdrs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    block_on_io(async move {
+        let checked = assert_public_url(&url_s).map_err(|e| e.to_string())?;
+        let mut req = client
+            .get(checked)
+            .timeout(Duration::from_secs(opts.timeout_secs.max(1)));
+        for (k, v) in &hdrs {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req.send().await.map_err(reqwest_error)?;
+        let head = response_head(&resp);
+        let mut body = Vec::new();
+        if (400..500).contains(&head.status) {
+            let mut remaining = opts.max_bytes;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(reqwest_error)?;
+                let take = bytes.len().min(remaining);
+                body.extend_from_slice(&bytes[..take]);
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(HttpResponse {
+            status: head.status,
+            content_type: head.content_type,
+            retry_after: head.retry_after,
+            body,
         })
     })
 }
