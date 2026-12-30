@@ -119,6 +119,8 @@ const ALLOWED_BADGES: &[&str] = &[
     "highscores",
     "progress",
     "rating",
+    "user_rating",
+    "manual",
     "broken",
     "portable",
     "controller",

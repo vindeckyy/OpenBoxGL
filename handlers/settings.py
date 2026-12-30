@@ -487,7 +487,7 @@ def _clean_video_settings(merged):
 
 def _clean_badge_visibility(merged):
     badge_visibility = merged.get("badge_visibility", ["favorite", "installed", "saves", "documents", "progress", "storefront", "achievements", "rating"])
-    allowed_badges = {"favorite", "installed", "missing_media", "saves", "documents", "versions", "storefront", "achievements", "highscores", "progress", "rating", "broken", "portable", "controller"}
+    allowed_badges = {"favorite", "installed", "missing_media", "saves", "documents", "versions", "storefront", "achievements", "highscores", "progress", "rating", "user_rating", "manual", "broken", "portable", "controller"}
     if not isinstance(badge_visibility, list) or not set(badge_visibility) <= allowed_badges:
         raise ValueError("Badge visibility must contain known badge names.")
     return badge_visibility

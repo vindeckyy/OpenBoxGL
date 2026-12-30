@@ -7,6 +7,7 @@
  */
 import { $, escapeHtml } from './util.js';
 import { AppState, api, nativePickFolder } from './state.js';
+import { refresh } from './library.js';
 import { t } from './i18n.js';
 
 const CATEGORY_KEYS = {
@@ -70,13 +71,18 @@ function forgetPreview() {
 }
 
 export async function previewLibraryMove() {
+  const oldRoot = $('libraryMoveSource').value.trim();
   const newRoot = $('libraryMoveFolder').value.trim();
+  if (!oldRoot) {
+    forgetPreview();
+    showMoveResult(`<p>${escapeHtml(t('library_storage.move_need_source_folder'))}</p>`);
+    return;
+  }
   if (!newRoot) {
     forgetPreview();
     showMoveResult(`<p>${escapeHtml(t('library_storage.move_need_folder'))}</p>`);
     return;
   }
-  const oldRoot = AppState.appSettings?.library_root || '';
   try {
     const plan = await api('/api/v2/library/move/preview', {
       method: 'POST',
@@ -106,6 +112,9 @@ export async function applyLibraryMove() {
       AppState.appSettings.library_root = newRoot;
       AppState.appSettings.path_mode = 'portable';
     }
+    $('libraryMoveSource').value = newRoot;
+    // Reload the library so every rebased game path and setting shows the new root.
+    await refresh();
     showMoveResult(`<p>${escapeHtml(t('library_storage.move_done', { moved: result.moved ?? 0 }))}</p>`);
   } catch (error) {
     forgetPreview();
@@ -124,6 +133,8 @@ async function browseForLibraryFolder() {
 export function initLibraryStorage() {
   $('libraryIntegrityCheck').onclick = checkLibraryIntegrity;
   $('libraryMoveBrowse').onclick = browseForLibraryFolder;
+  $('libraryMoveSource').value = AppState.appSettings?.library_root || '';
+  $('libraryMoveSource').oninput = forgetPreview;
   $('libraryMoveFolder').oninput = forgetPreview;
   $('libraryMovePreview').onclick = previewLibraryMove;
   $('libraryMoveApply').onclick = applyLibraryMove;

@@ -235,6 +235,8 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
 
     let result = json!({
         "watch_folders": get_or(settings, "watch_folders", json!([])),
+        "library_root": get_or(settings, "library_root", json!("")),
+        "path_mode": get_or(settings, "path_mode", json!("absolute")),
         "screensaver_seconds": screensaver,
         "controller_map": get_or(settings, "controller_map", json!({})),
         "controller_types": get_or(settings, "controller_types", json!([])),
@@ -273,6 +275,8 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
         "cloud_folder": get_or(settings, "cloud_folder", json!("")),
         "library_sync_enabled": get_or(settings, "library_sync_enabled", json!(false)),
         "last_cloud_sync": get_or(settings, "last_cloud_sync", json!("")),
+        "last_cloud_sync_error": get_or(settings, "last_cloud_sync_error", json!("")),
+        "cloud_sync_beta": get_or(settings, "cloud_sync_beta", json!(false)),
         "startup_commands": get_or(settings, "startup_commands", json!([])),
         "shutdown_commands": get_or(settings, "shutdown_commands", json!([])),
         "track_session_history": get_or(settings, "track_session_history", json!(true)),
@@ -293,12 +297,14 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
         "deals_store_cc": get_or(settings, "deals_store_cc", json!("us")),
         "backup_auto_enabled": get_or(settings, "backup_auto_enabled", json!(false)),
         "backup_auto_keep": get_or(settings, "backup_auto_keep", json!(4)),
+        "health_rescan": get_or(settings, "health_rescan", json!("weekly")),
         "last_auto_backup": get_or(settings, "last_auto_backup", json!("")),
         "progress_automation_enabled": get_or(settings, "progress_automation_enabled", json!(false)),
         "progress_automation_play_minutes": get_or(settings, "progress_automation_play_minutes", json!(30)),
         "progress_automation_idle_days": get_or(settings, "progress_automation_idle_days", json!(30)),
         "welcome_completed": get_or(settings, "welcome_completed", json!(false)),
         "auto_import_media_types": media_types_from_settings(&settings_val),
+        "media_manifest_enabled": get_or(settings, "media_manifest_enabled", json!(true)),
         "media_download_limit": get_or(settings, "media_download_limit", json!(0)),
         "media_download_limit_per_group": get_or(settings, "media_download_limit_per_group", json!(0)),
         "metadata_provider_priority": get_or(settings, "metadata_provider_priority", json!([])),
@@ -318,6 +324,7 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
         "show_playlist_actions": get_or(settings, "show_playlist_actions", json!(true)),
         "sidebar_sections": get_or(settings, "sidebar_sections", json!(["search", "view", "filters", "platforms", "playlists", "explorer"])),
         "progress_values": get_or(settings, "progress_values", json!(["Unplayed", "Playing", "Paused", "Beaten", "Completed", "Mastered", "Abandoned"])),
+        "backlog_progress_suggest": get_or(settings, "backlog_progress_suggest", json!(true)),
         "hidden_sidebar_sections": get_or(settings, "hidden_sidebar_sections", json!([])),
         "storefront_auto_import": get_or(settings, "storefront_auto_import", json!({
             "steam": {"enabled": false, "platform": "", "include_uninstalled": false},
@@ -377,6 +384,7 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
         "version": APP_VERSION,
         "appimage": !std::env::var("APPIMAGE").unwrap_or_default().is_empty(),
         "gamescope_guest": is_gamescope_guest(false),
+        "gamescope_custom_presets": get_or(settings, "gamescope_custom_presets", json!([])),
         "gamescope_presets": list_gamescope_presets(settings.get("gamescope_custom_presets")),
         "mangohud_available": is_mangohud_available(),
         "gamescope_preset": get_or(settings, "gamescope_preset", json!("")),
@@ -1399,4 +1407,78 @@ pub fn games_by_id_map(games: &[Value]) -> HashMap<String, usize> {
         map.insert(i.to_string(), i);
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Project a synthetic settings object through a throwaway app so each call
+    /// starts with a cold settings cache (the cache is keyed by store signature,
+    /// and a missing `library.json` signs as `None`).
+    fn project(settings: Value) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("projection-token".to_owned()),
+        );
+        let state = json!({
+            "format": "openbox-library",
+            "schema_version": 7,
+            "settings": settings,
+        });
+        public_settings(&app, &state)
+    }
+
+    /// FE-12: the move wizard POSTs `old_root` taken from the projection, so a
+    /// missing `library_root`/`path_mode` made every preview fail with HTTP 400.
+    #[test]
+    fn public_settings_emits_library_root_and_path_mode() {
+        let stored = project(json!({
+            "library_root": "/games/library",
+            "path_mode": "portable",
+        }));
+        assert_eq!(stored["library_root"], json!("/games/library"));
+        assert_eq!(stored["path_mode"], json!("portable"));
+
+        let defaults = project(json!({}));
+        assert_eq!(defaults["library_root"], json!(""));
+        assert_eq!(defaults["path_mode"], json!("absolute"));
+    }
+
+    /// FE-14: the Settings form re-reads these keys before saving, so a missing
+    /// projection key reset the field and the next save wiped the stored value.
+    #[test]
+    fn public_settings_emits_save_round_trip_keys() {
+        let presets = json!([{ "name": "Deck 90", "width": 1280, "height": 800 }]);
+        let stored = project(json!({
+            "gamescope_custom_presets": presets,
+            "backlog_progress_suggest": false,
+            "health_rescan": "daily",
+            "media_manifest_enabled": false,
+            "last_cloud_sync_error": "offline",
+            "cloud_sync_beta": true,
+            "progress_values": ["Playing", "Beaten"],
+            "badge_visibility": ["user_rating", "manual"],
+        }));
+        assert_eq!(stored["gamescope_custom_presets"], presets);
+        assert_eq!(stored["backlog_progress_suggest"], json!(false));
+        assert_eq!(stored["health_rescan"], json!("daily"));
+        assert_eq!(stored["media_manifest_enabled"], json!(false));
+        assert_eq!(stored["last_cloud_sync_error"], json!("offline"));
+        assert_eq!(stored["cloud_sync_beta"], json!(true));
+        assert_eq!(stored["progress_values"], json!(["Playing", "Beaten"]));
+        assert_eq!(stored["badge_visibility"], json!(["user_rating", "manual"]));
+
+        let defaults = project(json!({}));
+        assert_eq!(defaults["gamescope_custom_presets"], json!([]));
+        assert_eq!(defaults["backlog_progress_suggest"], json!(true));
+        assert_eq!(defaults["health_rescan"], json!("weekly"));
+        assert_eq!(defaults["media_manifest_enabled"], json!(true));
+        assert_eq!(defaults["last_cloud_sync_error"], json!(""));
+        assert_eq!(defaults["cloud_sync_beta"], json!(false));
+    }
 }

@@ -616,6 +616,7 @@ import { initCompatReport } from './compat.js';
         AppState.appSettings = await api('/api/settings');
         renderAbout();
         $('watchFolders').value = AppState.appSettings.watch_folders.join('\n');
+        if ($('libraryMoveSource')) $('libraryMoveSource').value = AppState.appSettings.library_root || '';
         if ($('memoriesImportEnabled')) $('memoriesImportEnabled').checked = Boolean(AppState.appSettings.memories_import_enabled);
         if ($('memoriesImportRoots')) $('memoriesImportRoots').value = (AppState.appSettings.memories_import_roots || []).join('\n');
         refreshIntegrationTokens();
@@ -662,6 +663,9 @@ import { initCompatReport } from './compat.js';
         $('progressAutomationEnabled').checked = Boolean(AppState.appSettings.progress_automation_enabled);
         $('progressAutomationMinutes').value = AppState.appSettings.progress_automation_play_minutes ?? 30;
         $('progressAutomationIdleDays').value = AppState.appSettings.progress_automation_idle_days ?? 30;
+        // An empty whitelist here would be saved as progress_values: [] and wipe the
+        // stored list, so fall back to the server default before rendering it.
+        if ($('progressValues')) $('progressValues').value = (AppState.appSettings.progress_values || ['Unplayed','Playing','Paused','Beaten','Completed','Mastered','Abandoned']).join(', ');
         if ($('progressOnFirstPlay')) $('progressOnFirstPlay').value = AppState.appSettings.progress_on_first_play ?? 'Playing';
         if ($('backlogProgressSuggest')) $('backlogProgressSuggest').checked = AppState.appSettings.backlog_progress_suggest !== false;
         if ($('trackingMode')) $('trackingMode').value = AppState.appSettings.tracking_mode || 'default';
