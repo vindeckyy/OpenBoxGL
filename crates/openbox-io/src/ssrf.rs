@@ -231,10 +231,65 @@ fn validate_public_url_target(parsed: &Url) -> Result<(), SsrfError> {
 }
 
 /// Build an SSRF-hardened `reqwest::Client` (rustls, DNS-pinned public resolver, redirect hop validation).
+fn rejects_https_downgrade(previous: Option<&Url>, next: &Url) -> bool {
+    previous.is_some_and(|url| url.scheme() == "https") && next.scheme() != "https"
+}
+
+fn validate_allowlisted_redirect(url: &Url, allowed_host: &str) -> Result<(), SsrfError> {
+    if url.scheme() != "https"
+        || url.host_str().map(str::to_ascii_lowercase).as_deref() != Some(allowed_host)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(SsrfError("Redirect target is not allowlisted.".to_owned()));
+    }
+    validate_public_url_target(url)
+}
+
+/// Client whose redirects may only go to `allowed_host` over HTTPS (ADR 0111).
+///
+/// `build_public_http_client` permits redirects to any public host, which lets
+/// a compromised allowlisted endpoint bounce the request elsewhere (RH-13).
+pub fn build_host_allowlisted_http_client(
+    allowed_host: &str,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let host = allowed_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error(SsrfError("Too many redirects.".to_owned()));
+        }
+        if rejects_https_downgrade(attempt.previous().last(), attempt.url()) {
+            return attempt.error(SsrfError(
+                "Redirects may not downgrade from HTTPS.".to_owned(),
+            ));
+        }
+        if let Err(err) = validate_allowlisted_redirect(attempt.url(), &host) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicDnsResolver))
+        .redirect(redirect_policy)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent("OpenBox/1")
+        .build()
+}
+
 pub fn build_public_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error(SsrfError("Too many redirects.".to_owned()));
+        }
+        if rejects_https_downgrade(attempt.previous().last(), attempt.url()) {
+            return attempt.error(SsrfError(
+                "Redirects may not downgrade from HTTPS.".to_owned(),
+            ));
         }
         match validate_http_url(attempt.url().as_str()) {
             Ok(parsed) => {
@@ -304,5 +359,36 @@ mod tests {
             msg.contains("public addresses") || err.is_connect() || err.is_request(),
             "unexpected error for loopback request: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn https_downgrades_are_rejected() {
+        let https = Url::parse("https://example.com/a").unwrap();
+        let http = Url::parse("http://example.com/a").unwrap();
+        assert!(rejects_https_downgrade(Some(&https), &http));
+        assert!(!rejects_https_downgrade(Some(&https), &https));
+        assert!(!rejects_https_downgrade(None, &http));
+    }
+
+    #[test]
+    fn allowlisted_redirects_stay_on_the_https_host() {
+        let ok = Url::parse("https://store.steampowered.com/api/appdetails?appids=1").unwrap();
+        assert!(validate_allowlisted_redirect(&ok, "store.steampowered.com").is_ok());
+        for bad in [
+            "http://store.steampowered.com/api",
+            "https://evil.example/api",
+            "https://user:pass@store.steampowered.com/api",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(
+                validate_allowlisted_redirect(&url, "store.steampowered.com").is_err(),
+                "{bad}"
+            );
+        }
     }
 }

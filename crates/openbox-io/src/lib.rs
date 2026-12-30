@@ -26,8 +26,9 @@ pub use logging::{
     LOG_FILE, append_diagnostic_line, diagnostic_log_path, read_diagnostic_log, redact_log_text,
 };
 pub use ssrf::{
-    PublicDnsResolver, SsrfError, assert_public_url, build_public_http_client, is_public_ip,
-    public_https_url, resolve_and_check_host, validate_http_url,
+    PublicDnsResolver, SsrfError, assert_public_url, build_host_allowlisted_http_client,
+    build_public_http_client, is_public_ip, public_https_url, resolve_and_check_host,
+    validate_http_url,
 };
 
 #[cfg(test)]

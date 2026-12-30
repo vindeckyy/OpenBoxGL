@@ -51,6 +51,12 @@ fn public_client() -> Result<reqwest::Client, String> {
     POOLED_PUBLIC_CLIENT.clone()
 }
 
+/// Format a `reqwest` failure without the URL: request URLs carry provider
+/// passwords and API keys in their query strings (RH-11, PP-11).
+fn reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
 /// Dedicated background Tokio runtime for sync worker/domain code so calling from either
 /// an async Axum task (`spawn_blocking`) or a plain `std::thread` never panics.
 static IO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -121,6 +127,18 @@ pub fn http_get_raw(
     headers: &[(&str, String)],
     opts: HttpRequestOpts,
 ) -> Result<HttpResponse, String> {
+    let client = public_client()?;
+    http_get_raw_with_client(client, url, headers, opts)
+}
+
+/// GET with a caller-supplied client so a route can pin its own redirect
+/// policy (for example the Deal Radar host allowlist, RH-13).
+pub fn http_get_raw_with_client(
+    client: reqwest::Client,
+    url: &str,
+    headers: &[(&str, String)],
+    opts: HttpRequestOpts,
+) -> Result<HttpResponse, String> {
     let url_s = url.to_owned();
     let hdrs: Vec<(String, String)> = headers
         .iter()
@@ -128,14 +146,13 @@ pub fn http_get_raw(
         .collect();
     block_on_io(async move {
         let checked = assert_public_url(&url_s).map_err(|e| e.to_string())?;
-        let client = public_client()?;
         let mut req = client
             .get(checked)
             .timeout(Duration::from_secs(opts.timeout_secs.max(1)));
         for (k, v) in &hdrs {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(reqwest_error)?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -162,7 +179,7 @@ pub fn http_get_raw(
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| e.to_string())?;
+            let bytes = chunk.map_err(reqwest_error)?;
             if buf.len().saturating_add(bytes.len()) > opts.max_bytes {
                 return Err("Response exceeded maximum allowed size.".to_owned());
             }
@@ -198,7 +215,7 @@ pub fn http_post_raw(
         for (k, v) in &hdrs {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(reqwest_error)?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -225,7 +242,7 @@ pub fn http_post_raw(
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| e.to_string())?;
+            let bytes = chunk.map_err(reqwest_error)?;
             if buf.len().saturating_add(bytes.len()) > opts.max_bytes {
                 return Err("Response exceeded maximum allowed size.".to_owned());
             }
@@ -304,12 +321,8 @@ where
     let dest = destination.to_path_buf();
     block_on_io(async move {
         let checked = assert_public_url(&url_s).map_err(|e| e.to_string())?;
-        let client = build_public_http_client(timeout_secs).map_err(|e| e.to_string())?;
-        let resp = client
-            .get(checked)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let client = build_public_http_client(timeout_secs).map_err(reqwest_error)?;
+        let resp = client.get(checked).send().await.map_err(reqwest_error)?;
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(format!("The remote server returned HTTP {status}."));
@@ -333,7 +346,7 @@ where
         let mut received: u64 = 0;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| e.to_string())?;
+            let bytes = chunk.map_err(reqwest_error)?;
             received = received.saturating_add(bytes.len() as u64);
             if received as usize > max_bytes {
                 return Err("The download is too large.".to_owned());
@@ -470,5 +483,25 @@ pub fn ext_from_url(url: &str, default_ext: &str) -> String {
         default_ext.to_owned()
     } else {
         ext
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reqwest_errors_never_echo_secret_query_parameters() {
+        let err = block_on_io(async {
+            reqwest::Client::new()
+                .get("http://127.0.0.1:1/api?devpassword=supersecret&y=apikey")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .expect_err("loopback port 1 must fail")
+        });
+        let message = reqwest_error(err);
+        assert!(!message.contains("supersecret"), "{message}");
+        assert!(!message.contains("apikey"), "{message}");
     }
 }

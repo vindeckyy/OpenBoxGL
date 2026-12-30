@@ -9,14 +9,14 @@ use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use openbox_core::{APP_VERSION, ApiError};
-use openbox_io::atomic_write_text;
+use openbox_io::{atomic_write_text, build_host_allowlisted_http_client};
 use openbox_runtime::notifications::{NotificationSpec, add_notification};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::http::{HttpRequestOpts, http_get_raw, quote_plus, urlencode};
+use crate::http::{HttpRequestOpts, http_get_raw_with_client, quote_plus, urlencode};
 
 pub const ALLOWED_HOST: &str = "store.steampowered.com";
 pub const MAX_WATCHLIST: usize = 200;
@@ -31,6 +31,9 @@ pub const DEFAULT_MIN_DROP_PCT: i64 = 10;
 pub const DEFAULT_STORE_CC: &str = "us";
 pub const DEFAULT_SPACING_SECS: u64 = 1;
 
+static STEAM_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    build_host_allowlisted_http_client(ALLOWED_HOST, 15).map_err(|e| e.to_string())
+});
 static APPID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,10}$").unwrap());
 static CC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]{2}$").unwrap());
 static CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]{3}$").unwrap());
@@ -91,7 +94,9 @@ pub fn validate_allowlisted_url(url: &str) -> Result<String, ApiError> {
 
 fn steam_get(url: &str) -> Result<Value, ApiError> {
     let checked = validate_allowlisted_url(url)?;
-    let resp = http_get_raw(
+    let client = STEAM_CLIENT.clone().map_err(ApiError::bad_request)?;
+    let resp = http_get_raw_with_client(
+        client,
         &checked,
         &[
             ("User-Agent", format!("OpenBox/{APP_VERSION}")),
