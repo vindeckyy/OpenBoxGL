@@ -317,6 +317,9 @@ static NSString *BridgeScript(void)
 - (BOOL)acquireSingleInstance;
 - (BOOL)parseUri:(NSString *)uri;
 - (void)dispatchUri:(NSString *)uri;
+/* The parsed request, rendered back into a URI (nil when there is none). The
+ * self test compares it instead of reaching into the instance variables. */
+- (NSString *)requestUri;
 - (void)presentWindow;
 - (void)quitApplication;
 - (void)watchServer;
@@ -816,6 +819,13 @@ static NSString *BridgeScript(void)
 
 - (BOOL)parseUri:(NSString *)uri
 {
+    /*
+     * A rejected URI must not leave the previous request pending: a second
+     * instance that sends garbage would otherwise re-dispatch the request the
+     * window already handled.
+     */
+    _native_request_kind = NativeRequestNone;
+    _native_request_value = nil;
     if (uri.length == 0) {
         return NO;
     }
@@ -825,26 +835,52 @@ static NSString *BridgeScript(void)
             return NO;
         }
     }
-    NSString *body = uri;
-    if ([body hasPrefix:@"openbox://"]) {
-        body = [body substringFromIndex:[@"openbox://" length]];
-    } else {
-        NSRange separator = [body rangeOfString:@"://"];
-        if (separator.location == NSNotFound) {
+    /*
+     * Only the openbox scheme may drive the host, and the scheme match is
+     * case-insensitive: the old code checked the *scheme* against "localhost"
+     * and "openbox", so "localhost://launch/1" was accepted while
+     * "OPENBOX://start" and "openbox:launch/42" were rejected.
+     */
+    NSString *text = [uri stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *scheme = @"openbox:";
+    if (text.length < scheme.length ||
+        [[text substringToIndex:scheme.length] caseInsensitiveCompare:scheme] != NSOrderedSame) {
+        return NO;
+    }
+    NSString *body = [text substringFromIndex:scheme.length];
+    if ([body hasPrefix:@"//"]) {
+        body = [body substringFromIndex:2];
+        NSRange slash = [body rangeOfString:@"/"];
+        NSString *authority = slash.location == NSNotFound
+            ? body
+            : [body substringToIndex:slash.location];
+        /*
+         * A local authority ("openbox", "localhost", or an empty one) is
+         * dropped, exactly as native_host.c and native_host_win.c do. A first
+         * segment with a dot or a port is a foreign host and never a route.
+         * Any other first segment is the route itself, which is what makes
+         * "openbox://launch/42" work.
+         */
+        BOOL local = authority.length == 0 ||
+                     [authority caseInsensitiveCompare:@"localhost"] == NSOrderedSame ||
+                     [authority caseInsensitiveCompare:@"openbox"] == NSOrderedSame;
+        if (local) {
+            body = slash.location == NSNotFound
+                ? @""
+                : [body substringFromIndex:slash.location + 1];
+        } else if ([authority rangeOfString:@"."].location != NSNotFound ||
+                   [authority rangeOfString:@":"].location != NSNotFound) {
             return NO;
         }
-        NSString *authority = [body substringToIndex:separator.location];
-        /* Only a local authority may drive the host. */
-        if (authority.length > 0 && ![authority isEqualToString:@"localhost"] &&
-            ![authority isEqualToString:@"openbox"]) {
-            return NO;
-        }
-        body = [body substringFromIndex:NSMaxRange(separator)];
     }
     /* Strip a query and a fragment. */
     NSRange cut = [body rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"?#"]];
     if (cut.location != NSNotFound) {
         body = [body substringToIndex:cut.location];
+    }
+    while ([body hasPrefix:@"/"]) {
+        body = [body substringFromIndex:1];
     }
     while ([body hasSuffix:@"/"]) {
         body = [body substringToIndex:body.length - 1];
@@ -859,11 +895,36 @@ static NSString *BridgeScript(void)
         action = [body substringToIndex:slash.location];
         value = [body substringFromIndex:NSMaxRange(slash)];
     }
-    value = [value stringByRemovingPercentEncoding] ?: value;
-    if (value.length > MAX_NATIVE_VALUE_BYTES) {
+    /* A malformed escape must not fall back to the raw text. */
+    value = [value stringByRemovingPercentEncoding];
+    if (value == nil) {
+        return NO;
+    }
+    /*
+     * The control-character gate above runs before percent-decoding, so "%0a"
+     * and "%00" used to reach the bridge payload. Re-check what will actually
+     * be dispatched.
+     */
+    for (NSUInteger index = 0; index < value.length; index++) {
+        unichar character = [value characterAtIndex:index];
+        if (character == 0 || character < 0x20 || character == 0x7F) {
+            return NO;
+        }
+    }
+    if ([value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MAX_NATIVE_VALUE_BYTES) {
         return NO;
     }
     action = action.lowercaseString;
+    /*
+     * An id action with an empty value can only fail after the round trip;
+     * native_host.c and native_host_win.c both refuse it here.
+     */
+    if (value.length == 0 &&
+        ([action isEqualToString:@"showgame"] || [action isEqualToString:@"game"] ||
+         [action isEqualToString:@"launch"] || [action isEqualToString:@"resume"] ||
+         [action isEqualToString:@"moment"] || [action isEqualToString:@"clip"])) {
+        return NO;
+    }
     if ([action isEqualToString:@"start"]) {
         _native_request_kind = NativeRequestStart;
         _native_request_value = nil;
@@ -988,6 +1049,36 @@ static NSString *BridgeScript(void)
     close(descriptor);
 }
 
+/*
+ * The JSON body POST /api/host/launch takes for a deeplink id.
+ *
+ * A decimal value is a legacy 1-based index, so the leading zeros are stripped
+ * and "0"/"00" -- which no index can be -- travel as a stable id. They used to
+ * be rewritten to {"id":1}, so `openbox://launch/0` launched game #1. The digit
+ * test is ASCII only: decimalDigitCharacterSet also matches non-ASCII digits
+ * (Arabic-Indic, for example) and produced invalid JSON from them.
+ */
+static NSString *native_launch_body(NSString *value)
+{
+    BOOL decimal = value.length > 0;
+    for (NSUInteger index = 0; index < value.length && decimal; index++) {
+        unichar character = [value characterAtIndex:index];
+        if (character < '0' || character > '9') {
+            decimal = NO;
+        }
+    }
+    if (decimal) {
+        NSUInteger index = 0;
+        while (index < value.length && [value characterAtIndex:index] == '0') {
+            index += 1;
+        }
+        if (index < value.length) {
+            return [NSString stringWithFormat:@"{\"id\":%@}", [value substringFromIndex:index]];
+        }
+    }
+    return [NSString stringWithFormat:@"{\"game_id\":\"%@\"}", json_escape(value)];
+}
+
 - (void)dispatchRequest
 {
     if (_native_request_kind == NativeRequestNone) {
@@ -1000,24 +1091,7 @@ static NSString *BridgeScript(void)
     if (_native_request_kind == NativeRequestLaunch ||
         _native_request_kind == NativeRequestResume) {
         NSString *value = _native_request_value ?: @"";
-        NSString *body = nil;
-        BOOL decimal = value.length > 0 && [value rangeOfCharacterFromSet:
-            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
-        if (decimal) {
-            /* A decimal id is a legacy index; anything else is a stable id. */
-            NSUInteger index = 0;
-            while (index < value.length && [value characterAtIndex:index] == '0') {
-                index += 1;
-            }
-            if (index == value.length) {
-                body = @"{\"id\":1}";
-            } else {
-                body = [NSString stringWithFormat:@"{\"id\":%@}",
-                        [value substringFromIndex:index]];
-            }
-        } else {
-            body = [NSString stringWithFormat:@"{\"game_id\":\"%@\"}", json_escape(value)];
-        }
+        NSString *body = native_launch_body(value);
         if (_native_request_kind == NativeRequestLaunch) {
             [self postApi:@"/api/host/launch" body:body];
         } else {
@@ -1725,11 +1799,16 @@ static NSString *BridgeScript(void)
     if (_pending_maximized) {
         [_window zoom:nil];
     }
-    [self loadUrl];
     if (_native_request_kind != NativeRequestNone) {
-        /* The request the command line carried is dispatched once the
-         * window exists, the same way the GTK host does it. */
+        /*
+         * dispatchRequest loads the authenticated URL itself, and it is the
+         * only path that also POSTs /api/host/launch first. Loading here as
+         * well issued two page loads and cancelled the first navigation
+         * mid-flight, so the request is dispatched instead of loaded.
+         */
         [self dispatchRequest];
+    } else {
+        [self loadUrl];
     }
 }
 
@@ -1810,6 +1889,72 @@ static void print_log_tail(NSString *label, NSString *path)
     NSString *tail = [[lines subarrayWithRange:NSMakeRange(start, lines.count - start)]
                         componentsJoinedByString:@"\n"];
     fprintf(stderr, "native_host: %s:\n%s\n", label.UTF8String, tail.UTF8String);
+}
+
+/* Every URI-driven entry point funnels through parseUri, so the self test
+ * drives it exactly as a click or a command line would and compares the request
+ * it produced (requestUri renders kind and value back into a URI). */
+static BOOL selftest_uri_parser(OpenBoxHost *host)
+{
+    static const struct { const char *uri; const char *expected; } cases[] = {
+        { "openbox://launch/42", "openbox://launch/42" },
+        { "openbox://localhost/launch/42", "openbox://launch/42" },
+        { "openbox://openbox/launch/42", "openbox://launch/42" },
+        { "openbox:launch/42", "openbox://launch/42" },
+        { "OPENBOX://START", "openbox://start" },
+        { "openbox://bigbox", "openbox://bigbox" },
+        { "openbox://showgame/abc", "openbox://showgame/abc" },
+        { "openbox://search/hello%20world", "openbox://search/hello%20world" },
+        /* Rejected: a foreign scheme, a foreign authority, an empty id, and a
+         * percent-encoded control character. */
+        { "localhost://launch/42", NULL },
+        { "https://example.com/openbox", NULL },
+        { "openbox://evil.example/launch/42", NULL },
+        { "openbox://launch/", NULL },
+        { "openbox://launch/%0a", NULL },
+        { "openbox://launch/%00", NULL },
+        { "openbox://bogus", NULL },
+    };
+    BOOL ok = YES;
+    for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+        NSString *uri = [NSString stringWithUTF8String:cases[index].uri];
+        BOOL parsed = [host parseUri:uri];
+        NSString *round_trip = [host requestUri];
+        BOOL expected_rejected = cases[index].expected == NULL;
+        NSString *expected = expected_rejected
+            ? nil
+            : [NSString stringWithUTF8String:cases[index].expected];
+        BOOL matched = expected_rejected
+            ? (!parsed && round_trip == nil)
+            : (parsed && [expected isEqualToString:(round_trip ?: @"")]);
+        if (!matched) {
+            fprintf(stderr, "native_host: selftest uri %s -> %s (expected %s)\n",
+                    cases[index].uri,
+                    round_trip ? round_trip.UTF8String : "rejected",
+                    expected_rejected ? "rejected" : cases[index].expected);
+            ok = NO;
+        }
+    }
+    /* A legacy index is 1-based, so "0"/"00" are stable ids, not game #1. */
+    static const struct { const char *value; const char *expected; } bodies[] = {
+        { "42", "{\"id\":42}" },
+        { "007", "{\"id\":7}" },
+        { "0", "{\"game_id\":\"0\"}" },
+        { "00", "{\"game_id\":\"00\"}" },
+        { "abc", "{\"game_id\":\"abc\"}" },
+        { "\xd9\xa1\xd9\xa2", "{\"game_id\":\"\xd9\xa1\xd9\xa2\"}" },
+    };
+    for (size_t index = 0; index < sizeof(bodies) / sizeof(bodies[0]); index++) {
+        NSString *value = [NSString stringWithUTF8String:bodies[index].value];
+        NSString *expected = [NSString stringWithUTF8String:bodies[index].expected];
+        NSString *body = native_launch_body(value);
+        if (![expected isEqualToString:body]) {
+            fprintf(stderr, "native_host: selftest launch body for '%s' was %s\n",
+                    bodies[index].value, body.UTF8String);
+            ok = NO;
+        }
+    }
+    return ok;
 }
 
 /* The bridge gates are plain URL checks, so the self test proves them without
@@ -1912,6 +2057,10 @@ static int run_selftest(void)
             return 1;
         }
         OpenBoxHost *host = [OpenBoxHost new];
+        /* The parser and the launch body need no server or window. */
+        if (!selftest_uri_parser(host)) {
+            return 1;
+        }
         /* The self test must not touch the data directory of a running app,
          * so it boots against a scratch one. */
         NSString *data_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -1937,19 +2086,53 @@ int main(int argc, const char *argv[])
         NSString *pending_uri = nil;
         for (int index = 1; index < argc; index++) {
             NSString *argument = [NSString stringWithUTF8String:argv[index]];
+            if (argument == nil) {
+                fprintf(stderr, "native_host: argument %d is not valid UTF-8\n", index);
+                return 2;
+            }
             if ([argument isEqualToString:@"--selftest"]) {
                 selftest = YES;
                 continue;
             }
-            if ([argument isEqualToString:@"--uri"] && index + 1 < argc) {
+            if ([argument isEqualToString:@"--uri"]) {
+                /* A missing value is a usage error, not a plain window: the
+                 * Linux and Windows hosts exit 2 here. */
+                if (index + 1 >= argc) {
+                    fprintf(stderr, "native_host: --uri requires a value\n");
+                    return 2;
+                }
                 index += 1;
                 pending_uri = [NSString stringWithUTF8String:argv[index]];
+                if (pending_uri.length == 0) {
+                    /* An empty --uri is a usage error on every host. */
+                    fprintf(stderr, "native_host: --uri requires a value\n");
+                    return 2;
+                }
                 continue;
             }
-            if ([argument isEqualToString:@"--play"] && index + 1 < argc) {
+            if ([argument isEqualToString:@"--play"]) {
+                if (index + 1 >= argc) {
+                    fprintf(stderr, "native_host: --play requires a value\n");
+                    return 2;
+                }
                 index += 1;
+                NSString *play_id = [NSString stringWithUTF8String:argv[index]];
+                if (play_id.length == 0) {
+                    fprintf(stderr, "native_host: --play requires a value\n");
+                    return 2;
+                }
                 pending_uri = [NSString stringWithFormat:@"openbox://launch/%@",
-                                percent_escape([NSString stringWithUTF8String:argv[index]])];
+                                percent_escape(play_id)];
+                continue;
+            }
+            /*
+             * A protocol activation arrives as a bare `openbox:` argument
+             * (`OpenBox openbox://launch/42`). It used to be dropped, so the
+             * host booted a plain window.
+             */
+            if (argument.length > 0 &&
+                [argument rangeOfString:@"openbox:" options:NSCaseInsensitiveSearch].location == 0) {
+                pending_uri = argument;
                 continue;
             }
         }
@@ -1964,8 +2147,13 @@ int main(int argc, const char *argv[])
             return run_selftest();
         }
 
-        if (pending_uri.length > 0) {
-            [host parseUri:pending_uri];
+        if (pending_uri.length > 0 && ![host parseUri:pending_uri]) {
+            /* An unusable --uri/openbox: value must fail fast (exit 2), not
+             * boot a plain window: openbox-native.sh and openbox.cmd both
+             * report a usage error. */
+            fprintf(stderr, "native_host: rejected the deeplink '%s'\n",
+                    pending_uri.UTF8String);
+            return 2;
         }
         if (![host acquireSingleInstance]) {
             /* Another instance owns the window; it received our request. */

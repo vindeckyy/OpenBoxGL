@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 import os
+import re
 import socket
 import tempfile
 import urllib.request
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPHandler,
+    HTTPSHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 
 
 DEFAULT_MAX_DOWNLOAD = 64 * 1024 * 1024
@@ -132,6 +140,8 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
     HTTPS -> HTTP downgrades are always refused. ``https_only`` and
     ``allowed_host`` pin provider API calls to their own origin so query-string
     credentials and Authorization headers never travel to another host.
+    Credential headers are always dropped when a redirect changes origin,
+    because ``HTTPRedirectHandler`` otherwise forwards them verbatim.
     """
 
     def __init__(self, *, https_only=False, allowed_host=""):
@@ -150,7 +160,143 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self.allowed_host and (target.hostname or "").casefold() != self.allowed_host:
             raise ValueError("Redirect left the provider host.")
         assert_public_url(absolute)
-        return super().redirect_request(req, fp, code, msg, headers, absolute)
+        redirected = super().redirect_request(req, fp, code, msg, headers, absolute)
+        if redirected is not None and _origin_key(origin) != _origin_key(target):
+            _drop_credential_headers(redirected)
+        return redirected
+
+
+def _origin_key(parsed) -> tuple:
+    """(scheme, host, port) identity of a parsed URL, with default ports filled in."""
+    scheme = (parsed.scheme or "").casefold()
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, host, port
+
+
+# Credential-bearing headers that must never follow a redirect to another host.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "cookie2",
+        "www-authenticate",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-csrf-token",
+    }
+)
+_CREDENTIAL_HEADER_RE = re.compile(
+    r"(?:^|[-_])(?:auth|authorization|token|secret|password|passwd|session|"
+    r"apikey|api[-_]?key)(?:$|[-_])",
+    re.IGNORECASE,
+)
+
+
+def is_credential_header(name: str) -> bool:
+    """True when a request header carries a credential rather than metadata."""
+    lowered = str(name or "").strip().casefold()
+    if not lowered:
+        return False
+    if lowered in _CREDENTIAL_HEADERS:
+        return True
+    return bool(_CREDENTIAL_HEADER_RE.search(lowered))
+
+
+def _drop_credential_headers(request) -> None:
+    for bucket in (getattr(request, "headers", None), getattr(request, "unredirected_hdrs", None)):
+        if not bucket:
+            continue
+        for name in [key for key in bucket if is_credential_header(key)]:
+            bucket.pop(name, None)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Connect to an address validated at connect time, keeping the URL host."""
+
+    def __init__(self, host, **kwargs):
+        super().__init__(host, **kwargs)
+        # ``HTTPConnection.__init__`` stores ``socket.create_connection`` as the
+        # instance attribute ``_create_connection``, shadowing any subclass
+        # method of that name, so the pin has to be rebound afterwards.
+        self._create_connection = self._connect_pinned
+
+    def _connect_pinned(self, address, timeout, source_address):
+        return socket.create_connection(
+            (_validated_address(self.host, address[1]), self.port),
+            timeout,
+            source_address,
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS variant; TLS still validates the certificate against the URL host."""
+
+    def __init__(self, host, **kwargs):
+        super().__init__(host, **kwargs)
+        self._create_connection = self._connect_pinned
+
+    def _connect_pinned(self, address, timeout, source_address):
+        return socket.create_connection(
+            (_validated_address(self.host, address[1]), self.port),
+            timeout,
+            source_address,
+        )
+
+
+def _validated_address(host: str, port) -> str:
+    """Resolve *host* once, reject non-public answers, and return the address to dial.
+
+    Validating and dialling the same answer closes the DNS-rebinding window
+    between ``assert_public_url()`` and the connection.
+    """
+    del port  # the port on the connection object is authoritative
+    for address in _addresses_for_host(str(host or "").strip()):
+        if is_public_ip(address):
+            if address.version == 6:
+                return f"[{address}]"
+            return str(address)
+    raise ValueError("Downloads may only target public addresses.")
+
+
+def _is_proxied(request) -> bool:
+    """True when a proxy handler rewrote the request to a different endpoint."""
+    try:
+        host = urlparse(str(getattr(request, "full_url", "") or "")).hostname or ""
+    except ValueError:
+        return True
+    connection_host = str(getattr(request, "host", "") or "").split(":", 1)[0]
+    return connection_host.casefold() != host.casefold()
+
+
+class _PinnedHTTPHandler(HTTPHandler):
+    def http_open(self, request):
+        if _is_proxied(request):
+            return super().http_open(request)
+        return self.do_open(_PinnedHTTPConnection, request)
+
+
+class _PinnedHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        if _is_proxied(request):
+            return super().https_open(request)
+        return self.do_open(
+            _PinnedHTTPSConnection, request, context=self._context
+        )
+
+
+def _guarded_opener(handler: _PublicRedirectHandler):
+    """Opener that refuses private targets and pins each validated address."""
+    return build_opener(handler, _PinnedHTTPHandler(), _PinnedHTTPSHandler())
 
 
 def guarded_urlopen(request, timeout=30, *, https_only=False, allowed_host=""):
@@ -164,8 +310,7 @@ def guarded_urlopen(request, timeout=30, *, https_only=False, allowed_host=""):
         raise ValueError("The request host is not allowlisted.")
     assert_public_url(url)
     handler = _PublicRedirectHandler(https_only=https_only, allowed_host=expected_host)
-    opener = urllib.request.build_opener(handler)
-    return opener.open(request, timeout=timeout)
+    return _guarded_opener(handler).open(request, timeout=timeout)
 
 
 def provider_urlopen(request, timeout=30):

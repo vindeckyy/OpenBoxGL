@@ -169,6 +169,39 @@ class PortableResolutionTests(unittest.TestCase):
             on_disk = json.loads((data / "library.json").read_text(encoding="utf-8"))
             self.assertEqual(on_disk["games"][0]["path"], "@library/roms/a.iso")
 
+    def test_recover_and_restore_snapshot_expand_tokens_in_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rom = root / "roms" / "a.iso"
+            rom.parent.mkdir(parents=True)
+            rom.write_bytes(b"x")
+            data = self.write_library(root, [{"game_id": "g1", "name": "Game", "path": "@library/roms/a.iso"}], root)
+            primary = data / "library.json"
+            store = JsonStateStore(primary)
+            store.save(store.load())  # writes .bak + a snapshot, tokens on disk
+            on_disk = json.loads(primary.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["games"][0]["path"], "@library/roms/a.iso")
+
+            # A cold store restoring from .bak must expand the tokens before
+            # caching them, or every later read returns literals (RC-07).
+            recovered_store = JsonStateStore(primary)
+            recovered = recovered_store.recover()
+            self.assertEqual(recovered["games"][0]["path"], str(rom))
+            self.assertEqual(recovered_store.load()["games"][0]["path"], str(rom))
+
+            names = [item["name"] for item in recovered_store.snapshots()]
+            self.assertTrue(names, "no snapshot was rotated")
+            restored = recovered_store.restore_snapshot(names[0])
+            self.assertEqual(restored["games"][0]["path"], str(rom))
+            self.assertEqual(recovered_store.load()["games"][0]["path"], str(rom))
+
+            # save() with a token-bearing state expands before adopting it too.
+            token_state = json.loads(json.dumps(restored))
+            token_state["games"][0]["path"] = "@library/roms/a.iso"
+            saved = recovered_store.save(token_state)
+            self.assertEqual(saved["games"][0]["path"], str(rom))
+            self.assertEqual(recovered_store.load()["games"][0]["path"], str(rom))
+
     def test_a_missing_library_root_is_reported_rather_than_guessed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

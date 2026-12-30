@@ -110,6 +110,31 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(restored)
             self.assertTrue((hi / "pacman.hi").is_file())
 
+    def test_highscore_import_refuses_a_blank_path_and_foreign_files(self):
+        """An omitted path used to resolve to the server CWD (`.`) and copy every file."""
+        game = {"name": "Pac-Man", "path": "/roms/pacman.zip", "rom_name": "pacman"}
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            for blank in ("", "   ", None):
+                with self.assertRaises(ValueError):
+                    import_highscores(game, blank, home=home)
+            with self.assertRaises(ValueError):
+                import_highscores(game, "relative/highscores", home=home)
+            with self.assertRaises(ValueError):
+                import_highscores(game, str(home / "missing"), home=home)
+
+            bundle = home / "bundle"
+            bundle.mkdir()
+            (bundle / "pacman.hi").write_bytes(b"score")
+            (bundle / "notes.txt").write_text("not a high score", encoding="utf-8")
+            (bundle / "id_rsa").write_text("private", encoding="utf-8")
+            restored = import_highscores(game, str(bundle), home=home)
+            self.assertEqual(len(restored), 1)
+            self.assertTrue((home / ".mame/hi/pacman.hi").is_file())
+            # No manifest: only `.hi` files are eligible, never every regular file.
+            copied = sorted(path.name for path in (home / ".mame/hi").iterdir())
+            self.assertEqual(copied, ["pacman.hi"])
+
     def test_emumovies_compatibility_delegates_to_provider(self):
         game = {"name": "Rock & Roll Racing: Deluxe", "platform": "SNES"}
         with TemporaryDirectory() as directory:

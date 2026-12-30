@@ -149,6 +149,45 @@ class DuplicatesPureTests(unittest.TestCase):
         self.assertEqual(sorted(entry["name"] for entry in trashed), ["Quake", "Quake (USA)"])
 
 
+    def test_apply_merge_keeps_the_kept_game_in_manual_playlists(self):
+        """PP-39: two rows shared a game_id, so removing it emptied the playlist."""
+        state = {
+            "history": [],
+            "playlists": [
+                {"id": "p1", "name": "Favorites", "type": "manual", "members": ["same", "other"]},
+                {"id": "p2", "name": "Smart", "type": "smart", "members": ["same"]},
+            ],
+            "games": [
+                {"game_id": "same", "name": "One", "platform": "PC", "path": "/roms/a"},
+                {"game_id": "same", "name": "Two", "platform": "PC", "path": "/roms/b"},
+            ],
+        }
+
+        result = apply_merge(state, [0, 1])
+
+        self.assertEqual(result["merged"], 1)
+        self.assertEqual(1, len(state["games"]))
+        self.assertEqual(["same", "other"], state["playlists"][0]["members"])
+        self.assertEqual(["same"], state["playlists"][1]["members"])
+
+    def test_apply_merge_remaps_a_duplicate_only_playlist_entry(self):
+        # A playlist that held only the absorbed row keeps a member: the entry is
+        # remapped onto the kept game instead of dropping out of the playlist.
+        state = {
+            "history": [],
+            "playlists": [{"id": "p1", "name": "Mix", "type": "manual", "members": ["decoy", "elsewhere"]}],
+            "games": [
+                {"game_id": "keep", "name": "One", "platform": "PC", "path": "/roms/a"},
+                {"game_id": "decoy", "name": "Two", "platform": "PC", "path": "/roms/b"},
+            ],
+        }
+
+        apply_merge(state, [0, 1])
+
+        self.assertEqual(["keep", "elsewhere"], state["playlists"][0]["members"])
+        self.assertEqual(1, len(state["games"]))
+
+
 class DuplicatesRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

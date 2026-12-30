@@ -25,12 +25,12 @@ pub use defs::{
     AMBIGUOUS_DISC_EXTENSIONS, Adapter, LaunchPlan, RETROARCH_CORE_CHOICE_KEY,
     RETROARCH_CORE_TOKEN, RETROARCH_FLATPAK_APP_ID, StateConfig, adapter_executable,
     apply_core_override, build_adapter_argv, build_emulators_map, build_platform_by_extension,
-    build_platform_emulators, definition_search_dirs, detect_adapter_for_platform,
-    detect_adapter_prefix, find_adapter, flatpak_core_path, installed_retroarch_cores,
-    list_scan_configs, load_adapters, load_adapters_from_dirs, load_definitions, load_registry,
-    merge_profiles_from_definitions, normalize_adapter, parse_yaml_def,
-    platform_options_for_extension, resolve_launch, resolved_startup_args, save_scan_config,
-    scan_folder, valid_core_name,
+    build_platform_emulators, core_path_from_startup_args, definition_search_dirs,
+    detect_adapter_for_platform, detect_adapter_prefix, find_adapter, flatpak_core_path,
+    installed_retroarch_cores, list_scan_configs, load_adapters, load_adapters_from_dirs,
+    load_definitions, load_registry, match_extension, merge_profiles_from_definitions,
+    normalize_adapter, parse_yaml_def, platform_options_for_extension, resolve_launch,
+    resolved_startup_args, save_scan_config, scan_folder, stem_for_extension, valid_core_name,
 };
 pub use launch_engine::{
     LaunchOptions, cmd_fingerprint, control_game_session, reap_sessions_for_shutdown,
@@ -73,6 +73,89 @@ mod tests {
         assert!(argv.contains(&"-rompath".to_owned()));
         assert!(argv.contains(&"/roms/arcade".to_owned()));
         assert_eq!(argv.last().unwrap(), "pacman");
+    }
+
+    // PP-26: definitions spell their core as `{retroarch_core}`, so the core
+    // path has to be derived from the token or health reports every adapter green.
+    #[test]
+    fn retroarch_core_token_resolves_to_a_real_core_path() {
+        assert_eq!(
+            core_path_from_startup_args(
+                &[
+                    "-L".to_owned(),
+                    RETROARCH_CORE_TOKEN.to_owned(),
+                    "{path}".to_owned()
+                ],
+                "snes9x_libretro.so"
+            )
+            .as_deref(),
+            Some(
+                format!(
+                    "{}snes9x_libretro.so",
+                    openbox_platform::libretro_system_core_dir()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            core_path_from_startup_args(
+                &["-L".to_owned(), "/opt/cores/x_libretro.so".to_owned()],
+                ""
+            )
+            .as_deref(),
+            Some("/opt/cores/x_libretro.so")
+        );
+        assert!(core_path_from_startup_args(&["{path}".to_owned()], "").is_none());
+        assert!(
+            core_path_from_startup_args(
+                &["-L".to_owned(), RETROARCH_CORE_TOKEN.to_owned()],
+                "../evil.so"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn every_bundled_retroarch_adapter_has_a_core_path() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let adapters = load_adapters(repo_root, None);
+        let retroarch: Vec<_> = adapters
+            .iter()
+            .filter(|a| a.adapter_id.starts_with("retroarch-"))
+            .collect();
+        assert!(!retroarch.is_empty());
+        for adapter in retroarch {
+            let core = adapter
+                .core_path
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} has no core_path", adapter.adapter_id));
+            assert!(core.ends_with(".so") || core.ends_with(".dylib"), "{core}");
+        }
+
+        // Health follows the file system: a missing core is never reported green.
+        let reg = load_registry(repo_root, None, true);
+        for row in reg["adapters"].as_array().unwrap() {
+            if !row["adapter_id"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("retroarch-")
+            {
+                continue;
+            }
+            let core = row["core_path"].as_str().unwrap_or_else(|| {
+                panic!("{} reported health without core_path", row["adapter_id"])
+            });
+            assert_eq!(
+                row["core_ok"].as_bool().unwrap(),
+                Path::new(core).is_file(),
+                "{}",
+                row["adapter_id"]
+            );
+        }
     }
 
     #[test]

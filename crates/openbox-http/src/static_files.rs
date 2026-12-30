@@ -22,7 +22,11 @@ use crate::middleware::{api_error_response, apply_security_headers, bytes_respon
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-fn etag_matches(header_val: &str, expected: &str) -> bool {
+/// Does an `If-None-Match` header value revalidate `expected`?
+///
+/// Handles weak validators (`W/"..."`), comma-separated lists and `*`, which a plain
+/// string comparison misses.
+pub(crate) fn etag_matches(header_val: &str, expected: &str) -> bool {
     fn strip_weak(s: &str) -> &str {
         let t = s.trim();
         t.strip_prefix("W/")

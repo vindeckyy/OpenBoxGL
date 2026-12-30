@@ -140,6 +140,33 @@ def downgrade_pins_for_deleted_moment(state: dict, game_id: str, moment_id: str)
     return changed
 
 
+def drop_pins_for_deleted_game(state: dict, game_id: str) -> bool:
+    """Drop every pin that references a game that left the library.
+
+    Reads already degrade gracefully (unknown ids are filtered), but the stale pin
+    survived on disk until the next pin mutation and `continue_shelf.revision` never
+    moved, so clients could not tell the shelf had changed (RH-21).
+    """
+    target = str(game_id or "").strip()
+    if not target:
+        return False
+    ui = state.get("ui_state") if isinstance(state, dict) else None
+    cs = ui.get("continue_shelf") if isinstance(ui, dict) else None
+    if not isinstance(cs, dict) or not isinstance(cs.get("pins"), list):
+        return False
+    before = len(cs["pins"])
+    kept = []
+    for pin in cs["pins"]:
+        if isinstance(pin, dict) and str(pin.get("game_id") or "").strip() == target:
+            continue
+        kept.append(pin)
+    if len(kept) == before:
+        return False
+    cs["pins"] = kept
+    cs["revision"] = int(cs.get("revision") or 0) + 1
+    return True
+
+
 def _parse_pin_request(payload) -> dict:
     body = payload if isinstance(payload, dict) else {}
     raw_action = body.get("action")

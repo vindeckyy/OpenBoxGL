@@ -36,6 +36,7 @@ PLATFORM_BY_EXTENSION_EXTRA = {
 
 from pkg.parity.parity_emulator_defs import PLATFORM_EMULATORS as _PLATFORM_EMULATORS  # noqa: E402
 from pkg.parity.parity_emulator_defs import _parse_yaml  # noqa: E402
+from pkg.parity.parity_emulator_defs import match_extension  # noqa: E402
 
 PLATFORM_EMULATORS = _PLATFORM_EMULATORS
 
@@ -305,9 +306,10 @@ def _parallel_scandir(
                                         seen_dirs.add(real_path)
                                         child_dirs.append(entry.path)
                             elif entry.is_file(follow_symlinks=True):
-                                name = entry.name
-                                idx = name.rfind(".")
-                                if idx != -1 and name[idx:].casefold() in ext_set:
+                                # The longest declared suffix wins, so an
+                                # exported PICO-8 cartridge matches ".p8.png"
+                                # while a cover image does not match ".png".
+                                if match_extension(entry.name, ext_set):
                                     child_files.append(Path(entry.path))
                         except OSError:
                             continue
@@ -370,7 +372,8 @@ def _sheet_platform(
                 parse_cue(current) if current.suffix.casefold() == ".cue" else parse_m3u(current)
             )
         for target in current_targets:
-            mapped = platform_map.get(target.suffix.casefold())
+            matched = match_extension(target.name, platform_map)
+            mapped = platform_map.get(matched) if matched else None
             if mapped and target.suffix.casefold() not in (".cue", ".m3u"):
                 return mapped
             if target.suffix.casefold() in (".cue", ".m3u"):
@@ -446,8 +449,12 @@ def import_multi_platform(
             name = base
         else:
             path = group[0]
-            name = display_name_for_file(path.stem)
-        platform = platform_map.get(path.suffix.lower(), "Imported")
+            # Drop the whole matched suffix: "game.p8.png" is "game", not
+            # "game.p8" (stem only removes the last component).
+            matched = match_extension(path.name, platform_map)
+            stem = path.name[: len(path.name) - len(matched)] if matched else path.stem
+            name = display_name_for_file(stem)
+        platform = platform_map.get(match_extension(path.name, platform_map) or "", "Imported")
         # A sheet names a disc, but the emulator that matters is the one for
         # a file it points at: "Disc image" recommends nothing, so a sheet left
         # on it offers the user no suggestion. The group cannot be trusted for

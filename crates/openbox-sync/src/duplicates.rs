@@ -526,6 +526,40 @@ pub fn apply_merge(
         .unwrap_or_default();
     dup_indexes.sort_by(|a, b| b.cmp(a));
 
+    // A playlist reference to an absorbed duplicate now means the kept game, so
+    // removing it outright took the surviving game out of every manual playlist.
+    let primary_keys: HashSet<String> = {
+        let mut keys = HashSet::new();
+        if let Some(primary) = state
+            .get("games")
+            .and_then(Value::as_array)
+            .and_then(|g| g.get(primary_index))
+        {
+            if let Some(gid) = primary
+                .get("game_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                keys.insert(gid.to_owned());
+            }
+            if let Some(id_n) = primary.get("id").and_then(Value::as_i64) {
+                keys.insert(id_n.to_string());
+            }
+        }
+        keys
+    };
+    let primary_ref = state
+        .get("games")
+        .and_then(Value::as_array)
+        .and_then(|g| g.get(primary_index))
+        .and_then(|primary| primary.get("game_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| primary_keys.iter().next().cloned())
+        .unwrap_or_default();
+
     let mut trashed = Vec::new();
     for &idx in &dup_indexes {
         let game = match state
@@ -560,13 +594,24 @@ pub fn apply_merge(
                     continue;
                 }
                 if let Some(members) = pl.get_mut("members").and_then(Value::as_array_mut) {
-                    members.retain(|m| {
-                        let s = match m {
+                    let mut kept: Vec<Value> = Vec::with_capacity(members.len());
+                    let mut seen: HashSet<String> = HashSet::new();
+                    for member in members.iter() {
+                        let mut text = match member {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        !member_keys.contains(&s)
-                    });
+                        let mut value = member.clone();
+                        if member_keys.contains(&text) && !primary_keys.contains(&text) {
+                            text = primary_ref.clone();
+                            value = Value::String(primary_ref.clone());
+                        }
+                        if text.is_empty() || !seen.insert(text) {
+                            continue;
+                        }
+                        kept.push(value);
+                    }
+                    *members = kept;
                 }
             }
         }
@@ -608,4 +653,58 @@ pub fn apply_merge(
         "undo": "trash",
         "changed_fields": plan["changed_fields"],
     }))
+}
+
+#[cfg(test)]
+mod playlist_merge_tests {
+    use super::*;
+
+    fn game(game_id: &str, name: &str, path: &str) -> Value {
+        json!({
+            "game_id": game_id,
+            "name": name,
+            "platform": "PC",
+            "path": path,
+        })
+    }
+
+    // PP-39: `_identity_groups` maps two rows that share one `game_id`, and
+    // removing that value from every manual playlist took the kept game with it.
+    #[test]
+    fn a_merge_keeps_the_kept_game_in_manual_playlists() {
+        let mut state = json!({
+            "history": [],
+            "playlists": [
+                {"id": "p1", "name": "Favorites", "type": "manual", "members": ["same", "other"]},
+                {"id": "p2", "name": "Smart", "type": "smart", "members": ["same"]},
+            ],
+            "games": [game("same", "One", "/roms/a"), game("same", "Two", "/roms/b")],
+        });
+
+        let result = apply_merge(&mut state, &[0, 1], None).expect("merge");
+
+        assert_eq!(result["merged"], json!(1));
+        assert_eq!(state["games"].as_array().map(Vec::len), Some(1));
+        assert_eq!(state["playlists"][0]["members"], json!(["same", "other"]));
+        assert_eq!(state["playlists"][1]["members"], json!(["same"]));
+    }
+
+    #[test]
+    fn a_merge_remaps_a_duplicate_only_playlist_entry() {
+        let mut state = json!({
+            "history": [],
+            "playlists": [
+                {"id": "p1", "name": "Mix", "type": "manual", "members": ["decoy", "elsewhere"]},
+            ],
+            "games": [game("keep", "One", "/roms/a"), game("decoy", "Two", "/roms/b")],
+        });
+
+        apply_merge(&mut state, &[0, 1], None).expect("merge");
+
+        assert_eq!(
+            state["playlists"][0]["members"],
+            json!(["keep", "elsewhere"])
+        );
+        assert_eq!(state["games"].as_array().map(Vec::len), Some(1));
+    }
 }

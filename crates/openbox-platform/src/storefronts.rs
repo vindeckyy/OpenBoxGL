@@ -80,10 +80,14 @@ pub fn windows_registry_tree(
 #[cfg(windows)]
 mod windows_reg_impl {
     use std::collections::BTreeMap;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
         REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     };
+
+    /// Upper bound for a single registry value we are willing to read.
+    const MAX_REG_VALUE_BYTES: usize = 1024 * 1024;
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -96,13 +100,16 @@ mod windows_reg_impl {
             _ => return BTreeMap::new(),
         };
         let path_w = to_wide(path);
+        // Both registry views are merged: 32-bit installers (GOG, EA, Ubisoft)
+        // write under WOW6432Node only, so returning after the 64-bit view lost
+        // every one of their games. 64-bit entries win; 32-bit fills the gaps.
+        let mut tree: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
             let mut key: HKEY = std::ptr::null_mut();
             let rc = unsafe { RegOpenKeyExW(hive, path_w.as_ptr(), 0, KEY_READ | view, &mut key) };
             if rc != 0 {
                 continue;
             }
-            let mut tree = BTreeMap::new();
             let mut idx = 0u32;
             loop {
                 let mut name_buf = [0u16; 256];
@@ -137,27 +144,47 @@ mod windows_reg_impl {
                     let mut vname_buf = [0u16; 256];
                     let mut vname_len = vname_buf.len() as u32;
                     let mut vtype = 0u32;
-                    let mut data_buf = [0u8; 4096];
-                    let mut data_len = data_buf.len() as u32;
-                    let vrc = unsafe {
-                        RegEnumValueW(
-                            sub_key,
-                            vidx,
-                            vname_buf.as_mut_ptr(),
-                            &mut vname_len,
-                            std::ptr::null_mut(),
-                            &mut vtype,
-                            data_buf.as_mut_ptr(),
-                            &mut data_len,
-                        )
+                    // A value larger than the initial buffer reports
+                    // ERROR_MORE_DATA. Retrying with a bigger buffer keeps the
+                    // remaining values of this subkey enumerable instead of
+                    // silently dropping InstallLocation/DisplayName (RC-11).
+                    let mut data_buf = vec![0u8; 4096];
+                    let vrc = loop {
+                        let mut data_len = data_buf.len() as u32;
+                        let rc = unsafe {
+                            RegEnumValueW(
+                                sub_key,
+                                vidx,
+                                vname_buf.as_mut_ptr(),
+                                &mut vname_len,
+                                std::ptr::null_mut(),
+                                &mut vtype,
+                                data_buf.as_mut_ptr(),
+                                &mut data_len,
+                            )
+                        };
+                        if rc == ERROR_MORE_DATA && data_buf.len() < MAX_REG_VALUE_BYTES {
+                            let grown = (data_buf.len() * 2).min(MAX_REG_VALUE_BYTES);
+                            data_buf.resize(grown, 0);
+                            vname_len = vname_buf.len() as u32;
+                            continue;
+                        }
+                        break (rc, data_len);
                     };
-                    if vrc != 0 {
+                    let (vrc, data_len) = vrc;
+                    if vrc == ERROR_NO_MORE_ITEMS {
                         break;
                     }
                     vidx += 1;
+                    if vrc != 0 {
+                        // Unreadable/oversized value: skip it, never abandon
+                        // the rest of the subkey.
+                        continue;
+                    }
                     let vname = String::from_utf16_lossy(&vname_buf[..vname_len as usize]);
                     if vtype == REG_SZ || vtype == REG_EXPAND_SZ {
-                        let (chunks, _) = data_buf[..data_len as usize].as_chunks::<2>();
+                        let end = (data_len as usize).min(data_buf.len());
+                        let (chunks, _) = data_buf[..end].as_chunks::<2>();
                         let u16s: Vec<u16> = chunks
                             .iter()
                             .map(|&c| u16::from_le_bytes(c))
@@ -167,11 +194,13 @@ mod windows_reg_impl {
                     }
                 }
                 unsafe { RegCloseKey(sub_key) };
-                tree.insert(sub_name, vals);
+                let slot = tree.entry(sub_name).or_default();
+                for (value_name, value) in vals {
+                    slot.entry(value_name).or_insert(value);
+                }
             }
             unsafe { RegCloseKey(key) };
-            return tree;
         }
-        BTreeMap::new()
+        tree
     }
 }

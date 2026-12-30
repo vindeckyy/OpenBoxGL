@@ -86,6 +86,39 @@ class SyncHttpTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body["error"], "Unauthorized")
 
+    def test_apply_rotates_its_own_recovery_snapshots_only(self):
+        """`keep=3` in the shared backups folder used to wipe the user's backups."""
+        from pkg.parity.parity_library_sync import make_event
+
+        backups = self.openbox.DATA.parent / "backups"
+        backups.mkdir(parents=True, exist_ok=True)
+        user_backups = []
+        for index in range(5):
+            path = backups / f"OpenBoxBackup-2026-01-0{index + 1}-00-00-00-000000.zip"
+            path.write_bytes(b"PK\x03\x04user-backup")
+            user_backups.append(path)
+
+        for index in range(4):
+            event = make_event(
+                device_id="remote",
+                sequence=index + 1,
+                sync_key=f"game:g{index}",
+                catalog={"game_id": f"g{index}", "name": f"Game {index}"},
+            )
+            status, payload = self.post("/api/v2/library/sync/preview", {"events": [event]})
+            self.assertEqual(status, 200)
+            status, result = self.post("/api/v2/library/sync/apply", {"plan": payload})
+            self.assertEqual(status, 200, result)
+            self.assertTrue(result["recovery_backup"].startswith("OpenBoxSyncRecovery-"))
+
+        # Every user backup survives four applies.
+        for path in user_backups:
+            self.assertTrue(path.exists(), f"{path.name} was pruned by sync/apply")
+        # The recovery snapshots rotate among themselves, three deep.
+        recovery = sorted((backups / "sync-recovery").glob("OpenBoxSyncRecovery-*.zip"))
+        self.assertLessEqual(len(recovery), 3)
+        self.assertGreaterEqual(len(recovery), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

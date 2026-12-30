@@ -28,6 +28,97 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn load_readonly_leaves_a_clean_v7_library_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("library.json");
+        JsonStateStore::new(&primary)
+            .save(&openbox_core::default_state())
+            .unwrap();
+        let bytes_before = std::fs::read(&primary).unwrap();
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&primary).unwrap().ino()
+        };
+
+        // A cold store (empty cache) must not rewrite or rotate anything just
+        // because library.json omits the mirrored `active_sessions` key.
+        let fresh = JsonStateStore::new(&primary);
+        let snapshots_before = fresh.snapshots().len();
+        let state = fresh.load_readonly().unwrap();
+        assert_eq!(
+            state
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64),
+            Some(u64::from(openbox_core::STATE_SCHEMA_VERSION))
+        );
+        assert!(state.get("active_sessions").is_some());
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes_before);
+        assert_eq!(fresh.snapshots().len(), snapshots_before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&primary).unwrap().ino(), inode_before);
+        }
+    }
+
+    #[test]
+    fn portable_tokens_are_expanded_after_recover_and_restore_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("library.json");
+        let library_root = dir.path().join("library");
+        std::fs::create_dir_all(library_root.join("roms")).unwrap();
+        let rom = library_root.join("roms").join("chrono.sfc");
+        std::fs::write(&rom, b"snes").unwrap();
+
+        let mut state = openbox_core::default_state();
+        // `sync_envelope` derives these from settings.
+        state["settings"]["path_mode"] = json!("portable");
+        state["settings"]["library_root"] = json!(library_root.to_string_lossy());
+        state["games"] = json!([{
+            "game_id": "g1",
+            "name": "Chrono Trigger",
+            "platform": "SNES",
+            "path": rom.to_string_lossy(),
+        }]);
+        let store = JsonStateStore::new(&primary);
+        store.save(&state).unwrap();
+        // On disk the game path is portable; in memory it stays absolute.
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["games"][0]["path"],
+            json!("@library/roms/chrono.sfc")
+        );
+
+        // recover() from the .bak must not seed the cache with raw tokens.
+        let recovered = store.recover().unwrap();
+        assert_eq!(recovered["games"][0]["path"], json!(rom.to_string_lossy()));
+        let loaded = store.load_readonly().unwrap();
+        assert_eq!(loaded["games"][0]["path"], json!(rom.to_string_lossy()));
+
+        // restore_snapshot() has the same obligation.
+        let snapshot_name = store
+            .snapshots()
+            .first()
+            .and_then(|snap| snap.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .expect("save() should leave at least one snapshot");
+        let restored = store.restore_snapshot(&snapshot_name).unwrap();
+        assert_eq!(restored["games"][0]["path"], json!(rom.to_string_lossy()));
+        let loaded = store.load_readonly().unwrap();
+        assert_eq!(loaded["games"][0]["path"], json!(rom.to_string_lossy()));
+        // save() with a token-bearing state expands before caching as well.
+        let mut token_state = restored.clone();
+        token_state["games"][0]["path"] = json!("@library/roms/chrono.sfc");
+        let saved = store.save(&token_state).unwrap();
+        assert_eq!(saved["games"][0]["path"], json!(rom.to_string_lossy()));
+        let loaded = store.load_readonly().unwrap();
+        assert_eq!(loaded["games"][0]["path"], json!(rom.to_string_lossy()));
+    }
+
+    #[test]
     fn json_store_roundtrip_snapshots_and_schema_v6_migration() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("library.json");

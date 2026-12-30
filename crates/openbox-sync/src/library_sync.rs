@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::saves::{expand_user_path, set_mode};
+use crate::saves::{expand_user_path, libc_o_nofollow, set_mode};
 
 pub const SYNC_METADATA_KEY: &str = "library_sync";
 pub const SYNC_FORMAT: i64 = 3;
@@ -618,38 +618,50 @@ pub fn validate_event_set(
         }
     }
 
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    fn visit(
-        ident: &str,
-        combined: &HashMap<String, Value>,
-        visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
-    ) -> Result<(), SyncError> {
-        if visiting.contains(ident) {
-            return Err(SyncError::Validation(
-                "Event DAG contains a cycle.".to_owned(),
-            ));
+    // An explicit stack, not recursion: a long causal chain overflows the thread
+    // stack in the middle of a request, and MAX_EVENTS allows 50,000 links.
+    // `state` is 0 unvisited, 1 on the current path, 2 finished.
+    let parents_of: HashMap<&str, Vec<&str>> = combined
+        .iter()
+        .map(|(key, event)| {
+            let parents = event["parents"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<&str>>())
+                .unwrap_or_default();
+            (key.as_str(), parents)
+        })
+        .collect();
+    let mut state: HashMap<&str, u8> = combined.keys().map(|k| (k.as_str(), 0u8)).collect();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
+    for root in combined.keys() {
+        if state.get(root.as_str()).copied().unwrap_or(0) == 2 {
+            continue;
         }
-        if visited.contains(ident) {
-            return Ok(());
-        }
-        visiting.insert(ident.to_owned());
-        if let Some(ev) = combined.get(ident)
-            && let Some(parents) = ev["parents"].as_array()
-        {
-            for p in parents {
-                if let Some(pid) = p.as_str() {
-                    visit(pid, combined, visiting, visited)?;
+        state.insert(root.as_str(), 1);
+        stack.push((root.as_str(), 0));
+        while let Some(&(ident, index)) = stack.last() {
+            let parents = parents_of.get(ident).map(Vec::as_slice).unwrap_or(&[]);
+            if index < parents.len() {
+                let parent = parents[index];
+                if let Some(entry) = stack.last_mut() {
+                    entry.1 = index + 1;
                 }
+                match state.get(parent).copied().unwrap_or(2) {
+                    1 => {
+                        return Err(SyncError::Validation(
+                            "Event DAG contains a cycle.".to_owned(),
+                        ));
+                    }
+                    2 => continue,
+                    _ => {}
+                }
+                state.insert(parent, 1);
+                stack.push((parent, 0));
+            } else {
+                state.insert(ident, 2);
+                stack.pop();
             }
         }
-        visiting.remove(ident);
-        visited.insert(ident.to_owned());
-        Ok(())
-    }
-    for ident in combined.keys() {
-        visit(ident, &combined, &mut visiting, &mut visited)?;
     }
     Ok(result_order
         .into_iter()
@@ -677,6 +689,49 @@ pub fn sync_folder(folder: &str, create: bool) -> Result<PathBuf, SyncError> {
     Ok(target)
 }
 
+/// Read one event file without following a symlink or a device.
+///
+/// A synced folder is not trusted input: a symlink `<hash>.json -> /dev/zero`
+/// reports a length of 0, so a size check on the metadata passes and a plain
+/// read streams until the process runs out of memory. `O_NOFOLLOW`, a
+/// regular-file check, and a capped read close both routes.
+fn read_event_bytes(path: &Path) -> Result<Vec<u8>, SyncError> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| SyncError::Validation(format!("Sync event cannot be read: {fname}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| SyncError::Validation(format!("Sync event cannot be read: {fname}")))?;
+    if !meta.file_type().is_file() {
+        return Err(SyncError::Validation(format!(
+            "Sync event is not a regular file: {fname}"
+        )));
+    }
+    if meta.len() as usize > MAX_EVENT_BYTES {
+        return Err(SyncError::Validation(format!(
+            "Sync event is too large: {fname}"
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_EVENT_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| SyncError::Validation(format!("Invalid sync event file: {fname}")))?;
+    if raw.len() > MAX_EVENT_BYTES {
+        return Err(SyncError::Validation(format!(
+            "Sync event is too large: {fname}"
+        )));
+    }
+    Ok(raw)
+}
+
 pub fn write_event(folder: &str, event: &Value) -> Result<PathBuf, SyncError> {
     let checked = validate_event(event)?;
     let eid = checked["event_id"].as_str().unwrap_or("");
@@ -688,13 +743,18 @@ pub fn write_event(folder: &str, event: &Value) -> Result<PathBuf, SyncError> {
         .join(format!("{eid}.json"));
     let mut encoded = canonical_json(&checked);
     encoded.push(b'\n');
+    if target
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(SyncError::Validation(format!(
+            "Sync event path is a symlink: {}",
+            target.display()
+        )));
+    }
     if target.exists() {
-        let raw = fs::read_to_string(&target).map_err(|_| {
-            SyncError::Validation(format!(
-                "Existing event cannot be replaced: {}",
-                target.display()
-            ))
-        })?;
+        let raw = String::from_utf8_lossy(&read_event_bytes(&target)?).into_owned();
         let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
             SyncError::Validation(format!(
                 "Existing event cannot be replaced: {}",
@@ -756,10 +816,14 @@ pub fn write_event(folder: &str, event: &Value) -> Result<PathBuf, SyncError> {
 pub fn read_events(folder: &str) -> Result<Vec<Value>, SyncError> {
     let target = sync_folder(folder, false)?;
     let events_dir = target.join(EVENT_DIRECTORY);
-    if !events_dir.exists() {
+    let events_dir_is_symlink = events_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !events_dir.exists() && !events_dir_is_symlink {
         return Ok(Vec::new());
     }
-    if !events_dir.is_dir() {
+    if events_dir_is_symlink || !events_dir.is_dir() {
         return Err(SyncError::Folder(format!(
             "Sync event directory is not a directory: {}",
             events_dir.display()
@@ -780,16 +844,8 @@ pub fn read_events(folder: &str) -> Result<Vec<Value>, SyncError> {
     let mut events = Vec::with_capacity(paths.len());
     for path in paths {
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let meta = fs::metadata(&path)
-            .map_err(|_| SyncError::Validation(format!("Invalid sync event file: {fname}")))?;
-        if meta.len() as usize > MAX_EVENT_BYTES {
-            return Err(SyncError::Validation(format!(
-                "Sync event is too large: {fname}"
-            )));
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|_| SyncError::Validation(format!("Invalid sync event file: {fname}")))?;
-        let payload: Value = serde_json::from_str(&raw)
+        let raw = read_event_bytes(&path)?;
+        let payload: Value = serde_json::from_slice(&raw)
             .map_err(|_| SyncError::Validation(format!("Invalid sync event file: {fname}")))?;
         let checked = validate_event(&payload)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -1090,7 +1146,27 @@ pub fn bootstrap_local_catalog(
         .and_then(Value::as_bool)
         == Some(true);
 
-    if already_bootstrapped {
+    // A journal may already exist while `catalog_bootstrapped` is unset: the
+    // journal is on by default, so a library migrated from v6 -- or one where a
+    // single game was edited -- arrives with events but no marker. Returning
+    // early there published only the journalled games and silently dropped every
+    // other one, so the head baseline is reconciled in both cases.
+    let has_journal = state
+        .get(SYNC_METADATA_KEY)
+        .map(|m| {
+            let ev_nonempty = m
+                .get("events")
+                .and_then(Value::as_object)
+                .is_some_and(|o| !o.is_empty());
+            let hd_nonempty = m
+                .get("heads")
+                .and_then(Value::as_object)
+                .is_some_and(|o| !o.is_empty());
+            ev_nonempty || hd_nonempty
+        })
+        .unwrap_or(false);
+
+    if already_bootstrapped || has_journal {
         let baseline_res: Result<Vec<Value>, SyncError> = (|| {
             let meta = metadata_mut(state)?;
             let events = state_event_map(meta)?;
@@ -1121,6 +1197,7 @@ pub fn bootstrap_local_catalog(
         match baseline_res.and_then(|b| record_local_changes(state, &b, &games, now, device)) {
             Ok(res) => {
                 if let Ok(m) = metadata_mut(state) {
+                    m.insert("catalog_bootstrapped".into(), Value::Bool(true));
                     m.remove("error");
                 }
                 return res;
@@ -1135,32 +1212,6 @@ pub fn bootstrap_local_catalog(
                 return json!({"events": [], "outbox": outbox, "changed": 0, "error": err.to_string()});
             }
         }
-    }
-
-    let has_existing = state
-        .get(SYNC_METADATA_KEY)
-        .map(|m| {
-            let ev_nonempty = m
-                .get("events")
-                .and_then(Value::as_object)
-                .is_some_and(|o| !o.is_empty());
-            let hd_nonempty = m
-                .get("heads")
-                .and_then(Value::as_object)
-                .is_some_and(|o| !o.is_empty());
-            ev_nonempty || hd_nonempty
-        })
-        .unwrap_or(false);
-    if has_existing {
-        if let Ok(m) = metadata_mut(state) {
-            m.insert("catalog_bootstrapped".into(), Value::Bool(true));
-        }
-        let outbox = state
-            .get(SYNC_METADATA_KEY)
-            .and_then(|m| m.get("outbox"))
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        return json!({"events": [], "outbox": outbox, "changed": 0});
     }
 
     match record_local_changes(state, &[], &games, now, device) {
@@ -2349,6 +2400,222 @@ mod apply_sync_tests {
         assert_eq!(
             outbox_after, outbox_before,
             "a fast-forward must not enqueue a synthetic merge event"
+        );
+    }
+}
+
+#[cfg(test)]
+mod transport_safety_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-library-sync-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn event() -> Value {
+        make_event(
+            "device-a",
+            1,
+            "game:g1",
+            &[],
+            Some(&json!({"game_id": "g1", "name": "Quake"})),
+            false,
+            Some("2026-01-01T00:00:00+00:00"),
+        )
+        .expect("event")
+    }
+
+    // PP-34: a link to /dev/zero reports length 0, so a stat-based size check
+    // passes and a plain read runs until the process dies.
+    #[test]
+    fn a_symlinked_event_file_is_refused_not_read() {
+        let dir = temp_dir("symlink-event");
+        let written = write_event(dir.to_str().unwrap(), &event()).expect("write");
+        let events_dir = written.parent().expect("events dir");
+
+        let link = events_dir.join(format!("{}.json", "a".repeat(64)));
+        std::os::unix::fs::symlink("/dev/zero", &link).expect("symlink");
+        let error = read_events(dir.to_str().unwrap()).expect_err("a device link must be refused");
+        assert!(
+            error.to_string().contains("cannot be read")
+                || error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "the source link is left intact"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_symlinked_event_directory_is_refused() {
+        let dir = temp_dir("symlink-dir");
+        let written = write_event(dir.to_str().unwrap(), &event()).expect("write");
+        let events_dir = written.parent().expect("events dir").to_path_buf();
+        let moved = dir.join("events-moved");
+        fs::rename(&events_dir, &moved).expect("move events dir");
+        std::os::unix::fs::symlink(&moved, &events_dir).expect("symlink");
+
+        let error =
+            read_events(dir.to_str().unwrap()).expect_err("a directory link must be refused");
+        assert!(
+            error.to_string().contains("not a directory"),
+            "unexpected error: {error}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_symlinked_event_target_is_never_published_through() {
+        let dir = temp_dir("symlink-target");
+        let outside = temp_dir("symlink-outside");
+        let outside_file = outside.join("outside.json");
+        fs::write(&outside_file, "{}").expect("seed outside");
+        let written = write_event(dir.to_str().unwrap(), &event()).expect("write");
+        fs::remove_file(&written).expect("remove event");
+        std::os::unix::fs::symlink(&outside_file, &written).expect("symlink");
+
+        let error = write_event(dir.to_str().unwrap(), &event())
+            .expect_err("a symlink target must be refused");
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).expect("read outside"),
+            "{}"
+        );
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+}
+
+#[cfg(test)]
+mod dag_depth_tests {
+    use super::*;
+
+    // PP-37: the DAG walk was recursive while MAX_EVENTS allows 50,000 links, so
+    // a long causal chain overflowed the thread stack mid-request.
+    #[test]
+    fn a_long_event_chain_is_walked_without_recursion() {
+        let mut chain: Vec<Value> = Vec::new();
+        let mut parents: Vec<String> = Vec::new();
+        for sequence in 1..=500 {
+            let event = make_event(
+                "device-a",
+                sequence,
+                "game:g1",
+                &parents,
+                Some(&json!({"game_id": "g1", "name": format!("V{sequence}")})),
+                false,
+                Some("2026-01-01T00:00:00+00:00"),
+            )
+            .expect("event");
+            parents = vec![event["event_id"].as_str().unwrap_or("").to_owned()];
+            chain.push(event);
+        }
+        let validated = validate_event_set(&chain, &[]).expect("a deep chain must validate");
+        assert_eq!(validated.len(), 500);
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    fn game(name: &str, game_id: &str) -> Value {
+        json!({
+            "game_id": game_id,
+            "name": name,
+            "platform": "PC",
+            "path": format!("/games/{game_id}/run.sh"),
+        })
+    }
+
+    // PP-38: a non-empty journal short-circuited the bootstrap, so every game
+    // that predated journaling was silently never published to peers.
+    #[test]
+    fn bootstrap_adds_the_events_a_partial_journal_missed() {
+        let mut state = json!({"games": [game("Journalled", "g1")], "settings": {}});
+        bootstrap_local_catalog(
+            &mut state,
+            Some("2026-01-01T00:00:00+00:00"),
+            Some("device-a"),
+        );
+
+        // A library migrated from v6: one journalled game plus a game that
+        // predates journaling, and no catalog_bootstrapped marker.
+        state["games"] = json!([game("Journalled", "g1"), game("Silent", "g2")]);
+        if let Some(meta) = state
+            .get_mut(SYNC_METADATA_KEY)
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("catalog_bootstrapped");
+        }
+        let result = bootstrap_local_catalog(
+            &mut state,
+            Some("2026-01-01T00:00:05+00:00"),
+            Some("device-a"),
+        );
+
+        assert_eq!(result["changed"], json!(1));
+        assert!(
+            state[SYNC_METADATA_KEY]["heads"].get("game:g2").is_some(),
+            "the un-journalled game must be published: {}",
+            state[SYNC_METADATA_KEY]["heads"]
+        );
+        assert_eq!(
+            state[SYNC_METADATA_KEY]["catalog_bootstrapped"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn bootstrap_keeps_a_fully_journalled_library_unchanged() {
+        let mut state = json!({"games": [game("One", "g1"), game("Two", "g2")], "settings": {}});
+        bootstrap_local_catalog(
+            &mut state,
+            Some("2026-01-01T00:00:00+00:00"),
+            Some("device-a"),
+        );
+        let before = state[SYNC_METADATA_KEY]["events"]
+            .as_object()
+            .map(|o| o.len())
+            .unwrap_or(0);
+        if let Some(meta) = state
+            .get_mut(SYNC_METADATA_KEY)
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("catalog_bootstrapped");
+        }
+
+        let result = bootstrap_local_catalog(
+            &mut state,
+            Some("2026-01-01T00:00:05+00:00"),
+            Some("device-a"),
+        );
+
+        assert_eq!(result["changed"], json!(0));
+        assert_eq!(
+            state[SYNC_METADATA_KEY]["events"]
+                .as_object()
+                .map(|o| o.len())
+                .unwrap_or(0),
+            before
+        );
+        assert_eq!(
+            state[SYNC_METADATA_KEY]["catalog_bootstrapped"],
+            json!(true)
         );
     }
 }

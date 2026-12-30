@@ -53,10 +53,21 @@ def _snapshot_or_compute() -> tuple[dict, bool]:
 
 
 def _deductions(state=None) -> tuple[list[dict], bool]:
-    """Serve cached deductions only; never scan on GET. Returns (items, scanned)."""
+    """Serve cached deductions only; never scan on GET. Returns (items, scanned).
+
+    ``scanned`` is a cache-completeness flag, not a "found problems" flag: a
+    100%-score library caches ``deductions: []`` and the old truthiness test
+    reported ``scanned: false`` forever. A dirty/full-rescan cache is stale even
+    when it still holds a list.
+    """
     state = state or openbox.load_state()
     cache = engine.get_health_cache(state)
-    if cache.get("deductions") and cache.get("game_count") == len(state.get("games", []) or []):
+    dirty = cache.get("dirty_ids") or cache.get("full_rescan_needed")
+    if (
+        isinstance(cache.get("deductions"), list)
+        and cache.get("game_count") == len(state.get("games", []) or [])
+        and not dirty
+    ):
         return [dict(item) for item in cache["deductions"]], True
     return [], False
 
@@ -373,12 +384,39 @@ def health_fix(handler, payload):
         raise BadRequest("Fix preview is stale: the library changed after the preview. Re-run the preview.")
 
     fix_id = f"healthfix-{uuid.uuid4().hex[:12]}"
+    game_ids = sorted({str(item.get("game_id")) for item in issues})
+
+    def journal(current, inverse, summary):
+        engine.record_fix(current, {
+            "fix_id": fix_id,
+            "dimension": dimension,
+            "game_ids": game_ids,
+            "issue_count": len(issues),
+            "inverse": inverse,
+            "summary": summary,
+        })
+
+    def assert_preview_current(current):
+        """Re-check the preview token inside the transaction, not before it.
+
+        The token was verified against a state snapshot read outside the lock,
+        so a library edit committed in between was applied on top of a stale
+        selection.
+        """
+        if state_token(current) != preview_token:
+            raise BadRequest(
+                "Fix preview is stale: the library changed after the preview. Re-run the preview."
+            )
+
     if dimension == "duplicates":
         def mutate(current):
-            return _execute_duplicates(current, issues)
-        _, exec_result = transact_state(mutate)
-        inverse = {"kind": "trash_restore", "trash_ids": exec_result.get("trash_ids", [])}
-        summary = {"merged": exec_result.get("merged", 0)}
+            assert_preview_current(current)
+            executed = _execute_duplicates(current, issues)
+            inverse_local = {"kind": "trash_restore", "trash_ids": executed.get("trash_ids", [])}
+            summary_local = {"merged": executed.get("merged", 0)}
+            journal(current, inverse_local, summary_local)
+            return summary_local, inverse_local
+        _, (summary, inverse) = transact_state(mutate)
         undo_kind = "trash"
     elif dimension == "artwork":
         plan = _plan_artwork(state, issues)
@@ -386,17 +424,30 @@ def health_fix(handler, payload):
         inverse = {"kind": "artwork_doctor", "job_id": exec_result.get("job_id")}
         summary = {"job_id": exec_result.get("job_id"), "games": len(exec_result.get("game_ids", []))}
         undo_kind = "artwork_doctor"
+
+        def record(current):
+            assert_preview_current(current)
+            journal(current, inverse, summary)
+        transact_state(record)
     elif dimension == "file_integrity":
         folder = (payload or {}).get("folder")
+        # The recursive disk walk happens here, outside the state transaction;
+        # `apply_repair` re-validates every row, so a plan built a moment earlier
+        # cannot relink a file that moved since.
         plan = _plan_file_integrity(state, issues, folder)
         if plan.get("needs_folder"):
             raise BadRequest("file_integrity fixes need a folder: preview with one first.")
         def mutate(current):
-            live_plan = _plan_file_integrity(current, issues, folder)
-            return _execute_file_integrity(current, issues, folder, live_plan)
-        _, exec_result = transact_state(mutate)
-        inverse = {"kind": "field_restore", "changes": exec_result.get("inverse", [])}
-        summary = {"updated": exec_result.get("updated", 0), "skipped": len(exec_result.get("skipped", []))}
+            assert_preview_current(current)
+            executed = _execute_file_integrity(current, issues, folder, plan)
+            inverse_local = {"kind": "field_restore", "changes": executed.get("inverse", [])}
+            summary_local = {
+                "updated": executed.get("updated", 0),
+                "skipped": len(executed.get("skipped", [])),
+            }
+            journal(current, inverse_local, summary_local)
+            return summary_local, inverse_local
+        _, (summary, inverse) = transact_state(mutate)
         undo_kind = "field_restore"
     else:
         plan = _build_fix_plan(state, dimension, issues, payload)
@@ -405,18 +456,6 @@ def health_fix(handler, payload):
         return
 
     clear_file_probe_cache()
-
-    def record(current):
-        engine.record_fix(current, {
-            "fix_id": fix_id,
-            "dimension": dimension,
-            "game_ids": sorted({str(item.get("game_id")) for item in issues}),
-            "issue_count": len(issues),
-            "inverse": inverse,
-            "summary": summary,
-        })
-
-    transact_state(record)
     handler.send_json(200, {
         "dry_run": False,
         "dimension": dimension,
@@ -445,6 +484,16 @@ def health_undo(handler, payload):
     kind = inverse.get("kind")
     undone_count = 0
 
+    if kind in ("trash_restore", "artwork_doctor"):
+        def claim(current):
+            # Claim the undo inside the transaction so two concurrent undos
+            # cannot both run the destructive restore.
+            live = _journal_entry(current, fix_id)
+            if live is None or live.get("undone"):
+                raise BadRequest("Fix was already undone.")
+            engine.mark_fix_undone(current, fix_id)
+        transact_state(claim)
+
     if kind == "trash_restore":
         from handlers.library import LibraryHandlers
         restore = LibraryHandlers._api_post_api_v2_library_trash_restore
@@ -458,13 +507,19 @@ def health_undo(handler, payload):
                 undone_count += 1
     elif kind == "field_restore":
         def mutate(current):
+            # Re-check the journal inside the transaction: the `undone` flag
+            # read above can be stale, and applying the inverse twice reverts
+            # fields a second time.
+            live = _journal_entry(current, fix_id)
+            if live is None or live.get("undone"):
+                raise BadRequest("Fix was already undone.")
             restored = 0
             games = current.get("games", []) or []
             by_id = {}
             for index, game in enumerate(games):
                 if isinstance(game, dict):
                     by_id[str(game.get("game_id") or "")] = (index, game)
-            for change in inverse.get("changes", []) or []:
+            for change in (live.get("inverse") or {}).get("changes", []) or []:
                 target = by_id.get(str(change.get("game_id") or ""))
                 if target is None:
                     continue
@@ -474,8 +529,12 @@ def health_undo(handler, payload):
                 if str(game.get(field) or "") == str(change.get("after") or ""):
                     game[field] = str(change.get("before") or "")
                     restored += 1
+            engine.mark_fix_undone(current, fix_id)
             return restored
         _, undone_count = transact_state(mutate)
+        clear_file_probe_cache()
+        handler.send_json(200, {"undone": True, "fix_id": fix_id, "restored": undone_count})
+        return
     elif kind == "artwork_doctor":
         job_id = inverse.get("job_id")
         batch_id = _hygiene_batch_for_job(job_id)
@@ -489,16 +548,47 @@ def health_undo(handler, payload):
         steamgrid.steamgrid_hygiene_undo(shim, {"batch_id": batch_id})
         if shim.status != 200:
             raise BadRequest(f"Artwork undo failed: {(shim.payload or {}).get('error', 'unknown')}.")
-        undone_count = int((shim.payload or {}).get("restored", 0) or 0)
+        payload_out = shim.payload or {}
+        # `restored` is a list of {game_id, field, action} records; the integer
+        # count lives in `counts.restored`, so int(restored) raised TypeError
+        # after the files had already been moved.
+        counts = payload_out.get("counts") if isinstance(payload_out, dict) else None
+        if isinstance(counts, dict) and isinstance(counts.get("restored"), int):
+            undone_count = counts["restored"]
+        else:
+            restored_records = payload_out.get("restored") if isinstance(payload_out, dict) else None
+            if isinstance(restored_records, list):
+                undone_count = len(restored_records)
+            elif isinstance(restored_records, int) and not isinstance(restored_records, bool):
+                undone_count = restored_records
+            else:
+                undone_count = 0
     else:
         raise BadRequest(f"Unknown undo kind: {kind}.")
 
-    def mark(current):
-        engine.mark_fix_undone(current, fix_id)
-
-    transact_state(mark)
     clear_file_probe_cache()
     handler.send_json(200, {"undone": True, "fix_id": fix_id, "restored": undone_count})
+
+
+def _journal_entry(state, fix_id):
+    """Return one fix-journal entry from *state*, or None."""
+    for item in engine.get_fix_journal(state):
+        if str(item.get("fix_id")) == fix_id:
+            return item
+    return None
+
+
+def _job_batch_id(job):
+    """Return a job's Artwork Doctor batch id.
+
+    ``JobManager`` merges a worker's result into the job record at the top
+    level, so ``job["batch_id"]`` is where it lives; ``job["result"]`` only
+    exists for readers that nest it themselves.
+    """
+    if not isinstance(job, dict):
+        return None
+    batch_id = job.get("batch_id") or (job.get("result") or {}).get("batch_id")
+    return str(batch_id).strip() if batch_id else None
 
 
 def _hygiene_batch_for_job(job_id):
@@ -507,12 +597,10 @@ def _hygiene_batch_for_job(job_id):
         return None
     for job in JOB_MANAGER.snapshots().values():
         if job.get("job_id") == job_id:
-            result = job.get("result") or {}
-            return result.get("batch_id")
+            return _job_batch_id(job)
     for job in JOB_MANAGER.history():
         if job.get("job_id") == job_id:
-            result = job.get("result") or {}
-            return result.get("batch_id")
+            return _job_batch_id(job)
     return None
 
 

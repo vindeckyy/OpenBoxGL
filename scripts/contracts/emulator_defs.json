@@ -840,7 +840,6 @@
         "executable_patterns",
         "extensions",
         "firmware_path",
-        "firmware_sha1",
         "flatpak_app_id",
         "label",
         "native_exe",

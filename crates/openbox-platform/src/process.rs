@@ -90,19 +90,34 @@ pub fn process_identity_alive(identity: &ProcessIdentity) -> bool {
 }
 
 #[cfg(unix)]
+fn own_process_group() -> i32 {
+    // SAFETY: `getpgrp` takes no arguments and cannot fail.
+    unsafe { libc::getpgrp() }
+}
+
+/// Return the process group to signal for `pid`, or None when unsafe.
+///
+/// OpenBox's own process group is never returned. A game started without
+/// `setsid` shares the launcher's group, and `killpg(getpgrp())` on that group
+/// sends SIGTERM/SIGKILL/SIGSTOP to OpenBox itself: a self-kill or a permanent
+/// freeze. Returning None makes `terminate_process_tree` and friends fall back
+/// to `kill(pid, ...)`, which still terminates the game.
+#[cfg(unix)]
 fn group_target(pid: i32, pgid: Option<i32>) -> Option<i32> {
-    if let Some(explicit) = pgid
-        && explicit > 1
-    {
-        return Some(explicit);
+    if pid <= 1 {
+        return None;
     }
-    let derived = process_group_id(pid);
-    if derived > 1 {
-        Some(derived)
-    } else if pid > 1 {
-        Some(pid)
-    } else {
-        None
+    let candidate = match pgid {
+        Some(explicit) if explicit > 1 => Some(explicit),
+        _ => {
+            let derived = process_group_id(pid);
+            (derived > 1).then_some(derived)
+        }
+    };
+    match candidate {
+        Some(target) if target == own_process_group() => None,
+        Some(target) => Some(target),
+        None => Some(pid),
     }
 }
 
@@ -752,8 +767,12 @@ mod windows_impl {
     }
 
     pub fn terminate_process(pid: u32, force: bool) -> bool {
-        if !force && graceful_close(pid) {
-            return true;
+        // A graceful request must never escalate to `TerminateProcess`: a
+        // console game or emulator that ignores `WM_CLOSE` (taskkill without
+        // /F fails) would be hard-killed before it could flush saves (RC-20).
+        // Single-process termination also keeps `/T` off, so children survive.
+        if !force {
+            return graceful_close(pid, false);
         }
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
         if handle.is_null() {
@@ -764,17 +783,19 @@ mod windows_impl {
         ok
     }
 
-    fn graceful_close(pid: u32) -> bool {
-        let status = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+    fn graceful_close(pid: u32, tree: bool) -> bool {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string()]);
+        if tree {
+            cmd.arg("/T");
+        }
+        let status = cmd.creation_flags(CREATE_NO_WINDOW).status();
         matches!(status, Ok(s) if s.success())
     }
 
     pub fn terminate_tree(pid: u32, force: bool) -> bool {
-        if !force && graceful_close(pid) {
-            return true;
+        if !force {
+            return graceful_close(pid, true);
         }
         let status = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -911,5 +932,37 @@ mod windows_impl {
         }
         unsafe { CloseHandle(snap) };
         out
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_target_refuses_openbox_own_process_group() {
+        let own = own_process_group();
+        assert_eq!(
+            own_process_group(),
+            process_group_id(std::process::id() as i32)
+        );
+        // Our own pid, an explicit own group, and the derived group all point
+        // at OpenBox's group: signal only the pid instead of the launcher group.
+        assert_eq!(group_target(std::process::id() as i32, None), None);
+        assert_eq!(group_target(std::process::id() as i32, Some(own)), None);
+        assert_eq!(group_target(std::process::id() as i32, Some(1)), None);
+        assert_eq!(group_target(1, Some(own)), None);
+        // A foreign group still wins, and a dead pid falls back to its own id.
+        assert_eq!(group_target(4242, Some(4242)), Some(4242));
+        assert_eq!(group_target(4242, None), Some(4242));
+    }
+
+    #[test]
+    fn terminate_process_tree_refuses_to_signal_the_launcher_group() {
+        // A pid in our own group (the test process itself) must not resolve to
+        // killpg(getpgrp()): suspend_process_tree(os.getpid()) would freeze the
+        // whole run, terminate_process_tree would kill it.
+        let own = own_process_group();
+        assert_eq!(group_target(std::process::id() as i32, Some(own)), None);
     }
 }

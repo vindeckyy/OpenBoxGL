@@ -133,13 +133,23 @@ def resolve_app_window_browser(which=None, run=None):
     return None
 
 
+def is_firefox_argv(browser_argv):
+    """Whether an argv launches a Firefox-family browser.
+
+    Firefox takes ``--new-window`` plus a positional URL and sizes the window
+    with ``--width``/``--height``; Chromium takes ``--app=URL`` and
+    ``--window-size=W,H``. Only the argv says which it is: a Flatpak browser
+    starts with ``flatpak run``, so the binary name alone cannot decide.
+    """
+    return any("firefox" in str(arg).casefold() for arg in (browser_argv or []))
+
+
 def kiosk_command(browser_argv, url, width=None, height=None):
     """Build a single-window browser command for the OpenBox UI URL."""
     if not browser_argv:
         raise ValueError("No browser argv provided.")
     args = list(browser_argv)
-    binary = Path(args[0]).name.casefold()
-    if binary == "flatpak" or "firefox" in binary:
+    if is_firefox_argv(args):
         args.extend(["--new-window", url])
         if width and height:
             try:
@@ -147,6 +157,8 @@ def kiosk_command(browser_argv, url, width=None, height=None):
             except (ValueError, TypeError):
                 pass
         return args
+    # Every Flatpak browser OpenBox launches is Chromium-family: it rejects
+    # ``--width``/``--height`` and needs ``--app=`` for the chrome-less window.
     args.extend([f"--app={url}", "--new-window"])
     if width and height:
         try:

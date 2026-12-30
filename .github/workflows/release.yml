@@ -569,10 +569,16 @@ jobs:
           name: openbox-release-assets-macos
           if-no-files-found: error
           retention-days: 7
+          # The installer travels with the bundle: "Mark the installer as
+          # notarized" rewrites the NOTARIZED_BUILD marker, and a fresh
+          # checkout in the publish job still has the unmodified file. Listing
+          # a root-level path beside scripts/install-macos.sh keeps the
+          # "scripts/" prefix in the artifact.
           path: |
             OpenBox-macos.zip
             OpenBox-macos.zip.sha256
             OpenBox-*-macos-sbom.json
+            scripts/install-macos.sh
 
   attest-macos:
     if: startsWith(github.ref, 'refs/tags/')
@@ -845,7 +851,17 @@ jobs:
             "$macos_asset.sig"
           cp scripts/install.sh install.sh
           cp scripts/install.ps1 install.ps1
-          cp scripts/install-macos.sh install-macos.sh
+          # The macOS installer is published from the artifact build-macos
+          # produced, not from this checkout: only the artifact copy carries
+          # NOTARIZED_BUILD=1 for a signed bundle. The checkout's copy is the
+          # fallback for an unsigned build, which leaves the marker at 0.
+          macos_installer="scripts/install-macos.sh"
+          if [ ! -f "$macos_installer" ]; then
+            echo "missing macOS installer in the build artifact; using the checkout" >&2
+            macos_installer="$(mktemp)"
+            cp scripts/install-macos.sh "$macos_installer"
+          fi
+          cp "$macos_installer" install-macos.sh
           cp scripts/verify_release.py verify_release.py
 
       - name: Build, sign, and verify the emulator definition pack

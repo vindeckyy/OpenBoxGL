@@ -1,6 +1,6 @@
 import { $, escapeHtml, defaultControllerMap, recentActivityValue, prefersReducedMotion, apiPath } from './util.js';
 import { firstEdge, wheelStepAllowed, screenSaverStats } from './pure.js';
-import { AppState, media, coverSource, filteredGames, api, token, notify, gameForSession, nativeFullscreen, nativeFullscreenOn, nativePickFile, platformCategoryFor } from './state.js';
+import { AppState, media, coverSource, filteredGames, api, token, notify, gameForSession, nativeFullscreen, nativeFullscreenOn, nativePickFolder, platformCategoryFor } from './state.js';
 import { createPointerNavigator } from './pointer_nav.js';
 import { readBattery, batteryLabel } from './battery.js';
 import { configureThemeSounds, startThemeMusic, stopThemeMusic, playThemeSound } from './sfx.js';
@@ -11,13 +11,13 @@ import { loadAchievements, renderAchievementTabs } from './metadata.js';
 import { openDialog } from './dialogs.js';
 import { installGameyfin, uninstallGameyfin } from './storefront.js';
 import { applyMoodForGame, clearMood } from './mood.js';
-import { openParty, partyOverlayOpen, partyGamepad } from './party.js';
+import { openParty, closeParty, partyOverlayOpen, partyGamepad } from './party.js';
 import { captureMomentInteractive } from './moments.js';
 import { captureClip } from './clips.js';
 import { openSetupCenter } from './setup.js';
 import { t } from './i18n.js';
 import { registerGamepadSurface, ensureGamepadLoop, stopGamepadLoop, syncGamepadLoop, consumeGamepadButtons } from './gamepad.js';
-import { oskIsOpen } from './osk.js';
+import { oskIsOpen, closeOsk } from './osk.js';
 import { isResumeCheckpointReady, isBookmarkSnapshotLoadable, formatShortShelfDate } from './continue_shelf.js';
 import { dnaSearchMode, setDnaSearchMode, scheduleBigBoxSmartSearch, cancelBigBoxSmartSearch, dnaMoreLikeThisBigBox } from './dna.js';
 import { renderCoverModel, bindCoverModel, coverModelFor } from './model3d.js';
@@ -126,6 +126,15 @@ function releaseBigBoxBack() {
     if ($('bigBox')) watchBigBoxVisibility();
     else document.addEventListener('DOMContentLoaded', watchBigBoxVisibility, { once: true });
 
+    // FE-22: presses that belong to an overlay, to the screensaver, or to a
+    // rotatable 3D model must not count as "tap the stage" -- clicking the pause
+    // panel or dismissing the screensaver used to launch the carousel game
+    // behind it, and a `.model-3d` drag moved the carousel instead of the model.
+    const POINTER_IGNORED_SELECTOR = '#bigBoxContinue, #bigBoxPause, #bigBoxMenu, #partyOverlay, #bigBoxOsk, #screenSaver, #bigBoxStartupVideo, #bigBoxAchievementsDialog, .model-3d, [data-model]';
+    function pointerPressIgnored(target) {
+      if (!(target instanceof Element)) return true;
+      return Boolean(target.closest(POINTER_IGNORED_SELECTOR));
+    }
     function syncPointerNavigator() {
       const enabled = AppState.appSettings.pointer_nav_enabled !== false;
       const config = JSON.stringify({
@@ -143,6 +152,7 @@ function releaseBigBoxBack() {
         sensitivity: AppState.appSettings.spinner_sensitivity ?? 6,
         wheelEnabled: AppState.appSettings.mouse_wheel_nav !== false,
         dragEnabled: true,
+        isIgnored: pointerPressIgnored,
         onStep: (delta, source) => moveBigBox(delta, { wheel: source === 'wheel' }),
         onPage: delta => moveBigBox(delta * 10),
         onActivate: () => {
@@ -220,6 +230,16 @@ function releaseBigBoxBack() {
     async function closeBigBox() {
       stopScreenSaver();
       closeBigBoxContinue({ restoreFocus: false });
+      // FE-25: Pause, Party, and the OSK are separate overlays that each register
+      // a gamepad surface. Leaving them open kept them "active" after Big Box was
+      // gone -- `bigBoxPauseOpen()` did not look at #bigBox at all -- so the pause
+      // panel and the on-screen keyboard permanently swallowed desktop pad input.
+      closeBigBoxPause();
+      if (partyOverlayOpen()) closeParty();
+      if (oskIsOpen()) closeOsk(false);
+      // FE-20: nothing paused the background track on the way out, so library
+      // music kept playing over the desktop.
+      stopLibraryMusic();
       stopThemeMusic();
       syncGamepadLoop();
       $('bigBoxMenu').hidden = true;
@@ -273,14 +293,18 @@ function releaseBigBoxBack() {
       AppState.bigBoxIndex = 0;
       renderBigBox();
     }
-    function filteredBigBoxGames({ ignorePlatform = false } = {}) {
+    // FE-16: `ignoreQuery` exists for the platform tab row. In DNA smart mode
+    // `bigBoxHybridQuery` is a *semantic* query whose results come from the
+    // server, so re-filtering by literal title text there emptied the tab row to
+    // the one platform the current stage game happened to be on.
+    function filteredBigBoxGames({ ignorePlatform = false, ignoreQuery = false } = {}) {
       const hiddenPlaylists = new Set(AppState.appSettings.bigbox_hidden_playlists || []);
       if (AppState.activePlaylist && hiddenPlaylists.has(AppState.activePlaylist)) AppState.activePlaylist = '';
       const hiddenPlatforms = new Set(AppState.appSettings.bigbox_hidden_platforms || []);
       const hiddenCategories = new Set(AppState.appSettings.bigbox_hidden_categories || []);
       let result = filteredGames().filter(game => !game.hide_in_bigbox && !hiddenPlatforms.has(game.platform || 'Unspecified') && !hiddenCategories.has(platformCategoryFor(game)));
-      if (!ignorePlatform && AppState.bigBoxPlatform !== 'all') result = result.filter(game => game.platform === AppState.bigBoxPlatform);
-      if (AppState.bigBoxHybridQuery) {
+      if (!ignorePlatform && AppState.bigBoxPlatform !== 'all') result = result.filter(game => (game.platform || 'Unspecified') === AppState.bigBoxPlatform);
+      if (!ignoreQuery && AppState.bigBoxHybridQuery) {
         const query = AppState.bigBoxHybridQuery.toLowerCase();
         result = result.filter(game => [game.name,game.sort_title,game.genre,game.developer].join(' ').toLowerCase().includes(query));
       }
@@ -887,7 +911,7 @@ function releaseBigBoxBack() {
         // The tab row lists every platform, not just the ones left after the
         // platform filter -- built from bigBoxGames it collapsed to the one
         // selected tab after the first click, with no way to switch back.
-        const platforms = [...new Set(filteredBigBoxGames({ ignorePlatform: true }).map(item => item.platform || 'Unspecified'))].sort();
+        const platforms = [...new Set(filteredBigBoxGames({ ignorePlatform: true, ignoreQuery: dnaSearchMode() === 'smart' }).map(item => item.platform || 'Unspecified'))].sort();
         if (AppState.bigBoxPlatform === 'all' && platforms.length) {
           // Narrow the list to the chosen tab too; navigating an unfiltered
           // list off this platform snapped straight back to its first game.
@@ -954,11 +978,23 @@ function releaseBigBoxBack() {
       if ($('bigBoxUninstall')) $('bigBoxUninstall').onclick = () => uninstallGameyfin(game);
       applyLibraryMusic();
     }
+    function libraryMusicSource() {
+      // FE-20: `library_music` is a path on the server's filesystem. Assigning it
+      // straight to Audio.src asked the *page origin* for e.g. `/home/me/music.mp3`,
+      // which no route serves, so background music was always a 404. The route
+      // below streams the approved file and needs the session token.
+      if (!AppState.appSettings.library_music) return '';
+      return apiPath(`/api/v2/bigbox/music?token=${encodeURIComponent(token)}`);
+    }
+    function stopLibraryMusic() {
+      if (!AppState.libraryBgm) return;
+      AppState.libraryBgm.pause();
+    }
     function applyLibraryMusic() {
-      const path = AppState.appSettings.library_music;
-      if (!path) { if (AppState.libraryBgm) { AppState.libraryBgm.pause(); AppState.libraryBgm = null; } return; }
+      const source = libraryMusicSource();
+      if (!source) { if (AppState.libraryBgm) { AppState.libraryBgm.pause(); AppState.libraryBgm = null; } return; }
       if (!AppState.libraryBgm) { AppState.libraryBgm = new Audio(); AppState.libraryBgm.loop = true; AppState.libraryBgm.volume = AppState.appSettings.video_bgm_mix ? 0.35 : 0.6; }
-      if (AppState.libraryBgm.src !== location.origin + path && !AppState.libraryBgm.src.endsWith(path)) { AppState.libraryBgm.pause(); AppState.libraryBgm.src = path; }
+      if (AppState.libraryBgm.getAttribute('src') !== source) { AppState.libraryBgm.pause(); AppState.libraryBgm.src = source; }
       if ($('bigBox').hidden) { AppState.libraryBgm.pause(); return; }
       AppState.libraryBgm.play().catch(() => {});
     }
@@ -966,9 +1002,19 @@ function releaseBigBoxBack() {
       $('bigBoxPause').hidden = true;
       AppState.bigBoxLastInput = performance.now();
     }
+    // FE-26: one reader for the session list, shared by the pause panel's
+    // controls, so a Pause/Resume/Exit is always followed by the server's own
+    // answer instead of the pre-action copy of AppState.runningGames.
+    async function refreshRunningGames() {
+      try {
+        const result = await api(`/api/running?after=${AppState.lastSessionEvent}`);
+        AppState.runningGames = result.running || [];
+        AppState.lastSessionEvent = result.last_event ?? AppState.lastSessionEvent;
+      } catch { /* keep the last known list; the panel reopens with it */ }
+    }
     function bigBoxPauseOpen() {
       const panel = $('bigBoxPause');
-      return Boolean(panel && !panel.hidden);
+      return Boolean(panel && !panel.hidden && $('bigBox') && !$('bigBox').hidden);
     }
     function openBigBoxPause() {
       const session = AppState.runningGames[0];
@@ -981,7 +1027,14 @@ function releaseBigBoxBack() {
       $('bigBoxPauseActions').innerHTML = `<button class="primary" data-pause-action="${session.launch_id}:${session.paused ? 'resume' : 'pause'}">${session.paused ? 'Resume' : 'Pause'}</button><button class="icon-button" data-pause-action="${session.launch_id}:stop">Exit game</button>${game ? '<button class="icon-button" id="pauseMoment">Capture moment</button><button class="icon-button" id="pauseClip">Clip it</button>' : ''}${(game?.documents || []).map((item,index) => `<button class="icon-button" data-pause-doc="${game.id}:${index}">Read ${escapeHtml(item.name)}</button>`).join('') || ''}${AppState.raConfigured || achievementSources ? `<button class="icon-button" id="pauseAchievements">Achievements</button>` : ''}${highscoreGame ? '<button class="icon-button" id="pauseHighscores">High scores</button><button class="icon-button" id="pauseExportHighscores">Export high scores</button><button class="icon-button" id="pauseImportHighscores">Import high scores</button>' : ''}`;
       $('bigBoxPauseHighscores').textContent = '';
       document.querySelectorAll('[data-pause-action]').forEach(button => button.onclick = async () => {
-        const [launch_id,action] = button.dataset.pauseAction.split(':');
+        // FE-26: `launch_id` is server-generated and not guaranteed free of ':',
+        // so splitting on the *first* colon truncated it and the control request
+        // went to a session that does not exist.
+        const raw = String(button.dataset.pauseAction || '');
+        const split = raw.lastIndexOf(':');
+        if (split <= 0) return;
+        const launch_id = raw.slice(0, split);
+        const action = raw.slice(split + 1);
         // S33: an unguarded `await` in an async onclick. A failed "Exit game"
         // produced an unhandled rejection and left the overlay open with the
         // card still claiming "Running" -- the user had no way to tell the
@@ -994,6 +1047,16 @@ function releaseBigBoxBack() {
           return;
         }
         $('bigBoxPause').hidden = true;
+        // FE-26: Pause/Resume/Exit never refreshed AppState.runningGames, so
+        // reopening the panel redrew the same stale "Running" card -- including
+        // right after "Exit game". Exiting closes the panel outright; a pause or
+        // resume re-reads the session list before reopening it.
+        if (action === 'stop' || action === 'kill') {
+          closeBigBoxPause();
+          await refreshRunningGames();
+          return;
+        }
+        await refreshRunningGames();
         openBigBoxPause();
       });
       document.querySelectorAll('[data-pause-doc]').forEach(button => button.onclick = () => {
@@ -1036,7 +1099,10 @@ function releaseBigBoxBack() {
         } catch (error) { notify(error.message); }
       };
       if ($('pauseImportHighscores')) $('pauseImportHighscores').onclick = async () => {
-        const path = await nativePickFile('Choose a MAME high score file');
+        // FE-15: the server reads a *folder* (`highscores.json` or every file in
+        // it), so a file picker could never supply a path it accepts and every
+        // import ended in 404 "No high score files found".
+        const path = await nativePickFolder('Choose a MAME high score folder');
         if (!path) return;
         try {
           const result = await api('/api/highscores/import',{method:'POST',body:JSON.stringify({id:game.id,path})});
@@ -1320,4 +1386,4 @@ if (typeof document !== 'undefined') {
   });
 }
 
-export { openBigBox, closeBigBox, filteredBigBoxGames, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, applyLibraryMusic, openBigBoxPause, closeBigBoxPause, bigBoxPauseOpen, openBigBoxContinue, closeBigBoxContinue, bigBoxContinueOpen, startScreenSaver, stopScreenSaver, favoriteBigBox, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack, syncPointerNavigator };
+export { openBigBox, closeBigBox, libraryMusicSource, filteredBigBoxGames, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, applyLibraryMusic, openBigBoxPause, closeBigBoxPause, bigBoxPauseOpen, openBigBoxContinue, closeBigBoxContinue, bigBoxContinueOpen, startScreenSaver, stopScreenSaver, favoriteBigBox, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack, syncPointerNavigator };

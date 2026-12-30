@@ -529,6 +529,72 @@ class CacheEpochTests(unittest.TestCase):
         self.assertEqual(len(second["games"]), len(first["games"]))
         self.assertTrue(done.wait(timeout=2.0))
 
+    def test_public_state_never_writes_save_sources_into_the_shared_cache(self):
+        """PP-35: the save scan ran on the cache's live dicts outside the lock."""
+        from webapp_state import STATE_STORE, _build_public_state
+
+        save_file = Path(self.tempdir.name) / "saves" / "g1.sav"
+        save_file.parent.mkdir(parents=True, exist_ok=True)
+        save_file.write_bytes(b"save")
+        self.save_state({
+            "games": [{
+                "game_id": "g1", "name": "Alpha", "path": "/bin/true",
+                "save_paths": [str(save_file)],
+            }],
+            "profiles": {}, "history": [], "settings": {}, "playlists": [],
+        })
+
+        projected = _build_public_state()
+        self.assertTrue(projected["games"][0]["has_saves"])
+
+        live = STATE_STORE.load_readonly()["games"][0]
+        self.assertNotIn(
+            "save_sources", live,
+            "the read-only cache view must not be mutated by the projection",
+        )
+
+    def test_has_saves_follows_the_same_game_indices_as_the_projection(self):
+        """PP-35: a filtered-out plugin game shifted every later has_saves flag."""
+        import json as _json
+
+        local = Path(self.tempdir.name) / "plugins" / "vendor.store"
+        local.mkdir(parents=True, exist_ok=True)
+        (local / "plugin.json").write_text(_json.dumps({
+            "id": "vendor.store",
+            "name": "Vendor Store",
+            "version": "1.0.0",
+            "api_version": 2,
+            "hooks": ["storefront"],
+        }), encoding="utf-8")
+        (local / "plugin.py").write_text("def storefront(payload):\n    return {}\n", encoding="utf-8")
+        (Path(self.tempdir.name) / "plugins" / "plugins-state.json").write_text(
+            _json.dumps({"disabled": ["vendor.store"]}), encoding="utf-8"
+        )
+
+        save_file = Path(self.tempdir.name) / "saves" / "g2.sav"
+        save_file.parent.mkdir(parents=True, exist_ok=True)
+        save_file.write_bytes(b"save")
+        try:
+            self.save_state({
+                "games": [
+                    {"game_id": "g0", "name": "Store", "path": "/bin/true", "plugin_source": "vendor.store"},
+                    {"game_id": "g1", "name": "Alpha", "path": "/bin/true"},
+                    {"game_id": "g2", "name": "Beta", "path": "/bin/true", "save_paths": [str(save_file)]},
+                ],
+                "profiles": {}, "history": [], "settings": {}, "playlists": [],
+            })
+            from webapp_state import _build_public_state
+
+            projected = _build_public_state()
+            flags = {game["name"]: game["has_saves"] for game in projected["games"]}
+            self.assertNotIn("Store", flags, "the disabled plugin's game is filtered out")
+            self.assertFalse(flags["Alpha"], "the save belongs to Beta, not the game before it")
+            self.assertTrue(flags["Beta"])
+        finally:
+            (Path(self.tempdir.name) / "plugins" / "plugins-state.json").unlink(missing_ok=True)
+            import shutil as _shutil
+            _shutil.rmtree(Path(self.tempdir.name) / "plugins" / "vendor.store", ignore_errors=True)
+
     def test_build_known_media_set_breaks_on_cap_in_extra_root(self):
         from pkg.state import cache
         from webapp_state import bump_media_epoch

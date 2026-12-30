@@ -1,5 +1,5 @@
 import { stableIdFor, sourceFilterMatches } from './pure.js';
-import { escapeHtml, apiPath, badge, defaultBadges, sortGames, advancedQueryMatches, parseQueryTokens, gameInstalled, $, motionMs, HTTP_URL_RE } from './util.js';
+import { escapeHtml, apiPath, badge, defaultBadges, sortGames, advancedQueryMatches, parseQueryTokens, gameInstalled, $, motionMs, HTTP_URL_RE, localFileUri } from './util.js';
 const tr = key => (window.OpenBoxI18n?.t ? window.OpenBoxI18n.t(key) : key);
 const CODE_MESSAGE_KEYS = {
   STATE_FUTURE_VERSION: 'errors.state_future_version',
@@ -305,6 +305,19 @@ try {
       if (nativeEnabled('dialogs')) { const result = await api('/api/native/open-external',{method:'POST',body:JSON.stringify({url})}); return result?.ok; }
       window.open(url, '_blank', 'noopener,noreferrer');
       return true;
+    }
+    // FE-18: `nativeOpenExternal` allows http(s) only, so the reader's
+    // `file://${encodeURI(path)}` was rejected for *every* local document
+    // (reader_no_viewer). `localFileUri` in util.js does the path -> URI
+    // normalization; only the native bridge ever sees the result.
+    async function nativeOpenLocalFile(target) {
+      const uri = localFileUri(target);
+      if (!uri) return false;
+      if (!nativeBridge?.openExternal) return false;
+      try {
+        const result = await nativeBridge.openExternal(uri);
+        return Boolean(result?.ok);
+      } catch { return false; }
     }
     async function nativeWindowAction(action) {
       if (nativeBridge?.windowAction) { const result = await nativeBridge.windowAction(action); return result?.ok; }
@@ -928,4 +941,4 @@ try {
       }
     }
 
-export { fetchJobById, waitForJob, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };
+export { fetchJobById, waitForJob, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeOpenLocalFile, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };

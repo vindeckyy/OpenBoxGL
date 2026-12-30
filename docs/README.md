@@ -50,6 +50,9 @@ regenerated with `make contracts` after an intentional surface change.
   retired ledger and a git reference layer.
 - `check_deprecations.py` — every deprecated surface has an owner, a version,
   and a removal, and a removed surface is no longer live.
+- `check_plugin_catalog.py` — the pinned remote plugin catalog's SHA-256 matches
+  the bundled `plugins/catalog.json`, so online and offline users see the same
+  catalog.
 - `check_api_paths.py` — no bare unversioned API URL in the frontend; direct
   asset builders must name `/api/v2` or `/api/host`.
 - `check_settings_contract.py` — the destructive `KNOWN_SETTINGS` allowlist;

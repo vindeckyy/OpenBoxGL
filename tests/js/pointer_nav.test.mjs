@@ -67,3 +67,51 @@ test('shift+wheel pages and suppress happens only after a drag', () => {
   surface.emit('click', { preventDefault() { prevented = true; }, stopPropagation() {} });
   assert.equal(prevented, true);
 });
+
+// FE-22: a cancelled pointer is not a tap, an excluded overlay never activates
+// the stage, and a stale suppressClick must not swallow the next real click.
+test('pointercancel never activates and clears the click suppressor', () => {
+  const surface = fakeSurface();
+  let activations = 0;
+  let prevented = 0;
+  createPointerNavigator({ surface, onActivate: () => { activations += 1; } });
+  surface.emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 3, clientX: 0, clientY: 0, target });
+  surface.emit('pointermove', { pointerId: 3, clientX: 40, clientY: 0, target });
+  surface.emit('pointercancel', { pointerId: 3, target });
+  assert.equal(activations, 0, 'pointercancel must not be treated as a tap');
+  surface.emit('click', { preventDefault() { prevented += 1; }, stopPropagation() {} });
+  assert.equal(prevented, 0, 'nothing follows a cancelled pointer, so no click is swallowed');
+});
+
+test('isIgnored keeps overlay presses from activating the surface', () => {
+  const surface = fakeSurface();
+  let activations = 0;
+  const steps = [];
+  const overlay = { closest: () => null };
+  createPointerNavigator({
+    surface,
+    isIgnored: element => element === overlay,
+    onActivate: () => { activations += 1; },
+    onStep: (direction, source) => steps.push([direction, source]),
+  });
+  surface.emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 4, clientX: 0, clientY: 0, target: overlay });
+  surface.emit('pointerup', { pointerId: 4, target: overlay });
+  assert.equal(activations, 0, 'a press inside an excluded overlay must not activate');
+  surface.emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 5, clientX: 0, clientY: 0, target });
+  surface.emit('pointermove', { pointerId: 5, clientX: 24, clientY: 0, target });
+  assert.equal(steps.length, 12, 'the stage itself still drags');
+});
+
+test('a drag that ends on a button does not suppress the next click', () => {
+  const surface = fakeSurface();
+  let prevented = 0;
+  const button = { closest: () => ({}) };
+  createPointerNavigator({ surface });
+  surface.emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 6, clientX: 0, clientY: 0, target });
+  surface.emit('pointermove', { pointerId: 6, clientX: 30, clientY: 0, target });
+  // The next press lands on a control this navigator ignores.
+  surface.emit('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 7, clientX: 0, clientY: 0, target: button });
+  surface.emit('pointerup', { pointerId: 7, target: button });
+  surface.emit('click', { preventDefault() { prevented += 1; }, stopPropagation() {} });
+  assert.equal(prevented, 0, 'the button click after an ignored press must reach its handler');
+});

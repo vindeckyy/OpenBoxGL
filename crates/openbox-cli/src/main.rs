@@ -216,6 +216,9 @@ fn main() {
 
     rt.block_on(async move {
         let app = AppState::new(Some(data_dir.clone()), root_dir, None);
+        // Webhook events are also published from OS threads (session
+        // finalization), so the runtime handle is pinned at startup (RC-09).
+        app.set_runtime_handle(tokio::runtime::Handle::current());
         app.register_cache_invalidate_hook(
             "discovery",
             Arc::new(openbox_discovery::discovery::clear_discovery_cache),

@@ -440,6 +440,41 @@ def main():
         assert digest in output
         assert "TEST-UPDATE-FAIL" not in output
 
+    # GITHUB_TOKEN is scoped to the API origin: release assets 302 to
+    # release-assets.githubusercontent.com / Azure Blob, where a forwarded
+    # Authorization header leaks the token (and breaks the download).
+    from updates import github_request, is_trusted_release_url
+    seen_headers = []
+
+    def header_recorder(request, timeout=0):
+        seen_headers.append({name.casefold(): value for name, value in request.headers.items()})
+        return Response(b"{}")
+
+    with mock.patch("env_config.github_token_from_env", return_value="ghp_SENTINEL"):
+        github_request(RELEASE_API, opener=header_recorder)
+        github_request(f"{TRUSTED_RELEASE_PREFIX}{tag}/{ASSET}.sig", opener=header_recorder)
+    assert seen_headers[0].get("authorization") == "Bearer ghp_SENTINEL", seen_headers[0]
+    assert "authorization" not in seen_headers[1], seen_headers[1]
+
+    # Release URLs are parsed, not prefix-matched, so traversal and lookalike
+    # hosts cannot pass as trusted assets.
+    assert is_trusted_release_url(f"{TRUSTED_RELEASE_PREFIX}{tag}/{ASSET}")
+    for bad_url in (
+        TRUSTED_RELEASE_PREFIX + "../../../vindeckyy/OpenBoxGL/releases/download/v1/x",
+        TRUSTED_RELEASE_PREFIX + "v1/..%2f..%2fevil",
+        "https://github.com.evil.example/vindeckyy/OpenBoxGL/releases/download/v1/x",
+        "https://user:pw@github.com/vindeckyy/OpenBoxGL/releases/download/v1/x",
+        "https://github.com:8443/vindeckyy/OpenBoxGL/releases/download/v1/x",
+        "http://github.com/vindeckyy/OpenBoxGL/releases/download/v1/x",
+        "https://github.com/vindeckyy/OpenBoxGL/releases/download/",
+    ):
+        assert not is_trusted_release_url(bad_url), bad_url
+    try:
+        github_request("https://evil.example/releases/OpenBox-x86_64.AppImage", opener=header_recorder)
+        raise AssertionError("an off-origin release URL must be refused")
+    except ValueError as error:
+        assert "trusted" in str(error).casefold()
+
     print("trust-chain tamper refusal: ok")
     _macos_update_channel()
     _macos_install_refusals()

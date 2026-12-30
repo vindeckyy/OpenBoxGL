@@ -28,7 +28,7 @@ from api_errors import (
 )
 from backend_io import atomic_write_text, fsync_directory
 from pkg.parity.parity_saves import extra_save_candidates
-from pkg.platform_compat import parse_timestamp, user_symlink_component
+from pkg.platform_compat import parse_timestamp, path_identity_fold, user_symlink_component
 from saves import SAVE_SYNC_LOCK, _reject_symlink_components, discover_save_paths, file_sha256, save_source_for
 
 LOGGER = logging.getLogger("openbox.save_vault")
@@ -170,16 +170,31 @@ def _safe_snapshot_dir(vault_dir: Path, game_key: str, folder_name: str) -> Path
     return candidate
 
 
+def _shared_path_key(raw: Any) -> str:
+    """Identity key for a shared save root.
+
+    Configured ``save_paths`` can spell the same directory differently than
+    ``discover_save_paths`` does (``~``, trailing separators, alternate
+    separators or case), so shared detection compares resolved identities
+    instead of raw text (RC-18).
+    """
+    try:
+        resolved = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.normpath(os.path.expanduser(str(raw))))
+    return path_identity_fold(str(resolved))
+
+
 def _shared_paths_for_game(game: dict[str, Any], *, home: Path | None = None) -> set[str]:
     shared: set[str] = set()
     sources = game.get("save_sources") if isinstance(game, dict) else None
     if isinstance(sources, dict):
         for path, meta in sources.items():
             if isinstance(meta, dict) and meta.get("shared"):
-                shared.add(str(path))
+                shared.add(_shared_path_key(path))
     for item in discover_save_paths(game, home=home) + extra_save_candidates(game, home=home):
         if item.get("shared") and item.get("path"):
-            shared.add(str(item["path"]))
+            shared.add(_shared_path_key(item["path"]))
     return shared
 
 
@@ -207,11 +222,11 @@ def resolve_game_save_roots(
             text = str(raw or "").strip()
             if text and text not in seen_raw:
                 seen_raw.add(text)
-                candidates.append((text, text in shared_set))
+                candidates.append((text, _shared_path_key(text) in shared_set))
 
     for item in discover_save_paths(game, home=home) + extra_save_candidates(game, home=home):
         text = str(item.get("path") or "").strip()
-        is_shared = bool(item.get("shared")) or text in shared_set
+        is_shared = bool(item.get("shared")) or _shared_path_key(text) in shared_set
         if not text or is_shared or text in seen_raw:
             continue
         seen_raw.add(text)

@@ -1,4 +1,4 @@
-//! Declarative HTTP route contract registry (414 public `/api/v2/*` + 4 `/api/host/*` + public shell routes).
+//! Declarative HTTP route contract registry (415 public `/api/v2/*` + 4 `/api/host/*` + public shell routes).
 //! Mirrors `api_contracts.json` and `scripts/contracts/routes.json` (ADR 0060, ADR 0091, ADR 0103).
 
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ pub const PUBLIC_API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v2/backup/diff"),
     ("GET", "/api/v2/backup/manifest"),
     ("GET", "/api/v2/backups"),
+    ("GET", "/api/v2/bigbox/music"),
     ("GET", "/api/v2/bigbox/startup-video"),
     ("GET", "/api/v2/capsules"),
     ("GET", "/api/v2/capsules/next"),

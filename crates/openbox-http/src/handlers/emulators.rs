@@ -366,15 +366,23 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let clean = match emu_settings::normalize_values(emulator_id, payload.get("values")) {
-                Ok(c) => c,
-                Err(err) => {
-                    return Some(api_error_response(
-                        &ApiError::bad_request(err),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
+            // Only touch stored values when the caller actually sent them:
+            // toggling `managed`/`skip_update_check` used to arrive with no
+            // `values` and overwrite the whole `global` block with `{}`.
+            let writes_values = payload.get("values").is_some_and(|v| !v.is_null());
+            let clean = if writes_values {
+                match emu_settings::normalize_values(emulator_id, payload.get("values")) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(err),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
                 }
+            } else {
+                Map::new()
             };
             let managed = payload.get("managed").and_then(Value::as_bool);
             let reset = bool_field(payload, "reset");
@@ -430,8 +438,14 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 plats.remove(&plat_owned);
                             }
                         } else {
+                            // A global reset must clear the global block too;
+                            // it only dropped `platforms`, so stored global
+                            // values survived the reset.
                             entry.remove("platforms");
+                            entry.remove("global");
                         }
+                    } else if !writes_values {
+                        // Nothing to write: a `managed` toggle leaves values be.
                     } else if !plat_owned.is_empty() {
                         let plats_val = entry
                             .entry("platforms")
@@ -517,6 +531,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
                     let status = emu_ops::emulator_status(&adapters);
                     let mut installed = Vec::new();
+                    let mut installed_ids: Vec<String> = Vec::new();
                     let mut errors = Vec::new();
                     for item in status {
                         if item["installed"].as_bool().unwrap_or(false) {
@@ -524,12 +539,49 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                         let aid = item["app_id"].as_str().unwrap_or("");
                         match emu_ops::install_emulator(&adapters, aid) {
-                            Ok(_) => installed.push(item["name"].clone()),
+                            Ok(_) => {
+                                installed.push(item["name"].clone());
+                                installed_ids.push(aid.to_owned());
+                            }
                             Err(e) => errors.push(Value::String(format!(
                                 "{}: {e}",
                                 item["name"].as_str().unwrap_or(aid)
                             ))),
                         }
+                    }
+                    // A successful bulk install adopts those emulators, exactly
+                    // like the single-install route; the canonical id is what
+                    // `emulator_settings` is keyed by, never the flatpak id.
+                    if !installed_ids.is_empty() {
+                        let _ = app.transact_state(move |state| {
+                            let Some(root) = state.as_object_mut() else {
+                                return Ok(());
+                            };
+                            let settings = root
+                                .entry("emulator_settings")
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if !settings.is_object() {
+                                *settings = Value::Object(Map::new());
+                            }
+                            if let Some(map) = settings.as_object_mut() {
+                                for canonical in ["mame", "retroarch"] {
+                                    let app_id = emu_settings::app_id_for_canonical(canonical);
+                                    if !installed_ids.iter().any(|id| id == app_id) {
+                                        continue;
+                                    }
+                                    let entry = map
+                                        .entry(canonical.to_owned())
+                                        .or_insert_with(|| Value::Object(Map::new()));
+                                    if !entry.is_object() {
+                                        *entry = Value::Object(Map::new());
+                                    }
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        obj.insert("managed".into(), Value::Bool(true));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        });
                     }
                     Ok(json!({"installed": installed, "errors": errors}))
                 },

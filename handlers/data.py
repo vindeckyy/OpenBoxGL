@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from api_errors import BadRequest, DocumentNotFound, GameNotFound, PlatformDocumentNotFound
+from api_errors import BadRequest, DocumentNotFound, GameNotFound, MediaNotFound, PlatformDocumentNotFound
 from handlers._shared import clean_extras
 from openbox import DATA, load_state, local_only_mutation
 from routes.registry import route
@@ -16,9 +16,12 @@ from pkg.parity.parity_save_tools import run_hoard, run_ludusavi, save_tool_stat
 from pkg.parity.parity_saves import enforce_backup_limit, extra_save_candidates, scan_all_saves
 from pkg.parity.parity_highscores import table as highscore_table
 from pkg.parity.parity_netplay import lobby as netplay_lobby
-from pkg.platform_compat import open_path
+from pkg.platform_compat import open_path, user_symlink_component
 from saves import backup_saves, discover_save_paths, inspect_save_backup, list_backup_metadata, preview_restore, restore_saves
 from webapp_state import INSTALLS, JOB_MANAGER, PROCESS_LOCK, approved_media_path, game_from_payload, game_from_query, load_state_view, resolve_library_game, safe_document_file, sanitize_document_records, transact_state
+
+
+AUDIO_SUFFIXES = frozenset({".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac"})
 
 
 class DataHandlers:
@@ -160,6 +163,35 @@ class DataHandlers:
             raise PlatformDocumentNotFound("Startup video not found") from None
         if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
             raise PlatformDocumentNotFound("Startup video not found") from None
+        self.send_file(
+            200,
+            path,
+            content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        )
+        return
+
+    @route("GET", "/api/bigbox/music")
+    def _api_get_api_bigbox_music(self, parsed):
+        """Stream the library background track (FE-20).
+
+        `library_music` is a filesystem path, so Big Box cannot point an
+        ``Audio`` element at it: the page origin has no such URL and every
+        playback was a 404. Same approval and extension rules as the startup
+        video, but for audio, and it is fetched with the session token.
+        """
+        path_text = str(
+            load_state_view().get("settings", {}).get("library_music", "") or ""
+        ).strip()
+        if not path_text:
+            raise MediaNotFound("Library music not found") from None
+        try:
+            path = approved_media_path(path_text, must_exist=True)
+        except (OSError, ValueError):
+            # `must_exist` raises FileNotFoundError for a configured-but-gone
+            # track, and ValueError for a path outside the approved roots.
+            raise MediaNotFound("Library music not found") from None
+        if path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():
+            raise MediaNotFound("Library music not found") from None
         self.send_file(
             200,
             path,
@@ -442,13 +474,27 @@ class DataHandlers:
                 if game_id and token_id is not None:
                     release_save_op(game_id, token_id)
 
+        # `submit` returns an existing queued/running job without running this
+        # worker (an identical save op is still in flight), and only the worker's
+        # `finally` releases the reservation. Without `on_unscheduled` that
+        # silently leaked the token, so every later launch/save for this game
+        # answered 409 until the server restarted.
+        unscheduled = []
+
+        def release_unscheduled():
+            unscheduled.append(True)
+            if game_id and token_id is not None:
+                release_save_op(game_id, token_id)
+
         try:
-            job = JOB_MANAGER.submit(f"saves-backup:{game_id or 'game'}", worker)
+            job = JOB_MANAGER.submit(
+                f"saves-backup:{game_id or 'game'}", worker, on_unscheduled=release_unscheduled
+            )
         except Exception:
             if game_id and token_id is not None:
                 release_save_op(game_id, token_id)
             raise
-        if game_id and token_id is not None and job.get("job_id"):
+        if game_id and token_id is not None and not unscheduled and job.get("job_id"):
             attach_save_op_job(game_id, token_id, str(job["job_id"]))
         self.send_json(202, {"state": "queued", "job_id": job["job_id"]})
 
@@ -503,20 +549,39 @@ class DataHandlers:
                 if game_id and token_id is not None:
                     release_save_op(game_id, token_id)
 
+        unscheduled = []
+
+        def release_unscheduled():
+            unscheduled.append(True)
+            if game_id and token_id is not None:
+                release_save_op(game_id, token_id)
+
         try:
-            job = JOB_MANAGER.submit(f"saves-restore:{game_id or 'game'}", worker)
+            job = JOB_MANAGER.submit(
+                f"saves-restore:{game_id or 'game'}", worker, on_unscheduled=release_unscheduled
+            )
         except Exception:
             if game_id and token_id is not None:
                 release_save_op(game_id, token_id)
             raise
-        if game_id and token_id is not None and job.get("job_id"):
+        if game_id and token_id is not None and not unscheduled and job.get("job_id"):
             attach_save_op_job(game_id, token_id, str(job["job_id"]))
         self.send_json(202, {"state": "queued", "job_id": job["job_id"]})
 
     def add_game_save_path(self, payload):
         if self._save_management_off():
             return
-        path = Path(str(payload.get("path", ""))).expanduser()
+        # A blank path used to resolve to `.` — the server's own working directory —
+        # which then passed `exists()` and was persisted into `save_paths`, making
+        # later backups zip the server CWD (RH-20).
+        raw_path = str(payload.get("path", "") or "").strip()
+        if not raw_path:
+            raise BadRequest("Save path is required.")
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            raise BadRequest("Save path must be an absolute path.")
+        if user_symlink_component(path) is not None:
+            raise BadRequest("Save path may not contain symlinks.")
         if not path.exists():
             raise FileNotFoundError("Save path does not exist.")
         def mutate(state):

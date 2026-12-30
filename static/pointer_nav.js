@@ -17,6 +17,10 @@ export function createPointerNavigator({
   onPage = () => {},
   onActivate = () => {},
   onActivity = () => {},
+  // FE-22: the caller knows where its overlays are. Without this hook a click on
+  // a Continue/Pause/Party panel (or the screensaver) counted as "pointer
+  // activity" and re-activated the carousel game underneath it.
+  isIgnored = () => false,
   wheelEnabled = true,
   dragEnabled = true,
 }) {
@@ -35,8 +39,12 @@ export function createPointerNavigator({
     try { onActivity(); } catch { /* activity is advisory */ }
   };
 
+  // One predicate for "this press belongs to something else": a control, an
+  // overlay the caller excludes, or `.model-3d` (whose drag rotates the model).
+  const skip = target => ignoredTarget(target) || Boolean(isIgnored(target));
+
   const onWheel = event => {
-    if (!wheelEnabled || ignoredTarget(event.target)) return;
+    if (!wheelEnabled || skip(event.target)) return;
     observe();
     const modeScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
     const deltaX = Number(event.deltaX || 0) * modeScale;
@@ -63,9 +71,13 @@ export function createPointerNavigator({
   };
 
   const onPointerDown = event => {
-    if (!dragEnabled || event.pointerType !== 'mouse' || event.button !== 0 || ignoredTarget(event.target)) return;
-    drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
+    // FE-22: `suppressClick` was only cleared on a press this navigator claimed,
+    // so a drag that ended on a button left the flag set and swallowed the next
+    // real click. Reset it on *every* press, before any early return.
     suppressClick = false;
+    drag = null;
+    if (!dragEnabled || event.pointerType !== 'mouse' || event.button !== 0 || skip(event.target)) return;
+    drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
     try { surface.setPointerCapture?.(event.pointerId); } catch { /* optional */ }
   };
 
@@ -85,12 +97,28 @@ export function createPointerNavigator({
     drag.startX += direction * steps * dragStepSize;
   };
 
-  const finishDrag = event => {
-    if (!drag || event.pointerId !== drag.id) return;
-    const moved = drag.moved;
+  const endDrag = event => {
+    if (!drag || event.pointerId !== drag.id) return null;
+    const ended = drag;
     drag = null;
     try { surface.releasePointerCapture?.(event.pointerId); } catch { /* optional */ }
-    if (!moved && !ignoredTarget(event.target)) onActivate();
+    return ended;
+  };
+
+  const finishDrag = event => {
+    const ended = endDrag(event);
+    if (!ended || ended.moved) return;
+    if (skip(event.target)) return;
+    onActivate();
+  };
+
+  // FE-22: `pointercancel` is not a tap. It means the gesture was taken away
+  // (a scroll started, the capture was lost), and running `onActivate()` there
+  // launched whatever was on the stage.
+  const cancelDrag = event => {
+    if (!endDrag(event)) return;
+    // No click follows a cancelled pointer, so nothing should be swallowed.
+    suppressClick = false;
   };
 
   const onClick = event => {
@@ -104,7 +132,7 @@ export function createPointerNavigator({
   surface.addEventListener('pointerdown', onPointerDown);
   surface.addEventListener('pointermove', onPointerMove);
   surface.addEventListener('pointerup', finishDrag);
-  surface.addEventListener('pointercancel', finishDrag);
+  surface.addEventListener('pointercancel', cancelDrag);
   surface.addEventListener('click', onClick, true);
 
   return {
@@ -113,7 +141,7 @@ export function createPointerNavigator({
       surface.removeEventListener('pointerdown', onPointerDown);
       surface.removeEventListener('pointermove', onPointerMove);
       surface.removeEventListener('pointerup', finishDrag);
-      surface.removeEventListener('pointercancel', finishDrag);
+      surface.removeEventListener('pointercancel', cancelDrag);
       surface.removeEventListener('click', onClick, true);
     },
   };

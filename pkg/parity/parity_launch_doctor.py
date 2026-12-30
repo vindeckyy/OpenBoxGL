@@ -213,6 +213,113 @@ def _flatpak_installed(app_id, which, run):
         return False
 
 
+# ``flatpak info --show-permissions`` prints an INI block whose ``[Context]``
+# group holds one semicolon-delimited ``filesystems=`` list, e.g.
+# ``filesystems=host-os;xdg-download;!/mnt/private;/mnt/roms:ro;``. The plural
+# key is what Flatpak actually emits; the singular spelling never appears in
+# real output and is only accepted so hand-written override fragments keep
+# working.
+FLATPAK_FS_KEYS = ("filesystems=", "filesystem=")
+FLATPAK_FS_SUFFIXES = (":ro", ":rw", ":create")
+# Named grants that cover fixed host roots instead of a single directory.
+FLATPAK_FS_FIXED_ROOTS = {
+    "host-os": ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"),
+    "host-etc": ("/etc",),
+}
+# ``xdg-*`` tokens name a standard user directory under home.
+FLATPAK_FS_XDG_DIRS = {
+    "xdg-desktop": "Desktop",
+    "xdg-documents": "Documents",
+    "xdg-download": "Downloads",
+    "xdg-music": "Music",
+    "xdg-pictures": "Pictures",
+    "xdg-public-share": "Public",
+    "xdg-templates": "Templates",
+    "xdg-videos": "Videos",
+    "xdg-config": ".config",
+    "xdg-cache": ".cache",
+    "xdg-data": ".local/share",
+}
+
+
+def _resolve_quietly(path):
+    """Resolve ``path`` without letting a broken link abort the probe."""
+    try:
+        return Path(path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return Path(path).expanduser()
+
+
+def _flatpak_fs_entry_roots(entry, home):
+    """Map one ``filesystems=`` entry to the host roots it covers."""
+    if entry == "host":
+        return [Path("/")]
+    if entry in FLATPAK_FS_FIXED_ROOTS:
+        return [Path(root) for root in FLATPAK_FS_FIXED_ROOTS[entry]]
+    if entry == "home":
+        return [home]
+    if entry in FLATPAK_FS_XDG_DIRS:
+        return [home / FLATPAK_FS_XDG_DIRS[entry]]
+    if entry.startswith("xdg-run/"):
+        name = entry[len("xdg-run/"):].strip("/")
+        if not name:
+            return []
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        return [Path(runtime) / name]
+    if entry.startswith(("/", "~")) or os.path.isabs(entry):
+        return [_resolve_quietly(entry)]
+    # Flatpak resolves relative entries (including ``home-roms``) against home.
+    return [_resolve_quietly(home / entry)]
+
+
+def _flatpak_fs_rules(permissions, home):
+    """Yield ``(allow, root)`` pairs parsed from a permission listing."""
+    for line in str(permissions or "").splitlines():
+        text = line.strip()
+        for key in FLATPAK_FS_KEYS:
+            if text.startswith(key):
+                value = text[len(key):]
+                break
+        else:
+            continue
+        for token in value.split(";"):
+            entry = token.strip()
+            if not entry:
+                continue
+            allow = not entry.startswith("!")
+            if not allow:
+                entry = entry[1:].strip()
+            for suffix in FLATPAK_FS_SUFFIXES:
+                if entry.endswith(suffix):
+                    entry = entry[: -len(suffix)]
+                    break
+            if not entry:
+                continue
+            for root in _flatpak_fs_entry_roots(entry, home):
+                yield allow, root
+
+
+def _flatpak_fs_granted(permissions, rom_path):
+    """Whether ``permissions`` lets the sandbox read ``rom_path``.
+
+    Flatpak applies the longest matching ``filesystems=`` entry, and a ``!``
+    entry revokes the access its positive counterpart granted, so the most
+    specific rule decides and a revocation wins a tie.
+    """
+    home = _resolve_quietly(Path.home())
+    target = _resolve_quietly(Path(rom_path))
+    best_depth = -1
+    granted = False
+    for allow, root in _flatpak_fs_rules(permissions, home):
+        if target != root and root not in target.parents:
+            continue
+        depth = len(root.parts)
+        if depth > best_depth or (depth == best_depth and not allow):
+            best_depth = depth
+            granted = allow
+    return best_depth >= 0 and granted
+
+
 def _flatpak_fs_allowed(app_id, rom_path, which, run):
     if not IS_LINUX:
         return True
@@ -233,27 +340,7 @@ def _flatpak_fs_allowed(app_id, rom_path, which, run):
         return False
     if result.returncode != 0:
         return True
-    permissions = result.stdout
-    if "filesystem=host" in permissions or "filesystem=home" in permissions:
-        return True
-    resolved = Path(rom_path).expanduser().resolve()
-    for line in permissions.splitlines():
-        if not line.strip().startswith("filesystem="):
-            continue
-        grant = line.split("=", 1)[1].strip()
-        if grant.endswith(":ro") or grant.endswith(":rw"):
-            grant = grant.rsplit(":", 1)[0]
-        try:
-            if resolved == Path(grant).resolve() or Path(grant).resolve() in resolved.parents:
-                return True
-        except OSError:
-            continue
-    # Explicit grants are checked first: Flatpak honours a path grant nested
-    # inside home even when ``filesystem=home`` itself is not granted.
-    home = Path.home().resolve()
-    if home == resolved or home in resolved.parents:
-        return "filesystem=home" in permissions
-    return False
+    return _flatpak_fs_granted(result.stdout, rom_path)
 
 
 EMULATOR_DIR_TOKEN = "{EmulatorDir}"

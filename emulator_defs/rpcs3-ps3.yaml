@@ -11,8 +11,11 @@ native_exe_macos: RPCS3.app
 flatpak_app_id: net.rpcs3.RPCS3
 startup_args:
   - "{path}"
+# dev_flash is a directory of unpacked PS3 firmware, so it carries no file
+# SHA-1: a directory cannot be hashed, and the old firmware_sha1 here could
+# never be satisfied by a real installation. Presence plus non-empty is the
+# check both backends run.
 firmware_path: ~/.config/rpcs3/dev_flash
-firmware_sha1: 4a35230bdd60d2bc2c03e1f636a3da0b1e1c3a79
 recommended: true
 priority: 10
 executable_patterns:

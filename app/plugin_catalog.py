@@ -12,8 +12,14 @@ from urllib.request import Request, urlopen
 from backend_io import download_file, read_limited
 
 CATALOG_PATH = Path(__file__).resolve().parent.parent / "plugins" / "catalog.json"
-REMOTE_CATALOG = "https://raw.githubusercontent.com/vindeckyy/OpenBoxGL/566f57e276cd5fffb587675c970bc86f50dfbccb/plugins/catalog.json"
-REMOTE_CATALOG_SHA256 = "8569fa78415cdd5b0042cfef36ed8ef40fe9df5cea3f536f1c6e5d79f5d95a78"
+# Pinned to the commit whose plugins/catalog.json is byte-for-byte the bundled
+# file below. The pin used to sit on 566f57e2, whose catalog held only the
+# legacy openbox.library-stats entry: online users saw one plugin while offline
+# users saw all three, because a successful online fetch wins. scripts/
+# check_plugin_catalog.py keeps REMOTE_CATALOG_SHA256 equal to
+# sha256(plugins/catalog.json) so the two can never drift apart again.
+REMOTE_CATALOG = "https://raw.githubusercontent.com/vindeckyy/OpenBoxGL/f872e8b1473123e77de42aeaf8c46739c392699e/plugins/catalog.json"
+REMOTE_CATALOG_SHA256 = "b44965328028a180c824abed25cd1a92005f0f8f12eb88df780500d8832352ef"
 PLUGIN_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 
 

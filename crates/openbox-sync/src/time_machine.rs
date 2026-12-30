@@ -685,19 +685,40 @@ pub fn plan_revert(
                 "cannot undo: the event's base is unavailable".to_owned(),
             ));
         }
+        if current.is_none() && !base.is_empty() && !is_tomb {
+            // Undoing an edit of a since-deleted game rebuilt only the edited
+            // fields, so the plan carried `{"genre": ...}` with no `game_id`,
+            // `name`, or `library_sync_id`. Applying that appended a partial row
+            // and every later `stable_sync_key` failed. Only a delete has a base
+            // record worth restoring.
+            return Err(SyncError::Validation(
+                "cannot undo an edit of a deleted game; restore the game first".to_owned(),
+            ));
+        }
         let ev_diff = diff_maps(Some(&base), if is_tomb { None } else { Some(catalog) });
         let mut undo_fields: Vec<String> = ev_diff.keys().cloned().collect();
         if let Some(ref w) = wanted {
             undo_fields.retain(|f| w.contains(f));
         }
         if is_tomb {
+            if wanted.is_some() && base.is_empty() {
+                return Err(SyncError::Validation(
+                    "cannot undo a delete without its base record".to_owned(),
+                ));
+            }
+            // A delete has no per-field meaning: undoing it restores the record
+            // the tombstone removed.
             base.clone()
         } else if event
             .get("parents")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty)
             && base.is_empty()
+            && wanted.is_none()
         {
+            // Undoing an add removes the record, but only when the whole event
+            // is being undone. With `fields` selected the partial target below
+            // is the answer; clobbering it deleted the entire game.
             Map::new()
         } else {
             let mut t = current.clone().unwrap_or_default();
@@ -777,6 +798,30 @@ pub fn plan_revert(
     }))
 }
 
+/// Make sure a restored record carries the identity its sync key names.
+fn with_sync_identity(record: Value, key: &str) -> Value {
+    let mut record = record;
+    let Some(map) = record.as_object_mut() else {
+        return record;
+    };
+    let present = |field: &str| {
+        map.get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    };
+    if let Some(rest) = key.strip_prefix("verified:") {
+        if !present("library_sync_id") {
+            map.insert("library_sync_id".to_owned(), json!(rest));
+        }
+    } else if let Some(rest) = key.strip_prefix("game:")
+        && !present("game_id")
+    {
+        map.insert("game_id".to_owned(), json!(rest));
+    }
+    record
+}
+
 pub fn apply_revert(state: &mut Value, plan: &Value) -> Result<Value, SyncError> {
     if !plan.is_object() || plan.get("format").and_then(Value::as_str) != Some(REVERT_FORMAT) {
         return Err(SyncError::Validation("invalid revert plan".to_owned()));
@@ -840,7 +885,11 @@ pub fn apply_revert(state: &mut Value, plan: &Value) -> Result<Value, SyncError>
         (Some(_), None) => None,
         (None, Some(t)) => Some(t.clone()),
         (None, None) => None,
-    };
+    }
+    // `make_event` adds the identity to the *event* copy only, so a record built
+    // from a partial catalog could land in `games` without a `library_sync_id`
+    // and then fail `stable_sync_key` for every later state token.
+    .map(|record| with_sync_identity(record, &key));
 
     let dev = ensure_device_id(state)?;
     let eid = {
@@ -1241,6 +1290,141 @@ pub fn record_transaction_hook(before: &Value, after: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library_sync::{record_local_changes, stable_sync_key};
+
+    fn game(name: &str, genre: Option<&str>) -> Value {
+        let mut value = json!({
+            "game_id": "g1",
+            "name": name,
+            "platform": "PC",
+            "path": "/games/g1/run.sh",
+        });
+        if let Some(genre) = genre {
+            value["genre"] = json!(genre);
+        }
+        value
+    }
+
+    /// A library with an add event and an edit event for `game:g1`.
+    fn journal(now: &str) -> Value {
+        let mut state = json!({"games": [game("Quake", None)], "settings": {}});
+        // Bootstrap first so the edit has a parent: without a head it would be
+        // recorded as a root event and undo would mean "delete the record".
+        crate::library_sync::bootstrap_local_catalog(
+            &mut state,
+            Some("2026-01-01T00:00:00+00:00"),
+            Some("device-a"),
+        );
+        let before = state["games"].as_array().cloned().unwrap_or_default();
+        let after = vec![game("Quake II", Some("FPS"))];
+        record_local_changes(&mut state, &before, &after, Some(now), Some("device-a"))
+            .expect("record edit");
+        state["games"] = json!(after);
+        state
+    }
+
+    fn last_event(state: &Value) -> Value {
+        let events = state[SYNC_METADATA_KEY]["events"]
+            .as_object()
+            .expect("events");
+        events
+            .values()
+            .max_by_key(|event| {
+                (
+                    event["created_at"].as_str().unwrap_or("").to_owned(),
+                    event["sequence"].as_i64().unwrap_or(0),
+                )
+            })
+            .cloned()
+            .expect("an event")
+    }
+
+    // PP-36: undoing an edit of a since-deleted game rebuilt only the edited
+    // fields, so applying it appended a partial row that broke every later
+    // `stable_sync_key`.
+    #[test]
+    fn undoing_an_edit_of_a_deleted_game_is_refused() {
+        let mut state = journal("2026-01-01T00:00:10+00:00");
+        let edit = last_event(&state);
+        let edit_id = edit["event_id"].as_str().unwrap_or("").to_owned();
+        let before = state["games"].as_array().cloned().unwrap_or_default();
+        record_local_changes(
+            &mut state,
+            &before,
+            &[],
+            Some("2026-01-01T00:00:20+00:00"),
+            Some("device-a"),
+        )
+        .expect("record delete");
+        state["games"] = json!([]);
+
+        let error = plan_revert(&state, &edit_id, None, None, true)
+            .expect_err("undoing an edit of a deleted game must be refused");
+        assert!(
+            error.to_string().contains("deleted game"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(state["games"], json!([]));
+    }
+
+    #[test]
+    fn undoing_a_delete_still_restores_the_game() {
+        let mut state = journal("2026-01-01T00:00:10+00:00");
+        let before = state["games"].as_array().cloned().unwrap_or_default();
+        record_local_changes(
+            &mut state,
+            &before,
+            &[],
+            Some("2026-01-01T00:00:20+00:00"),
+            Some("device-a"),
+        )
+        .expect("record delete");
+        state["games"] = json!([]);
+        let delete_id = last_event(&state)["event_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        let plan = plan_revert(&state, &delete_id, None, None, true).expect("plan");
+        let result = apply_revert(&mut state, &plan).expect("apply");
+        assert_eq!(result["restored"], json!(true));
+        let restored = &state["games"][0];
+        assert_eq!(restored["name"], json!("Quake II"));
+        assert_eq!(restored["game_id"], json!("g1"));
+        assert_eq!(stable_sync_key(restored).expect("key"), "game:g1");
+    }
+
+    // PP-36: `fields=[...]` on an add undo deleted the whole record.
+    #[test]
+    fn a_partial_undo_of_an_add_keeps_the_rest_of_the_game() {
+        let mut state = json!({"games": [], "settings": {}});
+        let after = vec![game("Quake", Some("FPS"))];
+        record_local_changes(
+            &mut state,
+            &[],
+            &after,
+            Some("2026-01-01T00:00:10+00:00"),
+            Some("device-a"),
+        )
+        .expect("record add");
+        state["games"] = json!(after);
+        let add_id = last_event(&state)["event_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        let fields = vec!["genre".to_owned()];
+        let plan = plan_revert(&state, &add_id, None, Some(&fields), true).expect("plan");
+        assert!(
+            !plan["target_catalog"].is_null(),
+            "a field undo must not delete the game"
+        );
+        let result = apply_revert(&mut state, &plan).expect("apply");
+        assert_eq!(result["deleted"], json!(false));
+        assert_eq!(state["games"].as_array().map(Vec::len), Some(1));
+        assert_eq!(state["games"][0]["name"], json!("Quake"));
+        assert!(state["games"][0].get("genre").is_none());
+    }
 
     #[test]
     fn record_transaction_hook_initializes_library_sync_when_games_unchanged() {

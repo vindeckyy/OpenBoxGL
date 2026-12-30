@@ -52,9 +52,9 @@ pub use platform_admin::{
     bulk_update_with_media, delete_platform, migrate_game_media, rename_platform, trash_entry_for,
 };
 pub use setup_preview::{
-    DEFAULT_ITEMS_LIMIT, MAX_ITEMS_LIMIT, apply_decisions, commit_preview, compat_build_report,
-    compute_summary, create_preview_record, list_preview_items, load_preview, preview_document,
-    readiness_checks, revalidate_preview_record, run_scan_job, save_preview,
+    DEFAULT_ITEMS_LIMIT, MAX_ITEMS_LIMIT, apply_decisions, attach_preview_job_id, commit_preview,
+    compat_build_report, compute_summary, create_preview_record, list_preview_items, load_preview,
+    preview_document, readiness_checks, revalidate_preview_record, run_scan_job, save_preview,
 };
 pub use state_imports::{
     INTEGRATION_PROVIDERS, STOREFRONT_SOURCES, clean_tokens, consolidate_existing_games,

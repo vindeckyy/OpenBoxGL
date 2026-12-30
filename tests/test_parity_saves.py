@@ -31,7 +31,9 @@ class ScanSourceTests(unittest.TestCase):
         self.assertEqual(found, {0: [str(memcards)]})
         self.assertEqual(
             game["save_sources"][str(memcards)],
-            {"emulator_id": "pcsx2", "core": "", "slot": ""},
+            # `shared` survives the scan: Save Vault needs it to skip
+            # multi-game emulator folders (RC-18).
+            {"emulator_id": "pcsx2", "core": "", "slot": "", "shared": True},
         )
         # Provenance does not rewrite the configured save_paths shape.
         self.assertEqual(game["save_paths"], [])
@@ -50,7 +52,7 @@ class ScanSourceTests(unittest.TestCase):
         self.assertEqual(game["save_sources"][str(steam)]["emulator_id"], "steam")
         self.assertEqual(
             game["save_sources"][str(retro_save)],
-            {"emulator_id": "retroarch", "core": "snes9x", "slot": ""},
+            {"emulator_id": "retroarch", "core": "snes9x", "slot": "", "shared": False},
         )
 
     def test_scan_extra_candidates_carry_dolphin_metadata(self):
@@ -61,7 +63,7 @@ class ScanSourceTests(unittest.TestCase):
         self.assertEqual(found, {0: [str(title)]})
         self.assertEqual(
             game["save_sources"][str(title)],
-            {"emulator_id": "dolphin", "core": "", "slot": ""},
+            {"emulator_id": "dolphin", "core": "", "slot": "", "shared": True},
         )
 
     def test_scan_skips_games_without_existing_saves(self):
@@ -106,8 +108,29 @@ class ScanSourceTests(unittest.TestCase):
             {"game_id": "g7", "name": "Two", "platform": "SNES"},
         ]
         self.assertEqual(parity_saves.games_with_saves(games, home=self.home), [0])
-        self.assertIn("save_sources", games[0])
+        # PP-35: the public-state projection hands this function the cache's
+        # live game dicts, outside the state lock, so it must only read them.
+        self.assertNotIn("save_sources", games[0])
         self.assertNotIn("save_sources", games[1])
+
+    def test_scan_records_provenance_only_when_it_owns_the_state(self):
+        memcards = self.home / ".config/PCSX2/memcards"
+        memcards.mkdir(parents=True)
+        (memcards / "game.ps2").write_text("card", encoding="utf-8")
+        game = {"game_id": "g1", "name": "Game A", "platform": "PlayStation 2", "save_paths": []}
+        self.assertEqual(parity_saves.scan_all_saves([game], home=self.home, mutate=False), {0: [str(memcards)]})
+        self.assertNotIn("save_sources", game)
+        parity_saves.scan_all_saves([game], home=self.home)
+        self.assertEqual(game["save_sources"][str(memcards)]["emulator_id"], "pcsx2")
+
+    def test_a_null_save_paths_list_does_not_crash_the_scan(self):
+        """PP-35: ``"save_paths": null`` used to raise TypeError from /api/state."""
+        memcards = self.home / ".config/PCSX2/memcards"
+        memcards.mkdir(parents=True)
+        (memcards / "game.ps2").write_text("card", encoding="utf-8")
+        games = [{"game_id": "g6", "platform": "PlayStation 2", "save_paths": None}]
+        self.assertEqual(parity_saves.games_with_saves(games, home=self.home), [0])
+        self.assertEqual(parity_saves.scan_all_saves(games, home=self.home, mutate=False), {0: [str(memcards)]})
 
 
 if __name__ == "__main__":

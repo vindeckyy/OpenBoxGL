@@ -271,6 +271,23 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
         }
     }
 
+    // Async external-network POST routes (never block Tokio worker)
+    if path == "/api/v2/webhooks/test" {
+        let ctx = shared::RequestCtx {
+            app: Arc::clone(&state.app),
+            path: &path,
+            query: &query,
+            instance: &instance,
+            request_id: &request_id,
+            headers: &headers,
+        };
+        if let Ok(Some(resp)) =
+            tokio::time::timeout(REQUEST_TIMEOUT, library::handle_post_async(&ctx, &payload)).await
+        {
+            return resp;
+        }
+    }
+
     // Offload all synchronous domain POST handlers onto Tokio's blocking pool cleanly
     let owned = shared::OwnedRequestCtx {
         app: Arc::clone(&state.app),

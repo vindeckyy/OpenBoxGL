@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -124,6 +125,81 @@ class CrashReportTests(unittest.TestCase):
                 if getattr(handler, "_openbox_diagnostic", False):
                     handler.close()
                     logger.removeHandler(handler)
+
+    def test_redact_covers_prefixed_keys_spaced_values_and_ra_query_keys(self):
+        cases = {
+            '{"gameyfin_password": "hunter2 secret"}': "hunter2",
+            '{"obs_websocket_password": "pw with spaces"}': "with spaces",
+            '{"ra_key": "abc123"}': "abc123",
+            "ra_key=abc123": "abc123",
+            "'password': 'two words'": "two words",
+            "password = \"quoted secret\"": "quoted secret",
+            "Authorization: Bearer abc.def": "abc.def",
+            "https://retroachievements.org/API/API_GetUserProfile.php?u=me&y=SECRETKEY&z=1": "SECRETKEY",
+        }
+        for raw, secret in cases.items():
+            cleaned = openbox_logging.redact(raw)
+            self.assertNotIn(secret, cleaned, msg=raw)
+            self.assertIn("<redacted>", cleaned, msg=raw)
+        # A JSON body stays parseable after redaction.
+        self.assertEqual(
+            json.loads(openbox_logging.redact('{"ra_key": "abc123", "name": "kit"}')),
+            {"ra_key": "<redacted>", "name": "kit"},
+        )
+
+    def test_log_file_is_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("Windows has no POSIX mode bits to inspect")
+        with tempfile.TemporaryDirectory() as directory:
+            logger = openbox_logging.configure_logging(directory)
+            try:
+                logger.warning("Diagnostic logging permission check")
+                path = openbox_logging.diagnostic_log_path(directory)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            finally:
+                for handler in list(logger.handlers):
+                    if getattr(handler, "_openbox_diagnostic", False):
+                        handler.close()
+                        logger.removeHandler(handler)
+
+    def test_hand_written_log_lines_are_redacted_on_read(self):
+        # Lines written before configure_logging ran (or by another producer)
+        # never passed the redacting formatter; the reader must redact anyway.
+        with tempfile.TemporaryDirectory() as directory:
+            openbox_logging.diagnostic_log_path(directory).write_text(
+                "boom token=plaintext-secret ra_key=ra-secret\n", encoding="utf-8"
+            )
+            report = build_report(directory, include_log=True)
+            self.assertNotIn("plaintext-secret", report)
+            self.assertNotIn("ra-secret", report)
+
+    def test_retroachievements_errors_do_not_carry_the_api_key(self):
+        import io
+        from urllib.error import HTTPError
+
+        import retroachievements
+
+        def failing(request, timeout=0):
+            raise HTTPError(
+                "https://retroachievements.org/API/API_GetUserProfile.php?y=RAKEY",
+                500,
+                "boom",
+                {},
+                io.BytesIO(b""),
+            )
+
+        with self.assertRaises(ValueError) as caught:
+            retroachievements.api_get("API_GetUserProfile.php", {}, {"api_key": "RAKEY"}, opener=failing)
+        self.assertNotIn("RAKEY", str(caught.exception))
+        # 401/403 still reads as a credential rejection.
+        def rejected(request, timeout=0):
+            raise HTTPError(
+                "https://retroachievements.org/API/x?y=RAKEY", 401, "no", {}, io.BytesIO(b"")
+            )
+
+        with self.assertRaises(ValueError) as caught:
+            retroachievements.api_get("x", {}, {"api_key": "RAKEY"}, opener=rejected)
+        self.assertIn("rejected those credentials", str(caught.exception))
 
     def test_missing_library_is_not_fatal(self):
         with tempfile.TemporaryDirectory() as directory:

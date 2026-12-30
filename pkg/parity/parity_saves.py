@@ -65,19 +65,27 @@ def enforce_backup_limit(game, root, max_backups):
 
 
 def _source_metadata(item):
+    # ``shared`` must survive the round-trip: Save Vault relies on it to skip
+    # multi-game shared emulator directories (RC-18).
     return {
         key: str(item.get(key) or "")
         for key in ("emulator_id", "core", "slot")
-    }
+    } | {"shared": bool(item.get("shared"))}
 
 
-def scan_all_saves(games, home=None):
+def scan_all_saves(games, home=None, *, mutate=True):
     """Discover existing save paths and record their per-path provenance.
 
     ``game["save_sources"]`` maps each existing discovered path to the
     emulator (and, when known, core/slot) that owns it.  The returned mapping
     keeps the historical ``{game_index: [path, ...]}`` shape so callers that
     only write ``save_paths`` keep working.
+
+    ``mutate=False`` only reads: callers that were handed a shared, live state
+    (the read-only cache view is a shallow proxy over the very dicts the store
+    deep-copies and rewrites) must not write into those dicts from outside the
+    state lock.  Pass ``mutate=True`` only for a state you own and are about to
+    save, as the Save scan's apply step does.
     """
     home = Path(home or Path.home())
     found = {}
@@ -101,9 +109,10 @@ def scan_all_saves(games, home=None):
         existing = [path for path in paths if Path(path).exists()]
         if existing:
             found[index] = existing
-            game["save_sources"] = {
-                path: sources[path] for path in existing if path in sources
-            }
+            if mutate:
+                game["save_sources"] = {
+                    path: sources[path] for path in existing if path in sources
+                }
     return found
 
 
@@ -113,17 +122,19 @@ def games_with_saves(games, home=None):
         (
             str(game.get("game_id") or index),
             str(game.get("path") or ""),
-            tuple(str(path) for path in game.get("save_paths", []) if str(path).strip()),
+            tuple(str(path) for path in (game.get("save_paths") or []) if str(path).strip()),
         )
         for index, game in enumerate(games)
     ) + (home_key,)
     with _SAVE_CACHE_LOCK:
         if _SAVE_CACHE["signature"] == signature and time.monotonic() - _SAVE_CACHE["at"] < 2:
             return list(_SAVE_CACHE["indices"])
-    scanned = scan_all_saves(games, home=home)
+    # Read-only: this runs on the shared cache's live game dicts, outside the
+    # state lock, so writing ``save_sources`` here corrupted concurrent loads.
+    scanned = scan_all_saves(games, home=home, mutate=False)
     indices = set(scanned)
     for index, game in enumerate(games):
-        if any(Path(path).expanduser().exists() for path in game.get("save_paths", []) if str(path).strip()):
+        if any(Path(path).expanduser().exists() for path in (game.get("save_paths") or []) if str(path).strip()):
             indices.add(index)
     result = sorted(indices)
     with _SAVE_CACHE_LOCK:

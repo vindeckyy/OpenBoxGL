@@ -11,10 +11,22 @@ from cloud_sync import LibrarySyncUnavailable
 from openbox import DATA, load_state
 from routes.registry import route
 from openbox_logging import read_diagnostic_log
-from pkg.parity.parity_backup import BACKUP_ITEMS, WRITABLE_BACKUP_FORMATS, create_backup, restore_backup, diff_manifests
+from pkg.parity.parity_backup import (
+    BACKUP_ITEMS,
+    WRITABLE_BACKUP_FORMATS,
+    create_backup,
+    diff_manifests,
+    restore_backup,
+)
 from pkg.parity.parity_redact import detach_state_view, redact_state_for_export
 from updates import check_update, install_desktop_entry, install_update
 from webapp_state import JOB_MANAGER, RUNNING, approved_backup_file, bump_media_epoch, load_state_view, sync_cloud, transact_state
+
+# Sync recovery snapshots are a local safety copy, not a user backup: they get
+# their own folder/prefix so `keep` only ever prunes this family.
+SYNC_RECOVERY_FOLDER = "backups/sync-recovery"
+SYNC_RECOVERY_PREFIX = "OpenBoxSyncRecovery"
+SYNC_RECOVERY_KEEP = 3
 
 
 class HealthHandlers:
@@ -278,7 +290,18 @@ class HealthHandlers:
         # The archive is created outside the state transaction so filesystem
         # work never extends the commit lock; a failed snapshot aborts apply.
         try:
-            recovery = create_backup(DATA.parent, state, ["library"], keep=3, running_map=RUNNING)
+            # A dedicated folder and prefix keep the three-deep sync recovery
+            # rotation from pruning the user's full/weekly backups: `keep=3` in
+            # the shared folder deleted every older OpenBoxBackup archive.
+            recovery = create_backup(
+                DATA.parent,
+                state,
+                ["library"],
+                keep=SYNC_RECOVERY_KEEP,
+                running_map=RUNNING,
+                prefix=SYNC_RECOVERY_PREFIX,
+                folder=SYNC_RECOVERY_FOLDER,
+            )
         except (OSError, ValueError) as error:
             raise BadRequest(f"Unable to create sync recovery backup: {error}") from None
 

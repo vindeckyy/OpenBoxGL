@@ -83,6 +83,47 @@ class ManualEntryTest(unittest.TestCase):
         self.assertEqual(state["games"][0]["name"], "Catan")
         self.assertTrue(state["games"][0]["manual_entry"])
 
+    def test_manual_entry_media_paths_are_approved_and_stamped(self):
+        """Arbitrary filesystem media paths and a missing `added_at` (PC-16)."""
+        import openbox
+        from handlers.library import LibraryHandlers
+
+        class MockHandler(LibraryHandlers):
+            def __init__(self):
+                self._sent = None
+
+            def send_json(self, code, body):
+                self._sent = (code, body)
+
+        openbox.STATE_STORE.save({"games": [], "settings": {}, "profiles": {}})
+        media = openbox.DATA.parent / "media" / "covers"
+        media.mkdir(parents=True, exist_ok=True)
+        cover = media / "shelf.png"
+        cover.write_bytes(b"png")
+        handler = MockHandler()
+        handler._api_post_api_v2_library_manual_entry(
+            {"game": {"name": "Shelf", "platform": "Tabletop", "cover": str(cover)}}
+        )
+        self.assertEqual(handler._sent[0], 200)
+        from webapp_state import load_state_view
+
+        created_id = handler._sent[1]["game_id"]
+        entry = next(
+            game
+            for game in load_state_view()["games"]
+            if game.get("game_id") == created_id
+        )
+        self.assertTrue(entry.get("added_at"), "shelf entries need added_at")
+        self.assertEqual(entry.get("cover"), str(cover))
+
+        # An arbitrary filesystem path is refused, never stored verbatim.
+        openbox.STATE_STORE.save({"games": [], "settings": {}, "profiles": {}})
+        for media_field in ("cover", "background", "manual"):
+            with self.assertRaises(ValueError):
+                MockHandler()._api_post_api_v2_library_manual_entry(
+                    {"game": {"name": "Shelf", media_field: "/etc/passwd"}}
+                )
+
     def test_handler_rejects_missing_name(self):
         """Handler raises BadRequest when name is missing."""
         from api_errors import BadRequest

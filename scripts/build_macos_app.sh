@@ -105,8 +105,28 @@ cat > "$bundle/Contents/Resources/bin/openbox" <<'SHIM'
 #!/bin/bash
 # The OpenBox command line. The bundle is four levels up from this script.
 set -euo pipefail
-here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-app="$(cd -- "$here/../../.." && pwd)"
+# install-macos.sh links this script into ~/.local/bin, so the script's own path
+# is usually a symlink. Resolving the link first is what keeps ../.. anchored in
+# the bundle instead of $HOME; without it "$here/../../.." is / and every
+# command dies with "No such file or directory" for /Contents/MacOS/OpenBox.
+# macOS /bin/bash is 3.2 and has no "readlink -f", so this walks the chain.
+link_path="${BASH_SOURCE[0]}"
+link_hops=0
+while [ -L "$link_path" ]; do
+  link_hops=$((link_hops + 1))
+  if [ "$link_hops" -gt 32 ]; then
+    echo "openbox: too many symlinks resolving $0" >&2
+    exit 1
+  fi
+  link_dir="$(cd -P -- "$(dirname -- "$link_path")" && pwd)"
+  link_target="$(readlink -- "$link_path")"
+  case "$link_target" in
+    /*) link_path="$link_target" ;;
+    *) link_path="$link_dir/$link_target" ;;
+  esac
+done
+here="$(cd -P -- "$(dirname -- "$link_path")" && pwd)"
+app="$(cd -P -- "$here/../../.." && pwd)"
 share="$app/Contents/Resources/openbox"
 server="$app/Contents/MacOS/openbox-server"
 export OPENBOX_ROOT="$share"

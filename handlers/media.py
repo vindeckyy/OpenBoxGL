@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from api_errors import BadgeNotFound, MediaNotFound, RangeParseError
+from api_errors import BadgeNotFound, Conflict, MediaNotFound, RangeParseError
 from catalog import MEDIA_FIELDS
 from metadata import apply_game_metadata
 from openbox import load_state
@@ -79,6 +79,17 @@ EMUMOVIES_TYPE_FIELDS = {
 # Bulk media downloads at or below this many targets keep the historical
 # one-transaction-per-game granularity; larger batches commit once.
 BULK_MEDIA_BATCH_THRESHOLD = 25
+
+
+def _changed_game_fields(target, game):
+    """Only the keys a slow download actually changed.
+
+    Each metadata route deep-copies the whole game, spends seconds to minutes
+    downloading, and then used `game.update(target)` — silently reverting concurrent
+    edits (favorite, progress, notes, playtime_seconds, tags) made while the download
+    ran (RH-23).
+    """
+    return {key: value for key, value in target.items() if game.get(key) != value}
 
 
 class MediaHandlers:
@@ -389,6 +400,9 @@ class MediaHandlers:
                 return
             completed_ids = list(MEDIA_JOB.get("completed_game_ids") or []) if retry_failed else []
             failed_ids = list(MEDIA_JOB.get("failed_game_ids") or []) if retry_failed else []
+            # Keep the finished panel so a rejected submit can restore it instead of
+            # leaving MEDIA_JOB wedged on "running" (RH-22).
+            previous_job = dict(MEDIA_JOB)
             MEDIA_JOB.clear()
             MEDIA_JOB.update({
                 "state": "running",
@@ -507,7 +521,17 @@ class MediaHandlers:
             with PROCESS_LOCK:
                 MEDIA_JOB.update({"state": final_state, "errors": errors[-20:]})
 
-        JOB_MANAGER.submit("media-bulk", worker)
+        try:
+            JOB_MANAGER.submit("media-bulk", worker)
+        except Exception as error:  # noqa: BLE001 - the manager raises plain RuntimeError
+            # A busy queue used to be swallowed: the caller got 202 while the panel
+            # stayed "running" forever and blocked every later bulk download until a
+            # restart (RH-22).
+            with PROCESS_LOCK:
+                MEDIA_JOB.clear()
+                MEDIA_JOB.update(previous_job)
+                MEDIA_JOB.update({"state": "error", "errors": [str(error)]})
+            raise Conflict(str(error), code="JOB_STATE_CONFLICT") from None
         self.send_json(202, {"state": "running", "queued": queued})
 
     def apply_media_pack_route(self, payload):
@@ -526,7 +550,7 @@ class MediaHandlers:
             _record_media_manifest(Path(path), "steam-trailer")
         def mutate(state):
             game = game_from_payload(state, {"game_id": target.get("game_id")})
-            game.update(target)
+            game.update(_changed_game_fields(target, game))
         transact_state(mutate)
         bump_media_epoch()
         self.send_json(200, {"video_trailer": path})
@@ -537,7 +561,7 @@ class MediaHandlers:
         download_gog_media(target, DATA.parent / "media")
         def mutate(state):
             game = game_from_payload(state, {"game_id": target.get("game_id")})
-            game.update(target)
+            game.update(_changed_game_fields(target, game))
         transact_state(mutate)
         bump_media_epoch()
         self.send_json(200, {"cover": target.get("cover", ""), "background": target.get("background", "")})
@@ -570,7 +594,7 @@ class MediaHandlers:
             _record_media_manifest(Path(path), f"emumovies-{field}")
         def mutate(state):
             game = game_from_payload(state, {"game_id": target.get("game_id")})
-            game.update(target)
+            game.update(_changed_game_fields(target, game))
             if field == "screenshots":
                 screenshots = game.get("screenshots")
                 if not isinstance(screenshots, list):

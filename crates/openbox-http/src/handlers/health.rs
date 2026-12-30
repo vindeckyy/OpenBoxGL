@@ -13,7 +13,8 @@ use openbox_integrations::updates::{check_update, install_desktop_entry, install
 use openbox_io::{build_preview, read_diagnostic_log};
 use openbox_platform::user_symlink_component;
 use openbox_sync::backup::{
-    DIFF_PREVIEW_LIMIT, WRITABLE_BACKUP_FORMATS, create_backup, diff_manifests, restore_backup,
+    DIFF_PREVIEW_LIMIT, WRITABLE_BACKUP_FORMATS, create_backup, create_backup_scoped,
+    diff_manifests, restore_backup,
 };
 use openbox_sync::cloud_sync::{CloudSyncError, sync_statistics};
 use openbox_sync::library_sync::{
@@ -644,13 +645,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             };
             let conflicts = payload.get("conflicts");
-            let recovery = match create_backup(
+            // A dedicated archive family keeps the three-deep recovery
+            // rotation from pruning the user's full/weekly backups (keep=3 in
+            // the shared folder deleted every older OpenBoxBackup archive).
+            let recovery = match create_backup_scoped(
                 &ctx.app.data_dir,
                 &state,
                 Some(&["library".to_owned()]),
                 3,
                 has_running_games(&ctx.app),
                 2,
+                openbox_sync::backup::RECOVERY_BACKUPS,
             ) {
                 Ok(p) => p,
                 Err(err) => {

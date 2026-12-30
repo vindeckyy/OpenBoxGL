@@ -15,7 +15,7 @@ use openbox_integrations::gameyfin::{
     test_gameyfin_connection, uninstall_gameyfin_game, validate_gameyfin_id,
 };
 use openbox_integrations::misc::{export_highscores, import_highscores, read_local_highscores};
-use openbox_platform::open_path;
+use openbox_platform::{open_path, user_symlink_component};
 use openbox_runtime::SaveOperationConflict;
 use openbox_sync::save_tools::{run_hoard, run_ludusavi, save_tool_status};
 use openbox_sync::saves::{
@@ -36,6 +36,10 @@ use crate::middleware::{
 use crate::static_files::send_file;
 
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".ogv", ".ogg", ".mkv"];
+/// FE-20: the library background track streams through `/api/v2/bigbox/music`.
+const AUDIO_EXTS: &[&str] = &[
+    ".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac",
+];
 static GAMEYFIN_INSTALLS: LazyLock<Mutex<HashMap<String, Value>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static HS_SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
@@ -273,6 +277,14 @@ fn gameyfin_test_settings(
         }
     }
     for (k, v) in payload {
+        // A connection test only ever overrides the connection fields; arbitrary
+        // keys used to be merged into the settings map the client is built from.
+        if !matches!(
+            k.as_str(),
+            "gameyfin_url" | "gameyfin_username" | "gameyfin_password" | "gameyfin_provider"
+        ) {
+            continue;
+        }
         if k == "gameyfin_password" && v.as_str().is_none_or(|s| s.trim().is_empty()) {
             continue;
         }
@@ -288,6 +300,15 @@ fn is_video_file(p: &Path) -> bool {
         .map(|s| format!(".{}", s.to_lowercase()))
         .unwrap_or_default();
     VIDEO_EXTS.contains(&ext.as_str()) && p.is_file()
+}
+
+fn is_audio_file(p: &Path) -> bool {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| format!(".{}", s.to_lowercase()))
+        .unwrap_or_default();
+    AUDIO_EXTS.contains(&ext.as_str()) && p.is_file()
 }
 
 fn inline_document_response(ctx: &RequestCtx<'_>, path: &Path) -> Response {
@@ -557,6 +578,44 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 )),
             }
+        }
+        "/api/v2/bigbox/music" => {
+            let state = match ctx.app.load_state_view() {
+                Ok(s) => s,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            let raw = state
+                .get("settings")
+                .and_then(|s| s.get("library_music"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let p = match ctx.app.media_probe.approved_media_path(raw, true) {
+                Ok(path) => path,
+                Err(_) => {
+                    return Some(api_error_response(
+                        &ApiError::media_not_found("Library music not found"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
+            if !is_audio_file(&p) {
+                return Some(api_error_response(
+                    &ApiError::media_not_found("Library music not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            Some(send_file(
+                ctx.headers,
+                &p,
+                None,
+                None,
+                false,
+                ctx.request_id,
+                ctx.instance,
+            ))
         }
         "/api/v2/bigbox/startup-video" => {
             let state = match ctx.app.load_state_view() {
@@ -1055,12 +1114,32 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            // A blank path used to resolve to `.` — the server's own working
+            // directory — which then passed `exists()` and was persisted into
+            // `save_paths`, making later backups zip the server CWD (RH-20).
             let raw_path = str_field(payload, "path");
-            let path = if raw_path.trim().is_empty() {
-                PathBuf::from(".")
-            } else {
-                expand_user_path(raw_path)
-            };
+            if raw_path.trim().is_empty() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Save path is required."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            let path = expand_user_path(raw_path);
+            if !path.is_absolute() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Save path must be an absolute path."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if user_symlink_component(&path).is_some() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Save path may not contain symlinks."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             if !path.exists() {
                 return Some(api_error_response(
                     &ApiError::bad_request("Save path does not exist."),
@@ -1886,5 +1965,76 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], json!("GAMEYFIN_PASSWORD_REQUIRED"));
         assert!(!body.to_string().contains(STORED_PASSWORD));
+    }
+
+    fn save_path_app(dir: &tempfile::TempDir, game: Value) -> Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("save-path-token".to_owned()),
+        );
+        let mut state = default_state();
+        state["games"] = json!([game]);
+        state["settings"] = json!({"save_management_enabled": true});
+        app.store.save(&state).unwrap();
+        app
+    }
+
+    async fn post_saves_add(app: Arc<AppState>, payload: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/saves/add")
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", "save-path-token")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let response = build_router(HttpState::new(app, None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// RH-20: a blank path used to resolve to `.` — the server's own CWD — and get
+    /// persisted into `save_paths`.
+    #[tokio::test]
+    async fn saves_add_rejects_blank_relative_and_symlinked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = save_path_app(
+            &dir,
+            json!({"game_id": "game-1", "name": "Doom", "path": "/games/doom.wad"}),
+        );
+
+        for path in ["", "   ", "saves/doom.sav"] {
+            let (status, body) =
+                post_saves_add(Arc::clone(&app), json!({"game_id": "game-1", "path": path})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path:?} => {body}");
+        }
+
+        // The persisted library is untouched by the rejected calls.
+        assert!(
+            app.load_state_view().unwrap()["games"][0]
+                .get("save_paths")
+                .is_none()
+        );
+
+        let target = dir.path().join("doom.sav");
+        std::fs::write(&target, b"save").unwrap();
+        let (status, body) = post_saves_add(
+            Arc::clone(&app),
+            json!({"game_id": "game-1", "path": target.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            app.load_state_view().unwrap()["games"][0]["save_paths"],
+            json!([target.to_string_lossy()])
+        );
     }
 }

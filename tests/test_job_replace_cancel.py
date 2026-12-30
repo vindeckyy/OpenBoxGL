@@ -173,6 +173,46 @@ class JobReplaceTests(unittest.TestCase):
         gate.release.set()
 
 
+class JobProgressRoutingTests(unittest.TestCase):
+    """RC-13: progress must follow the job id, never the reusable name."""
+
+    def setUp(self):
+        reset_operation_service_for_tests()
+        self.manager = JobManager(max_workers=4, max_jobs=16)
+        self.addCleanup(self.manager.shutdown)
+        self.service = get_operation_service()
+
+    def test_a_superseded_workers_progress_never_reaches_the_replacement(self):
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        outcome = {}
+
+        def stale_worker(ctx):
+            started.set()
+            release.wait(POLL_TIMEOUT)
+            # Still reporting while it winds down, after the name was reused.
+            outcome["progress"] = ctx.progress(phase="stale-worker", current=1, total=10)
+            return {"completed": 1}
+
+        self.manager.submit("health_scan", stale_worker, operation_type="health_scan")
+        self.assertTrue(started.wait(POLL_TIMEOUT), "the first job never started")
+        stale_id = self.manager.get_operation_id("health_scan")
+        self.manager.submit("health_scan", _Gate(self), replace=True, operation_type="health_scan")
+        replacement_id = self.manager.get_operation_id("health_scan")
+        self.assertNotEqual(stale_id, replacement_id)
+
+        release.set()
+        self.assertTrue(_wait_for(lambda: "progress" in outcome))
+        self.assertEqual(
+            outcome["progress"],
+            {},
+            "a superseded worker's progress must not touch the job that replaced it",
+        )
+        snapshot = self.manager.snapshot("health_scan") or {}
+        self.assertNotEqual(snapshot.get("phase"), "stale-worker")
+
+
 class JobCancelByIdTests(unittest.TestCase):
     def setUp(self):
         reset_operation_service_for_tests()

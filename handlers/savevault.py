@@ -166,13 +166,25 @@ def vault_snapshot(handler, payload):
             if game_id and token_id is not None:
                 release_save_op(game_id, token_id)
 
+    # `submit` hands back an existing queued/running job without running this
+    # worker, and only the worker releases the reservation; `on_unscheduled`
+    # keeps that path from leaking the token (409 for the rest of the session).
+    unscheduled = []
+
+    def release_unscheduled():
+        unscheduled.append(True)
+        if game_id and token_id is not None:
+            release_save_op(game_id, token_id)
+
     try:
-        job = JOB_MANAGER.submit(f"save-vault-snapshot:{game_id or 'game'}", worker)
+        job = JOB_MANAGER.submit(
+            f"save-vault-snapshot:{game_id or 'game'}", worker, on_unscheduled=release_unscheduled
+        )
     except Exception:
         if game_id and token_id is not None:
             release_save_op(game_id, token_id)
         raise
-    if game_id and token_id is not None and job.get("job_id"):
+    if game_id and token_id is not None and not unscheduled and job.get("job_id"):
         attach_save_op_job(game_id, token_id, str(job["job_id"]))
     handler.send_json(202, {"state": "queued", "job_id": job["job_id"], "game_id": game_id})
 
@@ -265,13 +277,22 @@ def vault_restore(handler, payload):
             if game_id and token_id is not None:
                 release_save_op(game_id, token_id)
 
+    unscheduled = []
+
+    def release_unscheduled():
+        unscheduled.append(True)
+        if game_id and token_id is not None:
+            release_save_op(game_id, token_id)
+
     try:
-        job = JOB_MANAGER.submit(f"save-vault-restore:{game_id or 'game'}", worker)
+        job = JOB_MANAGER.submit(
+            f"save-vault-restore:{game_id or 'game'}", worker, on_unscheduled=release_unscheduled
+        )
     except Exception:
         if game_id and token_id is not None:
             release_save_op(game_id, token_id)
         raise
-    if game_id and token_id is not None and job.get("job_id"):
+    if game_id and token_id is not None and not unscheduled and job.get("job_id"):
         attach_save_op_job(game_id, token_id, str(job["job_id"]))
     handler.send_json(202, {"state": "queued", "job_id": job["job_id"], "snapshot_id": snapshot_id})
 

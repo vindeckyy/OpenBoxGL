@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use openbox_core::ApiError;
 use openbox_emulators::{
     Adapter, build_adapter_argv, build_platform_by_extension, build_platform_emulators,
-    detect_adapter_prefix, load_adapters, parse_yaml_def,
+    detect_adapter_prefix, load_adapters, match_extension, parse_yaml_def, stem_for_extension,
 };
 use openbox_io::atomic_write_text;
 use openbox_platform::{
@@ -351,6 +351,16 @@ fn scan_directory(folder: &Path, extensions: &HashSet<String>) -> Result<Vec<Pat
             }
         })
         .collect();
+    /*
+     * The longest declared suffix wins, so a definition may declare a compound
+     * extension ("p8.png") without every plain ".png" cover image in the tree
+     * being imported as a ROM. Undotted, because that is what the matcher and
+     * `extensions_set` use.
+     */
+    let declared: HashSet<String> = ext_set
+        .iter()
+        .map(|e| e.trim_start_matches('.').to_owned())
+        .collect();
     let mut seen_dirs = HashSet::new();
     let real_root = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     seen_dirs.insert(real_root);
@@ -373,9 +383,7 @@ fn scan_directory(folder: &Path, extensions: &HashSet<String>) -> Result<Vec<Pat
                 }
             } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(idx) = name.rfind('.')
-                    && ext_set.contains(&name[idx..].to_lowercase())
-                {
+                if match_extension(&name, &declared).is_some() {
                     found.push(path);
                 }
             }
@@ -405,6 +413,10 @@ fn sheet_platform(
     fallback: &str,
     initial_targets: Option<&[PathBuf]>,
 ) -> String {
+    let declared: HashSet<String> = platform_map
+        .keys()
+        .map(|extension| extension.trim_start_matches('.').to_owned())
+        .collect();
     let mut pending: VecDeque<(PathBuf, Option<Vec<PathBuf>>)> = VecDeque::new();
     pending.push_back((sheet.to_path_buf(), initial_targets.map(|s| s.to_vec())));
     let mut seen = HashSet::new();
@@ -425,17 +437,16 @@ fn sheet_platform(
             }
         });
         for target in targets {
-            let ext = target
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_lowercase()))
-                .unwrap_or_default();
-            if !matches!(ext.as_str(), ".cue" | ".m3u")
-                && let Some(mapped) = platform_map.get(&ext)
+            let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let matched = match_extension(file_name, &declared);
+            if !matches!(matched.as_deref(), Some("cue" | "m3u"))
+                && let Some(mapped) = matched
+                    .as_deref()
+                    .and_then(|ext| platform_map.get(&format!(".{ext}")))
             {
                 return mapped.clone();
             }
-            if matches!(ext.as_str(), ".cue" | ".m3u") {
+            if matches!(matched.as_deref(), Some("cue" | "m3u")) {
                 pending.push_back((target, None));
             }
         }
@@ -568,6 +579,14 @@ pub fn import_multi_platform(
         .to_string();
     let disc_groups = group_multi_disc(&filtered);
     let mut additions = Vec::new();
+    /*
+     * Longest declared suffix first, so a compound extension ("p8.png") maps to
+     * its platform while a plain ".png" cover image maps to nothing.
+     */
+    let declared_extensions: HashSet<String> = plat_map
+        .keys()
+        .map(|extension| extension.trim_start_matches('.').to_owned())
+        .collect();
     for group in disc_groups {
         let (path, name) = if group.len() > 1 {
             let base = disc_base(&group[0]);
@@ -584,19 +603,24 @@ pub fn import_multi_platform(
             (chosen, base)
         } else {
             let p = group[0].clone();
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            (p.clone(), display_name_for_file(stem))
+            let file_name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            /* "game.p8.png" is "game", not "game.p8". */
+            let matched = match_extension(&file_name, &declared_extensions);
+            let stem = stem_for_extension(&file_name, matched.as_deref());
+            (p, display_name_for_file(&stem))
         };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_lowercase()))
-            .unwrap_or_default();
-        let mut platform = plat_map
-            .get(&ext)
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let matched = match_extension(file_name, &declared_extensions);
+        let mut platform = matched
+            .as_deref()
+            .and_then(|ext| plat_map.get(&format!(".{ext}")))
             .cloned()
             .unwrap_or_else(|| "Imported".to_owned());
-        if matches!(ext.as_str(), ".cue" | ".m3u") {
+        if matches!(matched.as_deref(), Some("cue" | "m3u")) {
             platform = sheet_platform(
                 &path,
                 &plat_map,
@@ -1094,4 +1118,57 @@ pub fn discover_profiles(root_dir: &Path, data_dir: &Path) -> BTreeMap<String, S
             .or_insert_with(|| "wine {path}".to_owned());
     }
     profiles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled_adapters() -> Vec<Adapter> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        load_adapters(&root, None)
+    }
+
+    #[test]
+    fn scan_keeps_compound_extensions_and_drops_plain_png() {
+        // pico8-pico8.yaml declares "p8.png": the cartridge is <name>.p8.png,
+        // and a plain "png" in a ROM tree is cover art, not a game.
+        let adapters = bundled_adapters();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        fs::write(root.join("game.p8.png"), b"cart").expect("cart");
+        fs::write(root.join("celeste.p8"), b"cart").expect("cart");
+        fs::write(root.join("boxart.png"), b"png").expect("cover");
+        fs::create_dir_all(root.join("media")).expect("dir");
+        fs::write(root.join("media/screenshot.png"), b"png").expect("shot");
+
+        let found = scan_directory(root, &extensions_set(&adapters)).expect("scan");
+        let mut names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["celeste.p8", "game.p8.png"]);
+
+        let additions =
+            import_multi_platform(&root.to_string_lossy(), &adapters, false, None, root)
+                .expect("import");
+        let mut imported: Vec<(String, String)> = additions
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap_or_default().to_owned(),
+                    row["platform"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        imported.sort();
+        assert_eq!(
+            imported,
+            vec![
+                ("celeste".to_owned(), "PICO-8".to_owned()),
+                ("game".to_owned(), "PICO-8".to_owned()),
+            ]
+        );
+    }
 }

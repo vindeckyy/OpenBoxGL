@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Iterable
 
+from pkg.platform_compat import user_symlink_component
+
 MAX_SCAN_ITEMS = 2000
 MAX_CANDIDATES = 20000
 MAX_FOLDER_DEPTH = 8
@@ -70,6 +72,13 @@ def resolve_folder(raw: Any) -> Path:
     folder = Path(text).expanduser()
     if not folder.is_absolute():
         raise ValueError("Folder must be an absolute path.")
+    # Symlink rejection has to run before ``resolve``: resolving dereferences
+    # links, so the resolved path can never be a symlink itself.
+    if folder.is_symlink():
+        raise ValueError("Folder must not be a symlink.")
+    component = user_symlink_component(folder)
+    if component is not None:
+        raise ValueError(f"Folder path may not contain symlinks: {component}")
     try:
         resolved = folder.resolve(strict=False)
     except (OSError, RuntimeError) as error:
@@ -78,8 +87,6 @@ def resolve_folder(raw: Any) -> Path:
         raise ValueError("The filesystem root is not a repair folder.")
     if not resolved.is_dir():
         raise ValueError("Folder does not exist.")
-    if resolved.is_symlink():
-        raise ValueError("Folder must not be a symlink.")
     return resolved
 
 

@@ -355,6 +355,23 @@ def save_preview(preview: dict, *, data_dir: Path | None = None) -> None:
     atomic_write_text(path, json.dumps(preview, ensure_ascii=False))
 
 
+def attach_preview_job_id(preview_id: str, job_id: str, pending_state: str, *, data_dir: Path | None = None) -> dict:
+    """Persist `job_id` onto a preview without clobbering the scan worker's work.
+
+    The scan/revalidate worker loads, mutates, and saves the same document, so
+    re-saving a snapshot taken before `JOB_MANAGER.submit` could revert a finished
+    `ready` document — items, counts, revision, and state — whenever the worker won
+    the race. Editing a freshly loaded copy and refusing to downgrade a finished
+    state keeps both writers convergent (RH-19).
+    """
+    preview = load_preview(preview_id, data_dir=data_dir, allow_expired=True)
+    preview["job_id"] = job_id
+    if preview.get("state") not in {"ready", "error"}:
+        preview["state"] = pending_state
+    save_preview(preview, data_dir=data_dir)
+    return preview
+
+
 def _human_preview_message(preview: dict) -> str:
     counts = preview.get("counts") or {}
     scanned = int(preview.get("scanned_entries") or 0)

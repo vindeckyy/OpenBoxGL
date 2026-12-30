@@ -1,7 +1,7 @@
 //! ScreenScraper v2 provider handlers (`handlers/screenscraper.py`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use axum::http::StatusCode;
@@ -13,6 +13,7 @@ use openbox_metadata::screenscraper::{
     choose_media, clean_media_url, confident_hash_match, game_info, is_configured, search_games,
     system_id_for_platform, user_info,
 };
+use openbox_platform::{expand_user, resolve_non_strict, user_symlink_component};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -22,6 +23,71 @@ use crate::middleware::{api_error_response, json_response};
 
 const MATCH_BATCH_LIMIT: usize = 100;
 static EXACT_URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://\S+$").unwrap());
+
+/// Resolve a client-supplied `rom_path` to a ROM the library already tracks.
+///
+/// `game_info` hashes whatever path it is handed and sends the file name, byte size and
+/// MD5/SHA-1/CRC32 to `api.screenscraper.fr`, so an unvalidated path let any authenticated
+/// caller fingerprint (and probe the existence of) arbitrary local files (RH-28).
+fn validated_rom_path(
+    app: &openbox_runtime::AppState,
+    supplied: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+    let trimmed = supplied.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = expand_user(Path::new(trimmed));
+    if !candidate.is_absolute() {
+        return Err(ApiError::new(
+            400,
+            "SCREENSCRAPER_ROM_PATH_INVALID",
+            "ROM path must be absolute.",
+        ));
+    }
+    if user_symlink_component(&candidate).is_some() {
+        return Err(ApiError::new(
+            400,
+            "SCREENSCRAPER_ROM_PATH_INVALID",
+            "ROM path may not contain symlinks.",
+        ));
+    }
+    if !candidate.is_file() {
+        return Err(ApiError::new(
+            400,
+            "SCREENSCRAPER_ROM_PATH_INVALID",
+            "ROM path must point to an existing file.",
+        ));
+    }
+    let wanted = resolve_non_strict(&candidate);
+    let state = app.load_state_view().map_err(|e| {
+        ApiError::new(
+            503,
+            "STATE_UNAVAILABLE",
+            format!("The library cannot be read: {e}"),
+        )
+    })?;
+    let known = state
+        .get("games")
+        .and_then(Value::as_array)
+        .is_some_and(|games| {
+            games.iter().any(|game| {
+                game.get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(|p| resolve_non_strict(&expand_user(Path::new(p))) == wanted)
+            })
+        });
+    if !known {
+        return Err(ApiError::new(
+            400,
+            "SCREENSCRAPER_ROM_PATH_INVALID",
+            "ROM path must belong to a game in the library.",
+        ));
+    }
+    Ok(Some(candidate))
+}
 
 fn default_ext_for_kind(kind: &str) -> &'static str {
     match kind {
@@ -115,14 +181,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Value::String(s) => s.trim().parse::<i64>().ok(),
                 _ => None,
             });
-            let rom_path_s = str_field(payload, "rom_path");
-            let rom_path = if rom_path_s.is_empty() {
-                None
-            } else {
-                Some(Path::new(rom_path_s))
+            let rom_path = match validated_rom_path(&ctx.app, str_field(payload, "rom_path")) {
+                Ok(p) => p,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
             let system_id = system_id_for_platform(str_field(payload, "platform"));
-            match game_info(scraper_id, rom_path, system_id, Some(&cache_dir)) {
+            match game_info(scraper_id, rom_path.as_deref(), system_id, Some(&cache_dir)) {
                 Ok(meta) => Some(json_response(StatusCode::OK, &meta, ctx.instance)),
                 Err(e) => Some(api_error_response(
                     &ApiError::bad_request(e),
@@ -359,10 +423,18 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
                         );
+                        // Never hash a client-supplied path: when the caller asked for
+                        // a ROM-based lookup, use the ROM the library record points at
+                        // (RH-28).
                         let rp = if rom_path.is_empty() {
                             None
                         } else {
-                            Some(Path::new(rom_path.as_str()))
+                            original
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty() && Path::new(p).is_file())
+                                .map(Path::new)
                         };
                         let meta =
                             game_info(scraper_id, rp, sys_id, Some(&app.data_dir.join("cache")))?;
@@ -499,5 +571,55 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::json;
+
+    use super::validated_rom_path;
+
+    /// RH-28: `rom_path` must resolve to a ROM the library already tracks, so the
+    /// route can never hash (and ship the name/size/hashes of) an arbitrary file.
+    #[test]
+    fn rom_path_must_belong_to_a_library_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("token".to_owned()),
+        );
+        let rom = dir.path().join("game.sfc");
+        std::fs::write(&rom, b"rom").unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+
+        let mut state = default_state();
+        state["games"] = json!([{
+            "game_id": "game-1",
+            "name": "SMW",
+            "path": rom.to_string_lossy(),
+        }]);
+        app.store.save(&state).unwrap();
+
+        assert_eq!(
+            validated_rom_path(&app, &rom.to_string_lossy()).unwrap(),
+            Some(rom.clone())
+        );
+
+        let err = validated_rom_path(&app, &secret.to_string_lossy()).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "SCREENSCRAPER_ROM_PATH_INVALID");
+
+        // Relative and missing paths are rejected before any state read.
+        assert!(validated_rom_path(&app, "game.sfc").is_err());
+        let missing = dir.path().join("nope.sfc");
+        assert!(validated_rom_path(&app, &missing.to_string_lossy()).is_err());
+
+        // Empty means "look up by scraper id only".
+        assert_eq!(validated_rom_path(&app, "").unwrap(), None);
     }
 }

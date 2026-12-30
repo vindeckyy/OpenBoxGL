@@ -25,9 +25,34 @@ BACKUP_ITEMS = {
     "themes": "themes",
     "extension_data": "extension-data",
 }
+# Backups live under <data_dir>/backups; automatic recovery points get their own
+# folder and prefix so their rotation can never prune a user's backups.
+BACKUP_FOLDER = "backups"
+BACKUP_PREFIX = "OpenBoxBackup"
 MAX_BACKUP_MEMBERS = 50_000
 MAX_BACKUP_MEMBER_BYTES = 4 * 1024 * 1024 * 1024
 MAX_BACKUP_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
+# JSON documents are parsed in memory, so they get their own, far smaller caps:
+# a media file can legitimately be gigabytes, a manifest cannot.
+MAX_BACKUP_JSON_BYTES = 8 * 1024 * 1024
+MAX_BACKUP_STATE_BYTES = 256 * 1024 * 1024
+
+
+def _restore_budget(used):
+    """Remaining cumulative expansion budget for one restore (RC-14)."""
+    remaining = MAX_BACKUP_TOTAL_BYTES - int(used.get("bytes") or 0)
+    return max(0, min(MAX_BACKUP_MEMBER_BYTES, remaining))
+
+
+def _account_restored(used, path):
+    """Charge a written file's real size against the cumulative budget."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = 0
+    used["bytes"] = int(used.get("bytes") or 0) + size
+    if used["bytes"] > MAX_BACKUP_TOTAL_BYTES:
+        raise ValueError("Backup expands beyond the allowed size.")
 # Format 2 writes a manifest that lists every member with its SHA-256 (ADR 0093).
 # 2.1 still reads format 1 for older archives, but writes format 2 only (ADR 0104).
 BACKUP_FORMAT_VERSION = 2
@@ -87,15 +112,62 @@ def normalize_items(items):
     return clean
 
 
-def backup_path(data_dir, prefix="OpenBoxBackup"):
+def backup_path(data_dir, prefix="OpenBoxBackup", folder=BACKUP_FOLDER):
     stamp = datetime.now().strftime("%Y-%m-%d-%H-%M-%S-%f")
-    return Path(data_dir) / "backups" / f"{prefix}-{stamp}.zip"
+    return Path(data_dir) / folder / f"{prefix}-{stamp}.zip"
 
 
 def _reject_symlink_components(path):
     component = user_symlink_component(path)
     if component is not None:
         raise ValueError(f"Backup path may not contain symlinks: {component}")
+
+
+def _read_zip_limited(package, name, max_bytes):
+    """Read one archive member, refusing to expand past ``max_bytes``.
+
+    ``ZipInfo.file_size`` comes from the archive's central directory, which the
+    archive author controls, so a crafted header can declare a hundred bytes and
+    still decompress to gigabytes. Counting the bytes actually streamed is the
+    only bound that holds.
+    """
+    chunks = []
+    total = 0
+    with package.open(name) as source:
+        while True:
+            chunk = source.read(min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Backup member {name} is larger than the allowed size.")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _restore_target(target_root, relative):
+    """The file a member restores to, refusing every symlink on the way.
+
+    ``Path.resolve()`` dereferences symlinks, so testing a *resolved* path with
+    ``is_symlink()`` can never fire: an existing ``media/cover.png ->
+    media/important.png`` made the restore overwrite ``important.png``, and a
+    directory link sent a whole subtree somewhere else. Every component is
+    therefore checked exactly as the archive spells it.
+    """
+    relative = Path(relative)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Backup contains an unsafe path.")
+    cursor = target_root
+    for part in relative.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("Backup destination contains a symlink.")
+    return cursor
+
+
+def _archive_relative(target_root, target):
+    """The POSIX path of a restore destination inside its item folder."""
+    return Path(target).relative_to(target_root).as_posix()
 
 
 def _restrict_archive_permissions(folder, pattern):
@@ -133,13 +205,13 @@ def _write_archive_file(package, source, archive_name):
     return digest.hexdigest(), size
 
 
-def _write_private_archive(archive, populate):
+def _write_private_archive(archive, populate, prefix="OpenBoxBackup"):
     archive = Path(archive)
     _reject_symlink_components(archive.parent)
     archive.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _reject_symlink_components(archive.parent)
     os.chmod(archive.parent, 0o700)
-    _restrict_archive_permissions(archive.parent, "OpenBoxBackup-*.zip")
+    _restrict_archive_permissions(archive.parent, f"{prefix}-*.zip")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{archive.name}.", suffix=".tmp", dir=archive.parent
     )
@@ -233,7 +305,16 @@ def merge_preserved_plugin_settings(restored, existing, plugins_root):
     return restored
 
 
-def create_backup(data_dir, state, items, keep=0, running_map=None, format_version=BACKUP_FORMAT_VERSION):
+def create_backup(
+    data_dir,
+    state,
+    items,
+    keep=0,
+    running_map=None,
+    format_version=BACKUP_FORMAT_VERSION,
+    prefix="OpenBoxBackup",
+    folder=BACKUP_FOLDER,
+):
     """Write a backup archive. Format 2 (default) manifests every member's size, mode, and SHA-256.
 
     The manifest is written last so it can describe the bytes actually archived.
@@ -253,7 +334,7 @@ def create_backup(data_dir, state, items, keep=0, running_map=None, format_versi
     selected = normalize_items(items)
     root = Path(data_dir)
     _reject_symlink_components(root)
-    archive = backup_path(root)
+    archive = backup_path(root, prefix=prefix, folder=folder)
     manifest = {
         "items": selected,
         "created": datetime.now().isoformat(timespec="seconds"),
@@ -318,19 +399,21 @@ def create_backup(data_dir, state, items, keep=0, running_map=None, format_versi
             manifest["files"] = listed
         package.writestr("manifest.json", json.dumps(manifest, indent=2))
 
-    _write_private_archive(archive, populate)
+    _write_private_archive(archive, populate, prefix=prefix)
     if keep and keep > 0:
-        rotate_backups(root / "backups", keep)
+        # Rotate this archive family only: a caller with its own prefix must
+        # never prune the user's full/weekly backups.
+        rotate_backups(archive.parent, keep, prefix=prefix)
     return archive
 
 
-def rotate_backups(folder, keep):
+def rotate_backups(folder, keep, prefix="OpenBoxBackup"):
     if keep < 1:
         raise ValueError("Backup retention must be at least 1.")
     folder = Path(folder)
     _reject_symlink_components(folder)
     archives = []
-    for path in folder.glob("OpenBoxBackup-*.zip"):
+    for path in folder.glob(f"{prefix}-*.zip"):
         if path.is_symlink() or not path.is_file():
             continue
         archives.append(path)
@@ -347,11 +430,26 @@ def _validate_backup_entries(package):
     total_bytes = 0
     seen_names = set()
     for info in infos:
-        name = info.filename.replace("\\", "/")
+        name = info.filename
+        # Split the raw name, never a Path: ``Path("plugins/./x").parts`` has
+        # already dropped the ``.`` that makes the name different from the one
+        # the restore compares against.
+        parts = name.split("/")
+        if len(parts) > 1 and name.endswith("/"):
+            parts = parts[:-1]  # a directory entry, not an empty component
         relative = Path(name)
         if not name or "\x00" in name or relative.is_absolute() or ".." in relative.parts:
             raise ValueError("Backup contains an unsafe path.")
-        normalized = "/".join(part for part in relative.parts if part not in {"."})
+        # ``plugins/./plugins-state.json`` is trivial to spell and normalizes onto
+        # the real plugin state, so a ``.`` component is refused outright. A
+        # backup this module wrote never contains one.
+        if any(part in {"", "."} for part in parts) or "\\" in name:
+            raise ValueError("Backup contains an unsafe path.")
+        # ``C:foo`` is relative on POSIX and drive-qualified on Windows, and
+        # ``is_absolute()`` says nothing about it.
+        if ":" in parts[0]:
+            raise ValueError("Backup contains an unsafe path.")
+        normalized = "/".join(parts)
         if normalized in seen_names:
             raise ValueError("Backup contains duplicate entries.")
         seen_names.add(normalized)
@@ -371,7 +469,7 @@ def _load_backup_manifest(package):
     manifest = {}
     if "manifest.json" in package.namelist():
         try:
-            manifest = json.loads(package.read("manifest.json"))
+            manifest = json.loads(_read_zip_limited(package, "manifest.json", MAX_BACKUP_JSON_BYTES))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError("Backup manifest is invalid.") from error
         if not isinstance(manifest, dict):
@@ -413,13 +511,25 @@ def _verify_manifest_files(package, manifest):
     if missing:
         raise ValueError(f"Backup manifest lists a file missing from the archive: {missing[0]}")
     verified = {}
+    read_total = 0
     for name, entry in entries.items():
+        # The declared size is a hint from the central directory, so it is
+        # checked *and* the real stream is counted against it.
         if package.getinfo(name).file_size != entry["size"]:
             raise ValueError(f"Backup file {name} failed its size check; nothing was restored.")
         digest = hashlib.sha256()
+        actual = 0
         with package.open(name) as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                actual += len(chunk)
+                read_total += len(chunk)
+                if actual > entry["size"] or actual > MAX_BACKUP_MEMBER_BYTES:
+                    raise ValueError(f"Backup file {name} failed its size check; nothing was restored.")
+                if read_total > MAX_BACKUP_TOTAL_BYTES:
+                    raise ValueError("Backup expands beyond the allowed size.")
                 digest.update(chunk)
+        if actual != entry["size"]:
+            raise ValueError(f"Backup file {name} failed its size check; nothing was restored.")
         if digest.hexdigest() != entry["sha256"]:
             raise ValueError(f"Backup file {name} failed its SHA-256 check; nothing was restored.")
         verified[name] = entry
@@ -466,7 +576,7 @@ def _restore_library(package, root, restore_items):
             )
     restored_state = default_state()
     try:
-        archived_state = json.loads(package.read("library.json"))
+        archived_state = json.loads(_read_zip_limited(package, "library.json", MAX_BACKUP_STATE_BYTES))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("Backup library is invalid.") from error
     if not isinstance(archived_state, dict):
@@ -477,12 +587,15 @@ def _restore_library(package, root, restore_items):
     return restored_state, library_file
 
 
-def _restore_settings_from_package(package, root):
+def _restore_settings_from_package(package, root, used):
+    target = root / "settings.json"
     with package.open("settings.json") as source:
-        atomic_copy_stream(source, root / "settings.json", mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
+        atomic_copy_stream(source, target, mode=0o600, max_bytes=_restore_budget(used))
+    _account_restored(used, target)
 
 
-def _restore_media_tree(package, root, restore_items, redacted_secrets=False):
+def _restore_media_tree(package, root, restore_items, redacted_secrets=False, used=None):
+    used = used if used is not None else {"bytes": 0}
     for key in ("media", "plugins", "themes", "extension_data"):
         if key not in restore_items:
             continue
@@ -495,29 +608,22 @@ def _restore_media_tree(package, root, restore_items, redacted_secrets=False):
         _reject_symlink_components(raw_root)
         for member in members:
             relative = member[len(prefix) :]
-            target = (target_root / relative).resolve()
-            try:
-                target.relative_to(target_root)
-            except ValueError as error:
-                raise ValueError("Backup contains an unsafe path.") from error
-            if any(parent.is_symlink() for parent in [target, *target.parents] if parent != target_root and parent.exists()):
-                raise ValueError("Backup destination contains a symlink.")
+            # Walk the path as spelled: resolve() dereferences symlinks, so a
+            # link inside target_root redirected the write and the resolved
+            # check could never see it.
+            target = _restore_target(target_root, relative)
             target.parent.mkdir(parents=True, exist_ok=True)
-            # Re-validate after mkdir: a planted symlink must not redirect the write.
-            resolved = target.resolve()
+            # Re-walk after mkdir: a link planted in between would survive it.
+            target = _restore_target(target_root, relative)
             try:
-                resolved.relative_to(target_root)
+                target.resolve().relative_to(target_root)
             except ValueError as error:
                 raise ValueError("Backup contains an unsafe path.") from error
-            if any(
-                parent.is_symlink()
-                for parent in [resolved, *resolved.parents]
-                if parent != target_root and parent.exists()
-            ):
-                raise ValueError("Backup destination contains a symlink.")
-            if key == "plugins" and relative == "plugins-state.json":
+            # Compare the normalized path: ``plugins/./plugins-state.json`` is
+            # the same file but used to skip the merge and the JSON check below.
+            if key == "plugins" and _archive_relative(target_root, target) == "plugins-state.json":
                 try:
-                    payload = json.loads(package.read(member))
+                    payload = json.loads(_read_zip_limited(package, member, MAX_BACKUP_JSON_BYTES))
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
                     raise ValueError("Backup plugin state is invalid.") from error
                 if not isinstance(payload, dict):
@@ -536,9 +642,11 @@ def _restore_media_tree(package, root, restore_items, redacted_secrets=False):
                     json.dumps(payload, indent=2) + "\n",
                     mode=0o600,
                 )
+                _account_restored(used, target)
                 continue
             with package.open(member) as source:
-                atomic_copy_stream(source, target, mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
+                atomic_copy_stream(source, target, mode=0o600, max_bytes=_restore_budget(used))
+            _account_restored(used, target)
 
 
 def _member_item(name):
@@ -618,7 +726,9 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
             archived_settings = None
             if "settings" in restore_items and "settings.json" in package.namelist():
                 try:
-                    archived_settings = json.loads(package.read("settings.json"))
+                    archived_settings = json.loads(
+                        _read_zip_limited(package, "settings.json", MAX_BACKUP_JSON_BYTES)
+                    )
                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
                     raise ValueError("Backup settings are invalid.") from error
                 if not isinstance(archived_settings, dict):
@@ -667,20 +777,31 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
                             mode=0o600,
                         )
             import io
+            # Format-1 archives carry no per-member manifest, so header sizes
+            # are untrusted: charge every extracted file against one cumulative
+            # budget (RC-14).
+            used = {"bytes": 0}
             if restored_state is not None:
                 if manifest.get("redacted_secrets"):
                     data = json.dumps(restored_state, indent=2).encode("utf-8")
                     atomic_copy_stream(io.BytesIO(data), library_file, mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
                 else:
                     with package.open("library.json") as source:
-                        atomic_copy_stream(source, library_file, mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
+                        atomic_copy_stream(source, library_file, mode=0o600, max_bytes=_restore_budget(used))
+                    _account_restored(used, library_file)
             if archived_settings is not None:
                 if manifest.get("redacted_secrets"):
                     data = json.dumps(archived_settings, indent=2).encode("utf-8")
                     atomic_copy_stream(io.BytesIO(data), root / "settings.json", mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
                 else:
-                    _restore_settings_from_package(package, root)
-            _restore_media_tree(package, root, restore_items, bool(manifest.get("redacted_secrets")))
+                    _restore_settings_from_package(package, root, used)
+            _restore_media_tree(
+                package,
+                root,
+                restore_items,
+                bool(manifest.get("redacted_secrets")),
+                used,
+            )
             files = _restore_report(package, verified, restore_items)
     except zipfile.BadZipFile as error:
         raise ValueError("Backup archive is invalid.") from error
@@ -760,12 +881,17 @@ def diff_manifests(current_state, archive_path, limit=DIFF_PREVIEW_LIMIT):
     current_games, current_settings = _library_index(current_state)
     try:
         with zipfile.ZipFile(str(archive_path), "r") as package:
+            # The diff parses the same members a restore does, so it needs the
+            # same entry limits before it reads anything.
+            _validate_backup_entries(package)
             manifest = _load_backup_manifest(package)
             names = set(package.namelist())
             backup_games, backup_settings = ({}, {})
             if "library.json" in names:
                 try:
-                    backup_state = json.loads(package.read("library.json"))
+                    backup_state = json.loads(
+                        _read_zip_limited(package, "library.json", MAX_BACKUP_STATE_BYTES)
+                    )
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     backup_state = None
                 backup_games, backup_settings = _library_index(backup_state)

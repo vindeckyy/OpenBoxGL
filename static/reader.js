@@ -1,7 +1,7 @@
 import { $, defaultControllerMap, prefersReducedMotion, motionMs, apiPath } from './util.js';
-import { AppState, token, api, notify, nativeOpenExternal } from './state.js';
+import { AppState, token, api, notify, nativeOpenLocalFile } from './state.js';
 import { matchesKey, keyAction } from './pure.js';
-import { registerGamepadSurface, ensureGamepadLoop, syncGamepadLoop } from './gamepad.js';
+import { registerGamepadSurface, ensureGamepadLoop, syncGamepadLoop, stopGamepadLoop, consumeGamepadButtons } from './gamepad.js';
 import { t } from './i18n.js';
 
 const PAGE_MAX = 999;
@@ -43,12 +43,20 @@ function openReader(game, index, customUrl) {
   if (!doc) return;
   AppState.readerPage = 1;
   AppState.readerPath = doc.path || '';
+  // FE-18: remember which `documents[]` entry is on screen, so the browser-mode
+  // fallback can name it to the extras launcher. A caller that supplies its own
+  // URL (`customUrl`) is not reading `game.documents[index]` -- the manual reader
+  // and the platform-document viewer both do -- so it gets no host fallback.
+  AppState.readerHostLaunch = customUrl ? null : { id: game.id, game_id: game.game_id || '', index };
   AppState.readerUrl = customUrl || apiPath(`/api/document?id=${game.id}&index=${index}&token=${encodeURIComponent(token)}`);
   $('readerTitle').textContent = doc.name;
   $('readerOpenExternal').hidden = !AppState.readerPath;
   applyReaderAppearance();
   setReaderPage(1, { animate: false });
   $('readerDialog').showModal();
+  // FE-19: the held Confirm/Back that opened the reader must not page or close
+  // it on the first frame the surface becomes active.
+  consumeGamepadButtons();
   ensureGamepadLoop();
 }
 
@@ -96,6 +104,7 @@ function resetReaderFrame() {
   AppState.readerUrl = '';
   AppState.readerPath = '';
   AppState.readerPage = 1;
+  AppState.readerHostLaunch = null;
 }
 
 function setReaderSpread(spread) {
@@ -119,11 +128,25 @@ function setReaderTheme(theme) {
 function openReaderExternal() {
   const path = AppState.readerPath;
   if (!path) return notify(t('notify.app.reader_no_path'));
-  // The bridge accepts allowlisted URI schemes only; file paths use file://.
-  const target = /^[a-z][a-z0-9+.-]*:/i.test(path) ? path : `file://${encodeURI(path)}`;
-  nativeOpenExternal(target).then(ok => {
-    if (!ok) notify(t('notify.app.reader_no_viewer'));
-  }).catch(() => notify(t('notify.app.reader_no_viewer')));
+  // FE-18: the bridge takes a `file:///` URI it can decode, while
+  // `nativeOpenExternal` allows http(s) only -- so this used to fail for every
+  // local document. `nativeOpenLocalFile` builds the URI (drive letter kept,
+  // per-segment encoding) and `openReaderOnHost` is the browser-mode fallback.
+  nativeOpenLocalFile(path)
+    .then(ok => ok || openReaderOnHost())
+    .then(ok => { if (!ok) notify(t('notify.app.reader_no_viewer')); })
+    .catch(() => notify(t('notify.app.reader_no_viewer')));
+}
+
+// Browser-served deployments have no native bridge: the server opens the
+// document with the desktop's own handler, exactly like the extras launcher.
+async function openReaderOnHost() {
+  const target = AppState.readerHostLaunch;
+  if (!target || target.id === null || target.id === undefined || !Number.isInteger(target.index)) return false;
+  try {
+    await api('/api/v2/extra/launch', { method: 'POST', body: JSON.stringify({ id: target.id, game_id: target.game_id, kind: 'documents', index: target.index }) });
+    return true;
+  } catch { return false; }
 }
 
 document.querySelectorAll('[data-reader-layout]').forEach(button => {
@@ -157,6 +180,12 @@ document.addEventListener('keydown', event => {
 });
 
 function pollReaderGamepads() {
+  // FE-19: the same guard gamepad.js::pollActiveModalDialog uses. Without it the
+  // reader kept paging while the window was backgrounded.
+  if (document.hidden || !document.hasFocus()) {
+    stopGamepadLoop();
+    return;
+  }
   const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
   let left = false, right = false, back = false, play = false;
   for (const pad of pads) {
@@ -173,10 +202,24 @@ function pollReaderGamepads() {
   gamepadPrevious = { left, right, back, play };
 }
 
+// FE-19: priority 20 put the reader *below* gamepad.js's generic modal handler
+// (8), which claims every `<dialog open>` -- so this surface was unreachable dead
+// code and the pad could not page, close, or toggle spread in the reader.
+// Priority 6 keeps the OSK (5) on top and puts the reader above the generic
+// dialog traversal it replaces.
 registerGamepadSurface({
-  priority: 20,
+  priority: 6,
   isActive: () => Boolean($('readerDialog')?.open),
   tick: pollReaderGamepads,
+});
+
+// FE-19: latch whatever is held when the reader opens and again when it closes,
+// so the Confirm that opened it does not immediately page it forward, and the
+// Back that closed it does not also fire on the surface underneath.
+$('readerDialog')?.addEventListener('close', () => {
+  gamepadPrevious = { left: false, right: false, back: false, play: false };
+  consumeGamepadButtons();
+  syncGamepadLoop();
 });
 
 // Keep the pad loop awake when the reader is the only surface that needs it.

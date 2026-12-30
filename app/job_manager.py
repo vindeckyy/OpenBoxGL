@@ -273,7 +273,9 @@ def _bounded_result(result):
     if "safety_snapshot_id" in result:
         val = result["safety_snapshot_id"]
         out["safety_snapshot_id"] = None if val is None else _truncate_str(val)
-    for key in ("snapshot_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
+    # `batch_id` is the Artwork Doctor undo handle: truncating it away made a
+    # large hygiene fix permanently un-undoable.
+    for key in ("snapshot_id", "batch_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
         if isinstance(result.get(key), str):
             out[key] = _truncate_str(result[key])
     for key in ("dry_run", "no_saves", "precheck_failed", "partial_failure", "cancelled"):
@@ -348,8 +350,13 @@ class JobContext(threading.Event):
         return self.is_set()
 
     def progress(self, **kwargs) -> dict:
-        """Report incremental progress for this job."""
-        return self._manager.update_progress(self._job_name, **kwargs)
+        """Report incremental progress for this job.
+
+        Routed by job id: a superseded worker keeps running while it winds
+        down, and routing by name would write its progress into the
+        replacement job that inherited the name (RC-13).
+        """
+        return self._manager.update_progress_by_id(self._job_id, **kwargs)
 
 
 class JobManager:
@@ -467,7 +474,9 @@ class JobManager:
         if "safety_snapshot_id" in job and (job["safety_snapshot_id"] is None or isinstance(job["safety_snapshot_id"], str)):
             result = result or {}
             result["safety_snapshot_id"] = job["safety_snapshot_id"]
-        for key in ("snapshot_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
+        # `batch_id` is the Artwork Doctor undo handle: truncating it away made a
+        # large hygiene fix permanently un-undoable.
+        for key in ("snapshot_id", "batch_id", "game_id", "launch_id", "created_at", "trigger", "backup", "reason"):
             if isinstance(job.get(key), str):
                 result = result or {}
                 result[key] = _truncate_str(job[key])
@@ -534,6 +543,25 @@ class JobManager:
             current.update(kwargs)
             job_id = current.get("job_id")
             notification = dict(current)
+        return self._finish_progress(job_id, kwargs, notification)
+
+    def update_progress_by_id(self, job_id, **kwargs):
+        """Update progress for the job that owns *job_id*, and no other (RC-13)."""
+        if not job_id:
+            return {}
+        notification = None
+        with self._lock:
+            current = next(
+                (job for job in self._jobs.values() if job.get("job_id") == job_id),
+                None,
+            )
+            if not current or current.get("state") not in {"queued", "running"}:
+                return {}
+            current.update(kwargs)
+            notification = dict(current)
+        return self._finish_progress(job_id, kwargs, notification)
+
+    def _finish_progress(self, job_id, kwargs, notification):
         if job_id:
             self._sync_operation_progress(job_id, **kwargs)
         if notification is not None:

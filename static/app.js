@@ -12,7 +12,7 @@ import { resetReaderFrame } from './reader.js';
 import { openSessions, openHistory, launch, connectSessionEvents, pollSessions } from './sessions.js';
 import { openSessionRecap } from './recap.js';
 import { openDiscovery, openStorefronts, saveStorefrontSettings, importStorefrontCatalog, loadStorefrontCatalog, scanStorefronts } from './storefront.js';
-import { openBigBox, closeBigBox, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, stopScreenSaver, favoriteBigBox, openBigBoxPause, closeBigBoxPause, filteredBigBoxGames, applyLibraryMusic, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack } from './bigbox.js';
+import { openBigBox, closeBigBox, openBigBoxMenu, closeBigBoxMenu, applyBigBoxMenu, moveBigBox, renderBigBox, stopScreenSaver, favoriteBigBox, openBigBoxPause, closeBigBoxPause, bigBoxPauseOpen, bigBoxContinueOpen, applyLibraryMusic, activateCurrentGame, bigBoxTypingActive, startBigBoxBack, releaseBigBoxBack } from './bigbox.js';
 import { openPicker } from './picker.js';
 import { openConstellation } from './constellation.js';
 import { openMastery } from './mastery.js';
@@ -265,14 +265,11 @@ window.addEventListener('DOMContentLoaded', () => {
         notify(`${result.updated} games updated`);
       } catch(error) { notify(error.message); }
     };
-    if ($('bigBoxHybridSearch')) {
-      $('bigBoxHybridSearch').oninput = () => {
-        AppState.bigBoxHybridQuery = $('bigBoxHybridSearch').value.trim();
-        AppState.bigBoxIndex = 0;
-        AppState.bigBoxGames = filteredBigBoxGames();
-        renderBigBox();
-      };
-    }
+    // FE-16: there used to be a second `oninput` handler here. It ran before
+    // bigbox.js's delegated `input` listener and synchronously replaced
+    // AppState.bigBoxGames with a literal title match -- so a DNA smart search
+    // painted its results and was clobbered with `[]` on the same keystroke, and
+    // the platform tab row collapsed. bigbox.js owns that input now.
     if ($('applyMediaPack')) $('applyMediaPack').onclick = async () => {
       try {
         const catalog = await api('/api/premium/media-packs');
@@ -607,6 +604,17 @@ window.addEventListener('DOMContentLoaded', () => {
         if (matchesKey(event, keyAction('back'))) $('bigBoxHybridSearch').blur();
         return;
       }
+      // FE-21: `#bigBox` wraps every overlay, so a keydown that starts inside
+      // one bubbles into this handler. Enter in the Continue shelf launched the
+      // background carousel game instead of the focused button, arrows moved the
+      // carousel under the Pause panel, and typing in `#bigBoxHighscoreSearch`
+      // ran Big Box shortcuts. Those panels own their own focus order, so only
+      // Back is ours while one is open, and a field never routes to a shortcut.
+      const backKey = isBackKey(event);
+      const typingInField = event.target instanceof Element
+        && event.target.closest('input,textarea,select,[contenteditable="true"]');
+      if (!backKey && typingInField) return;
+      if (!backKey && (bigBoxContinueOpen() || bigBoxPauseOpen())) return;
       if (!$('screenSaver').hidden) {
         const game = AppState.screenSaverGame;
         stopScreenSaver();
@@ -639,6 +647,8 @@ window.addEventListener('DOMContentLoaded', () => {
         ['menu', () => openBigBoxMenu()],
         ['back', () => {
           if (event.repeat) return;
+          // The Continue shelf owns Escape and closes itself with stopPropagation.
+          if (bigBoxContinueOpen()) return;
           if (!$('bigBoxPause').hidden) closeBigBoxPause();
           else startBigBoxBack();
         }],

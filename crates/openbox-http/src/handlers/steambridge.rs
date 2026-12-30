@@ -431,3 +431,30 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_shortcuts_path;
+
+    /// RH-27 (already fixed by c708729): a client-supplied path must resolve to a
+    /// detected Steam `userdata/<account>/config/shortcuts.vdf`, never to an arbitrary
+    /// absolute path that `apply` would create or `preview` would probe.
+    #[test]
+    fn shortcuts_path_is_confined_to_steam_userdata() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let err = resolve_shortcuts_path(&target.to_string_lossy()).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "STEAMBRIDGE_PATH_INVALID");
+
+        // Relative paths never reach the containment check.
+        assert!(resolve_shortcuts_path("config/shortcuts.vdf").is_err());
+
+        // A blank path falls back to a detected Steam account, never a CWD file.
+        let fallback = resolve_shortcuts_path("   ").unwrap();
+        assert!(fallback.ends_with("shortcuts.vdf"));
+        assert!(fallback.is_absolute());
+    }
+}

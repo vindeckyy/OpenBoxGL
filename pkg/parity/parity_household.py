@@ -1186,8 +1186,6 @@ def collect_stats(games: Any, history: Any = None, period: str = "all_time", *,
         if not isinstance(game, dict):
             continue
         game_id = _game_identifier(game)
-        if game_id:
-            game_ids.add(game_id)
         seconds = game.get("playtime_seconds", 0)
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             seconds = 0
@@ -1209,6 +1207,11 @@ def collect_stats(games: Any, history: Any = None, period: str = "all_time", *,
             plays = 0
         if plays > 0 or seconds > 0:
             games_played += 1
+            # Only games with real play activity join the played set; an
+            # unplayed backlog must not inflate ``games_played`` once any
+            # history exists (RC-21).
+            if game_id:
+                game_ids.add(game_id)
     sessions = 0
     for entry in history:
         if not isinstance(entry, dict):
@@ -1693,7 +1696,9 @@ def _result_is_eligible(challenge: dict[str, Any], payload: dict[str, Any],
     still fail closed for a mismatched participant/game or a late result.
     """
     participants = challenge.get("participant_ids")
-    if participants is not None:
+    # An empty ``participant_ids`` list means "open to every member" (mirrors
+    # ``validate_local_challenge_result``); only a non-empty list restricts.
+    if participants:
         allowed = {_clean_id(item, "challenge participant") for item in participants}
         if _clean_id(payload.get("member_id"), "member_id") not in allowed:
             return False

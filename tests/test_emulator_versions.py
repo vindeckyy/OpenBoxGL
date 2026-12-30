@@ -224,3 +224,110 @@ class EmulatorListShapeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmulatorSettingsRouteTests(unittest.TestCase):
+    """`/api/v2/emulators/settings`: reset, partial updates, and install-all."""
+
+    def _handler(self):
+        from handlers.emulators import EmulatorsHandlers
+
+        class Handler(EmulatorsHandlers):
+            def __init__(self):
+                self.status = None
+                self.payload = None
+
+            def send_json(self, status, payload):
+                self.status = status
+                self.payload = payload
+
+        return Handler()
+
+    def _transact_patch(self, state):
+        from unittest import mock
+
+        def fake_transact(mutate):
+            return state, mutate(state)
+
+        return mock.patch("handlers.emulators.transact_state", side_effect=fake_transact)
+
+    def test_global_reset_clears_the_stored_global_block(self):
+        state = {
+            "emulator_settings": {
+                "retroarch": {"global": {"shader": "crt"}, "platforms": {"SNES": {"shader": "x"}}}
+            }
+        }
+        handler = self._handler()
+        with self._transact_patch(state):
+            handler._api_post_api_v2_emulators_settings(
+                {"emulator_id": "retroarch", "reset": True}
+            )
+        self.assertEqual(handler.status, 200)
+        self.assertNotIn("global", state["emulator_settings"]["retroarch"])
+        self.assertNotIn("platforms", state["emulator_settings"]["retroarch"])
+        # The response reports the schema defaults, not the cleared values.
+        self.assertNotIn("crt", handler.payload["global"].values())
+
+    def test_managed_toggle_without_values_keeps_global_settings(self):
+        state = {"emulator_settings": {"retroarch": {"global": {"shader": "crt"}}}}
+        handler = self._handler()
+        with self._transact_patch(state):
+            handler._api_post_api_v2_emulators_settings(
+                {"emulator_id": "retroarch", "managed": True}
+            )
+        self.assertEqual(handler.status, 200)
+        # The block was not replaced by the empty `values` default.
+        self.assertEqual(state["emulator_settings"]["retroarch"]["global"], {"shader": "crt"})
+        self.assertTrue(state["emulator_settings"]["retroarch"]["managed"])
+
+    def test_platform_reset_keeps_the_global_block(self):
+        state = {
+            "emulator_settings": {
+                "retroarch": {"global": {"shader": "crt"}, "platforms": {"SNES": {"shader": "x"}}}
+            }
+        }
+        handler = self._handler()
+        with self._transact_patch(state):
+            handler._api_post_api_v2_emulators_settings(
+                {"emulator_id": "retroarch", "platform": "SNES", "reset": True}
+            )
+        entry = state["emulator_settings"]["retroarch"]
+        self.assertEqual(entry["global"], {"shader": "crt"})
+        self.assertEqual(entry["platforms"], {})
+
+    def test_install_all_marks_the_installed_emulators_managed(self):
+        from unittest import mock
+
+        state = {"emulator_settings": {}}
+        submitted = {}
+
+        from handlers.emulators import EmulatorsHandlers
+
+        class Handler(EmulatorsHandlers):
+            def __init__(self):
+                self.status = None
+                self.payload = None
+
+            def send_json(self, status, payload):
+                self.status = status
+                self.payload = payload
+
+        handler = Handler()
+
+        def fake_submit(name, worker, **_kwargs):
+            submitted["worker"] = worker
+            return {"job_id": "job-1"}
+
+        with mock.patch(
+            "handlers.emulators.install_all_emulators", return_value={"installed": ["MAME"]}
+        ), mock.patch("handlers.emulators.JOB_MANAGER") as manager, mock.patch(
+            "handlers.emulators.INSTALLS", {}
+        ), self._transact_patch(state):
+            manager.submit.side_effect = fake_submit
+            handler._api_post_api_emulators_install_all({})
+            submitted["worker"]()
+        self.assertEqual(handler.status, 202)
+        # `_EMULATOR_APP_IDS` maps canonical -> flatpak id; the swapped unpack
+        # matched nothing, so MAME was never marked managed.
+        self.assertTrue(state["emulator_settings"]["mame"]["managed"])
+        self.assertNotIn("retroarch", state["emulator_settings"])

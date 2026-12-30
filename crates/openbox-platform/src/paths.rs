@@ -533,10 +533,48 @@ pub fn macos_app_bundle_for(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Extract `CFBundleExecutable` from a macOS `.app/Contents/Info.plist` XML file using `quick-xml`.
+/// Read a `Info.plist` as XML text, converting Apple's binary (`bplist00`) form.
+///
+/// Xcode-built bundles ship binary plists, and `fs::read_to_string` fails on
+/// them with invalid UTF-8, hiding every native macOS emulator (RC-19).
+fn read_plist_xml(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    if raw.starts_with(b"bplist") {
+        let mut cmd = std::process::Command::new("/usr/bin/plutil");
+        cmd.arg("-convert").arg("xml1").arg("-o").arg("-").arg(path);
+        let out = crate::shell::run_command_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            4 * 1024 * 1024,
+        )
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return String::from_utf8(out.stdout).ok();
+    }
+    String::from_utf8(raw).ok()
+}
+
+/// Resolve one XML entity reference to the text it stands for.
+fn xml_entity_text(reference: quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        return ch.to_string();
+    }
+    match reference.into_inner().as_ref() {
+        "amp" => "&".to_owned(),
+        "lt" => "<".to_owned(),
+        "gt" => ">".to_owned(),
+        "quot" => "\"".to_owned(),
+        "apos" => "'".to_owned(),
+        other => format!("&{other};"),
+    }
+}
+
+/// Extract `CFBundleExecutable` from a macOS `.app/Contents/Info.plist` file.
 pub fn macos_app_executable(bundle: &Path) -> Option<PathBuf> {
     let plist_path = bundle.join("Contents").join("Info.plist");
-    let xml = fs::read_to_string(plist_path).ok()?;
+    let xml = read_plist_xml(&plist_path)?;
     let mut reader = quick_xml::Reader::from_str(&xml);
     let mut in_key = false;
     let mut want_string = false;
@@ -556,6 +594,16 @@ pub fn macos_app_executable(bundle: &Path) -> Option<PathBuf> {
                     want_string = text.trim() == "CFBundleExecutable";
                 } else if in_string {
                     exec_name.push_str(text);
+                }
+            }
+            // quick-xml reports `&amp;` and friends as general references.
+            // Dropping them silently corrupted executable names (RC-19).
+            Ok(quick_xml::events::Event::GeneralRef(r)) => {
+                let text = xml_entity_text(r);
+                if in_key {
+                    want_string = text.trim() == "CFBundleExecutable";
+                } else if in_string {
+                    exec_name.push_str(&text);
                 }
             }
             Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
@@ -668,6 +716,49 @@ mod tests {
         assert!(result.is_err(), "expected escape rejection, got {result:?}");
         fs::remove_dir_all(&root).ok();
         fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_executable_decodes_xml_entities() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("plist-entities");
+        let bundle = root.join("Dolphin.app");
+        let contents = bundle.join("Contents");
+        let macos = contents.join("MacOS");
+        fs::create_dir_all(&macos).expect("create bundle");
+        fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>Dolphin&amp;Co</string>
+</dict>
+</plist>
+"#,
+        )
+        .expect("write plist");
+        let exe = macos.join("Dolphin&Co");
+        fs::write(&exe, b"#!/bin/sh\n").expect("write executable");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(macos_app_executable(&bundle), Some(exe));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_plist_xml_fails_closed_on_binary_and_reads_xml() {
+        let root = temp_root("plist-binary");
+        // A binary plist that no available converter can read must fail
+        // closed rather than hand back garbage bytes.
+        let binary = root.join("Info.plist");
+        fs::write(&binary, b"bplist00\x00\x01\x02").expect("write binary plist");
+        assert_eq!(read_plist_xml(&binary), None);
+        let text = root.join("text.plist");
+        fs::write(&text, b"<plist/>").expect("write xml plist");
+        assert_eq!(read_plist_xml(&text).as_deref(), Some("<plist/>"));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

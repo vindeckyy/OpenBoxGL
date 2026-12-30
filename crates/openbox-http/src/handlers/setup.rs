@@ -6,9 +6,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use openbox_core::{ApiError, job_result_state};
 use openbox_imports::{
-    DEFAULT_ITEMS_LIMIT, MAX_ITEMS_LIMIT, apply_decisions, commit_preview, compat_build_report,
-    compute_summary, create_preview_record, list_preview_items, load_preview, preview_document,
-    readiness_checks, revalidate_preview_record, run_scan_job, save_preview,
+    DEFAULT_ITEMS_LIMIT, MAX_ITEMS_LIMIT, apply_decisions, attach_preview_job_id, commit_preview,
+    compat_build_report, compute_summary, create_preview_record, list_preview_items, load_preview,
+    preview_document, readiness_checks, revalidate_preview_record, run_scan_job,
 };
 use openbox_store::library_v7::{ROLLBACK_REMOVED, acknowledge_migration, migration_status};
 use serde_json::{Map, Value, json};
@@ -207,10 +207,14 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if let Ok(mut reloaded) = load_preview(&ctx.app, &pid, true) {
-                reloaded["job_id"] = json!(job_id);
-                reloaded["state"] = Value::String(preview_state_for_job(ctx, Some(&job_id)));
-                let _ = save_preview(&ctx.app, &reloaded);
+            // Attach the job id to a fresh copy: rebuilding the document from a
+            // pre-submit snapshot could clobber a worker that already finished (RH-19).
+            if let Ok(reloaded) = attach_preview_job_id(
+                &ctx.app,
+                &pid,
+                &job_id,
+                &preview_state_for_job(ctx, Some(&job_id)),
+            ) {
                 preview = reloaded;
             }
             Some(json_response(
@@ -296,10 +300,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .unwrap_or("")
                 .to_owned();
             let mut revision = json!(1);
-            if let Ok(mut updated) = load_preview(&ctx.app, &preview_id, true) {
-                updated["job_id"] = json!(job_id);
+            if let Ok(updated) = attach_preview_job_id(
+                &ctx.app,
+                &preview_id,
+                &job_id,
+                &preview_state_for_job(ctx, Some(&job_id)),
+            ) {
                 revision = updated["revision"].clone();
-                let _ = save_preview(&ctx.app, &updated);
             }
             Some(json_response(
                 StatusCode::ACCEPTED,

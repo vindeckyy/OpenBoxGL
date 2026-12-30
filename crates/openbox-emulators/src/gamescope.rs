@@ -443,6 +443,18 @@ pub fn resolve_app_window_browser() -> Option<Vec<String>> {
     which("firefox").map(|p| vec![p.to_string_lossy().into_owned()])
 }
 
+/// Whether an argv launches a Firefox-family browser.
+///
+/// Firefox takes `--new-window` plus a positional URL and sizes the window with
+/// `--width`/`--height`; Chromium takes `--app=URL` and `--window-size=W,H`.
+/// Only the argv says which it is: a Flatpak browser starts with `flatpak run`,
+/// so the binary name alone cannot decide.
+pub fn is_firefox_argv(browser_argv: &[String]) -> bool {
+    browser_argv
+        .iter()
+        .any(|arg| arg.to_lowercase().contains("firefox"))
+}
+
 pub fn kiosk_command(
     browser_argv: &[String],
     url: &str,
@@ -453,12 +465,9 @@ pub fn kiosk_command(
         return Vec::new();
     }
     let mut args = browser_argv.to_vec();
-    let binary = Path::new(&args[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if binary == "flatpak" || binary.contains("firefox") {
+    // Every Flatpak browser OpenBox launches is Chromium-family: it rejects
+    // `--width`/`--height` and needs `--app=` for the chrome-less window.
+    if is_firefox_argv(&args) {
         args.push("--new-window".to_owned());
         args.push(url.to_owned());
         if let (Some(w), Some(h)) = (width, height) {
@@ -697,6 +706,58 @@ mod tests {
                 "1280",
                 "--height",
                 "800",
+            ]
+        );
+    }
+
+    // PP-27: a Flatpak browser argv starts with `flatpak run`, so the app id is
+    // the only thing that says whether the browser takes Chromium flags.
+    #[test]
+    fn flatpak_chromium_browsers_take_chromium_flags() {
+        for app_id in [
+            "org.chromium.Chromium",
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "com.microsoft.Edge",
+        ] {
+            let argv = vec![
+                "/usr/bin/flatpak".to_owned(),
+                "run".to_owned(),
+                app_id.to_owned(),
+            ];
+            assert_eq!(
+                kiosk_command(&argv, "http://127.0.0.1:8080/", Some(1280), Some(720)),
+                vec![
+                    "/usr/bin/flatpak",
+                    "run",
+                    app_id,
+                    "--app=http://127.0.0.1:8080/",
+                    "--new-window",
+                    "--window-size=1280,720",
+                ],
+                "{app_id}"
+            );
+        }
+
+        // A Flatpak Firefox still gets the Firefox flags.
+        let firefox = vec![
+            "/usr/bin/flatpak".to_owned(),
+            "run".to_owned(),
+            "org.mozilla.firefox".to_owned(),
+        ];
+        assert!(is_firefox_argv(&firefox));
+        assert_eq!(
+            kiosk_command(&firefox, "http://127.0.0.1:8080/", Some(1280), Some(720)),
+            vec![
+                "/usr/bin/flatpak",
+                "run",
+                "org.mozilla.firefox",
+                "--new-window",
+                "http://127.0.0.1:8080/",
+                "--width",
+                "1280",
+                "--height",
+                "720",
             ]
         );
     }

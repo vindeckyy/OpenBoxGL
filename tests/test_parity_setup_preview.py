@@ -1104,12 +1104,24 @@ class AmbiguousDiscChooserTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._prev = os.environ.get("OPENBOX_DATA_DIR")
         os.environ["OPENBOX_DATA_DIR"] = self._tmp.name
+        import openbox
+        from state_store import JsonStateStore
+
+        self._prev_data = openbox.DATA
+        self._prev_state_store = openbox.STATE_STORE
+        openbox.DATA = Path(self._tmp.name) / "library.json"
+        openbox.STATE_STORE = JsonStateStore(openbox.DATA)
+        openbox.STATE_STORE.save({"schema_version": 6, "games": [], "settings": {}})
 
     def tearDown(self):
         if self._prev is None:
             os.environ.pop("OPENBOX_DATA_DIR", None)
         else:
             os.environ["OPENBOX_DATA_DIR"] = self._prev
+        import openbox
+
+        openbox.DATA = self._prev_data
+        openbox.STATE_STORE = self._prev_state_store
         self._tmp.cleanup()
 
     def _item(self, path="/roms/crash.bin", platform="Sega Genesis"):

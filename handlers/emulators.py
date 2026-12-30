@@ -69,8 +69,12 @@ class EmulatorsHandlers:
         platform = str(payload.get("platform") or "").strip()
         if len(platform) > 80:
             raise ValueError("Platform must be 80 characters or fewer.")
-        values = payload.get("values", {})
-        clean = normalize_values(emulator_id, values)
+        # Only touch stored values when the caller actually sent them: toggling
+        # `managed`/`skip_update_check` used to arrive with values={} and
+        # overwrite the whole `global` block with an empty dict.
+        writes_values = "values" in payload and payload.get("values") is not None
+        values = payload.get("values") if writes_values else {}
+        clean = normalize_values(emulator_id, values) if writes_values else {}
         managed = payload.get("managed")
         reset = bool(payload.get("reset"))
         skip_update_check = payload.get("skip_update_check")
@@ -93,11 +97,15 @@ class EmulatorsHandlers:
                 if platform:
                     entry.setdefault("platforms", {}).pop(platform, None)
                 else:
+                    # A global reset has to clear the global block too; it only
+                    # dropped `platforms`, so the stored global values survived.
                     entry.pop("platforms", None)
-            elif platform:
-                entry.setdefault("platforms", {})[platform] = clean
-            else:
-                entry["global"] = clean
+                    entry.pop("global", None)
+            elif writes_values:
+                if platform:
+                    entry.setdefault("platforms", {})[platform] = clean
+                else:
+                    entry["global"] = clean
             return {
                 "emulator_id": emulator_id,
                 "managed": is_managed(state, emulator_id),
@@ -129,10 +137,13 @@ class EmulatorsHandlers:
         if not platform and "global" not in scopes:
             raise ValueError("This plugin only supports per-platform settings.")
         schema = declaration.get("schema") or {}
+        # Same partial-update rule as the built-in route: a `managed` toggle
+        # without `values` must not replace the stored block with `{}`.
+        writes_values = "values" in payload and payload.get("values") is not None
         values = payload.get("values") or {}
         if not isinstance(values, dict):
             raise ValueError("values must be an object.")
-        clean = validate_plugin_settings(schema, values)
+        clean = validate_plugin_settings(schema, values) if writes_values else {}
         key = plugin_section_key(plugin_id, emulator_id)
         managed = payload.get("managed")
         reset = bool(payload.get("reset"))
@@ -147,9 +158,9 @@ class EmulatorsHandlers:
                 else:
                     entry.pop("platforms", None)
                     entry.pop("global", None)
-            elif platform:
+            elif writes_values and platform:
                 entry.setdefault("platforms", {})[platform] = clean
-            else:
+            elif writes_values:
                 entry["global"] = clean
             return {
                 "plugin_id": plugin_id,
@@ -314,8 +325,11 @@ class EmulatorsHandlers:
             try:
                 result = install_all_emulators()
                 installed_names = set(result.get("installed") or [])
+                # `_EMULATOR_APP_IDS` maps canonical id -> flatpak app id; the
+                # unpacked names were swapped, so no emulator ever matched and
+                # MAME/RetroArch were never marked `managed: true`.
                 installed_ids = {
-                    canonical for app_id, canonical in _EMULATOR_APP_IDS.items()
+                    canonical for canonical, app_id in _EMULATOR_APP_IDS.items()
                     if EMULATORS.get(app_id, {}).get("name") in installed_names
                 }
                 if installed_ids:

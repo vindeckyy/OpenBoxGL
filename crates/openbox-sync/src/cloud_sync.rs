@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use openbox_core::machines::PROGRESS_VALUES;
 use openbox_io::atomic_write_text;
 use openbox_platform::file_lock;
 use openbox_runtime::notifications::record_cloud_sync_outcome;
@@ -22,18 +23,6 @@ pub const STAT_FIELDS: &[&str] = &[
 ];
 
 pub const LIBRARY_SYNC_FILE: &str = "openbox-library.json";
-
-const PROGRESS_VALUES: &[&str] = &[
-    "",
-    "Backlog",
-    "Playing",
-    "Beaten",
-    "Completed",
-    "100%",
-    "On Hold",
-    "Dropped",
-    "Endless",
-];
 
 #[derive(Debug, Clone)]
 pub struct CloudSyncError {

@@ -36,8 +36,11 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from backend_io import assert_public_url, guarded_urlopen, validate_http_url
+from pkg.platform_compat import UnsafeIdentifier, contained_path, safe_filename_component
 from updates import VERSION, verify_artifact
 
 # The pack is published as assets of a rolling GitHub release by scripts/build_defs_pack.py plus a
@@ -134,12 +137,57 @@ def _strip_comment(line: str) -> str:
 
 
 def _fetch(url: str, opener=urlopen) -> bytes:
+    """Fetch one pack artifact over a checked HTTPS connection.
+
+    The channel has no business reaching a plain-HTTP URL or following a
+    redirect onto ``file://``/loopback: the archive is signed, but the index and
+    the ``.sig`` are not, so a redirect is a way to substitute either. The
+    shared guard therefore validates every hop, and an injected ``opener`` (a
+    test transport) is the caller's own choice.
+    """
+    use_guard = opener is None or opener is urlopen
+    if use_guard:
+        url = validate_http_url(url)
+        # Scheme first: it is a local check, while the address lookup resolves DNS.
+        if urlparse(url).scheme != "https":
+            raise DefinitionError("The definition channel must use HTTPS.")
+        try:
+            url = assert_public_url(url)
+        except ValueError as error:
+            raise DefinitionError(f"The definition channel refused {url}: {error}") from None
+        opener = lambda request, timeout=FETCH_TIMEOUT: guarded_urlopen(  # noqa: E731
+            request, timeout=timeout, https_only=True
+        )
     request = Request(url, headers={"User-Agent": f"OpenBox/{VERSION} definition channel"})
     with opener(request, timeout=FETCH_TIMEOUT) as response:
         payload = response.read(MAX_PACK_BYTES + 1)
     if len(payload) > MAX_PACK_BYTES:
         raise DefinitionError("The definition pack is larger than the allowed size.")
     return payload
+
+
+def _ledger_name(value) -> str:
+    """A definition filename recorded in the install ledger, or "" when unusable.
+
+    The ledger lives in the data directory next to files a user can edit, so a
+    name in it is untrusted input. Without this check ``../../x.yaml`` reached
+    outside the definition folder in both install and rollback.
+    """
+    try:
+        return safe_filename_component(str(value or ""), field="definition filename")
+    except UnsafeIdentifier:
+        return ""
+
+
+def _ledger_path(target: Path, value) -> Path | None:
+    """The file a ledger name owns, or None when the name is not a safe child."""
+    name = _ledger_name(value)
+    if not name:
+        return None
+    try:
+        return contained_path(target, name)
+    except UnsafeIdentifier:
+        return None
 
 
 def download_and_verify(opener=urlopen, pack_url=None, key_file=None) -> bytes:
@@ -348,7 +396,11 @@ def install(opener=urlopen, data_dir=None, key_file=None) -> dict:
 
     version = _index_version(opener=opener)
     previous = _read_state(target)
-    channel_owned = set(previous.get("installed", []))
+    # A ledger name that is not a safe child of the definition folder cannot own
+    # anything there, so it is dropped rather than joined onto ``target``.
+    channel_owned = {
+        name for name in (_ledger_name(item) for item in previous.get("installed", [])) if name
+    }
     kept, installed, updated, removed = [], [], [], []
     target.mkdir(parents=True, exist_ok=True)
 
@@ -374,8 +426,8 @@ def install(opener=urlopen, data_dir=None, key_file=None) -> dict:
         # bundled set until a full rollback, which also removes everything else
         # the pack installed -- so an update has to honor the retraction itself.
         for name in sorted(channel_owned - set(definitions)):
-            stale = target / name
-            if stale.is_file():
+            stale = _ledger_path(target, name)
+            if stale is not None and stale.is_file():
                 displaced.append((stale, _backup_name(stale)))
                 removed.append(name)
 
@@ -495,13 +547,26 @@ def rollback(data_dir=None) -> dict:
     target = local_defs_dir(data_dir)
     state = _read_state(target)
     removed = []
+    skipped = []
     for name in state.get("installed", []):
-        path = target / str(name)
+        # Only a safe child of the definition folder is ours to delete. A
+        # tampered ledger name such as ``../../notes.yaml`` would otherwise
+        # remove a file outside it.
+        path = _ledger_path(target, name)
+        if path is None:
+            skipped.append(str(name))
+            continue
         if path.is_file():
             path.unlink()
             removed.append(str(name))
     try:
-        if target.is_dir() and not any(target.iterdir()):
+        if (
+            target.is_dir()
+            and target.name
+            and target.name not in {".", ".."}
+            and not target.is_symlink()
+            and not any(target.iterdir())
+        ):
             shutil.rmtree(target, ignore_errors=True)
     except OSError:
         pass
@@ -512,7 +577,7 @@ def rollback(data_dir=None) -> dict:
     from pkg.parity import parity_emulator_defs
 
     parity_emulator_defs._reset_registry_cache()
-    return {"ok": True, "removed": sorted(removed), "dir": str(target)}
+    return {"ok": True, "removed": sorted(removed), "skipped": sorted(skipped), "dir": str(target)}
 
 def _index_version(opener=urlopen) -> str:
     try:

@@ -288,6 +288,9 @@ pub fn bounded_result(result: Value) -> Map<String, Value> {
 
     for key in [
         "snapshot_id",
+        // The Artwork Doctor undo handle: truncating it away made a large
+        // hygiene fix permanently un-undoable.
+        "batch_id",
         "game_id",
         "launch_id",
         "created_at",
@@ -436,7 +439,10 @@ impl JobContext {
     }
 
     pub fn progress(&self, patch: Value) -> Value {
-        self.manager.update_progress(&self.job_name, patch)
+        // Route by job id: a superseded job keeps running while it winds down
+        // and would otherwise write its progress into the replacement job that
+        // inherited the name (RC-13).
+        self.manager.update_progress_by_id(&self.job_id, patch)
     }
 }
 
@@ -536,6 +542,19 @@ impl JobManager {
             .collect()
     }
 
+    fn push_progress_to_operations(&self, job_id: &str, patch_obj: &Map<String, Value>) {
+        if job_id.is_empty() {
+            return;
+        }
+        let phase = patch_obj.get("phase").and_then(Value::as_str);
+        let current = patch_obj.get("current").and_then(Value::as_i64);
+        let total = patch_obj.get("total").and_then(Value::as_i64);
+        let message = patch_obj.get("message").and_then(Value::as_str);
+        let _ = self
+            .operations
+            .update_progress(job_id, phase, current, total, message);
+    }
+
     pub fn update_progress(&self, name: &str, patch: Value) -> Value {
         let Some(patch_obj) = patch.as_object() else {
             return json!({});
@@ -567,15 +586,47 @@ impl JobManager {
                 .to_owned();
             (jid, Value::Object(cur.clone()))
         };
-        if !job_id.is_empty() {
-            let phase = patch_obj.get("phase").and_then(Value::as_str);
-            let current = patch_obj.get("current").and_then(Value::as_i64);
-            let total = patch_obj.get("total").and_then(Value::as_i64);
-            let message = patch_obj.get("message").and_then(Value::as_str);
-            let _ = self
-                .operations
-                .update_progress(&job_id, phase, current, total, message);
+        self.push_progress_to_operations(&job_id, patch_obj);
+        snapshot
+    }
+
+    /// Apply a progress patch to the job that owns `job_id`, and only that job.
+    ///
+    /// Names are reusable: `submit(name, replace = true, ..)` swaps the running
+    /// job for a new one under the same name while the old worker finishes.
+    /// Looking the job up by name would then overwrite the replacement's
+    /// progress and emit its SSE events (RC-13).
+    pub fn update_progress_by_id(&self, job_id: &str, patch: Value) -> Value {
+        if job_id.is_empty() {
+            return json!({});
         }
+        let Some(patch_obj) = patch.as_object() else {
+            return json!({});
+        };
+        let (jid, snapshot) = {
+            let mut guard = self.inner.lock();
+            let Some(cur) = guard
+                .jobs
+                .values_mut()
+                .find(|j| j.get("job_id").and_then(Value::as_str) == Some(job_id))
+            else {
+                return json!({});
+            };
+            let st = cur.get("state").and_then(Value::as_str).unwrap_or("");
+            if st != "queued" && st != "running" {
+                return json!({});
+            }
+            for (k, v) in patch_obj {
+                cur.insert(k.clone(), v.clone());
+            }
+            let jid = cur
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (jid, Value::Object(cur.clone()))
+        };
+        self.push_progress_to_operations(&jid, patch_obj);
         snapshot
     }
 
@@ -1163,6 +1214,47 @@ mod tests {
             op["result"]["failure_sample"][0]["relpath"],
             json!("file_1199.sav")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn superseded_job_progress_never_reaches_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(OperationService::new(dir.path()));
+        let jm = JobManager::new(Arc::clone(&ops));
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (report_tx, report_rx) = std::sync::mpsc::channel::<String>();
+
+        jm.submit("scan", false, None, None, move |ctx| {
+            let _ = started_tx.send(());
+            // Pause inside the job so it can be superseded mid-flight.
+            let _ = release_rx.recv();
+            let snapshot = ctx.progress(json!({"phase": "stale", "current": 1, "total": 10}));
+            let _ = report_tx.send(snapshot.to_string());
+            Ok(json!({}))
+        })
+        .unwrap();
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first job never started");
+        let replacement = jm
+            .submit("scan", true, None, None, |_ctx| Ok(json!({})))
+            .unwrap();
+        assert!(!replacement["job_id"].as_str().unwrap_or("").is_empty());
+
+        let _ = release_tx.send(());
+
+        let reported = report_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the superseded worker never reported progress");
+        assert_eq!(
+            reported, "{}",
+            "a superseded job's progress must not touch the job that replaced it"
+        );
+        let snapshot = jm.snapshot("scan");
+        assert_ne!(snapshot.get("phase").and_then(Value::as_str), Some("stale"));
     }
 
     #[test]

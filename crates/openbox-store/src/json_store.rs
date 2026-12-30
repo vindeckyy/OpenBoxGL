@@ -578,12 +578,18 @@ pub fn normalize_state_owned(raw: Value, migrate: bool) -> Result<(Value, bool),
     if migrate && apply_migrations(&mut state, version)? {
         changed = true;
     }
-    // Ensure defaults
+    // Ensure defaults. `active_sessions` is mirrored to sessions.json and is
+    // deliberately absent from every clean library.json, so filling it in must
+    // not flag the state as dirty or every cold load rewrites the library and
+    // rotates a duplicate snapshot (RC-15).
     if let Value::Object(defaults) = default_state() {
         for (k, v) in defaults {
             if !state.contains_key(&k) {
+                let mirrored = k == "active_sessions";
                 state.insert(k, v);
-                changed = true;
+                if !mirrored {
+                    changed = true;
+                }
             }
         }
     }
@@ -1210,7 +1216,11 @@ impl JsonStateStore {
         let mut cache = self.thread_lock.lock();
         let _flock = file_lock(&self.lock_path, true, DEFAULT_LOCK_TIMEOUT)?;
         match normalize_state(raw, true) {
-            Ok((normalized, _)) => {
+            Ok((mut normalized, _)) => {
+                // A caller may hand back portable `@library/...` tokens; expand
+                // them before caching or the store returns literal tokens until
+                // the process restarts (RC-07).
+                resolve_portable_paths(&mut normalized);
                 let arc = self.write_unlocked(&mut cache, normalized, None)?;
                 Ok((*arc).clone())
             }
@@ -1298,12 +1308,13 @@ impl JsonStateStore {
                 ))
             });
         }
-        let (state, _) = normalize_state_owned(raw, true).map_err(|_| {
+        let (mut state, _) = normalize_state_owned(raw, true).map_err(|_| {
             StateError::Corrupt(format!(
                 "The last-known-good state is also unusable: {}",
                 self.backup_path.display()
             ))
         })?;
+        resolve_portable_paths(&mut state);
         let arc = self.write_unlocked(&mut cache, state, None)?;
         Ok((*arc).clone())
     }
@@ -1319,7 +1330,8 @@ impl JsonStateStore {
         let mut cache = self.thread_lock.lock();
         let _flock = file_lock(&self.lock_path, true, DEFAULT_LOCK_TIMEOUT)?;
         let raw = Self::read_json_file(&candidate)?;
-        let (state, _) = normalize_state_owned(raw, true)?;
+        let (mut state, _) = normalize_state_owned(raw, true)?;
+        resolve_portable_paths(&mut state);
         let arc = self.write_unlocked(&mut cache, state, None)?;
         Ok((*arc).clone())
     }
@@ -1355,7 +1367,8 @@ pub(crate) fn commit_migrated_state_locked(
     cache: &mut StoreCache,
     state: &mut Value,
 ) -> Result<(), StateError> {
-    let owned = std::mem::replace(state, Value::Null);
+    let mut owned = std::mem::replace(state, Value::Null);
+    resolve_portable_paths(&mut owned);
     let arc = store.write_unlocked(cache, owned, None)?;
     *state = (*arc).clone();
     Ok(())

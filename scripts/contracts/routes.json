@@ -114,6 +114,12 @@
       "methods": [
         "GET"
       ],
+      "path": "/api/v2/bigbox/music"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
       "path": "/api/v2/bigbox/startup-video"
     },
     {

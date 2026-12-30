@@ -373,6 +373,27 @@ def merge_plan(state: dict[str, Any], indexes: Iterable[int]) -> dict[str, Any]:
     }
 
 
+def _playlist_members_after_merge(members, member_keys, primary_keys, primary_ref):
+    """Drop an absorbed duplicate's references, keeping the game they now mean.
+
+    Two duplicate rows can share one ``game_id`` (``_identity_groups`` maps them
+    that way), and removing that value outright took the *kept* game out of every
+    manual playlist it belonged to. A reference to the duplicate is therefore
+    remapped onto the primary instead of deleted.
+    """
+    kept = []
+    seen = set()
+    for member in members:
+        text = str(member)
+        if text in member_keys and text not in primary_keys:
+            member, text = primary_ref, primary_ref
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        kept.append(member)
+    return kept
+
+
 def apply_merge(
     state: dict[str, Any],
     indexes: Iterable[int],
@@ -389,6 +410,10 @@ def apply_merge(
     primary = state["games"][int(plan["primary"]["id"])]
     for field, change in plan["changes"].items():
         primary[field] = change["value"]
+    primary_keys = {str(primary.get("game_id") or ""), str(primary.get("id") or "")} - {""}
+    primary_ref = str(primary.get("game_id") or "").strip() or (
+        next(iter(primary_keys), "") if primary_keys else ""
+    )
     duplicate_indexes = sorted((int(row["id"]) for row in plan["absorbed"]), reverse=True)
     trashed: list[dict[str, Any]] = []
     for index in duplicate_indexes:
@@ -404,7 +429,9 @@ def apply_merge(
                 continue
             members = playlist.get("members")
             if isinstance(members, list):
-                playlist["members"] = [member for member in members if str(member) not in member_keys]
+                playlist["members"] = _playlist_members_after_merge(
+                    members, member_keys, primary_keys, primary_ref
+                )
         state["games"].pop(index)
     if trashed:
         trash = state.setdefault("trash", [])

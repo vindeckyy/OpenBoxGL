@@ -1,7 +1,7 @@
 //! Launch Doctor: validate launch readiness without spawning.
 //! Mirrors `pkg/parity/parity_launch_doctor.py`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use openbox_core::ApiError;
@@ -57,6 +57,141 @@ pub fn derive_status(checks: &[Value]) -> &'static str {
     }
 }
 
+// `flatpak info --show-permissions` prints an INI block whose `[Context]` group
+// holds one semicolon-delimited `filesystems=` list, for example
+// `filesystems=host-os;xdg-download;!/mnt/private;/mnt/roms:ro;`. The plural key
+// is what Flatpak actually emits; the singular spelling only shows up in
+// hand-written fragments and is accepted so those keep working.
+const FLATPAK_FS_KEYS: [&str; 2] = ["filesystems=", "filesystem="];
+const FLATPAK_FS_SUFFIXES: [&str; 3] = [":ro", ":rw", ":create"];
+/// Named grants that cover fixed host roots instead of a single directory.
+const FLATPAK_FS_FIXED_ROOTS: [(&str, &[&str]); 2] = [
+    (
+        "host-os",
+        &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"],
+    ),
+    ("host-etc", &["/etc"]),
+];
+/// `xdg-*` tokens name a standard user directory under home.
+const FLATPAK_FS_XDG_DIRS: [(&str, &str); 10] = [
+    ("xdg-desktop", "Desktop"),
+    ("xdg-documents", "Documents"),
+    ("xdg-download", "Downloads"),
+    ("xdg-music", "Music"),
+    ("xdg-pictures", "Pictures"),
+    ("xdg-public-share", "Public"),
+    ("xdg-templates", "Templates"),
+    ("xdg-videos", "Videos"),
+    ("xdg-config", ".config"),
+    ("xdg-cache", ".cache"),
+];
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn home_or_root() -> PathBuf {
+    openbox_platform::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Map one `filesystems=` entry to the host roots it covers.
+fn flatpak_fs_entry_roots(entry: &str, home: &Path) -> Vec<PathBuf> {
+    match entry {
+        "host" => return vec![PathBuf::from("/")],
+        "home" => return vec![home.to_path_buf()],
+        "xdg-data" => return vec![home.join(".local/share")],
+        _ => {}
+    }
+    if let Some((_, roots)) = FLATPAK_FS_FIXED_ROOTS
+        .iter()
+        .find(|(name, _)| *name == entry)
+    {
+        return roots.iter().map(PathBuf::from).collect();
+    }
+    if let Some((_, dir)) = FLATPAK_FS_XDG_DIRS.iter().find(|(name, _)| *name == entry) {
+        return vec![home.join(dir)];
+    }
+    if let Some(name) = entry.strip_prefix("xdg-run/") {
+        let name = name.trim_matches('/');
+        if name.is_empty() {
+            return Vec::new();
+        }
+        // `xdg-run/*` names a runtime socket, never a ROM, so an unset
+        // XDG_RUNTIME_DIR simply resolves to no roots.
+        return std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| vec![PathBuf::from(dir).join(name)])
+            .unwrap_or_default();
+    }
+    if entry.starts_with('/') || entry.starts_with('~') {
+        return vec![canonical_or_self(&expand_user(Path::new(entry)))];
+    }
+    // Flatpak resolves relative entries (including ``home-roms``) against home.
+    vec![canonical_or_self(&home.join(entry))]
+}
+
+/// Parse a permission listing into `(allow, root)` rules.
+fn flatpak_fs_rules(perms: &str, home: &Path) -> Vec<(bool, PathBuf)> {
+    let mut rules = Vec::new();
+    for line in perms.lines() {
+        let text = line.trim();
+        let Some(value) = FLATPAK_FS_KEYS
+            .iter()
+            .find_map(|key| text.strip_prefix(key))
+        else {
+            continue;
+        };
+        for token in value.split(';') {
+            let mut entry = token.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let allow = !entry.starts_with('!');
+            if !allow {
+                entry = entry[1..].trim();
+            }
+            if let Some(suffix) = FLATPAK_FS_SUFFIXES
+                .iter()
+                .find(|suffix| entry.ends_with(*suffix))
+            {
+                entry = &entry[..entry.len() - suffix.len()];
+            }
+            if entry.is_empty() {
+                continue;
+            }
+            for root in flatpak_fs_entry_roots(entry, home) {
+                rules.push((allow, root));
+            }
+        }
+    }
+    rules
+}
+
+/// Whether `perms` lets the sandbox read `rom_path`.
+///
+/// Flatpak applies the longest matching `filesystems=` entry and a `!` entry
+/// revokes what its positive counterpart granted, so the most specific rule
+/// decides and a revocation wins a tie.
+fn flatpak_fs_granted_in(perms: &str, rom_path: &Path, home: &Path) -> bool {
+    let target = canonical_or_self(&expand_user(rom_path));
+    let mut best_depth: Option<usize> = None;
+    let mut granted = false;
+    for (allow, root) in flatpak_fs_rules(perms, home) {
+        if target != root && !target.starts_with(&root) {
+            continue;
+        }
+        let depth = root.components().count();
+        if best_depth.is_none_or(|best| depth > best || (depth == best && !allow)) {
+            best_depth = Some(depth);
+            granted = allow;
+        }
+    }
+    best_depth.is_some() && granted
+}
+
+fn flatpak_fs_granted(perms: &str, rom_path: &Path) -> bool {
+    flatpak_fs_granted_in(perms, rom_path, &home_or_root())
+}
+
 fn flatpak_fs_allowed(app_id: &str, rom_path: &Path) -> bool {
     if !IS_LINUX || app_id.is_empty() {
         return true;
@@ -74,28 +209,7 @@ fn flatpak_fs_allowed(app_id: &str, rom_path: &Path) -> bool {
     if !out.status.success() {
         return true;
     }
-    let perms = String::from_utf8_lossy(&out.stdout);
-    if perms.contains("filesystem=host") || perms.contains("filesystem=home") {
-        return true;
-    }
-    let resolved = std::fs::canonicalize(rom_path).unwrap_or_else(|_| rom_path.to_path_buf());
-    for line in perms.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("filesystem=") else {
-            continue;
-        };
-        let grant = rest
-            .strip_suffix(":ro")
-            .or_else(|| rest.strip_suffix(":rw"))
-            .unwrap_or(rest)
-            .trim();
-        let grant_path = expand_user(Path::new(grant));
-        let canon = std::fs::canonicalize(&grant_path).unwrap_or(grant_path);
-        if resolved == canon || resolved.starts_with(&canon) {
-            return true;
-        }
-    }
-    false
+    flatpak_fs_granted(&String::from_utf8_lossy(&out.stdout), rom_path)
 }
 
 pub fn run_preflight_checks(
@@ -568,6 +682,111 @@ pub fn preflight_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PP-25: `flatpak info --show-permissions` prints `[Context]` with a
+    // semicolon-delimited `filesystems=` list, so the parser must read the
+    // plural key and match whole tokens instead of substrings.
+    fn granted(perms: &str, rom: &str, home: &str) -> bool {
+        flatpak_fs_granted_in(perms, Path::new(rom), Path::new(home))
+    }
+
+    #[test]
+    fn flatpak_fs_reads_the_plural_key_with_a_trailing_semicolon() {
+        assert!(granted(
+            "[Context]\nfilesystems=host;\n",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+        assert!(!granted(
+            "[Context]\nshared=network;\nsockets=x11;\n",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+    }
+
+    #[test]
+    fn flatpak_fs_matches_home_as_an_exact_token() {
+        // `filesystems=home-roms:ro` grants $HOME/home-roms, never all of home.
+        assert!(!granted(
+            "[Context]\nfilesystems=home-roms:ro;\n",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+        assert!(!granted(
+            "[Context]\nfilesystems=home-roms:ro;\n",
+            "/home/player/roms/game.nes",
+            "/home/player"
+        ));
+        assert!(granted(
+            "[Context]\nfilesystems=home;\n",
+            "/home/player/roms/game.nes",
+            "/home/player"
+        ));
+    }
+
+    #[test]
+    fn flatpak_fs_matches_absolute_grants_by_containment() {
+        assert!(granted(
+            "filesystems=home;xdg-download;/mnt/roms:ro;",
+            "/mnt/roms/sub/game.nes",
+            "/home/player"
+        ));
+        assert!(!granted(
+            "filesystems=home;xdg-download;/mnt/roms:ro;",
+            "/mnt/other/game.nes",
+            "/home/player"
+        ));
+    }
+
+    #[test]
+    fn flatpak_fs_lets_a_specific_revocation_win() {
+        assert!(!granted(
+            "filesystems=host;!home;",
+            "/home/player/roms/game.nes",
+            "/home/player"
+        ));
+        // Outside the revoked directory the broad grant still applies.
+        assert!(granted(
+            "filesystems=host;!home;",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+        // An explicit path grant nested inside the revoked home still works.
+        assert!(granted(
+            "filesystems=host;!home;/home/player/roms:ro;",
+            "/home/player/roms/game.nes",
+            "/home/player"
+        ));
+    }
+
+    #[test]
+    fn flatpak_fs_resolves_named_tokens_and_suffixes() {
+        assert!(granted(
+            "filesystems=host-os;",
+            "/usr/lib/libretro/core.so",
+            "/home/player"
+        ));
+        assert!(!granted(
+            "filesystems=host-os;",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+        assert!(granted(
+            "filesystems=xdg-download;",
+            "/home/player/Downloads/game.nes",
+            "/home/player"
+        ));
+        assert!(!granted(
+            "filesystems=xdg-download;",
+            "/home/player/Documents/game.nes",
+            "/home/player"
+        ));
+        assert!(granted(
+            "filesystems=/mnt/roms:create;",
+            "/mnt/roms/game.nes",
+            "/home/player"
+        ));
+    }
 
     fn candidate_item(rom: &Path, candidate_id: &str, platform: &str) -> Value {
         json!({

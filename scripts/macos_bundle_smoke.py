@@ -74,6 +74,41 @@ def check_server_binary(bundle: Path) -> None:
             fail(f"openbox-server is not universal (arm64 + x86_64): got {sorted(slices)}")
 
 
+def check_cli_symlink(bundle: Path) -> None:
+    """The CLI shim must work through the ~/.local/bin symlink install-macos.sh makes.
+
+    The shim finds the bundle by walking up from its own path, so a symlinked
+    ``openbox`` used to resolve ``$HOME/.local/bin/../../..`` (``/``) and fail
+    with "No such file or directory". The stand-in here is the shim itself
+    invoked the way the installer leaves it: through a link in another
+    directory.
+    """
+    shim = bundle / "Contents/Resources/bin/openbox"
+    if not shim.is_file() or not os.access(shim, os.X_OK):
+        fail(f"the bundle has no executable CLI shim at {shim}")
+    with tempfile.TemporaryDirectory(prefix="openbox-macos-cli.") as directory:
+        linked = Path(directory) / "openbox"
+        linked.symlink_to(shim)
+        result = subprocess.run(
+            [str(linked), "--dump-contracts"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0:
+            fail(
+                "the CLI shim failed when run through a symlink "
+                f"({linked} -> {shim}): {result.stderr.strip() or result.stdout.strip()}"
+            )
+        try:
+            contracts = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            fail(f"the symlinked CLI shim produced invalid JSON: {exc}")
+        if not contracts.get("routes") and not contracts.get("public_routes"):
+            fail("the symlinked CLI shim returned empty route contracts")
+
+
 def check_server(bundle: Path) -> None:
     server, share, _host = bundle_paths(bundle)
     if not server.is_file():
@@ -160,6 +195,8 @@ def main(argv: list[str]) -> int:
         fail(f"{bundle} is not a directory")
     print("smoke: bundled Rust server binary")
     check_server_binary(bundle)
+    print("smoke: CLI shim through a symlink")
+    check_cli_symlink(bundle)
     print("smoke: bundled server")
     check_server(bundle)
     print("smoke: native host self test")

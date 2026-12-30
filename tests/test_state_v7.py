@@ -50,6 +50,64 @@ def v6_library(games=1, **extra):
     return state
 
 
+class FastPathRepairTests(unittest.TestCase):
+    """A malformed additive block must be repaired, never handed to callers.
+
+    ``_load_unlocked`` has a fast path for already-normal state. It used to
+    accept ``time_capsules: null``, ``deals`` with ``null`` members, an
+    ``itinerary`` without ``entries``, and never looked at ``trash``,
+    ``party_decks``, ``emulator_settings`` or ``achievement_overrides``, so the
+    repair pass never ran and callers crashed with TypeError on iteration.
+    """
+
+    def _library(self, path, **overrides):
+        state = default_state()
+        state.pop("active_sessions", None)
+        state["games"] = []
+        state.update(overrides)
+        path.write_text(json.dumps(state), encoding="utf-8")
+        return state
+
+    def test_malformed_additive_blocks_fall_through_to_the_repair_pass(self):
+        cases = [
+            ({"time_capsules": None}, "time_capsules", []),
+            ({"deals": {"watchlist": None, "prices": None, "last_poll_at": 123}}, "deals",
+             {"watchlist": [], "prices": {}, "last_poll_at": ""}),
+            ({"itinerary": {"bad": True}}, "itinerary", None),
+            ({"trash": "corrupt"}, "trash", []),
+            ({"party_decks": "corrupt"}, "party_decks", []),
+            ({"emulator_settings": None}, "emulator_settings", {}),
+            ({"achievement_overrides": []}, "achievement_overrides", {}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, (overrides, key, expected) in enumerate(cases):
+                path = Path(directory) / f"library-{index}.json"
+                self._library(path, **overrides)
+                state = JsonStateStore(path).load()
+                self.assertEqual(state[key], expected, msg=f"{key} was not repaired")
+                # The repaired value is what got persisted, not the broken input.
+                persisted = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(persisted[key], expected, msg=f"{key} repair was not written")
+
+    def test_valid_additive_blocks_still_take_the_fast_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "library.json"
+            self._library(
+                path,
+                deals={"watchlist": [], "prices": {}, "last_poll_at": ""},
+                time_capsules=[],
+                itinerary={"entries": [], "later": []},
+                trash=[],
+                party_decks=[],
+                emulator_settings={},
+                achievement_overrides={},
+            )
+            store = JsonStateStore(path)
+            state, changed = store._load_unlocked()
+            self.assertFalse(changed)
+            self.assertEqual(state["itinerary"], {"entries": [], "later": []})
+
+
 class EnvelopeTests(unittest.TestCase):
     def test_default_state_carries_the_v7_envelope(self):
         state = default_state()

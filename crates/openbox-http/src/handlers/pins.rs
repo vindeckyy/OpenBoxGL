@@ -225,6 +225,39 @@ pub fn downgrade_pins_for_deleted_moment(
     changed
 }
 
+/// Drop every pin that references a game that left the library.
+///
+/// Reads already degrade gracefully (unknown ids are filtered), but the stale pin
+/// survived on disk until the next pin mutation and `continue_shelf.revision` never
+/// moved, so clients could not tell the shelf had changed (RH-21).
+pub fn drop_pins_for_deleted_game(state: &mut Value, game_id: &str) -> bool {
+    let target = game_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Some(cs) = state
+        .get_mut("ui_state")
+        .and_then(Value::as_object_mut)
+        .and_then(|u| u.get_mut("continue_shelf"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(pins) = cs.get_mut("pins").and_then(Value::as_array_mut) {
+        let before = pins.len();
+        pins.retain(|pin| {
+            pin.get("game_id").and_then(Value::as_str).map(str::trim) != Some(target)
+        });
+        changed = pins.len() != before;
+    }
+    if changed {
+        let rev = cs.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        cs.insert("revision".into(), json!(rev.saturating_add(1)));
+    }
+    changed
+}
+
 fn parse_pin_request(payload: &Map<String, Value>) -> Result<PinRequest, ApiError> {
     let action_str = payload
         .get("action")

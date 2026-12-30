@@ -493,7 +493,10 @@ class LaunchDoctorCoverageTests(unittest.TestCase):
         self.assertIsNone(doctor._retroarch_core_missing({"startup_args": ["-L", str(core)]}))
         self.assertEqual(doctor._retroarch_core_missing({"startup_args": ["-L", "/no/such/core.so"]}), "/no/such/core.so")
         with mock.patch("pkg.parity.parity_launch_doctor.IS_LINUX", True):
-            self.assertTrue(doctor._flatpak_fs_allowed("org.test.App", str(self.data_dir / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "filesystem=home"})()))
+            # ``home`` grants the home directory only, so a temp-dir ROM stays denied;
+            # the plural ``filesystems=`` key is what flatpak actually prints.
+            self.assertFalse(doctor._flatpak_fs_allowed("org.test.App", str(self.data_dir / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[Context]\nfilesystems=home;"})()))
+            self.assertTrue(doctor._flatpak_fs_allowed("org.test.App", str(Path.home() / "roms" / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[Context]\nfilesystems=home;"})()))
             self.assertFalse(doctor._flatpak_fs_allowed(
                 "org.test.App",
                 "/srv/outside/game.nes",
@@ -1025,6 +1028,54 @@ class TestFixActionCoverage(unittest.TestCase):
         for kind in ["flatpak_install", "reveal_bios_path", "pick_core", "explain_token"]:
             fix = _fix(kind, "label", {"x": 1})
             self.assertEqual(fix["kind"], kind)
+
+
+class FlatpakPermissionParsingTests(unittest.TestCase):
+    """PP-25: parse the ``filesystems=`` list flatpak actually emits.
+
+    ``flatpak info --show-permissions`` prints an INI block whose ``[Context]``
+    group holds ``filesystems=host;xdg-download;!/mnt/private;/mnt/roms:ro;``.
+    The old code looked for the singular ``filesystem=`` key and substring
+    matched the values, so every Flatpak emulator reported FLATPAK_FS_DENIED.
+    """
+
+    def granted(self, permissions, rom_path):
+        from pkg.parity.parity_launch_doctor import _flatpak_fs_granted
+
+        return _flatpak_fs_granted(permissions, rom_path)
+
+    def test_the_plural_key_with_a_trailing_semicolon_grants_host(self):
+        self.assertTrue(self.granted("[Context]\nfilesystems=host;\n", "/mnt/roms/game.nes"))
+
+    def test_home_is_an_exact_token_not_a_prefix(self):
+        # ``filesystems=home-roms:ro`` grants $HOME/home-roms, never all of home.
+        self.assertFalse(self.granted("[Context]\nfilesystems=home-roms:ro;\n", "/mnt/roms/game.nes"))
+        self.assertFalse(self.granted("[Context]\nfilesystems=home-roms:ro;\n", str(Path.home() / "roms" / "game.nes")))
+
+    def test_an_absolute_grant_is_matched_by_containment(self):
+        self.assertTrue(self.granted("filesystems=home;xdg-download;/mnt/roms:ro;", "/mnt/roms/sub/game.nes"))
+        self.assertFalse(self.granted("filesystems=home;xdg-download;/mnt/roms:ro;", "/mnt/other/game.nes"))
+
+    def test_a_negated_entry_revokes_access(self):
+        # A more specific ``!home`` beats the broad ``host`` grant.
+        self.assertFalse(self.granted("filesystems=host;!home;", str(Path.home() / "roms" / "game.nes")))
+        # An explicit path grant nested inside the revoked home still works.
+        rom = str(Path.home() / "roms" / "game.nes")
+        self.assertTrue(self.granted(f"filesystems=host;!home;{Path.home() / 'roms'}:ro;", rom))
+
+    def test_named_and_xdg_tokens_cover_their_directories(self):
+        self.assertTrue(self.granted("filesystems=host-os;", "/usr/lib/libretro/core.so"))
+        self.assertFalse(self.granted("filesystems=host-os;", "/mnt/roms/game.nes"))
+        self.assertTrue(self.granted("filesystems=xdg-download;", str(Path.home() / "Downloads" / "game.nes")))
+        self.assertFalse(self.granted("filesystems=xdg-download;", str(Path.home() / "Documents" / "game.nes")))
+
+    def test_the_read_only_and_create_suffixes_are_stripped(self):
+        self.assertTrue(self.granted("filesystems=/mnt/roms:ro;", "/mnt/roms/game.nes"))
+        self.assertTrue(self.granted("filesystems=/mnt/roms:rw;", "/mnt/roms/game.nes"))
+        self.assertTrue(self.granted("filesystems=/mnt/roms:create;", "/mnt/roms/game.nes"))
+
+    def test_unrelated_context_keys_are_ignored(self):
+        self.assertFalse(self.granted("[Context]\nshared=network;\nsockets=x11;\n", "/mnt/roms/game.nes"))
 
 
 @unittest.skipIf(sys.platform != "linux", "Flatpak and the system core path are Linux-only")

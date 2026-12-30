@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 import re
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from routes.registry import route
 from settings_schema import KNOWN_SETTINGS, sanitize_settings
 from pkg.platform_compat import IS_WINDOWS
 from pkg.state.paths import PathTokenError, normalize_root
-from state_store import PATH_MODES
+from state_store import PATH_MODES, secure_text_write
 from pkg.parity.parity_steam_achievements import (
     credential_status as steam_credential_status,
     fetch_owned_games,
@@ -28,12 +29,39 @@ from pkg.parity.parity_steam_achievements import (
 )
 from webapp_state import DATA, JOB_MANAGER, LOGGER, MEDIA_TYPES_ALL, STATE_LOCK, approved_media_path, clean_commands, game_from_payload, load_state_view, public_settings, transact_state
 
+# Settings owned by a dedicated route, which `POST /api/v2/settings` must never write.
+# `museum_kiosk_pin_hash` is a salted PBKDF2 digest produced by
+# `POST /api/v2/arcade/kiosk/pin`; accepting a raw value here let any client blank or
+# replace the museum kiosk PIN without knowing the current one (RH-17).
+ROUTE_OWNED_SETTINGS = ("museum_kiosk_pin_hash",)
+
+
+def publish_native_host_flags(settings):
+    """Mirror the tray settings into `<data_dir>/native-host-flags`.
+
+    The native host reads this file before it has a token or a WebSocket, so startup
+    publishes it. A settings save has to refresh it as well, otherwise a tray toggle
+    only takes effect after a restart (RH-17).
+    """
+    tray = int(bool((settings or {}).get("tray_enabled")))
+    minimize = int(bool((settings or {}).get("minimize_to_tray")))
+    try:
+        secure_text_write(DATA.parent / "native-host-flags", f"{tray} {minimize}\n")
+    except OSError:
+        LOGGER.exception("Could not publish native host flags")
+
 
 def _safe_int(value, default, message):
-    """Coerce to int. Stored nulls/containers fall back to default; unparseable
-    strings raise a 400-style ValueError instead of leaking a TypeError (500)."""
-    if value is None or isinstance(value, (list, dict)):
+    """Coerce to int. Stored nulls fall back to default; unparseable strings and
+    containers raise a 400-style ValueError instead of leaking a TypeError (500).
+
+    Containers used to fall back to the default, so `{"mouse_speed": []}` answered
+    200 while silently resetting the setting (RH-18).
+    """
+    if value is None:
         return default
+    if isinstance(value, (list, dict, bool)):
+        raise ValueError(message)
     try:
         return int(value)
     except (TypeError, ValueError) as error:
@@ -41,12 +69,19 @@ def _safe_int(value, default, message):
 
 
 def _safe_float(value, default, message):
-    if value is None or isinstance(value, (list, dict)):
+    if value is None:
         return default
+    if isinstance(value, (list, dict, bool)):
+        raise ValueError(message)
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError) as error:
         raise ValueError(message) from error
+    # "inf"/"NaN" parse happily but cannot round-trip through strict JSON: a literal
+    # `Infinity` in library.json breaks every strict reader, including this server (RH-18).
+    if not math.isfinite(number):
+        raise ValueError(message)
+    return number
 
 
 def _clean_bool(merged, key, default):
@@ -1166,10 +1201,18 @@ class SettingsHandlers:
             if not key or not isinstance(entry, dict):
                 continue
             try:
-                tdp = max(0.0, float(entry.get("tdp_w", 0)))
-                restore = max(0.0, float(entry.get("restore_tdp_w", 0)))
+                raw_tdp = float(entry.get("tdp_w", 0))
+                raw_restore = float(entry.get("restore_tdp_w", 0))
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Invalid TDP value for profile {key}.") from error
+            # `max(0.0, inf)` stays inf, so a profile could be persisted as a literal
+            # `Infinity` — invalid strict JSON that breaks the next start — while
+            # `max(0.0, nan)` silently drops the profile instead of reporting it
+            # (RH-18).
+            if not (math.isfinite(raw_tdp) and math.isfinite(raw_restore)):
+                raise ValueError(f"Invalid TDP value for profile {key}.")
+            tdp = max(0.0, raw_tdp)
+            restore = max(0.0, raw_restore)
             if tdp or restore:
                 clean[key] = {
                     "enabled": bool(entry.get("enabled", False)),
@@ -1193,6 +1236,10 @@ class SettingsHandlers:
         for key, value in payload.items():
             if key in {"gameyfin_password", "obs_websocket_password"} and not str(value).strip():
                 continue
+            # Route-owned keys keep the stored value: writing them here would let a
+            # settings save replace the museum kiosk PIN hash (RH-17).
+            if key in ROUTE_OWNED_SETTINGS:
+                continue
             merged[key] = value
         normalized_settings = clean_settings(merged)
         existing_path_settings = (existing_settings.get("path_mode", "absolute"), existing_settings.get("library_root", ""))
@@ -1207,7 +1254,8 @@ class SettingsHandlers:
             settings = state.setdefault("settings", {})
             incoming_keys = {
                 key for key, value in payload.items()
-                if key not in {"gameyfin_password", "obs_websocket_password"} or str(value).strip()
+                if (key not in {"gameyfin_password", "obs_websocket_password"} or str(value).strip())
+                and key not in ROUTE_OWNED_SETTINGS
             }
             # Drop keys nobody knows about before they reach the store.
             clean_payload, dropped = sanitize_settings(payload)
@@ -1223,6 +1271,14 @@ class SettingsHandlers:
                 from pkg.parity.parity_library_sync import bootstrap_local_catalog
                 bootstrap_local_catalog(state)
         state = update_state_with_result(mutate)[0]
+        committed_settings = state.get("settings", {}) if isinstance(state, dict) else {}
+        if any(
+            bool(existing_settings.get(key)) != bool((committed_settings or {}).get(key))
+            for key in ("tray_enabled", "minimize_to_tray")
+        ):
+            # Native hosts read the tray mode from this file, so a tray toggle must
+            # republish it instead of waiting for the next restart (RH-17).
+            publish_native_host_flags(committed_settings)
         self.send_json(200, public_settings(state))
 
     def save_ra_settings(self, payload):

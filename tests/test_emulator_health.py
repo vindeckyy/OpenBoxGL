@@ -220,6 +220,56 @@ def test_health_badge_css():
     assert ".health-badge.fail" in css, "health-badge.fail CSS class not in app.css"
 
 
+def test_retroarch_core_token_yields_a_core_path():
+    """PP-26: a definition that uses {retroarch_core} still has a real core path.
+
+    Every bundled RetroArch adapter but ``retroarch-nes`` spells its core as the
+    token, so the old ``-L`` scan for a literal absolute path left ``core_path``
+    empty and ``_core_ok_for_adapter`` reported every one of them green.
+    """
+    from pkg.parity.parity_emulator_defs import (
+        RETROARCH_CORE_TOKEN,
+        RETROARCH_SYSTEM_CORE_DIR,
+        core_path_from_startup_args,
+        load_adapters,
+    )
+
+    expected = RETROARCH_SYSTEM_CORE_DIR + "snes9x_libretro.so"
+    assert core_path_from_startup_args(["-L", RETROARCH_CORE_TOKEN, "{path}"], "snes9x_libretro.so") == expected
+    assert core_path_from_startup_args(["-L", "/opt/cores/x_libretro.so", "{path}"], "") == "/opt/cores/x_libretro.so"
+    # A definition with no core load at all keeps no core path.
+    assert core_path_from_startup_args(["{path}"], "") is None
+    # An unusable core name resolves to nothing rather than a bad path.
+    assert core_path_from_startup_args(["-L", RETROARCH_CORE_TOKEN, "{path}"], "../evil.so") is None
+
+    retroarch = [a for a in load_adapters(ROOT / "emulator_defs") if a["adapter_id"].startswith("retroarch-")]
+    assert retroarch, "no bundled RetroArch adapters found"
+    for adapter in retroarch:
+        assert adapter["core_path"], f"{adapter['adapter_id']} has no core_path"
+        assert adapter["core_path"].endswith(".so") or adapter["core_path"].endswith(".dylib"), adapter["core_path"]
+
+
+def test_a_missing_retroarch_core_reports_core_ok_false():
+    """PP-26: core_ok must follow the file system, not the missing core_path."""
+    from pkg.parity.parity_emulator_defs import adapter_health, load_adapters
+
+    adapter = next(a for a in load_adapters(ROOT / "emulator_defs") if a["adapter_id"] == "retroarch-snes")
+    health = adapter_health(adapter)
+    assert health["core_ok"] is Path(adapter["core_path"]).is_file()
+
+
+def test_health_counts_every_retroarch_core():
+    """PP-26: the registry health pass sees the same core every launch would load."""
+    from pkg.parity.parity_emulator_defs import load_registry
+
+    registry = load_registry(ROOT / "emulator_defs", health=True)
+    retroarch = [a for a in registry["adapters"] if a["adapter_id"].startswith("retroarch-")]
+    assert retroarch
+    for adapter in retroarch:
+        assert "core_path" in adapter, f"{adapter['adapter_id']} reported health without its core path"
+        assert adapter["core_ok"] is Path(adapter["core_path"]).is_file(), adapter["adapter_id"]
+
+
 def run_all_tests():
     tests = [
         test_health_returns_dict,
@@ -240,6 +290,9 @@ def run_all_tests():
         test_health_tokens_in_css,
         test_health_tokens_in_themes,
         test_health_badge_css,
+        test_retroarch_core_token_yields_a_core_path,
+        test_a_missing_retroarch_core_reports_core_ok_false,
+        test_health_counts_every_retroarch_core,
     ]
     failures = 0
     for test in tests:

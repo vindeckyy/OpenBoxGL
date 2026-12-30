@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 from api_errors import BadRequest, GameNotFound
 from catalog import PROGRESS, bulk_update, canon_progress, clean_currency, clean_price_cents, clean_user_rating, game_media_paths, normalize_manual_sessions, normalize_notes, related_game_ids, tag_counts
 from pkg.parity.parity_platform_admin import migrate_game_media
+from handlers.pins import drop_pins_for_deleted_game
 from pkg.platform_compat import user_symlink_component
 from handlers._shared import clean_extras as _clean_extras_shared
 from notifications import clear as clear_notifications, mark_read as mark_notifications_read, unread_count
@@ -124,8 +125,51 @@ def _allowed_progress(state=None):
     return set(values) if isinstance(values, list) else PROGRESS
 
 
+# `FIELDS` entries that hold a boolean flag rather than display text. They are read back
+# with `bool()`/`is True` and by truthiness in query filters, so running them through
+# `str()` turned `manual_entry: False` into the truthy `"False"` (RH-14).
+_FLAG_FIELDS = ("manual_entry", "owned", "store_catalog", "store_installed")
+
+
+def clean_flag_value(value):
+    """Coerce a client-supplied flag to a real boolean, or None when unusable."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "false", "0", "no", "off"):
+            return False
+        if text in ("true", "1", "yes", "on"):
+            return True
+        return None
+    return None
+
+
 def _clean_game_fields(source, allowed_progress=None):
-    game = {key: str(source[key]).strip() for key in FIELDS if key in source}
+    game = {}
+    for key in FIELDS:
+        if key not in source:
+            continue
+        value = source[key]
+        if key in _FLAG_FIELDS:
+            flag = clean_flag_value(value)
+            if flag is not None:
+                game[key] = flag
+            continue
+        # `notes` is a dated [{ts, text}] list in the API, the editor, and every list
+        # card; str() on it replaced structured notes with a Python repr.
+        if key == "notes":
+            game[key] = normalize_notes(value)
+            continue
+        # Scalars only: None clears the field, while lists/dicts are not valid text and
+        # used to be persisted as their repr.
+        if isinstance(value, (list, tuple, dict)):
+            continue
+        game[key] = "" if value is None else str(value).strip()
     if isinstance(source.get("save_sources"), dict):
         cleaned_sources = {}
         for path, metadata in list(source["save_sources"].items())[:1000]:
@@ -135,6 +179,10 @@ def _clean_game_fields(source, allowed_progress=None):
             cleaned_sources[path] = {
                 key: str(metadata.get(key) or "")[:200]
                 for key in ("emulator_id", "core", "slot")
+            } | {
+                # Keep the shared-folder hint: Save Vault skips these roots on
+                # automatic snapshots (RC-18).
+                "shared": bool(metadata.get("shared"))
             }
         if cleaned_sources:
             game["save_sources"] = cleaned_sources
@@ -739,6 +787,9 @@ class LibraryHandlers:
             game = game_from_payload(state, payload)
             if delete_media:
                 media_paths.extend(game_media_paths(game))
+            # A deleted game must not keep a continue-shelf pin on disk; its
+            # game_id would otherwise linger until the next pin mutation (RH-21).
+            drop_pins_for_deleted_game(state, str(game.get("game_id") or ""))
             state["games"].remove(game)
             if delete_media:
                 for other_game in state["games"]:
@@ -990,6 +1041,14 @@ class LibraryHandlers:
         _clean_game_lists(game, source)
         _apply_game_misc(game, source)
 
+        # Mint the canonical identity here so the caller can address the new entry
+        # immediately; the store would otherwise assign it on commit and the response
+        # carried no id at all (RH-21).
+        game["game_id"] = _stable_game_id(game)
+        # `_save_game_mutate` stamps new library entries; this append bypassed it,
+        # so shelf entries had no `added_at` and sorted as the oldest games.
+        game["added_at"] = datetime.now().isoformat(timespec="seconds")
+
         def mutate(state):
             if "games" not in state:
                 state["games"] = []
@@ -998,7 +1057,12 @@ class LibraryHandlers:
         transact_state(mutate)
         clear_file_probe_cache()
         _dna_note_upserted([game])
-        self.send_json(200, {"ok": True, "name": game.get("name")})
+        self.send_json(200, {
+            "ok": True,
+            "name": game.get("name"),
+            "game_id": game["game_id"],
+            "manual_entry": True,
+        })
 
     @route("POST", "/api/v2/library/manual-entry/convert")
     def _api_post_api_v2_library_manual_entry_convert(self, payload):
@@ -1045,6 +1109,11 @@ class LibraryHandlers:
             game["game_id"] = existing.get("game_id", game.get("game_id", ""))
             game["manual_entry"] = True
             game["path"] = ""
+            # Omitting the price clears it, exactly like POST /api/v2/game; otherwise
+            # a shelf entry could never drop a price once it had one (RH-21).
+            if "price_paid_cents" not in game:
+                existing.pop("price_paid_cents", None)
+                existing.pop("price_currency", None)
             existing.update(game)
             return game.get("game_id", "")
 
@@ -1334,6 +1403,9 @@ class LibraryHandlers:
             if delete_media:
                 media_paths.extend(game_media_paths(game))
             entry = _trash_entry_for(state, game)
+            # The game left the library, so its continue-shelf pin is dead weight on
+            # disk until the next pin mutation (RH-21).
+            drop_pins_for_deleted_game(state, str(entry.get("game_id") or ""))
             state["games"].remove(game)
             member_keys = {entry["game_id"], str(game.get("id") or "")} - {""}
             for playlist in state.get("playlists", []):

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use openbox_platform::user_symlink_component;
+
 use crate::saves::{expand_user_path, resolve_non_strict};
 
 pub const MAX_SCAN_ITEMS: usize = 2000;
@@ -76,19 +78,27 @@ pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
     if !folder.is_absolute() {
         return Err("Folder must be an absolute path.".to_owned());
     }
+    // Symlink rejection must happen before resolution: `resolve_non_strict`
+    // dereferences links, so checking the resolved path can never see one.
+    if folder
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Folder must not be a symlink.".to_owned());
+    }
+    if let Some(comp) = user_symlink_component(&folder) {
+        return Err(format!(
+            "Folder path may not contain symlinks: {}",
+            comp.display()
+        ));
+    }
     let resolved = resolve_non_strict(&folder);
     if resolved.parent().is_none() {
         return Err("The filesystem root is not a repair folder.".to_owned());
     }
     if !resolved.is_dir() {
         return Err("Folder does not exist.".to_owned());
-    }
-    if resolved
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err("Folder must not be a symlink.".to_owned());
     }
     Ok(resolved)
 }
@@ -455,4 +465,28 @@ pub fn apply_repair(
         "skipped": skipped,
         "applied": applied,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_folder_rejects_symlinks_before_resolving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = resolve_folder(&link.to_string_lossy()).expect_err("symlink must be rejected");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        // A real directory still resolves.
+        assert_eq!(
+            resolve_folder(&real.to_string_lossy()).unwrap(),
+            resolve_non_strict(&real)
+        );
+    }
 }

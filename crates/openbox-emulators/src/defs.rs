@@ -14,6 +14,7 @@ use openbox_platform::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha1::{Digest, Sha1};
 
 use crate::settings::{apply_to_command, canonical_emulator_id, is_managed};
 use crate::tokens::{apply_tokens, build_launch_args, path_parent, validate_startup_args};
@@ -543,12 +544,7 @@ pub fn normalize_adapter(raw: &Map<String, Value>) -> Result<Adapter, String> {
     }
     let mut core_path = val_as_str_opt(raw.get("core_path"));
     if core_path.is_none() {
-        for idx in 0..startup_args.len().saturating_sub(1) {
-            if startup_args[idx] == "-L" && startup_args[idx + 1].starts_with('/') {
-                core_path = Some(startup_args[idx + 1].clone());
-                break;
-            }
-        }
+        core_path = core_path_from_startup_args(&startup_args, &retroarch_core);
     }
 
     Ok(Adapter {
@@ -575,6 +571,39 @@ pub fn normalize_adapter(raw: &Map<String, Value>) -> Result<Adapter, String> {
         firmware_sha1: val_as_str_opt(raw.get("firmware_sha1")).map(|s| s.to_ascii_lowercase()),
         core_path,
     })
+}
+
+/// The core a definition's `-L` argument loads, or `None` when it loads none.
+///
+/// Definitions name their core once, in `retroarch_core`, and put
+/// `{retroarch_core}` where the path goes, so a definition that uses the token
+/// still has a concrete core path once the token is expanded. Without this the
+/// health check saw no core at all and reported every RetroArch adapter green.
+pub fn core_path_from_startup_args(
+    startup_args: &[String],
+    retroarch_core: &str,
+) -> Option<String> {
+    for idx in 0..startup_args.len().saturating_sub(1) {
+        if startup_args[idx] != "-L" {
+            continue;
+        }
+        let candidate = startup_args[idx + 1].as_str();
+        if candidate == RETROARCH_CORE_TOKEN {
+            let core = core_choice(Some(retroarch_core));
+            if core.is_empty() {
+                continue;
+            }
+            return Some(format!(
+                "{}{}",
+                libretro_system_core_dir(),
+                libretro_core_filename(&core)
+            ));
+        }
+        if candidate.starts_with('/') {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
 }
 
 pub fn resolved_startup_args(adapter: &Adapter) -> Vec<String> {
@@ -665,6 +694,33 @@ pub fn load_adapters(root_dir: &Path, data_dir: Option<&Path>) -> Vec<Adapter> {
     load_adapters_from_dirs(&definition_search_dirs(root_dir, data_dir))
 }
 
+/// Does a declared BIOS/firmware path satisfy its pinned SHA-1?
+///
+/// A declaration may point at a directory (RPCS3's `dev_flash` is unpacked
+/// firmware hundreds of files deep) or at a single file. `parity_emulator_defs`
+/// hashes only the file case and asks a directory to be non-empty; a directory
+/// cannot be hashed at all, so pinning a SHA-1 to one made the check
+/// unsatisfiable and the two backends disagreed.
+fn declared_path_ok(path: &Path, expected_sha1: Option<&str>) -> bool {
+    let expanded = expand_user(path);
+    if !expanded.exists() {
+        return false;
+    }
+    if expanded.is_dir() {
+        return fs::read_dir(&expanded).is_ok_and(|mut entries| entries.next().is_some());
+    }
+    let Some(expected) = expected_sha1.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    match fs::read(&expanded) {
+        Ok(bytes) => {
+            let actual = hex::encode(Sha1::digest(&bytes));
+            actual.eq_ignore_ascii_case(expected)
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn load_definitions(root_dir: &Path, data_dir: Option<&Path>) -> Vec<Value> {
     load_adapters(root_dir, data_dir)
         .into_iter()
@@ -715,12 +771,12 @@ pub fn load_registry(root_dir: &Path, data_dir: Option<&Path>, health: bool) -> 
                 let bios_ok = a
                     .bios_path
                     .as_deref()
-                    .map(|p| expand_user(Path::new(p)).exists())
+                    .map(|p| declared_path_ok(Path::new(p), a.bios_sha1.as_deref()))
                     .unwrap_or(true);
                 let fw_ok = a
                     .firmware_path
                     .as_deref()
-                    .map(|p| expand_user(Path::new(p)).exists())
+                    .map(|p| declared_path_ok(Path::new(p), a.firmware_sha1.as_deref()))
                     .unwrap_or(true);
                 let core_ok = a
                     .core_path
@@ -809,6 +865,46 @@ pub fn build_platform_by_extension(adapters: &[Adapter]) -> HashMap<String, Stri
         }
     }
     out
+}
+
+/// The declared extension a file name ends with, longest match first.
+///
+/// A definition may declare a compound extension ("p8.png" for an exported
+/// PICO-8 cartridge), and `Path::extension()` only ever returns the last
+/// component, so a plain `extension()` lookup never matched one. Longest-first
+/// also keeps a declared "p8" from swallowing ".p8.png" and a plain "png"
+/// cover image from matching a cartridge.
+pub fn match_extension(name: &str, extensions: &HashSet<String>) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let mut best: Option<String> = None;
+    for (index, character) in lower.char_indices() {
+        if character != '.' {
+            continue;
+        }
+        let suffix = &lower[index + 1..];
+        if suffix.is_empty() {
+            continue;
+        }
+        if extensions.contains(suffix)
+            && best
+                .as_ref()
+                .is_none_or(|current| suffix.len() > current.len())
+        {
+            best = Some(suffix.to_owned());
+        }
+    }
+    best
+}
+
+/// The file name without the extended suffix it matched ("a.p8.png" -> "a").
+pub fn stem_for_extension(name: &str, extension: Option<&str>) -> String {
+    match extension {
+        Some(ext) if name.len() > ext.len() + 1 => name[..name.len() - ext.len() - 1].to_owned(),
+        _ => Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 pub fn find_adapter<'a>(
@@ -919,9 +1015,22 @@ pub fn apply_core_override(adapter: &Adapter, game: &Value) -> Adapter {
     let mut out = adapter.clone();
     if out.startup_args.iter().any(|a| a == RETROARCH_CORE_TOKEN) {
         out.retroarch_core = choice.to_owned();
+        if let Some(core_path) = out.core_path.as_deref() {
+            let parent = Path::new(core_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            out.core_path = Some(
+                parent
+                    .join(libretro_core_filename(choice))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         return out;
     }
     let sys_dir = libretro_system_core_dir();
+    let mut replaced = false;
     for idx in 0..out.startup_args.len().saturating_sub(1) {
         if out.startup_args[idx] != "-L" {
             continue;
@@ -929,6 +1038,7 @@ pub fn apply_core_override(adapter: &Adapter, game: &Value) -> Adapter {
         let cur = out.startup_args[idx + 1].clone();
         if cur.starts_with(&sys_dir) {
             out.startup_args[idx + 1] = format!("{sys_dir}{}", libretro_core_filename(choice));
+            replaced = true;
         } else if cur.ends_with(".dll") && cur.contains("\\cores\\") {
             let dir = cur.rsplit_once('\\').map(|(d, _)| d).unwrap_or("");
             let stem = Path::new(choice)
@@ -936,7 +1046,20 @@ pub fn apply_core_override(adapter: &Adapter, game: &Value) -> Adapter {
                 .and_then(|s| s.to_str())
                 .unwrap_or(choice);
             out.startup_args[idx + 1] = format!("{dir}\\{stem}.dll");
+            replaced = true;
         }
+    }
+    if replaced && let Some(core_path) = out.core_path.as_deref() {
+        let parent = Path::new(core_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        out.core_path = Some(
+            parent
+                .join(libretro_core_filename(choice))
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     out
 }
@@ -1344,8 +1467,9 @@ pub fn scan_folder(
             ext_map.entry(ext.clone()).or_insert(a);
         }
     }
+    let declared: HashSet<String> = ext_map.keys().cloned().collect();
     let mut games = Vec::new();
-    collect_folder_games(&dir, recursive, &ext_map, &mut games);
+    collect_folder_games(&dir, recursive, &ext_map, &declared, &mut games);
     Ok(games)
 }
 
@@ -1353,6 +1477,7 @@ fn collect_folder_games(
     dir: &Path,
     recursive: bool,
     ext_map: &HashMap<String, &Adapter>,
+    declared: &HashSet<String>,
     out: &mut Vec<Value>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -1362,31 +1487,23 @@ fn collect_folder_games(
         let path = ent.path();
         if path.is_dir() {
             if recursive {
-                collect_folder_games(&path, true, ext_map, out);
+                collect_folder_games(&path, true, ext_map, declared, out);
             }
             continue;
         }
         if !path.is_file() {
             continue;
         }
-        let Some(ext) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-        else {
+        let Some(rom_name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Some(ext) = match_extension(&rom_name, declared) else {
             continue;
         };
         let Some(adapter) = ext_map.get(&ext) else {
             continue;
         };
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let rom_name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = stem_for_extension(&rom_name, Some(&ext));
         out.push(json!({
             "name": name,
             "platform": adapter.platform,
@@ -1473,4 +1590,91 @@ pub fn platform_options_for_extension(extension: &str, adapters: &[Adapter]) -> 
     plats.sort();
     plats.dedup();
     if plats.len() > 1 { plats } else { Vec::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ext_set(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn match_extension_prefers_the_longest_declared_suffix() {
+        // "p8.png" is an exported PICO-8 cartridge; a bare "png" would make
+        // every cover image in a ROM tree a game.
+        let declared = ext_set(&["p8", "p8.png"]);
+        assert_eq!(
+            match_extension("game.p8.png", &declared).as_deref(),
+            Some("p8.png")
+        );
+        assert_eq!(
+            match_extension("celeste.p8", &declared).as_deref(),
+            Some("p8")
+        );
+        assert_eq!(
+            match_extension("GAME.P8.PNG", &declared).as_deref(),
+            Some("p8.png")
+        );
+        assert_eq!(match_extension("boxart.png", &declared), None);
+        assert_eq!(match_extension("noextension", &declared), None);
+        // A declared plain "png" still matches a plain image: the rule is the
+        // definition's, not the matcher's.
+        assert_eq!(
+            match_extension("boxart.png", &ext_set(&["png"])).as_deref(),
+            Some("png")
+        );
+    }
+
+    #[test]
+    fn stem_for_extension_drops_the_whole_matched_suffix() {
+        assert_eq!(stem_for_extension("game.p8.png", Some("p8.png")), "game");
+        assert_eq!(stem_for_extension("celeste.p8", Some("p8")), "celeste");
+        assert_eq!(stem_for_extension("mario.nes", None), "mario");
+    }
+
+    #[test]
+    fn a_firmware_directory_is_not_hashed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let empty = dir.path().join("dev_flash");
+        fs::create_dir_all(&empty).expect("dir");
+        // A stale pin on a directory must not make a real install fail.
+        assert!(!declared_path_ok(&empty, Some("0".repeat(40).as_str())));
+
+        let populated = dir.path().join("full_flash");
+        fs::create_dir_all(populated.join("vsh/etc")).expect("dir");
+        fs::write(populated.join("vsh/etc/version.txt"), "4.90").expect("file");
+        assert!(declared_path_ok(&populated, Some("0".repeat(40).as_str())));
+
+        let file = dir.path().join("scph1001.bin");
+        fs::write(&file, b"bios").expect("file");
+        let digest = hex::encode(Sha1::digest(b"bios"));
+        assert!(declared_path_ok(&file, Some(&digest)));
+        assert!(!declared_path_ok(&file, Some(&"1".repeat(40))));
+        assert!(!declared_path_ok(&dir.path().join("missing"), None));
+        assert!(declared_path_ok(&file, None));
+    }
+
+    #[test]
+    fn the_bundled_pico8_definition_does_not_claim_png() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let adapters = load_adapters(&root, None);
+        let pico8 = adapters
+            .iter()
+            .find(|a| a.adapter_id == "pico8-pico8")
+            .expect("pico8 definition");
+        assert!(pico8.extensions.iter().any(|e| e == "p8.png"));
+        assert!(!pico8.extensions.iter().any(|e| e == "png"));
+        let rpcs3 = adapters
+            .iter()
+            .find(|a| a.adapter_id == "rpcs3-ps3")
+            .expect("rpcs3 definition");
+        let firmware = rpcs3.firmware_path.as_deref().expect("firmware path");
+        assert!(firmware.ends_with("dev_flash"));
+        assert!(
+            rpcs3.firmware_sha1.is_none(),
+            "dev_flash is a directory: a pinned file SHA-1 can never be satisfied"
+        );
+    }
 }

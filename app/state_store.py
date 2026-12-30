@@ -574,6 +574,28 @@ def _normalize_22_additive_fields(state: dict[str, Any]) -> bool:
     return changed
 
 
+def _fast_path_deals_valid(deals: Any) -> bool:
+    """True when a ``deals`` block already has the shape normalize would keep."""
+    if not isinstance(deals, dict):
+        return False
+    return (
+        isinstance(deals.get("watchlist"), list)
+        and isinstance(deals.get("prices"), dict)
+        and isinstance(deals.get("last_poll_at"), str)
+    )
+
+
+def _fast_path_itinerary_valid(itinerary: Any) -> bool:
+    """True when ``itinerary`` is null or the ``entries``/``later`` dict."""
+    if itinerary is None:
+        return True
+    if not isinstance(itinerary, dict):
+        return False
+    return isinstance(itinerary.get("entries"), list) and isinstance(
+        itinerary.get("later", []), list
+    )
+
+
 def _normalize_game_ids(games: list[dict[str, Any]]) -> bool:
     changed = False
     used: set[str] = set()
@@ -995,9 +1017,41 @@ class JsonStateStore:
             and isinstance(raw.get("notifications"), list)
             and len(raw["notifications"]) <= NOTIFICATIONS_CAP
             and isinstance(raw.get("ui_state"), dict)
-            and (raw.get("deals") is None or isinstance(raw.get("deals"), dict))
-            and (raw.get("time_capsules") is None or isinstance(raw.get("time_capsules"), list))
-            and (raw.get("itinerary") is None or isinstance(raw.get("itinerary"), dict))
+            # The fast path must only accept shapes ``normalize_state`` would
+            # leave untouched: every additive block is checked, so a ``null``
+            # or wrong-typed block falls through to the repair pass instead of
+            # reaching callers as ``None``/str/int and crashing them.
+            and (raw.get("deals") is None or _fast_path_deals_valid(raw.get("deals")))
+            and (
+                raw.get("time_capsules") is None
+                or (
+                    isinstance(raw["time_capsules"], list)
+                    and all(isinstance(capsule, dict) for capsule in raw["time_capsules"])
+                )
+            )
+            and _fast_path_itinerary_valid(raw.get("itinerary"))
+            and (
+                raw.get("trash") is None
+                or (
+                    isinstance(raw["trash"], list)
+                    and all(isinstance(entry, dict) for entry in raw["trash"])
+                )
+            )
+            and (
+                raw.get("party_decks") is None
+                or (
+                    isinstance(raw["party_decks"], list)
+                    and all(isinstance(deck, dict) for deck in raw["party_decks"])
+                )
+            )
+            and (
+                raw.get("emulator_settings") is None
+                or isinstance(raw.get("emulator_settings"), dict)
+            )
+            and (
+                raw.get("achievement_overrides") is None
+                or isinstance(raw.get("achievement_overrides"), dict)
+            )
             and all(
                 isinstance(game, dict)
                 and str(game.get("game_id") or "").strip()
@@ -1092,6 +1146,9 @@ class JsonStateStore:
                 state, _ = normalize_state(raw)
             except (OSError, StateCorruptError) as error:
                 raise StateCorruptError(f"The last-known-good state is also unusable: {self.backup_path}") from error
+            # The backup stores `@library/...` tokens in portable mode; expand
+            # them before caching or every later read returns literals (RC-07).
+            _resolve_portable_paths(state)
             self._write_unlocked(state, adopt=True)
             return state
 
@@ -1282,6 +1339,9 @@ class JsonStateStore:
             raise StateCorruptError(f"Unknown snapshot: {name}")
         with self._thread_lock, self._file_lock(True):
             state, _ = normalize_state(self._read_unlocked(candidate))
+            # Snapshots are hard links of library.json and therefore carry
+            # portable tokens too (RC-07).
+            _resolve_portable_paths(state)
             self._write_unlocked(state, adopt=True)
             return state
 
@@ -1289,6 +1349,7 @@ class JsonStateStore:
         with self._thread_lock, self._file_lock(True):
             try:
                 normalized, _ = normalize_state(state)
+                _resolve_portable_paths(normalized)
                 self._write_unlocked(normalized, adopt=True)
                 return normalized
             except Exception:

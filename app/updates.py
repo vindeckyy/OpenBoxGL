@@ -20,12 +20,20 @@ import tempfile
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlparse
+from urllib.request import Request
 
 # pkg/ and handlers/ live one level up; app/ modules resolve via the script dir.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from backend_io import atomic_write_bytes, atomic_write_text, download_file, fsync_directory, read_limited
+from backend_io import (
+    atomic_write_bytes,
+    atomic_write_text,
+    download_file,
+    fsync_directory,
+    guarded_urlopen,
+    read_limited,
+)
 from pkg.platform_compat import (
     IS_MACOS,
     IS_WINDOWS,
@@ -41,6 +49,13 @@ logger = logging.getLogger("openbox")
 VERSION = "3.2.0"
 RELEASE_API = "https://api.github.com/repos/vindeckyy/OpenBoxGL/releases/latest"
 TRUSTED_RELEASE_PREFIX = "https://github.com/vindeckyy/OpenBoxGL/releases/download/"
+# The GitHub token is only ever attached to the GitHub API origin. Release
+# assets redirect to release-assets.githubusercontent.com / Azure Blob, where a
+# forwarded Authorization header both leaks the token and breaks the download.
+GITHUB_API_HOST = "api.github.com"
+_GITHUB_API_ORIGIN = "https://api.github.com/"
+_TRUSTED_RELEASE_HOST = "github.com"
+_TRUSTED_RELEASE_PATH = "/vindeckyy/OpenBoxGL/releases/download/"
 
 
 def _current_arch(machine=None):
@@ -90,17 +105,75 @@ def _version_key(value):
         raise ValueError("The release has an invalid version.")
     return tuple(map(int, match.groups()[:3])) + (1 if not match.group(4) else 0,)
 
-def github_request(url, opener=urlopen):
+def trusted_release_url(url):
+    """Return *url* when it is a canonical OpenBox release-asset URL, else raise.
+
+    A raw ``startswith`` check accepts ``..`` segments, credentials, alternate
+    ports, and fragments, so the URL is parsed and each segment is checked.
+    """
+    text = str(url or "").strip()
+    try:
+        parsed = urlparse(text)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("The release URL is not a trusted OpenBox release asset.") from error
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").casefold() != _TRUSTED_RELEASE_HOST
+        or port not in (None, 443)
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise ValueError("The release URL is not a trusted OpenBox release asset.")
+    # Decode before splitting so %2e%2e / %2f traversal cannot smuggle segments.
+    path = unquote(parsed.path)
+    if not path.startswith(_TRUSTED_RELEASE_PATH):
+        raise ValueError("The release URL is not a trusted OpenBox release asset.")
+    segments = path[len(_TRUSTED_RELEASE_PATH):].split("/")
+    if len(segments) < 2 or any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError("The release URL is not a trusted OpenBox release asset.")
+    if "\\" in path or "\x00" in path:
+        raise ValueError("The release URL is not a trusted OpenBox release asset.")
+    return text
+
+
+def is_trusted_release_url(url):
+    """True when *url* is a canonical OpenBox release-asset URL."""
+    try:
+        trusted_release_url(url)
+    except ValueError:
+        return False
+    return True
+
+
+def _github_url(url):
+    """Allow only the GitHub API origin or a trusted release-asset URL."""
+    text = str(url or "").strip()
+    if text.casefold().startswith(_GITHUB_API_ORIGIN):
+        return text
+    return trusted_release_url(text)
+
+
+def github_request(url, opener=None):
+    """GET a GitHub API or release-asset URL, never leaking the token off-origin."""
     from env_config import github_token_from_env
 
+    target = _github_url(url)
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"OpenBox/{VERSION}",
     }
-    token = github_token_from_env()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return opener(Request(url, headers=headers), timeout=30)
+    if urlparse(target).hostname == GITHUB_API_HOST:
+        token = github_token_from_env()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    request = Request(target, headers=headers)
+    if opener is None:
+        # The redirect handler drops credentials (and refuses downgrades) anyway;
+        # the token is scoped to the API origin above as well.
+        return guarded_urlopen(request, timeout=30, https_only=True)
+    return opener(request, timeout=30)
 
 
 def asset_digest(asset):
@@ -130,7 +203,7 @@ def parse_release_assets(release):
     return urls, digests
 
 
-def load_checksum_file(url, opener=urlopen):
+def load_checksum_file(url, opener=None):
     with github_request(url, opener=opener) as response:
         parts = read_limited(response, 4096).decode().split()
     if not parts:
@@ -141,12 +214,12 @@ def load_checksum_file(url, opener=urlopen):
     return expected
 
 
-def resolve_update_checksum(update, opener=urlopen):
+def resolve_update_checksum(update, opener=None):
     checksum = str(update.get("checksum", "")).strip().lower()
     if re.fullmatch(r"[0-9a-f]{64}", checksum):
         return checksum
     checksum_url = str(update.get("checksum_url", "")).strip()
-    if checksum_url.startswith(TRUSTED_RELEASE_PREFIX):
+    if is_trusted_release_url(checksum_url):
         return load_checksum_file(checksum_url, opener=opener)
     raise ValueError("The release checksum is unavailable.")
 
@@ -242,7 +315,7 @@ def _verify_ed25519(public_bytes, signature, message):
     return point_mul(s, (Bx, By)) == point_add(R, kA)
 
 
-def load_release_signature(url, opener=urlopen):
+def load_release_signature(url, opener=None):
     """Fetch and parse a release .sig payload (same JSON contract as sign_release.py)."""
     with github_request(url, opener=opener) as response:
         payload = json.loads(read_limited(response, 64 * 1024).decode("utf-8"))
@@ -288,7 +361,7 @@ def _release_public_key():
     return public_key
 
 
-def verify_release_signature(update, artifact_digest, opener=urlopen):
+def verify_release_signature(update, artifact_digest, opener=None):
     """Verify the release .sig against the committed public key.
 
     The known bootstrap placeholder and checksum-only releases are never
@@ -297,7 +370,7 @@ def verify_release_signature(update, artifact_digest, opener=urlopen):
     sig_url = str(update.get("sig_url", "")).strip()
     if not sig_url:
         raise ValueError("The release is unsigned; refusing to install it.")
-    if not sig_url.startswith(TRUSTED_RELEASE_PREFIX):
+    if not is_trusted_release_url(sig_url):
         raise ValueError("The release signature URL is not a trusted OpenBox release asset.")
     public_key = _release_public_key()
     if public_key is None:
@@ -345,7 +418,7 @@ def verify_artifact(artifact, signature_file, public_key_file) -> str:
     return actual
 
 
-def check_update(opener=urlopen):
+def check_update(opener=None):
     try:
         with github_request(RELEASE_API, opener=opener) as response:
             release = json.loads(read_limited(response, 8 * 1024 * 1024))
@@ -370,13 +443,13 @@ def check_update(opener=urlopen):
     if release_available and re.search(r"[-+]", version):
         # Never auto-update to a pre-release or build-suffixed tag.
         release_available = False
-    if release_available and not artifact.startswith(TRUSTED_RELEASE_PREFIX):
+    if release_available and not is_trusted_release_url(artifact):
         raise ValueError("The release is missing verified OpenBox update assets.")
     if release_available and not checksum and not checksum_url:
         raise ValueError("The release is missing a SHA-256 checksum for the download.")
     if release_available and not sig_url:
         raise ValueError("The release is missing an Ed25519 signature.")
-    if release_available and not sig_url.startswith(TRUSTED_RELEASE_PREFIX):
+    if release_available and not is_trusted_release_url(sig_url):
         raise ValueError("The release signature URL is not a trusted OpenBox release asset.")
     return {
         "current": VERSION,
@@ -392,7 +465,7 @@ def check_update(opener=urlopen):
     }
 
 
-def install_update(update, destination=None, opener=urlopen):
+def install_update(update, destination=None, opener=None):
     """Install a verified update through this platform's channel."""
     if IS_WINDOWS:
         return _install_update_windows(update, opener=opener)
@@ -460,7 +533,7 @@ def _macos_running_sessions():
 def _install_update_macos(
     update,
     *,
-    opener=urlopen,
+    opener=None,
     bundle=None,
     extract=None,
     verify_bundle=None,
@@ -486,7 +559,7 @@ def _install_update_macos(
     if not update.get("available"):
         raise ValueError("OpenBox is already up to date.")
     artifact = str(update.get("artifact", "")).strip()
-    if not artifact.startswith(TRUSTED_RELEASE_PREFIX):
+    if not is_trusted_release_url(artifact):
         raise ValueError("The update URLs are not trusted OpenBox release assets.")
     parent = bundle.parent
     if not os.access(parent, os.W_OK):
@@ -634,7 +707,7 @@ def _spawn_macos_applier(applier, server_pid, bundle, staging):
     )
 
 
-def _install_update_appimage(update, destination=None, opener=urlopen):
+def _install_update_appimage(update, destination=None, opener=None):
     # Resolve symlinks so the real AppImage is replaced, not the link.
     destination = Path(destination or os.environ.get("APPIMAGE", "")).expanduser().resolve()
     if not destination.is_file():
@@ -642,7 +715,7 @@ def _install_update_appimage(update, destination=None, opener=urlopen):
     if not update.get("available"):
         raise ValueError("OpenBox is already up to date.")
     appimage = str(update.get("artifact", "")).strip()
-    if not appimage.startswith(TRUSTED_RELEASE_PREFIX):
+    if not is_trusted_release_url(appimage):
         raise ValueError("The update URLs are not trusted OpenBox release assets.")
     expected = resolve_update_checksum(update, opener=opener)
     # Verify the Ed25519 signature before anything is downloaded. The checksum
@@ -859,14 +932,14 @@ if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
             "Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue",
         ])
 
-    def _install_update_windows(update, opener=urlopen) -> dict:
+    def _install_update_windows(update, opener=None) -> dict:
         target = _installed_root()
         if target is None:
             raise ValueError("Automatic updates require an installed copy of OpenBox.")
         if not update.get("available"):
             raise ValueError("OpenBox is already up to date.")
         archive_url = str(update.get("artifact", "")).strip()
-        if not archive_url.startswith(TRUSTED_RELEASE_PREFIX):
+        if not is_trusted_release_url(archive_url):
             raise ValueError("The update URLs are not trusted OpenBox release assets.")
         expected = resolve_update_checksum(update, opener=opener)
         verify_release_signature(update, expected, opener=opener)

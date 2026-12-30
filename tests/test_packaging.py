@@ -838,6 +838,213 @@ def test_macos_installer_verifier_pin():
     print("  macOS installer verifier pin: ok")
 
 
+def _macos_cli_shim_source() -> str:
+    """The CLI shim scripts/build_macos_app.sh writes into the bundle."""
+    build = (ROOT / "scripts" / "build_macos_app.sh").read_text(encoding="utf-8")
+    marker = "<<'SHIM'\n"
+    start = build.index(marker) + len(marker)
+    end = build.index("\nSHIM\n", start)
+    return build[start:end] + "\n"
+
+
+def test_windows_launcher_positional_binding_contract():
+    """openbox.ps1 must not bind Position 0 to the share dir.
+
+    With the default ``PositionalBinding``, PowerShell reserved position 0 for
+    ``$Share``, so `openbox.cmd --web`, `openbox.cmd --play 42` and every
+    `openbox://...` protocol activation bound the flag or URL to the share dir
+    and left ``$Arguments`` empty. The launcher also has to export
+    OPENBOX_SHARE, because openbox-native.ps1 reads the share dir from that
+    variable and nothing else.
+    """
+    launcher = (ROOT / "openbox.ps1").read_text(encoding="utf-8")
+    header = launcher[:launcher.index("param(")]
+    assert "CmdletBinding(PositionalBinding = $false)" in header, \
+        "openbox.ps1 must disable positional binding so flags reach $Arguments"
+    assert "ValueFromRemainingArguments" in launcher
+    share_export = "$env:OPENBOX_SHARE = $script:ShareDir"
+    assert share_export in launcher, "openbox.ps1 must export OPENBOX_SHARE"
+    assert launcher.index(share_export) < launcher.index("Find-NativeHost\n"), \
+        "OPENBOX_SHARE must be exported before the native launcher is resolved"
+    # `-Share C:\custom` still works: the parameter itself remains.
+    assert re.search(r"\[string\] \$Share", launcher), "openbox.ps1 must keep -Share"
+    print("  Windows launcher positional binding: ok")
+
+
+def _write_recording_native_launcher(directory: Path) -> Path:
+    """A stand-in openbox-native.ps1 that records the arguments it was handed."""
+    launcher = directory / "openbox-native.ps1"
+    launcher.write_text(
+        "$target = $env:OPENBOX_TEST_ARGV_FILE\n"
+        "Set-Content -LiteralPath $target -Value ($args -join \"`n\")\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    return launcher
+
+
+def test_windows_launcher_forwards_flags_and_deeplinks():
+    """A flag or `openbox://` URL must reach the launcher, not `$Share`.
+
+    Runs the real openbox.ps1 beside a stand-in native launcher, so the only
+    thing under test is the parameter binding: `--web` must skip the native
+    launcher, and a protocol URL must arrive as an argument.
+    """
+    if os.name != "nt" or not _windows_powershell():
+        print("  Windows launcher flags and deeplinks: skipped (needs Windows PowerShell)")
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        local_app_data = root / "appdata"
+        share = local_app_data / "OpenBox" / "share" / "openbox"
+        share.mkdir(parents=True)
+        marker = root / "web-argv.txt"
+        (share / "web_app.py").write_text(
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+
+        launcher_dir = root / "bin"
+        launcher_dir.mkdir()
+        shutil.copy2(ROOT / "openbox.ps1", launcher_dir / "openbox.ps1")
+        _write_recording_native_launcher(launcher_dir)
+        argv_file = root / "native-argv.txt"
+        os.environ["OPENBOX_TEST_ARGV_FILE"] = str(argv_file)
+
+        def run(arguments):
+            env = dict(os.environ)
+            env.pop("OPENBOX_SHARE", None)  # resolution must not need the env var
+            env["OPENBOX_PYTHON"] = sys.executable
+            env["LOCALAPPDATA"] = str(local_app_data)
+            env["OPENBOX_TEST_ARGV_FILE"] = str(argv_file)
+            return subprocess.run(
+                [_windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(launcher_dir / "openbox.ps1"), *arguments],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=env, timeout=120, check=False,
+            )
+
+        # `openbox.cmd --web --no-browser --width 1024`: --web is positional and
+        # must reach $Arguments so the native launcher is skipped. Before the
+        # fix it bound to $Share and the native launcher ran instead.
+        result = run(["--web", "--no-browser", "--width", "1024"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert marker.is_file(), " --web must run the web app, not the native launcher"
+        assert marker.read_text(encoding="utf-8") == "--no-browser --width 1024", \
+            marker.read_text(encoding="utf-8")
+
+        # `openbox://launch/42`: the protocol URL is an argument, not the share
+        # dir, so the native launcher receives it verbatim.
+        marker.unlink()
+        result = run(["openbox://launch/42"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert argv_file.is_file(), "the native launcher must be invoked for a deeplink"
+        assert argv_file.read_text(encoding="utf-8") == "openbox://launch/42", \
+            argv_file.read_text(encoding="utf-8")
+
+        # `-Share <dir>` still works as a named parameter and is handed on
+        # through OPENBOX_SHARE.
+        argv_file.unlink()
+        result = run(["-Share", str(share), "openbox://launch/7"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert argv_file.read_text(encoding="utf-8") == "openbox://launch/7"
+    print("  Windows launcher flags and deeplinks: ok")
+
+
+def _write_stub(path: Path, label: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/bin/bash\n"
+        f'echo "{label}:$*"\n'
+        'echo "root:${OPENBOX_ROOT:-}"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+@_posix_only
+def test_macos_cli_shim_resolves_through_a_symlink():
+    """`openbox` must work through the ~/.local/bin link install-macos.sh makes.
+
+    The shim locates the bundle by walking up from its own path, so resolving
+    the link is the difference between "/Contents/MacOS/OpenBox" and the real
+    bundle. install-macos.sh:81 creates exactly this link, which made every
+    installed CLI invocation fail with "No such file or directory".
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "Applications" / "OpenBox.app"
+        shim = bundle / "Contents" / "Resources" / "bin" / "openbox"
+        shim.parent.mkdir(parents=True)
+        shim.write_text(_macos_cli_shim_source(), encoding="utf-8")
+        shim.chmod(0o755)
+        share = bundle / "Contents" / "Resources" / "openbox"
+        share.mkdir(parents=True)
+        _write_stub(bundle / "Contents" / "MacOS" / "openbox-server", "server")
+        _write_stub(bundle / "Contents" / "MacOS" / "OpenBox", "gui")
+
+        expected_root = f"root:{share}"
+
+        # The installer's link is absolute, in a directory three levels deep.
+        absolute_link = root / "local" / "bin" / "openbox"
+        absolute_link.parent.mkdir(parents=True)
+        absolute_link.symlink_to(shim)
+
+        # A headless command execs the server and never the GUI host.
+        result = subprocess.run(
+            [str(absolute_link), "--dump-contracts"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[:2] == ["server:--dump-contracts", expected_root], \
+            f"the symlinked shim resolved the wrong bundle: {result.stdout!r}"
+
+        # --web strips itself and forwards the rest to the server.
+        result = subprocess.run(
+            [str(absolute_link), "--web", "--no-browser"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[:2] == ["server:--no-browser", expected_root]
+
+        # Everything else reaches the native host with its arguments intact.
+        result = subprocess.run(
+            [str(absolute_link), "openbox://launch/42"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[:2] == ["gui:openbox://launch/42", expected_root]
+
+        # A relative link, and a link to a link, resolve the same way.
+        relative_dir = root / "relative" / "bin"
+        relative_dir.mkdir(parents=True)
+        relative_link = relative_dir / "openbox"
+        relative_link.symlink_to(os.path.relpath(shim, relative_dir))
+        chained_link = root / "chained"
+        chained_link.symlink_to(relative_link)
+        result = subprocess.run(
+            [str(chained_link), "--dump-contracts"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[:2] == ["server:--dump-contracts", expected_root]
+
+        # The unlinked bundle copy still works: the loop must not need a link.
+        result = subprocess.run(
+            [str(shim), "--dump-contracts"], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[:2] == ["server:--dump-contracts", expected_root]
+    print("  macOS CLI shim symlink: ok")
+
+
+def test_macos_bundle_smoke_probes_the_symlinked_shim():
+    """The bundle smoke test must exercise the installed CLI path too."""
+    smoke = (ROOT / "scripts" / "macos_bundle_smoke.py").read_text(encoding="utf-8")
+    assert "def check_cli_symlink(" in smoke, "the smoke test must check the symlinked CLI shim"
+    assert "symlink_to(" in smoke, "the smoke test must invoke the shim through a symlink"
+    assert "check_cli_symlink(bundle)" in smoke, "the smoke test must call the shim check"
+    print("  macOS bundle smoke symlink probe: ok")
+
+
 def test_markdown_locations():
     root_md = {p.name for p in ROOT.glob("*.md")}
     approved_root_md = {"README.md", "AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md"}
@@ -872,9 +1079,13 @@ def main():
     test_appimage_library_scope()
     test_release_workflow()
     test_windows_launchers()
+    test_windows_launcher_positional_binding_contract()
+    test_windows_launcher_forwards_flags_and_deeplinks()
     test_windows_installer_contract()
     test_windows_installer_rollback()
     test_macos_installer_verifier_pin()
+    test_macos_cli_shim_resolves_through_a_symlink()
+    test_macos_bundle_smoke_probes_the_symlinked_shim()
     test_markdown_locations()
     test_sbom_hash_verification()
     test_build_appimage_validation()

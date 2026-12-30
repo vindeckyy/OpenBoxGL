@@ -489,6 +489,105 @@ class HealthFixExtendedTests(unittest.TestCase):
         self.assertIsNone(health._hygiene_batch_for_job("missing"))
         self.assertIsNone(health._hygiene_batch_for_job(""))
 
+    def test_clean_library_reports_scanned_and_stale_cache_does_not(self):
+        """`deductions: []` is a complete scan, not a missing one."""
+        self.state["games"] = [healthy_game("g1")]
+        self._patch()
+        cache = {"score": 100, "dimensions": {}, "game_count": 1, "deductions": [], "dirty": False}
+        with mock.patch.object(health.engine, "get_health_cache", return_value=cache):
+            handler = Handler()
+            health.health_issues(handler, SimpleNamespace(query=""))
+            status, payload = handler.last
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["scanned"])
+        self.assertEqual(payload["issues"], [])
+        # A dirty cache is stale even though it still carries a list.
+        stale = dict(cache, dirty_ids=["g1"])
+        with mock.patch.object(health.engine, "get_health_cache", return_value=stale):
+            issues, scanned = health._deductions(self.state)
+        self.assertEqual(issues, [])
+        self.assertFalse(scanned)
+
+    def test_fix_token_is_rechecked_inside_the_transaction(self):
+        """A library change after the preview must abort the fix, not apply it."""
+        self.state["games"] = [healthy_game("g1", cover=""), healthy_game("g2", cover="")]
+        self._patch()
+        _, preview = self._fix({"dimension": "artwork", "issue_ids": "all", "dry_run": True})
+        import handlers.steamgrid as steamgrid_mod
+
+        def fake_fix(shim, payload):
+            shim.send_json(202, {"job_id": "art-job"})
+
+        with mock.patch.object(steamgrid_mod, "steamgrid_hygiene_fix", side_effect=fake_fix),              mock.patch.object(health, "_build_fix_plan", return_value={"kind": "artwork_doctor", "targets": [], "fields": ["cover"]}),              mock.patch.object(health, "_plan_artwork", return_value={"targets": [], "fields": ["cover"]}),              mock.patch.object(health, "_execute_artwork", return_value={"job_id": "art-job", "game_ids": ["g1"]}):
+            # The state changes between the token check and the recording txn.
+            self.state["games"][0]["name"] = "Renamed after the preview"
+            with self.assertRaises(BadRequest):
+                health.health_fix(Handler(), {
+                    "dimension": "artwork",
+                    "issue_ids": "all",
+                    "dry_run": False,
+                    "base_token": preview["base_token"],
+                })
+
+    def test_artwork_undo_counts_a_restored_record_list(self):
+        """`restored` is a list of records; int(restored) used to raise TypeError."""
+        self.state["games"] = [healthy_game("g1", cover="")]
+        self._patch()
+        engine.record_fix(self.state, {
+            "fix_id": "healthfix-list",
+            "dimension": "artwork",
+            "game_ids": ["g1"],
+            "issue_count": 1,
+            "inverse": {"kind": "artwork_doctor", "job_id": "art-job-list"},
+            "summary": {"job_id": "art-job-list"},
+        })
+        self.jobs.snapshots = lambda: {
+            "s": {"job_id": "art-job-list", "batch_id": "b-list"}
+        }
+        import handlers.steamgrid as steamgrid_mod
+
+        def fake_undo(shim, payload):
+            self.assertEqual(payload["batch_id"], "b-list")
+            shim.send_json(200, {
+                "batch_id": "b-list",
+                "restored": [{"game_id": "g1", "field": "cover", "action": "restored"}],
+                "counts": {"restored": 1, "removed": 0},
+            })
+
+        with mock.patch.object(steamgrid_mod, "steamgrid_hygiene_undo", side_effect=fake_undo):
+            handler = Handler()
+            health.health_undo(handler, {"fix_id": "healthfix-list"})
+        status, payload = handler.last
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["restored"], 1)
+
+    def test_undo_twice_is_rejected_inside_the_transaction(self):
+        self.state["games"] = [healthy_game("g1", path="/games/one.exe")]
+        self._patch()
+        engine.record_fix(self.state, {
+            "fix_id": "healthfix-undo",
+            "dimension": "file_integrity",
+            "game_ids": ["g1"],
+            "issue_count": 1,
+            "inverse": {"kind": "field_restore", "changes": [
+                {"game_id": "g1", "field": "path", "before": "/old/one.exe", "after": "/games/one.exe"},
+            ]},
+            "summary": {"updated": 1},
+        })
+        handler = Handler()
+        health.health_undo(handler, {"fix_id": "healthfix-undo"})
+        self.assertEqual(handler.last[1]["restored"], 1)
+        self.assertEqual(engine.get_fix_journal(self.state)[0]["undone"], True)
+        with self.assertRaises(BadRequest):
+            health.health_undo(Handler(), {"fix_id": "healthfix-undo"})
+
+    def test_hygiene_batch_is_read_from_the_top_level_job_record(self):
+        self._patch()
+        self.jobs.snapshots = lambda: {"s": {"job_id": "j10", "batch_id": "hb-top"}}
+        self.assertEqual(health._hygiene_batch_for_job("j10"), "hb-top")
+        self.jobs.history = lambda: [{"job_id": "j11", "batch_id": "hb-hist"}]
+        self.assertEqual(health._hygiene_batch_for_job("j11"), "hb-hist")
+
     def test_undo_rejects_unknown_fix(self):
         self._patch()
         handler = Handler()

@@ -264,6 +264,20 @@ class GameyfinTestRequestTests(unittest.TestCase):
         self.assertEqual(merged["gameyfin_password"], "typed-now")
         self.assertEqual(merged["gameyfin_url"], "https://other.example")
 
+    def test_only_connection_fields_may_be_overridden(self):
+        merged = gameyfin_test_settings(self.stored(), {
+            "gameyfin_url": "https://gameyfin.local/",
+            "gameyfin_password": "tested",
+            "gameyfin_install_dir": "/tmp/attacker-chosen",
+            "cloud_folder": "/tmp/elsewhere",
+            "unrelated": {"nested": True},
+        })
+        self.assertEqual(merged["gameyfin_password"], "tested")
+        self.assertEqual(merged["gameyfin_username"], "testuser")
+        self.assertNotIn("gameyfin_install_dir", merged)
+        self.assertNotIn("cloud_folder", merged)
+        self.assertNotIn("unrelated", merged)
+
     def test_route_rejects_a_new_url_without_sending_the_stored_password(self):
         class Handler:
             def __init__(self):

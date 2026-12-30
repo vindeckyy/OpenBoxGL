@@ -122,6 +122,41 @@ class BackupFormatV2Tests(unittest.TestCase):
         backup.restore_backup(v1, target, force=True)
         self.assertEqual(json.loads((target / "settings.json").read_text(encoding="utf-8")), {"theme": "legacy"})
 
+    def test_a_format_one_restore_charges_every_member_against_one_budget(self):
+        """RC-14: header sizes are untrusted, so real bytes are charged cumulatively."""
+        members = {f"media/art/{index}.bin": b"x" * 1024 for index in range(3)}
+        v1 = _write_archive(self.base / "budget.zip", {"items": ["media"]}, members)
+        charged = []
+        original = backup._account_restored
+
+        def spy(used, path):
+            original(used, path)
+            charged.append(int(used["bytes"]))
+
+        backup._account_restored = spy
+        try:
+            backup.restore_backup(v1, self.base / "budget-target", force=True)
+        finally:
+            backup._account_restored = original
+        self.assertEqual(charged, [1024, 2048, 3072])
+
+        used = {"bytes": 0}
+        original_total = backup.MAX_BACKUP_TOTAL_BYTES
+        original_member = backup.MAX_BACKUP_MEMBER_BYTES
+        backup.MAX_BACKUP_TOTAL_BYTES = 1000
+        backup.MAX_BACKUP_MEMBER_BYTES = 600
+        try:
+            self.assertEqual(backup._restore_budget(used), 600)
+            used["bytes"] = 700
+            self.assertEqual(backup._restore_budget(used), 300)
+            oversized = self.base / "oversized.bin"
+            oversized.write_bytes(b"x" * 400)
+            with self.assertRaises(ValueError):
+                backup._account_restored(used, oversized)
+        finally:
+            backup.MAX_BACKUP_TOTAL_BYTES = original_total
+            backup.MAX_BACKUP_MEMBER_BYTES = original_member
+
     def test_one_point_nine_compatible_export_is_no_longer_written(self):
         with self.assertRaises(BackupFormatRetired) as raised:
             backup.create_backup(self.root, _state(), ["library", "settings"], format_version=1)

@@ -866,7 +866,9 @@ class DuplicatesEngineTests(unittest.TestCase):
         self.assertEqual(result["merged"], 1)
         self.assertEqual([g["game_id"] for g in state["games"]], ["g1"])
         self.assertEqual(state["games"][0]["tags"], ["a", "b"])
-        self.assertEqual(state["playlists"][0]["members"], ["g9"])
+        # PP-39: a reference to the absorbed row now means the kept game, so the
+        # entry is remapped instead of dropping the game out of the playlist.
+        self.assertEqual(state["playlists"][0]["members"], ["g1", "g9"])
         self.assertEqual(state["playlists"][1]["members"], ["g2"])
         self.assertEqual(len(state["trash"]), 1)
 
@@ -1451,7 +1453,15 @@ class LibraryDnaHookTests(unittest.TestCase):
         })
         self.assertEqual(
             game["save_sources"],
-            {"/saves/doom.sav": {"emulator_id": "retroarch", "core": "snes9x", "slot": "1"}},
+            {
+                "/saves/doom.sav": {
+                    "emulator_id": "retroarch",
+                    "core": "snes9x",
+                    "slot": "1",
+                    # The shared-folder hint survives sanitizing (RC-18).
+                    "shared": False,
+                }
+            },
         )
 
     def test_clean_game_fields_price_pair(self):

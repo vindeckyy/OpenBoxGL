@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -12,13 +11,11 @@ use openbox_core::ApiError;
 use openbox_emulators::{
     control_game_session, resolve_game_from_payload, start_game, tokens::build_launch_args,
 };
-use openbox_platform::{expand_user, open_path, split_command};
+use openbox_platform::{expand_user, open_path, split_command, user_symlink_component};
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
-
-static BIGBOX_ENTERED: AtomicBool = AtomicBool::new(false);
 
 fn build_history_fallback_recap(
     state: &Value,
@@ -417,23 +414,27 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         }
         "/api/v2/session/cleanup" => {
             let lid = str_field(payload, "launch_id").to_owned();
-            let _ = ctx.app.transact_state(move |st| {
+            // A frozen/corrupt/unavailable store used to be swallowed, so the caller
+            // was told the session was cleaned up when nothing was written (RH-25).
+            match ctx.app.transact_state(move |st| {
                 if let Some(arr) = st.get_mut("active_sessions").and_then(Value::as_array_mut) {
                     arr.retain(|s| {
                         s.get("launch_id").and_then(Value::as_str) != Some(lid.as_str())
                     });
                 }
                 Ok(())
-            });
-            Some(json_response(
-                StatusCode::OK,
-                &json!({"ok": true}),
-                ctx.instance,
-            ))
+            }) {
+                Ok(_) => Some(json_response(
+                    StatusCode::OK,
+                    &json!({"ok": true}),
+                    ctx.instance,
+                )),
+                Err(err) => Some(state_error_response(&err, ctx.request_id, ctx.instance)),
+            }
         }
         "/api/v2/bigbox/mode" => {
             if bool_field(payload, "entering") {
-                BIGBOX_ENTERED.store(true, Ordering::Release);
+                ctx.app.enter_bigbox();
                 return Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "entering": true}),
@@ -441,7 +442,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             }
             let mut commands = 0usize;
-            if BIGBOX_ENTERED.swap(false, Ordering::AcqRel)
+            if ctx.app.leave_bigbox()
                 && let Ok(state) = ctx.app.load_state_view()
                 && let Some(arr) = state
                     .get("settings")
@@ -547,10 +548,19 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let idx = payload
+            // Reject negative / non-integer indexes explicitly: `unwrap_or(usize::MAX)`
+            // turned a bad index into a confusing "entry not found" (RH-25).
+            let Some(idx) = payload
                 .get("index")
                 .and_then(Value::as_u64)
-                .unwrap_or(usize::MAX as u64) as usize;
+                .map(|n| n as usize)
+            else {
+                return Some(api_error_response(
+                    &ApiError::bad_request("index must be a non-negative integer."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            };
             let Some(extra) = game
                 .get(kind)
                 .and_then(Value::as_array)
@@ -563,7 +573,27 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             };
             let path_str = extra.get("path").and_then(Value::as_str).unwrap_or("");
-            let path = Path::new(path_str);
+            let path = expand_user(Path::new(path_str));
+            // The entry is launched (and its directory becomes the child's cwd), so it
+            // must be a real absolute path: a symlinked or relative target let a
+            // hand-edited library point the launcher at anything (RH-25).
+            if !path.is_absolute() || path_str.trim().is_empty() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Extra path must be absolute."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if user_symlink_component(&path).is_some() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Extra path may not contain symlinks."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            let path_str = path_str.as_str();
+            let path = path.as_path();
             if !path.exists() {
                 return Some(api_error_response(
                     &ApiError::bad_request("File does not exist."),
@@ -623,5 +653,157 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::{HttpState, build_router};
+
+    const TOKEN: &str = "sessions-token";
+
+    fn app_with_game(dir: &tempfile::TempDir, game: Value) -> Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let mut state = default_state();
+        state["games"] = json!([game]);
+        app.store.save(&state).unwrap();
+        app
+    }
+
+    async fn post(app: Arc<AppState>, uri: &str, payload: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let response = build_router(HttpState::new(app, None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// RH-25: a bad `index` is a 400, not a wrapped `usize::MAX` "entry not found".
+    #[tokio::test]
+    async fn extra_launch_rejects_bad_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("manual.pdf");
+        std::fs::write(&doc, b"pdf").unwrap();
+        let app = app_with_game(
+            &dir,
+            json!({
+                "game_id": "game-1",
+                "name": "Doom",
+                "path": "/games/doom.wad",
+                "applications": [{"name": "App", "path": doc.to_string_lossy()}],
+            }),
+        );
+
+        for index in [json!(-1), json!(-3), json!("two"), json!(null)] {
+            let (status, body) = post(
+                Arc::clone(&app),
+                "/api/v2/extra/launch",
+                json!({"game_id": "game-1", "kind": "applications", "index": index}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{index} => {body}");
+        }
+
+        // An out-of-range index still reports the missing entry.
+        let (status, body) = post(
+            Arc::clone(&app),
+            "/api/v2/extra/launch",
+            json!({"game_id": "game-1", "kind": "applications", "index": 5}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], json!("Extra entry not found."));
+    }
+
+    /// RH-25: a relative or symlinked extra path is refused before it becomes a cwd.
+    #[tokio::test]
+    async fn extra_launch_rejects_relative_and_symlinked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_game(
+            &dir,
+            json!({
+                "game_id": "game-1",
+                "name": "Doom",
+                "path": "/games/doom.wad",
+                "applications": [{"name": "App", "path": "relative/app"}],
+            }),
+        );
+        let (status, body) = post(
+            Arc::clone(&app),
+            "/api/v2/extra/launch",
+            json!({"game_id": "game-1", "kind": "applications", "index": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], json!("Extra path must be absolute."));
+    }
+
+    /// RH-25: Big Box state belongs to the instance, not a process-wide static.
+    #[tokio::test]
+    async fn bigbox_mode_is_per_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_game(
+            &dir,
+            json!({"game_id": "game-1", "name": "Doom", "path": "/games/doom.wad"}),
+        );
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = app_with_game(
+            &other_dir,
+            json!({"game_id": "game-1", "name": "Doom", "path": "/games/doom.wad"}),
+        );
+
+        let (status, body) = post(
+            Arc::clone(&app),
+            "/api/v2/bigbox/mode",
+            json!({"entering": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["entering"], json!(true));
+
+        // Leaving from a different instance must not run this instance's commands.
+        let (status, body) = post(
+            Arc::clone(&other),
+            "/api/v2/bigbox/mode",
+            json!({"entering": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["commands"], json!(0));
+
+        let (_, body) = post(
+            Arc::clone(&app),
+            "/api/v2/bigbox/mode",
+            json!({"entering": false}),
+        )
+        .await;
+        assert_eq!(body["entering"], json!(false));
     }
 }

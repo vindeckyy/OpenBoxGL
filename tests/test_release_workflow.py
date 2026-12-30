@@ -131,6 +131,40 @@ def test_required_assets_checked_before_publish():
     print("  required assets checked before publish: ok")
 
 
+def test_the_notarized_macos_installer_reaches_publish():
+    """A signed release shipped the "not notarized" installer.
+
+    build-macos rewrites NOTARIZED_BUILD=1 in scripts/install-macos.sh, but the
+    upload step only carried the zip and the SBOM, so publish copied the marker
+    from its own fresh checkout and every notarized release told users to open
+    the bundle from Privacy & Security.
+    """
+    content = _workflow()
+    build = _job_block(content, "build-macos")
+    publish = _job_block(content, "publish")
+
+    mark = build.index("Mark the installer as notarized")
+    upload = build.index("- name: Upload build outputs")
+    assert mark < upload, "the marker must be rewritten before the upload"
+
+    # The upload is the last step of build-macos, so its text runs to the end
+    # of the job block: every path listed there is uploaded.
+    upload_paths = build[upload:]
+    assert "scripts/install-macos.sh" in upload_paths, \
+        "build-macos must upload the installer it just marked"
+    assert "NOTARIZED_BUILD=1" in build[:upload], \
+        "the upload must follow the rewrite that sets NOTARIZED_BUILD=1"
+
+    # publish must take the artifact copy (prefix preserved) and only fall back
+    # to the checkout when the artifact did not carry it.
+    assert 'macos_installer="scripts/install-macos.sh"' in publish
+    assert 'cp "$macos_installer" install-macos.sh' in publish
+    assert "cp scripts/install-macos.sh install-macos.sh" not in publish, \
+        "publishing the checkout's copy loses the notarized marker"
+    assert publish.index("Download build outputs") < publish.index('macos_installer="scripts/install-macos.sh"')
+    print("  notarized macOS installer reaches publish: ok")
+
+
 def _zip_entry_gate(path: Path) -> str:
     """Python mirror of the release.yml Windows packaging gate.
 
@@ -201,6 +235,7 @@ def main():
     test_tag_format_gate()
     test_validation_runs_before_destructive_steps()
     test_required_assets_checked_before_publish()
+    test_the_notarized_macos_installer_reaches_publish()
     test_windows_zip_entry_gate()
     print("release workflow dry-run: ok")
 

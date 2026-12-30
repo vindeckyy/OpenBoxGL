@@ -408,6 +408,32 @@ pub fn save_preview(app: &AppState, preview: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Persist `job_id` onto a preview without clobbering the scan worker's work.
+///
+/// The worker (`run_scan_job`/`revalidate_preview_record`) loads, mutates and saves the
+/// same document, so re-saving a snapshot taken *before* `jobs.submit` could revert a
+/// finished `ready` document — items, counts, revision and state — whenever the worker
+/// won the race. Editing a freshly loaded copy and refusing to downgrade a finished
+/// state keeps both writers convergent (RH-19).
+pub fn attach_preview_job_id(
+    app: &AppState,
+    preview_id: &str,
+    job_id: &str,
+    pending_state: &str,
+) -> Result<Value, ApiError> {
+    let mut preview = load_preview(app, preview_id, true)?;
+    let Some(obj) = preview.as_object_mut() else {
+        return Err(ApiError::preview_not_found("Preview not found."));
+    };
+    obj.insert("job_id".into(), Value::String(job_id.to_owned()));
+    let current = obj.get("state").and_then(Value::as_str).unwrap_or("");
+    if !matches!(current, "ready" | "error") {
+        obj.insert("state".into(), Value::String(pending_state.to_owned()));
+    }
+    save_preview(app, &preview)?;
+    Ok(preview)
+}
+
 pub fn create_preview_record(
     app: &AppState,
     sources: &[Value],
@@ -1773,4 +1799,82 @@ pub fn readiness_checks(data_dir: &Path, root_dir: &Path) -> Vec<Value> {
         }));
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::json;
+
+    use super::{attach_preview_job_id, create_preview_record, load_preview, save_preview};
+
+    fn preview_app(dir: &tempfile::TempDir) -> std::sync::Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("token".to_owned()),
+        );
+        app.store.save(&default_state()).unwrap();
+        app
+    }
+
+    /// RH-19: attaching the job id must not downgrade a preview the scan worker
+    /// already finished, and must not drop the items it produced.
+    #[test]
+    fn attach_preview_job_id_preserves_worker_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = preview_app(&dir);
+        let source = [json!({"type": "folder", "path": dir.path().to_string_lossy()})];
+        let preview = create_preview_record(&app, &source, &json!({})).unwrap();
+        let preview_id = preview["preview_id"].as_str().unwrap().to_owned();
+        let revision = preview["revision"].clone();
+
+        // The worker finished before the handler got to attach the job id.
+        let mut finished = preview.clone();
+        finished["state"] = json!("ready");
+        finished["items"] = json!([{"candidate_id": "c1", "name": "Game"}]);
+        finished["scanned_entries"] = json!(1);
+        save_preview(&app, &finished).unwrap();
+
+        let attached = attach_preview_job_id(&app, &preview_id, "job-123", "running").unwrap();
+        assert_eq!(attached["job_id"], json!("job-123"));
+        assert_eq!(
+            attached["state"],
+            json!("ready"),
+            "a finished scan stays ready"
+        );
+        assert_eq!(attached["items"], finished["items"]);
+        assert_eq!(attached["scanned_entries"], json!(1));
+        assert_eq!(attached["revision"], revision);
+
+        // An in-flight preview still flips to the pending state.
+        let mut running = finished.clone();
+        running["state"] = json!("queued");
+        save_preview(&app, &running).unwrap();
+        let attached = attach_preview_job_id(&app, &preview_id, "job-456", "running").unwrap();
+        assert_eq!(attached["job_id"], json!("job-456"));
+        assert_eq!(attached["state"], json!("running"));
+
+        // The persisted document is the one the reader sees.
+        let reloaded = load_preview(&app, &preview_id, true).unwrap();
+        assert_eq!(reloaded["job_id"], json!("job-456"));
+    }
+
+    /// RH-19: an `error` document is terminal too — never rewritten as "running".
+    #[test]
+    fn attach_preview_job_id_keeps_error_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = preview_app(&dir);
+        let source = [json!({"type": "folder", "path": dir.path().to_string_lossy()})];
+        let preview = create_preview_record(&app, &source, &json!({})).unwrap();
+        let preview_id = preview["preview_id"].as_str().unwrap().to_owned();
+        let mut failed = preview.clone();
+        failed["state"] = json!("error");
+        save_preview(&app, &failed).unwrap();
+
+        let attached = attach_preview_job_id(&app, &preview_id, "job-789", "running").unwrap();
+        assert_eq!(attached["state"], json!("error"));
+        assert_eq!(attached["job_id"], json!("job-789"));
+    }
 }

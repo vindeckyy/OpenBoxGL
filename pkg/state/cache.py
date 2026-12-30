@@ -1216,7 +1216,9 @@ def _build_public_state():
         state = load_ro()
         state_signature = openbox.STATE_STORE.signature()
     raw_games = _filter_plugin_storefront_games(state["games"], data_parent)
-    save_indices = set(games_with_saves(state["games"]))
+    # Indices below are positions in ``raw_games``, so the save scan has to see
+    # the same list or ``has_saves`` lands on the wrong games.
+    save_indices = set(games_with_saves(raw_games))
     media_set = build_known()
     video_priority = state.get("settings", {}).get("video_priority")
     settings = state.get("settings", {})

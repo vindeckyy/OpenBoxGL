@@ -14,7 +14,12 @@ from urllib.request import urlopen
 
 from archives import safe_zip_extract
 from backend_io import atomic_copy_stream, atomic_write_text, download_file
-from pkg.platform_compat import contained_path, macos_screenshot_command, safe_filename_component
+from pkg.platform_compat import (
+    contained_path,
+    macos_screenshot_command,
+    safe_filename_component,
+    user_symlink_component,
+)
 from state_store import secure_text_write
 
 
@@ -428,8 +433,31 @@ def export_highscores(game, export_dir, home=None):
     return {"files": copied, "manifest": str(manifest)}
 
 
+HISCORE_EXTENSIONS = frozenset({".hi"})
+
+
+def _hiscore_import_folder(import_dir) -> Path:
+    """Validate the import folder, refusing the empty path that meant the CWD.
+
+    ``Path("").expanduser()`` is ``.``, so an omitted ``path`` used to resolve
+    to the server's own working directory and copy every regular file it found
+    into the MAME high-score folder.
+    """
+    raw = str(import_dir or "").strip()
+    if not raw:
+        raise ValueError("An import folder is required.")
+    folder = Path(raw).expanduser()
+    if not folder.is_absolute():
+        raise ValueError("The import folder must be an absolute path.")
+    if user_symlink_component(folder) is not None:
+        raise ValueError("The import folder may not contain symlinks.")
+    if not folder.is_dir():
+        raise ValueError("The import folder does not exist.")
+    return folder
+
+
 def import_highscores(game, import_dir, home=None):
-    folder = Path(import_dir).expanduser()
+    folder = _hiscore_import_folder(import_dir)
     manifest = folder / "highscores.json"
     if manifest.is_file():
         try:
@@ -438,7 +466,14 @@ def import_highscores(game, import_dir, home=None):
             raise ValueError("High score bundle is invalid.") from error
         files = payload.get("files", []) if isinstance(payload, dict) else []
     else:
-        files = [str(path) for path in folder.glob("*") if path.is_file()]
+        # A bundle without a manifest is a folder of `.hi` files, nothing more:
+        # globbing every regular file copied unrelated documents into the
+        # high-score folder.
+        files = [
+            str(path)
+            for path in folder.glob("*")
+            if path.is_file() and path.suffix.casefold() in HISCORE_EXTENSIONS
+        ]
     # ``source`` is bounded below by relative_to(folder_resolved), but ``rom``
     # was not bounded at all: it reaches the *destination* filename, so a
     # crafted rom_name of "../../../.config/openbox-game-launcher/x" made this

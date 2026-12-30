@@ -212,6 +212,29 @@ def resolved_startup_args(adapter) -> list:
     return startup
 
 
+def core_path_from_startup_args(startup_args, retroarch_core=None):
+    """The core a definition's ``-L`` argument loads, or None when it loads none.
+
+    Definitions name their core once, in ``retroarch_core``, and put
+    ``{retroarch_core}`` where the path goes, so a definition that uses the token
+    still has a concrete core path once the token is expanded. Without this the
+    health check saw no core at all and reported every RetroArch adapter green.
+    """
+    args = [str(arg) for arg in (startup_args or [])]
+    for index, arg in enumerate(args):
+        if arg != "-L" or index + 1 >= len(args):
+            continue
+        candidate = args[index + 1]
+        if candidate == RETROARCH_CORE_TOKEN:
+            core = _core_choice(retroarch_core)
+            if not core:
+                continue
+            return RETROARCH_SYSTEM_CORE_DIR + libretro_core_filename(core)
+        if candidate.startswith("/"):
+            return candidate
+    return None
+
+
 def _normalize_adapter(raw):
     if not isinstance(raw, dict):
         raise ValueError("Adapter definition must be a mapping.")
@@ -253,15 +276,10 @@ def _normalize_adapter(raw):
     bios_sha1 = raw.get("bios_sha1") or None
     firmware_path = raw.get("firmware_path") or None
     firmware_sha1 = raw.get("firmware_sha1") or None
+    retroarch_core = _core_choice(raw.get("retroarch_core"))
     core_path = raw.get("core_path") or None
     if core_path is None:
-        # auto-detect core from startup_args -L pattern
-        for idx, arg in enumerate(startup_args):
-            if arg == "-L" and idx + 1 < len(startup_args):
-                cand = startup_args[idx + 1]
-                if cand.startswith("/"):
-                    core_path = cand
-                    break
+        core_path = core_path_from_startup_args(startup_args, retroarch_core)
     return {
         "adapter_id": adapter_id,
         "emulator_id": emulator_id,
@@ -279,7 +297,7 @@ def _normalize_adapter(raw):
         "priority": _as_int(raw.get("priority"), default=100),
         "executable_patterns": [str(item) for item in (raw.get("executable_patterns") or [])],
         "schema_version": _as_int(raw.get("schema_version"), default=SCHEMA_VERSION),
-        "retroarch_core": _core_choice(raw.get("retroarch_core")),
+        "retroarch_core": retroarch_core,
         "bios_path": str(bios_path).strip() if bios_path else None,
         "bios_sha1": str(bios_sha1).strip().lower() if bios_sha1 else None,
         "firmware_path": str(firmware_path).strip() if firmware_path else None,
@@ -372,6 +390,27 @@ def _file_sha1(path):
         return None
 
 
+def _path_matches_expected_sha1(path, expected):
+    """Does a declared BIOS/firmware path satisfy its pinned SHA-1?
+
+    A declaration may point at a directory (RPCS3's ``dev_flash`` is unpacked
+    firmware hundreds of files deep) or at a single file. Hashing a directory
+    raises IsADirectoryError, so the directory case used to return False for
+    every real installation and the pinned SHA-1 could never be satisfied. The
+    order is therefore: a directory must exist and be non-empty, and only a
+    regular file is hashed.
+    """
+    if path.is_dir():
+        try:
+            return any(path.iterdir())
+        except OSError:
+            return False
+    if expected:
+        actual = _file_sha1(path)
+        return actual == expected.lower() if actual else False
+    return True
+
+
 def _bios_ok_for_adapter(adapter, home=None):
     # Use parity_import detect_dependencies for BIOS hints, plus YAML bios_path if present
     from pathlib import Path as _Path
@@ -382,17 +421,7 @@ def _bios_ok_for_adapter(adapter, home=None):
         p = _Path(bios_path).expanduser()
         if not p.exists():
             return False
-        expected = adapter.get("bios_sha1")
-        if expected:
-            actual = _file_sha1(p)
-            return actual == expected.lower() if actual else False
-        # if path is dir, check not empty
-        if p.is_dir():
-            try:
-                return any(p.iterdir())
-            except OSError:
-                return False
-        return True
+        return _path_matches_expected_sha1(p, adapter.get("bios_sha1"))
     # Fallback to parity_import BIOS_HINTS via detect_dependencies
     try:
         from pkg.parity.parity_import import detect_dependencies
@@ -423,16 +452,7 @@ def _firmware_ok_for_adapter(adapter, home=None):
         p = _Path(fw_path).expanduser()
         if not p.exists():
             return False
-        expected = adapter.get("firmware_sha1")
-        if expected:
-            actual = _file_sha1(p)
-            return actual == expected.lower() if actual else False
-        if p.is_dir():
-            try:
-                return any(p.iterdir())
-            except OSError:
-                return False
-        return True
+        return _path_matches_expected_sha1(p, adapter.get("firmware_sha1"))
     try:
         from pkg.parity.parity_import import detect_dependencies
 
@@ -684,6 +704,39 @@ def build_platform_emulators(adapters=None):
     return result
 
 
+def file_suffixes(name):
+    """Every dotted suffix of a file name, longest first: "a.p8.png" -> .p8.png, .png.
+
+    A definition may declare a compound extension ("p8.png" for an exported
+    PICO-8 cartridge), and `Path.suffix` only ever returns the last component.
+    Matching on the whole name, longest suffix first, keeps ".p8.png" from also
+    matching every plain ".png" cover image.
+    """
+    text = str(name).casefold()
+    suffixes = []
+    index = text.find(".")
+    while index != -1:
+        suffixes.append(text[index:])
+        index = text.find(".", index + 1)
+    return suffixes
+
+
+def match_extension(name, extensions):
+    """The declared extension a file name ends with, or None.
+
+    ``extensions`` is any iterable of extensions with or without a leading dot.
+    The longest match wins, so a declared "p8.png" beats a declared "png".
+    """
+    normalized = {
+        (ext if str(ext).startswith(".") else f".{ext}").casefold()
+        for ext in extensions
+    }
+    for suffix in file_suffixes(name):
+        if suffix in normalized:
+            return suffix
+    return None
+
+
 def build_platform_by_extension(adapters=None):
     adapters = adapters or _registry()["adapters"]
     mapping = {}
@@ -811,7 +864,12 @@ def apply_core_override(adapter, game):
         return adapter
     startup = list(adapter.get("startup_args") or [])
     if RETROARCH_CORE_TOKEN in startup:
-        return {**adapter, "retroarch_core": choice}
+        updated = {**adapter, "retroarch_core": choice}
+        if adapter.get("core_path"):
+            updated["core_path"] = str(
+                Path(str(adapter["core_path"])).with_name(libretro_core_filename(choice))
+            )
+        return updated
     replaced = False
     for index in range(len(startup) - 1):
         if str(startup[index]) != "-L":
@@ -825,7 +883,14 @@ def apply_core_override(adapter, game):
         else:
             continue
         replaced = True
-    return {**adapter, "startup_args": startup} if replaced else adapter
+    if not replaced:
+        return adapter
+    updated = {**adapter, "startup_args": startup}
+    if adapter.get("core_path"):
+        updated["core_path"] = str(
+            Path(str(adapter["core_path"])).with_name(libretro_core_filename(choice))
+        )
+    return updated
 
 
 def installed_retroarch_cores(home=None) -> list[dict]:
@@ -1116,13 +1181,19 @@ def scan_folder(folder, definitions=None, emulator_id=None, recursive=True):
     for path in iterator:
         if not path.is_file():
             continue
-        extension = path.suffix.lower().lstrip(".")
-        adapter = extension_map.get(extension)
+        # Longest suffix wins, so a declared "p8.png" matches a cartridge and a
+        # plain "png" does not: Path.suffix only reports the last component.
+        matched = match_extension(path.name, extension_map)
+        if not matched:
+            continue
+        adapter = extension_map.get(matched[1:])
         if not adapter:
             continue
         platform = adapter.get("platform") or "ROM"
         games.append({
-            "name": path.stem,
+            # Strip the matched suffix, so "game.p8.png" is named "game" and not
+            # "game.p8" (stem only drops the last component).
+            "name": path.name[: len(path.name) - len(matched)],
             "platform": platform,
             "path": str(path),
             "rom_name": path.name,

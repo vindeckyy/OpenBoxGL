@@ -297,27 +297,32 @@ pub struct WebhookDispatcher {
 }
 
 impl WebhookDispatcher {
-    pub fn spawn(on_result: WebhookResultCallback) -> Self {
+    /// Start the delivery loop on `handle`.
+    ///
+    /// The caller must pass a real runtime handle. Spawning the loop only when
+    /// one happened to be in scope on the calling thread dropped the receiver
+    /// for events published from OS threads (`session.stopped` finalization)
+    /// and left a permanently dead dispatcher cached for the whole process
+    /// (RC-09).
+    pub fn spawn(on_result: WebhookResultCallback, handle: &tokio::runtime::Handle) -> Self {
         let (tx, mut rx) = mpsc::channel::<DeliveryItem>(DEFAULT_MAX_PENDING);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
         let loop_flight = Arc::clone(&in_flight);
         let loop_drained = Arc::clone(&drained);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                while let Some(item) = rx.recv().await {
-                    let guard = InFlightGuard {
-                        in_flight: Arc::clone(&loop_flight),
-                        drained: Arc::clone(&loop_drained),
-                    };
-                    let cb = Arc::clone(&on_result);
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        deliver_item(item, cb).await;
-                    });
-                }
-            });
-        }
+        handle.spawn(async move {
+            while let Some(item) = rx.recv().await {
+                let guard = InFlightGuard {
+                    in_flight: Arc::clone(&loop_flight),
+                    drained: Arc::clone(&loop_drained),
+                };
+                let cb = Arc::clone(&on_result);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    deliver_item(item, cb).await;
+                });
+            }
+        });
         Self {
             tx: Mutex::new(Some(tx)),
             in_flight,

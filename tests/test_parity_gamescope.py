@@ -98,6 +98,25 @@ class UrlAndBrowserTests(unittest.TestCase):
         self.assertEqual(cmd[0], "/usr/bin/google-chrome")
         self.assertIn("--app=http://127.0.0.1/?token=1", cmd)
 
+    def test_a_flatpak_chromium_browser_gets_chromium_flags(self):
+        """PP-27: flatpak argv says nothing about the browser, so look at the app id."""
+        url = "http://127.0.0.1:8080/"
+        for app_id in ("org.chromium.Chromium", "com.google.Chrome", "com.brave.Browser", "com.microsoft.Edge"):
+            cmd = kiosk_command(["/usr/bin/flatpak", "run", app_id], url, width=1280, height=720)
+            self.assertEqual(cmd[:3], ["/usr/bin/flatpak", "run", app_id])
+            self.assertIn(f"--app={url}", cmd, app_id)
+            self.assertIn("--window-size=1280,720", cmd, app_id)
+            # The URL rides inside --app=, never as a positional argument.
+            self.assertNotIn(url, cmd, app_id)
+            self.assertNotIn("--width", cmd, app_id)
+
+    def test_a_flatpak_firefox_keeps_the_firefox_flags(self):
+        cmd = kiosk_command(["/usr/bin/flatpak", "run", "org.mozilla.firefox"], "http://127.0.0.1:8080/", width=1280, height=720)
+        self.assertIn("http://127.0.0.1:8080/", cmd)
+        self.assertIn("--width", cmd)
+        self.assertIn("--height", cmd)
+        self.assertFalse(any(arg.startswith("--app=") for arg in cmd))
+
     def test_open_ui_guest_uses_kiosk(self):
         calls = []
 

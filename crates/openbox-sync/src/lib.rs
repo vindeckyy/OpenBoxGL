@@ -47,6 +47,65 @@ mod tests {
     }
 
     #[test]
+    fn scoped_backup_rotation_never_prunes_user_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let state = default_state();
+        let backups = data_dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let mut user_backups = Vec::new();
+        for index in 1..=5 {
+            let path = backups.join(format!(
+                "OpenBoxBackup-2026-01-0{index}-00-00-00-000000.zip"
+            ));
+            fs::write(&path, b"PK\x03\x04user-backup").unwrap();
+            user_backups.push(path);
+        }
+
+        // Four recovery snapshots, three-deep rotation: only their own family
+        // is pruned. `keep=3` in the shared folder used to wipe the user files.
+        let mut recovery = Vec::new();
+        for _ in 0..4 {
+            recovery.push(
+                backup::create_backup_scoped(
+                    data_dir,
+                    &state,
+                    Some(&["library".to_owned()]),
+                    3,
+                    false,
+                    2,
+                    backup::RECOVERY_BACKUPS,
+                )
+                .unwrap(),
+            );
+        }
+        for path in &user_backups {
+            assert!(
+                path.is_file(),
+                "{} was pruned by recovery rotation",
+                path.display()
+            );
+        }
+        let recovery_dir = data_dir.join(backup::RECOVERY_FOLDER);
+        let kept: Vec<_> = fs::read_dir(&recovery_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(backup::RECOVERY_PREFIX)
+            })
+            .collect();
+        assert!(
+            kept.len() <= 3,
+            "recovery rotation kept {} archives",
+            kept.len()
+        );
+        assert!(!kept.is_empty());
+        assert!(!recovery.is_empty());
+    }
+
+    #[test]
     fn backup_v2_roundtrip_v1_read_and_format_retired_410() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
@@ -949,5 +1008,102 @@ mod tests {
                 .unwrap_or("")
                 .contains("save paths changed")
         );
+    }
+
+    #[test]
+    fn cloud_sync_merge_keeps_canonical_progress_values() {
+        use serde_json::Map;
+        // "Mastered" is a canonical OpenBox progress value; a remote record
+        // that only knows legacy cloud values must not overwrite it.
+        let mut game = json!({"game_id": "g1", "progress": "Mastered"});
+        let mut saved = Map::new();
+        saved.insert("progress".into(), json!("Playing"));
+        cloud_sync::merge_game_stats(&mut game, &saved);
+        assert_eq!(game["progress"], json!("Mastered"));
+
+        // A canonical remote value still syncs into a blank local slot.
+        let mut game = json!({"game_id": "g2", "progress": ""});
+        let mut saved = Map::new();
+        saved.insert("progress".into(), json!("Mastered"));
+        cloud_sync::merge_game_stats(&mut game, &saved);
+        assert_eq!(game["progress"], json!("Mastered"));
+
+        // Non-canonical remote values are ignored, never written through.
+        let mut game = json!({"game_id": "g3", "progress": "Paused"});
+        let mut saved = Map::new();
+        saved.insert("progress".into(), json!("Dropped"));
+        cloud_sync::merge_game_stats(&mut game, &saved);
+        assert_eq!(game["progress"], json!("Paused"));
+    }
+
+    #[test]
+    fn household_all_time_stats_ignore_unplayed_backlog() {
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "play_count": 3, "playtime_seconds": 120},
+                {"game_id": "g2", "play_count": 0, "playtime_seconds": 0},
+                {"game_id": "g3"},
+                {"game_id": "g4"},
+            ],
+            "history": [
+                {"game_id": "g1", "seconds": 60, "started_at": "2026-01-01T00:00:00Z"},
+            ],
+        });
+        let stats = household::collect_stats(&state, "all_time", None).unwrap();
+        assert_eq!(stats["games_played"], json!(1));
+        assert_eq!(stats["playtime_seconds"], json!(120));
+        assert_eq!(stats["sessions"], json!(1));
+    }
+
+    #[test]
+    fn household_open_challenge_accepts_every_member() {
+        let mut state = default_state();
+        household::record_member(&mut state, "alice", "Alice", "#ff0000", true).unwrap();
+        household::record_challenge(
+            &mut state,
+            "ch1",
+            "Open challenge",
+            Some("alice"),
+            "completions",
+            1,
+            "",
+            None,
+            None,
+            &[],
+            "open",
+        )
+        .unwrap();
+        household::record_challenge_result(&mut state, "ch1", "alice", 1, true, None, None, None)
+            .unwrap();
+        let recs = household::household_records(&state, false).unwrap();
+        // `record_challenge` omits the key for open challenges; peers may sync
+        // an explicit empty list, which must stay open to every member.
+        let open = json!({
+            "challenge_id": "ch1",
+            "title": "Open challenge",
+            "metric": "completions",
+            "target": 1,
+            "created_by": "alice",
+            "status": "open",
+            "participant_ids": [],
+        });
+        let prog = household::challenge_progress(&open, &recs, Some("alice")).unwrap();
+        assert_eq!(prog["current"], json!(1));
+        assert_eq!(prog["completed"], json!(true));
+        assert_eq!(prog["winner"]["member_id"], json!("alice"));
+
+        // A non-empty list still restricts results.
+        let restricted = json!({
+            "challenge_id": "ch1",
+            "title": "Open challenge",
+            "metric": "completions",
+            "target": 1,
+            "created_by": "alice",
+            "status": "open",
+            "participant_ids": ["bob"],
+        });
+        let prog = household::challenge_progress(&restricted, &recs, Some("alice")).unwrap();
+        assert_eq!(prog["current"], json!(0));
+        assert_eq!(prog["completed"], json!(false));
     }
 }

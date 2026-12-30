@@ -2,18 +2,22 @@
 
 import hashlib
 import io
+import ipaddress
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
+import backend_io
 from backend_io import (
     Request,
     _PublicRedirectHandler,
@@ -56,6 +60,64 @@ class BackendGuardTests(unittest.TestCase):
             handler.redirect_request(req, None, 302, "Found", {}, "http://api.example.com/x")
         with self.assertRaises(ValueError):
             handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/x")
+
+    def test_cross_origin_redirect_drops_credential_headers(self):
+        handler = _PublicRedirectHandler()
+        req = Request(
+            "https://api.example.com/v1/x",
+            headers={
+                "Authorization": "Bearer SECRET",
+                "Cookie": "session=1",
+                "X-Api-Key": "k3y",
+                "Accept": "application/json",
+            },
+        )
+        # DNS is irrelevant to the header decision; only the origin comparison is.
+        with mock.patch.object(backend_io, "assert_public_url", side_effect=lambda url: url):
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/y")
+        self.assertIsNotNone(redirected)
+        self.assertEqual(redirected.full_url, "https://evil.example/y")
+        lowered = {name.casefold() for name in redirected.headers}
+        self.assertNotIn("authorization", lowered)
+        self.assertNotIn("cookie", lowered)
+        self.assertNotIn("x-api-key", lowered)
+        self.assertIn("accept", lowered)
+
+    def test_same_origin_redirect_keeps_credential_headers(self):
+        handler = _PublicRedirectHandler(allowed_host="api.example.com")
+        req = Request("https://api.example.com/v1/x", headers={"Authorization": "Bearer SECRET"})
+        with mock.patch.object(backend_io, "assert_public_url", side_effect=lambda url: url):
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, "/v1/y")
+        self.assertEqual(redirected.full_url, "https://api.example.com/v1/y")
+        self.assertEqual(redirected.get_header("Authorization"), "Bearer SECRET")
+
+    def test_guarded_connections_dial_the_validated_address(self):
+        # http.client stores socket.create_connection on the instance, so the pin
+        # only holds when it is rebound after __init__ (DNS-rebinding TOCTOU).
+        for connection, port in (
+            (backend_io._PinnedHTTPConnection("rebind.invalid"), 80),
+            (backend_io._PinnedHTTPSConnection("rebind.invalid"), 443),
+        ):
+            self.assertIsNot(connection._create_connection, socket.create_connection)
+            sentinel = object()
+            with mock.patch.object(
+                backend_io,
+                "_addresses_for_host",
+                return_value=[ipaddress.ip_address("93.184.216.34")],
+            ), mock.patch.object(backend_io.socket, "create_connection", return_value=sentinel) as dial:
+                self.assertIs(
+                    connection._create_connection(("rebind.invalid", port), 30, None), sentinel
+                )
+            dial.assert_called_once_with(("93.184.216.34", port), 30, None)
+
+        # A post-validation answer that turns private must never be dialled.
+        connection = backend_io._PinnedHTTPConnection("rebind.invalid")
+        with mock.patch.object(
+            backend_io, "_addresses_for_host", return_value=[ipaddress.ip_address("169.254.169.254")]
+        ), mock.patch.object(backend_io.socket, "create_connection") as dial:
+            with self.assertRaises(ValueError):
+                connection._create_connection(("rebind.invalid", 80), 30, None)
+        dial.assert_not_called()
 
     def test_https_only_download_refuses_http_before_the_opener(self):
         calls = []

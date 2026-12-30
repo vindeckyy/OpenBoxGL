@@ -1683,7 +1683,7 @@ pub fn restore_saves(
             .map_err(|e| SaveError::Invalid(e.to_string()))?;
         let remaining = MAX_SAVE_ARCHIVE_TOTAL_BYTES.saturating_sub(total_restored);
         let max_this = MAX_SAVE_ARCHIVE_MEMBER_BYTES.min(remaining);
-        atomic_copy_stream(entry, destination, 0o600, Some(max_this as usize))
+        atomic_copy_stream(entry, destination, 0o600, Some(max_this))
             .map_err(|e| SaveError::Io(e.to_string()))?;
         let actual_len = fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
         total_restored = total_restored.saturating_add(actual_len);
@@ -1736,6 +1736,9 @@ pub fn scan_all_saves(games: &mut [Value], home: Option<&Path>) -> BTreeMap<usiz
                     "emulator_id": item.get("emulator_id").and_then(Value::as_str).unwrap_or(""),
                     "core": item.get("core").and_then(Value::as_str).unwrap_or(""),
                     "slot": item.get("slot").and_then(Value::as_str).unwrap_or(""),
+                    // Save Vault relies on this flag to skip multi-game shared
+                    // emulator directories (RC-18).
+                    "shared": item.get("shared").and_then(Value::as_bool).unwrap_or(false),
                 }),
             );
         }

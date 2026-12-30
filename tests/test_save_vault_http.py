@@ -302,6 +302,53 @@ class SaveVaultHttpTests(unittest.TestCase):
             self.assertEqual(res_op["message"], "Restoring saves")
             self.assertEqual((self.save_dir / "save.dat").read_bytes(), b"SAVE-STATE-1")
 
+    def test_reused_job_releases_the_save_op_reservation(self):
+        """A reused job never runs the worker, so only `on_unscheduled` frees it."""
+        clear_save_ops()
+        reused = {"state": "running", "job_id": "job-existing"}
+        calls = {}
+
+        def fake_submit(name, worker, **kwargs):
+            calls["name"] = name
+            calls["on_unscheduled"] = kwargs.get("on_unscheduled")
+            self.assertIsNotNone(kwargs.get("on_unscheduled"), "submit needs on_unscheduled")
+            kwargs["on_unscheduled"]()
+            return dict(reused)
+
+        p1, p2, _p3 = self._run_patches()
+        with p1, p2, _p3, mock.patch.object(
+            savevault, "JOB_MANAGER", SimpleNamespace(submit=fake_submit)
+        ), mock.patch.object(
+            savevault, "diff_snapshot", return_value={"would_change": False}
+        ):
+            handler = MockHandler()
+            savevault.vault_restore(
+                handler, {"game_id": "g-1", "snapshot_id": "snap-1", "dry_run": False}
+            )
+            self.assertEqual(handler.responses[0][0], 202)
+            self.assertEqual(calls["name"], "save-vault-restore:g-1")
+            # The reservation must be gone: a later save op for this game is free.
+            token, conflict = try_reserve_save_op("g-1", "restoring_saves")
+            self.assertIsNone(conflict)
+            self.assertIsNotNone(token)
+            release_save_op("g-1", token)
+
+            snapshot_calls = []
+            def snapshot_submit(name, worker, **kwargs):
+                snapshot_calls.append((name, kwargs.get("on_unscheduled")))
+                kwargs["on_unscheduled"]()
+                return {"state": "running", "job_id": "job-existing-2"}
+
+            with mock.patch.object(
+                savevault, "JOB_MANAGER", SimpleNamespace(submit=snapshot_submit)
+            ):
+                savevault.vault_snapshot(MockHandler(), {"game_id": "g-1", "trigger": "manual"})
+            self.assertEqual(snapshot_calls[0][0], "save-vault-snapshot:g-1")
+            token, conflict = try_reserve_save_op("g-1", "manual_backup")
+            self.assertIsNone(conflict)
+            release_save_op("g-1", token)
+        clear_save_ops()
+
     def test_large_restore_result_over_64kib_preserves_counts_failure_sample_and_partial_state(self):
         import json as _json
 

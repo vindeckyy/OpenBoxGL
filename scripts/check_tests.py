@@ -267,6 +267,7 @@ def main() -> int:
         ("openapi_contract", "check_openapi.py"),
         ("deprecations", "check_deprecations.py"),
         ("api_paths", "check_api_paths.py"),
+        ("plugin_catalog", "check_plugin_catalog.py"),
         ("native_paths", "check_native_paths.py"),
         ("flat_imports", "check_flat_imports.py"),
         ("macos_release", "check_macos_release.py"),

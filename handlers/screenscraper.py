@@ -30,6 +30,7 @@ from pkg.parity.parity_screenscraper import (
     search_games,
     system_id_for_platform,
 )
+from pkg.platform_compat import user_symlink_component
 from routes.registry import route
 from webapp_state import JOB_MANAGER, game_from_payload, transact_state
 
@@ -58,6 +59,36 @@ _MEDIA_EXT = {"video_snap": ".mp4", "manual": ".pdf"}
 
 def _cache_dir():
     return DATA.parent / "cache"
+
+
+def validated_rom_path(supplied, state):
+    """Resolve a client-supplied `rom_path` to a ROM the library already tracks.
+
+    `game_info` hashes whatever path it is handed and sends the file name, byte size
+    and MD5/SHA-1/CRC32 to api.screenscraper.fr, so an unvalidated path let any
+    authenticated caller fingerprint (and probe the existence of) arbitrary local
+    files (RH-28).
+    """
+    from api_errors import BadRequest
+
+    text = str(supplied or "").strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        raise BadRequest("ROM path must be absolute.", code="SCREENSCRAPER_ROM_PATH_INVALID")
+    if user_symlink_component(path) is not None:
+        raise BadRequest("ROM path may not contain symlinks.", code="SCREENSCRAPER_ROM_PATH_INVALID")
+    if not path.is_file():
+        raise BadRequest("ROM path must point to an existing file.", code="SCREENSCRAPER_ROM_PATH_INVALID")
+    wanted = path.resolve(strict=False)
+    for game in state.get("games", []) or []:
+        if not isinstance(game, dict):
+            continue
+        known = str(game.get("path") or "").strip()
+        if known and Path(known).expanduser().resolve(strict=False) == wanted:
+            return path
+    raise BadRequest("ROM path must belong to a game in the library.", code="SCREENSCRAPER_ROM_PATH_INVALID")
 
 
 class ScreenScraperHandlers:
@@ -103,12 +134,12 @@ class ScreenScraperHandlers:
         from api_errors import BadRequest
 
         scraper_id = payload.get("scraper_id")
-        rom_path = str(payload.get("rom_path", "")).strip()
+        rom_path = validated_rom_path(payload.get("rom_path"), load_state())
         system_id = system_id_for_platform(payload.get("platform", ""))
         try:
             metadata = game_info(
                 scraper_id,
-                rom_path=rom_path or None,
+                rom_path=rom_path,
                 system_id=system_id,
                 cache_dir=_cache_dir(),
             )
@@ -208,9 +239,12 @@ class ScreenScraperHandlers:
             state = load_state()
             original = copy.deepcopy(game_from_payload(state, {"game_id": stable_id}))
             system_id = system_id_for_platform(original.get("platform"))
+            # Never hash a client-supplied path: when the caller asked for a ROM-based
+            # lookup, use the ROM the library record points at (RH-28).
+            library_rom = Path(str(original.get("path") or "").strip()).expanduser()
             metadata = game_info(
                 scraper_id,
-                rom_path=rom_path or None,
+                rom_path=library_rom if rom_path and library_rom.is_file() else None,
                 system_id=system_id,
                 cache_dir=_cache_dir(),
             )

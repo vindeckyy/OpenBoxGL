@@ -1244,14 +1244,6 @@ pub fn collect_stats(
     let mut games_played = 0i64;
     let mut wins = 0i64;
     for g in games {
-        if let Some(gid) = g
-            .get("game_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            game_ids.insert(gid.to_owned());
-        }
         let secs = stat_i64(g.get("playtime_seconds"));
         playtime += secs;
         if completion_marker(g.get("progress")) {
@@ -1265,6 +1257,17 @@ pub fn collect_stats(
         let plays = stat_i64(g.get("play_count"));
         if plays > 0 || secs > 0 {
             games_played += 1;
+            // Only games with actual play activity count toward the
+            // played-game set; an unplayed backlog must not inflate
+            // `games_played` once any history exists (RC-21).
+            if let Some(gid) = g
+                .get("game_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                game_ids.insert(gid.to_owned());
+            }
         }
     }
     let mut sessions = 0i64;
@@ -2134,7 +2137,11 @@ pub fn pull_household_records(state: &mut Value, folder: &str) -> Result<Value, 
 }
 
 fn result_is_eligible(challenge: &Value, payload: &Value, checked: Option<&Value>) -> bool {
-    if let Some(parts) = challenge.get("participant_ids").and_then(Value::as_array) {
+    // `participant_ids: []` means "open to every member" (see
+    // `validate_local_challenge_result`); only a non-empty list restricts.
+    if let Some(parts) = challenge.get("participant_ids").and_then(Value::as_array)
+        && !parts.is_empty()
+    {
         let mid = payload
             .get("member_id")
             .and_then(Value::as_str)

@@ -848,18 +848,25 @@ class ArcadeRoom {
     };
     const edge = key => current[key] && !this.gamepadState[key];
     const any = Object.values(current).some(Boolean);
+    const anyEdge = Object.keys(current).some(edge);
     if (any) {
       if (this.museum) {
-        this.exitMuseumMode();
+        // FE-23: exit on the button *edge*, not on every frame it is held.
+        if (anyEdge) this.exitMuseumMode();
+      } else if (edge('menu')) {
+        // FE-23: `toggleMuseumMode()` entered museum mode and the trailing
+        // `noteActivity()` -- which exits museum mode -- undid it on the same
+        // frame, so the pad could never turn it on. The toggle owns its own
+        // activity bookkeeping.
+        this.toggleMuseumMode();
       } else {
         if (edge('left') || edge('up')) this.move(-1, edge('up') ? 'zone' : 'cabinet');
         if (edge('right') || edge('down')) this.move(1, edge('down') ? 'zone' : 'cabinet');
         if (edge('play')) this.launchCurrentGame();
         if (edge('back')) this.close();
         if (edge('favorite')) this.showCurrentGame();
-        if (edge('menu')) this.toggleMuseumMode();
+        this.noteActivity();
       }
-      this.noteActivity();
     }
     this.gamepadState = current;
   }
@@ -871,12 +878,28 @@ class ArcadeRoom {
 
   handleKeyDown(event) {
     if (!this.opened || this.isEditableTarget(event.target)) return;
+    // FE-24: the room's HUD buttons and its modal dialogs (launch confirm, kiosk
+    // PIN) are inside the room, so Enter/Space/Escape there are the dialog's and
+    // the button's. Hijacking them closed the room out from under the prompt.
+    if (hasDocument() && document.querySelector('dialog[open]')) return;
     if (this.museum) {
       this.exitMuseumMode();
       event.preventDefault();
+      event.stopPropagation();
       return;
     }
     const key = event.key;
+    const lower = key.toLowerCase();
+    // FE-23: `M` toggles museum mode. It must return before `noteActivity()`,
+    // which exits museum mode on the same tick -- that is exactly why the
+    // keyboard could not enter it.
+    if (lower === 'm' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.toggleMuseumMode();
+      return;
+    }
+    if (this.isActionTarget(event.target) && (key === 'Enter' || key === ' ')) return;
     let handled = true;
     if (key === 'ArrowLeft') this.move(-1, 'cabinet');
     else if (key === 'ArrowRight') this.move(1, 'cabinet');
@@ -885,14 +908,19 @@ class ArcadeRoom {
     else if (key === 'Home') this.jumpToEdge(-1);
     else if (key === 'End') this.jumpToEdge(1);
     else if (key === 'Enter') this.showCurrentGame();
-    else if (key === ' ' || key.toLowerCase() === 'p') this.launchCurrentGame();
+    else if (key === ' ' || lower === 'p') this.launchCurrentGame();
     else if (key === 'Escape' || key === 'Backspace') this.close();
-    else if (key.toLowerCase() === 'm') this.toggleMuseumMode();
     else handled = false;
     if (handled) {
       this.noteActivity();
       event.preventDefault();
+      event.stopPropagation();
     }
+  }
+
+  isActionTarget(target) {
+    const element = target?.closest?.('button, a, summary, [role="button"], [tabindex]');
+    return Boolean(element && element !== this.root);
   }
 
   handlePointerDown(event) {

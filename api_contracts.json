@@ -24,6 +24,10 @@
     },
     {
       "method": "GET",
+      "path": "/api/v2/bigbox/music"
+    },
+    {
+      "method": "GET",
       "path": "/api/v2/bigbox/startup-video"
     },
     {

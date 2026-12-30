@@ -509,6 +509,15 @@ def plan_revert(
     if undo:
         if base_missing:
             raise SyncValidationError("cannot undo: the event's base is unavailable")
+        if current is None and base and event.get("tombstone") is not True:
+            # Undoing an edit of a deleted game rebuilt only the edited fields,
+            # so the plan carried ``{"genre": ...}`` with no ``game_id``,
+            # ``name``, or ``library_sync_id``. Applying that appended a partial
+            # row and every later ``stable_sync_key`` raised, bricking the
+            # library. Only a delete has a base record worth restoring.
+            raise SyncValidationError(
+                "cannot undo an edit of a deleted game; restore the game first"
+            )
         undo_fields = list(_diff(base, None if event.get("tombstone") else catalog))
         if wanted is not None:
             undo_fields = [field for field in undo_fields if field in wanted]
@@ -519,8 +528,15 @@ def plan_revert(
             else:
                 target.pop(field, None)
         if event.get("tombstone") is True:
+            if wanted is not None and not base:
+                raise SyncValidationError("cannot undo a delete without its base record")
+            # A delete has no per-field meaning: undoing it restores the record
+            # the tombstone removed, and the reported changes are the real diff.
             target = dict(base)
-        elif not event.get("parents") and not base:
+        elif not event.get("parents") and not base and wanted is None:
+            # Undoing an add removes the record -- but only when the whole event
+            # is being undone. With ``fields`` selected, the partial ``target``
+            # above is the answer; clobbering it deleted the entire game.
             target = {}
     else:
         if event.get("tombstone") is True:
@@ -553,6 +569,22 @@ def plan_revert(
         "base_token": state_token(state),
         "noop": not changes,
     }
+
+
+def _with_sync_identity(record: dict[str, Any], key: str) -> dict[str, Any]:
+    """Make sure a restored record carries the identity its sync key names.
+
+    ``make_event`` adds the identity to the *event* copy only, so a record built
+    from a partial catalog landed in ``state["games"]`` without a
+    ``library_sync_id`` and then failed ``stable_sync_key`` for every later
+    state token, revert, and sync.
+    """
+    result = dict(record or {})
+    if key.startswith("verified:") and not str(result.get("library_sync_id") or "").strip():
+        result["library_sync_id"] = key.split(":", 1)[1]
+    elif key.startswith("game:") and not str(result.get("game_id") or "").strip():
+        result["game_id"] = key.split(":", 1)[1]
+    return result
 
 
 def apply_revert(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
@@ -595,6 +627,8 @@ def apply_revert(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
         new_game = None
     else:
         new_game = copy.deepcopy(target)
+    if new_game is not None:
+        new_game = _with_sync_identity(new_game, key)
     event = make_event(
         device_id=ensure_device_id(state),
         sequence=_next_sequence(metadata),

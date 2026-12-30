@@ -225,6 +225,7 @@ GET_TABLE = {
     "/api/perf_profiles": "_api_get_api_perf_profiles",
     "/api/platform/document": "_api_get_api_platform_document",
     "/api/platform/documents": "_api_get_api_platform_documents",
+    "/api/bigbox/music": "_api_get_api_bigbox_music",
     "/api/bigbox/startup-video": "_api_get_api_bigbox_startup_video",
     "/api/platform/video": "_api_get_api_platform_video",
     "/api/platform/videos": "_api_get_api_platform_videos",

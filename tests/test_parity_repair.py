@@ -134,6 +134,23 @@ class RepairPureTests(unittest.TestCase):
             resolve_folder("relative/path")
         self.assertEqual(resolve_folder(str(self.root)), self.root.resolve())
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unsupported")
+    def test_resolve_folder_rejects_symlinks(self):
+        real = self.root / "real"
+        real.mkdir()
+        link = self.root / "link"
+        os.symlink(real, link)
+        with self.assertRaises(ValueError) as direct:
+            resolve_folder(str(link))
+        self.assertIn("symlink", str(direct.exception))
+        # A symlink in a parent component is rejected too, instead of being
+        # silently dereferenced by Path.resolve().
+        nested = link / "nested"
+        nested.mkdir()
+        with self.assertRaises(ValueError) as parent:
+            resolve_folder(str(nested))
+        self.assertIn("symlink", str(parent.exception))
+
     def test_apply_repair_skips_stale_rows(self):
         state = self._state()
         target = self.root / "quake.exe"

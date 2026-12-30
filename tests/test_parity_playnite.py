@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for Playnite-inspired parity helpers."""
 
+import hashlib
 import json
 import os
 import stat
@@ -415,6 +416,116 @@ class DeeplinkTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(printer.call_args[0][0], "openbox://settings")
 
+    def test_shipped_keyboard_launcher_calls_the_v2_surface(self):
+        """scripts/openbox-launcher.sh talked to retired /api/launcher/menu and /api/launch.
+
+        It also interpolated the game id into the JSON body and hardcoded rofi
+        for the search prompt, so a wofi/dmenu install lost the search. The
+        script is run here against stand-in curl/wofi/xdg-open, which is what an
+        installed launcher actually executes.
+        """
+        import subprocess
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "openbox-launcher.sh"
+        self.assertTrue(script.is_file())
+        menu = json.dumps({"items": [
+            {"id": "search", "label": "Search library"},
+            {"id": 'launch:weird"id\\name', "label": "Odd Game"},
+            {"id": "launch:42", "label": "Doom"},
+        ]})
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stubs = root / "bin"
+            stubs.mkdir()
+            recorded = root / "curl.txt"
+            prompts = root / "prompts.txt"
+            opened = root / "xdg.txt"
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "server.port").write_text("4321", encoding="utf-8")
+            (data_dir / "server.token").write_text("tok", encoding="utf-8")
+
+            # curl: the menu GET prints the items; every call is recorded.
+            (stubs / "curl").write_text(
+                "#!/bin/bash\n"
+                "for last in \"$@\"; do :; done\n"
+                "printf '%s\\n' \"$*\" >> \"$RECORDED\"\n"
+                "case \"$last\" in\n"
+                "  */api/v2/launcher/menu) printf '%s' \"$MENU_JSON\" ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            # wofi answers the menu prompt with $MENU_PICK and the search prompt
+            # with "hollow knight", recording each prompt it is asked.
+            (stubs / "wofi").write_text(
+                "#!/bin/bash\n"
+                "printf '%s\\n' \"$*\" >> \"$PROMPTS\"\n"
+                "if printf '%s' \"$*\" | grep -q 'Search games'; then\n"
+                "  printf 'hollow knight\\n'\n"
+                "else\n"
+                "  printf '%s\\n' \"$MENU_PICK\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            (stubs / "xdg-open").write_text(
+                "#!/bin/bash\nprintf '%s\\n' \"$1\" >> \"$OPENED\"\n", encoding="utf-8"
+            )
+            for name in ("curl", "wofi", "xdg-open"):
+                (stubs / name).chmod(0o755)
+
+            env = dict(os.environ)
+            # No rofi on PATH: the search prompt must use the picker we asked for.
+            env["PATH"] = f"{stubs}:/usr/bin:/bin"
+            env["OPENBOX_DATA_DIR"] = str(data_dir)
+            env["RECORDED"] = str(recorded)
+            env["PROMPTS"] = str(prompts)
+            env["OPENED"] = str(opened)
+            env["MENU_JSON"] = menu
+
+            def run(pick):
+                recorded.write_text("", encoding="utf-8")
+                prompts.write_text("", encoding="utf-8")
+                opened.write_text("", encoding="utf-8")
+                env["MENU_PICK"] = pick
+                result = subprocess.run(
+                    [str(script), "wofi"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return recorded.read_text(encoding="utf-8").splitlines()
+
+            # A game id with a quote and a backslash must still be valid JSON,
+            # and must not smuggle a second key into the body.
+            calls = run('launch:weird"id\\name\tOdd Game')
+            self.assertTrue(any("/api/v2/launcher/menu" in call for call in calls), calls)
+            self.assertFalse(any("/api/launcher/menu" in call for call in calls), calls)
+            posts = [call for call in calls if " -X POST " in call]
+            self.assertEqual(len(posts), 1, calls)
+            self.assertIn("http://127.0.0.1:4321/api/v2/launch", posts[0], calls)
+            body = json.loads(posts[0].split("-d ", 1)[1].split(" http")[0])
+            self.assertEqual(body, {"game_id": 'weird"id\\name'}, posts[0])
+
+            # A decimal id stays the legacy index.
+            calls = run("launch:42\tDoom")
+            posts = [call for call in calls if " -X POST " in call]
+            self.assertEqual(len(posts), 1, calls)
+            self.assertEqual(
+                json.loads(posts[0].split("-d ", 1)[1].split(" http")[0]), {"id": 42}
+            )
+
+            # The search prompt goes through the same picker, not hardcoded rofi.
+            run("search\tSearch library")
+            prompt_calls = prompts.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(prompt_calls), 2, prompt_calls)
+            self.assertIn("Search games", prompt_calls[1])
+            self.assertIn("deeplink=search&q=hollow%20knight",
+                          opened.read_text(encoding="utf-8"))
+
     def test_run_keyboard_launcher_empty_selection(self):
         code, printer = self._run_keyboard_launcher_menu("rofi", "")
         self.assertEqual(code, 0)
@@ -588,6 +699,115 @@ class EmulatorDefinitionTests(unittest.TestCase):
             command,
             ["/usr/bin/fceux", "--dir", "/roms/nes", "--file", "mario.nes", "--stem", "mario", "--emu", "/usr/bin", "/roms/nes/mario.nes"],
         )
+
+    def test_scan_folder_honours_compound_extensions(self):
+        """.p8.png is a cartridge; a plain .png is somebody's cover art.
+
+        pico8-pico8.yaml listed a bare "png", which registered .png globally as
+        a PICO-8 ROM extension, so a folder import turned every screenshot and
+        boxart in a ROM tree into a game.
+        """
+        from pkg.parity.parity_emulator_defs import file_suffixes, match_extension
+
+        self.assertEqual(file_suffixes("game.p8.png"), [".p8.png", ".png"])
+        self.assertEqual(match_extension("game.p8.png", ["p8", "p8.png"]), ".p8.png")
+        self.assertIsNone(match_extension("boxart.png", ["p8", "p8.png"]))
+        self.assertEqual(match_extension("CELESTE.P8", ["p8"]), ".p8")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "game.p8.png").write_bytes(b"cart")
+            (root / "celeste.p8").write_bytes(b"cart")
+            (root / "boxart.png").write_bytes(b"png")
+            (root / "media").mkdir()
+            (root / "media" / "screenshot.png").write_bytes(b"png")
+            games = scan_folder(root)
+            self.assertEqual(
+                sorted((game["name"], game["platform"]) for game in games),
+                [("celeste", "PICO-8"), ("game", "PICO-8")],
+            )
+
+    def test_the_generic_folder_import_does_not_import_cover_art(self):
+        """app/openbox.py merges definition extensions into the global scan."""
+        from pkg.parity.parity_import import import_multi_platform
+
+        import openbox
+
+        self.assertNotIn(".png", openbox.EXTENSIONS)
+        self.assertIn(".p8.png", openbox.EXTENSIONS)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "game.p8.png").write_bytes(b"cart")
+            (root / "boxart.png").write_bytes(b"png")
+            games = import_multi_platform(
+                root, openbox.EXTENSIONS, openbox.PLATFORM_BY_EXTENSION
+            )
+            self.assertEqual(
+                [(game["name"], game["platform"]) for game in games],
+                [("game", "PICO-8")],
+            )
+
+    def test_pico8_and_rpcs3_definitions_match_their_layouts(self):
+        """RPCS3 firmware is a directory, so it cannot carry a file SHA-1."""
+        from pkg.parity.parity_emulator_defs import load_adapters
+
+        definitions = {item["adapter_id"]: item for item in load_adapters()}
+        pico8 = definitions["pico8-pico8"]
+        self.assertIn("p8.png", pico8["extensions"])
+        self.assertNotIn("png", pico8["extensions"])
+        rpcs3 = definitions["rpcs3-ps3"]
+        self.assertTrue(str(rpcs3["firmware_path"]).endswith("dev_flash"))
+        self.assertFalse(
+            str(rpcs3.get("firmware_sha1") or "").strip(),
+            "dev_flash is a directory: a pinned file SHA-1 can never be satisfied",
+        )
+
+    def test_a_firmware_directory_is_not_hashed(self):
+        """A declared directory must be non-empty, never IsADirectoryError.
+
+        _firmware_ok_for_adapter checked firmware_sha1 before is_dir(), so it
+        hashed the directory, got None, and reported every RPCS3 install as
+        broken.
+        """
+        from pkg.parity.parity_emulator_defs import _firmware_ok_for_adapter
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dev_flash = root / "dev_flash"
+            dev_flash.mkdir()
+            adapter = {
+                "firmware_path": str(dev_flash),
+                "firmware_sha1": "0" * 40,
+            }
+            self.assertFalse(
+                _firmware_ok_for_adapter(adapter),
+                "an empty firmware directory is not installed",
+            )
+            (dev_flash / "vsh").mkdir()
+            (dev_flash / "vsh" / "etc").mkdir()
+            (dev_flash / "vsh" / "etc" / "version.txt").write_text("4.90", encoding="utf-8")
+            self.assertTrue(
+                _firmware_ok_for_adapter(adapter),
+                "a populated dev_flash with a stale pin is installed firmware",
+            )
+
+            # A file keeps its pinned-SHA-1 semantics.
+            hashed = root / "scph1001.bin"
+            hashed.write_bytes(b"bios")
+            digest = hashlib.sha1(b"bios").hexdigest()
+            self.assertTrue(
+                _firmware_ok_for_adapter({"firmware_path": str(hashed), "firmware_sha1": digest})
+            )
+            self.assertFalse(
+                _firmware_ok_for_adapter(
+                    {"firmware_path": str(hashed), "firmware_sha1": "1" * 40}
+                ),
+                "a mismatched file digest must fail",
+            )
+            self.assertFalse(
+                _firmware_ok_for_adapter({"firmware_path": str(root / "missing")}),
+                "a missing firmware path must fail",
+            )
 
     def test_load_definitions(self):
         definitions = load_definitions()

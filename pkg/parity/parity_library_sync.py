@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from collections.abc import Iterable
@@ -333,22 +334,30 @@ def validate_event_set(events: Iterable[dict[str, Any]], known_events: Iterable[
                 raise SyncValidationError("Event DAG has a missing parent.")
             if combined[parent]["sync_key"] != checked["sync_key"]:
                 raise SyncValidationError("Event parent belongs to another sync key.")
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(ident: str) -> None:
-        if ident in visiting:
-            raise SyncValidationError("Event DAG contains a cycle.")
-        if ident in visited:
-            return
-        visiting.add(ident)
-        for parent in combined[ident]["parents"]:
-            visit(parent)
-        visiting.remove(ident)
-        visited.add(ident)
-
-    for ident in combined:
-        visit(ident)
+    # An explicit stack, not recursion: a long causal chain is a stack overflow
+    # in the middle of a request, and MAX_EVENTS allows 50,000 links.
+    # ``state`` is 0 unvisited, 1 on the current path, 2 finished.
+    state: dict[str, int] = dict.fromkeys(combined, 0)
+    for root in combined:
+        if state[root] == 2:
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        state[root] = 1
+        while stack:
+            ident, index = stack[-1]
+            parents = combined[ident]["parents"]
+            if index < len(parents):
+                stack[-1] = (ident, index + 1)
+                parent = parents[index]
+                if state.get(parent) == 1:
+                    raise SyncValidationError("Event DAG contains a cycle.")
+                if state.get(parent, 2) == 2:
+                    continue
+                state[parent] = 1
+                stack.append((parent, 0))
+            else:
+                state[ident] = 2
+                stack.pop()
     return list(result.values())
 
 
@@ -376,14 +385,45 @@ def event_path(folder: str | os.PathLike[str], ident: str) -> Path:
     return sync_folder(folder, create=True) / EVENT_DIRECTORY / f"{ident}.json"
 
 
+def _read_event_bytes(path: Path) -> bytes:
+    """Read one event file without following a symlink or a device.
+
+    A synced folder is not trusted input. A symlink ``<hash>.json -> /dev/zero``
+    reports ``st_size == 0``, so a size check on the stat result passes and
+    ``read_text`` streams until the process runs out of memory. Opening with
+    ``O_NOFOLLOW``, requiring a regular file, and capping the read closes both
+    routes.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SyncValidationError(f"Sync event cannot be read: {path.name}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SyncValidationError(f"Sync event is not a regular file: {path.name}")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            data = handle.read(MAX_EVENT_BYTES + 1)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(data) > MAX_EVENT_BYTES:
+        raise SyncValidationError(f"Sync event is too large: {path.name}")
+    return data
+
+
 def write_event(folder: str | os.PathLike[str], event: dict[str, Any]) -> Path:
     """Atomically publish one immutable event; never overwrite a different value."""
     checked = validate_event(event)
     target = event_path(folder, checked["event_id"])
     encoded = _canonical(checked) + b"\n"
+    if target.is_symlink():
+        raise SyncValidationError(f"Sync event path is a symlink: {target.name}")
     if target.exists():
         try:
-            existing = json.loads(target.read_text(encoding="utf-8"))
+            existing = json.loads(_read_event_bytes(target).decode("utf-8"))
             if validate_event(existing) == checked:
                 return target
         except (OSError, ValueError, SyncValidationError) as error:
@@ -420,9 +460,9 @@ def read_events(folder: str | os.PathLike[str]) -> list[dict[str, Any]]:
     """Read and validate all event files, leaving invalid source files intact."""
     target = sync_folder(folder)
     events_dir = target / EVENT_DIRECTORY
-    if not events_dir.exists():
+    if not events_dir.exists() and not events_dir.is_symlink():
         return []
-    if not events_dir.is_dir():
+    if events_dir.is_symlink() or not events_dir.is_dir():
         raise SyncFolderError(f"Sync event directory is not a directory: {events_dir}")
     paths = sorted(events_dir.glob("*.json"))
     if len(paths) > MAX_EVENTS:
@@ -430,9 +470,7 @@ def read_events(folder: str | os.PathLike[str]) -> list[dict[str, Any]]:
     events = []
     for path in paths:
         try:
-            if path.stat().st_size > MAX_EVENT_BYTES:
-                raise SyncValidationError(f"Sync event is too large: {path.name}")
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(_read_event_bytes(path).decode("utf-8"))
         except SyncValidationError:
             raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -551,6 +589,24 @@ def set_sync_error(state: dict[str, Any], error: Exception, *, code: str = "SYNC
     return copy.deepcopy(metadata["error"])
 
 
+def _baseline_from_heads(events: dict[str, dict[str, Any]], heads: Any) -> list[dict[str, Any]]:
+    """The catalog each recorded head points at, as a reconciliation baseline."""
+    baseline = []
+    if not isinstance(heads, dict):
+        return baseline
+    for _key, identifiers in heads.items():
+        if not isinstance(identifiers, list) or not identifiers:
+            continue
+        event = events.get(identifiers[-1])
+        if event and not event.get("tombstone"):
+            catalog = copy.deepcopy(event.get("catalog", {}))
+            sync_key = str(event.get("sync_key") or "")
+            if sync_key.startswith("verified:") and not catalog.get("library_sync_id"):
+                catalog["library_sync_id"] = sync_key.split(":", 1)[1]
+            baseline.append(catalog)
+    return baseline
+
+
 def bootstrap_local_catalog(state: dict[str, Any], *, now: str | None = None,
                             device: str | None = None) -> dict[str, Any]:
     """Create one initial revision for existing games when sync is enabled.
@@ -562,33 +618,25 @@ def bootstrap_local_catalog(state: dict[str, Any], *, now: str | None = None,
     surrounding settings transaction can still commit the user's choice.
     """
     metadata = _metadata(state)
-    if metadata.get("catalog_bootstrapped") is True:
+    # A journal may already exist while ``catalog_bootstrapped`` is unset: the
+    # journal is on by default, so a library migrated from v6 -- or one where a
+    # single game was edited -- arrives with events but no marker. Returning
+    # early there published only the journalled games and silently dropped every
+    # other one, so the head baseline is reconciled in both cases.
+    if (
+        metadata.get("catalog_bootstrapped") is True
+        or metadata.get("events")
+        or metadata.get("heads")
+    ):
         try:
-            events = _state_event_map(metadata)
-            heads = metadata.get("heads", {})
-            baseline = []
-            if isinstance(heads, dict):
-                for _key, identifiers in heads.items():
-                    if not isinstance(identifiers, list) or not identifiers:
-                        continue
-                    event = events.get(identifiers[-1])
-                    if event and not event.get("tombstone"):
-                        catalog = copy.deepcopy(event.get("catalog", {}))
-                        sync_key = str(event.get("sync_key") or "")
-                        if sync_key.startswith("verified:") and not catalog.get("library_sync_id"):
-                            catalog["library_sync_id"] = sync_key.split(":", 1)[1]
-                        baseline.append(catalog)
+            baseline = _baseline_from_heads(_state_event_map(metadata), metadata.get("heads", {}))
             result = record_local_changes(state, baseline, _games(state), now=now, device=device)
+            metadata["catalog_bootstrapped"] = True
             metadata.pop("error", None)
             return result
         except SyncValidationError as error:
             set_sync_error(state, error, code="SYNC_IDENTITY_AMBIGUOUS")
             return {"events": [], "outbox": copy.deepcopy(metadata.get("outbox", [])), "changed": 0, "error": str(error)}
-    existing = metadata.get("events", {})
-    heads = metadata.get("heads", {})
-    if existing or heads:
-        metadata["catalog_bootstrapped"] = True
-        return {"events": [], "outbox": copy.deepcopy(metadata.get("outbox", [])), "changed": 0}
     try:
         result = record_local_changes(state, [], _games(state), now=now, device=device)
     except SyncValidationError as error:

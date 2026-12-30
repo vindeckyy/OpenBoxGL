@@ -12,7 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use openbox_core::APP_VERSION as VERSION;
 use openbox_io::{
     DownloadOptions, atomic_write_bytes, atomic_write_text, download_file, fsync_directory,
-    github_token_from_env, set_mode,
+    github_token_from_env, set_mode, validate_http_url,
 };
 use openbox_metadata::http::{HttpRequestOpts, block_on_io, http_get_raw};
 use openbox_platform::{IS_MACOS, IS_WINDOWS, expand_user, home_dir};
@@ -23,6 +23,9 @@ use sha2::{Digest, Sha256};
 pub const RELEASE_API: &str = "https://api.github.com/repos/vindeckyy/OpenBoxGL/releases/latest";
 pub const TRUSTED_RELEASE_PREFIX: &str =
     "https://github.com/vindeckyy/OpenBoxGL/releases/download/";
+pub const GITHUB_API_HOST: &str = "api.github.com";
+const TRUSTED_RELEASE_HOST: &str = "github.com";
+const TRUSTED_RELEASE_PATH: &str = "/vindeckyy/OpenBoxGL/releases/download/";
 
 /// Legacy bootstrap placeholder public key (must always be rejected).
 pub const PLACEHOLDER_PUBLIC_KEY: [u8; 32] = [
@@ -72,14 +75,69 @@ pub fn version_key(value: &str) -> Result<(u64, u64, u64, u8), String> {
     Ok((maj, min, pat, stable))
 }
 
+/// The GitHub token is only ever attached to the GitHub API origin. Release
+/// assets 302 to `release-assets.githubusercontent.com` / Azure Blob, where a
+/// forwarded `Authorization` header both leaks the token and breaks the download.
+fn is_github_api_url(url: &str) -> bool {
+    validate_http_url(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .as_deref()
+        == Some(GITHUB_API_HOST)
+}
+
+/// Return `url` when it is a canonical OpenBox release-asset URL.
+///
+/// A raw `starts_with` check accepts `..` segments, credentials, alternate
+/// ports, and fragments, so the URL is parsed and each segment is checked.
+pub fn trusted_release_url(url: &str) -> Result<String, String> {
+    const REFUSAL: &str = "The release URL is not a trusted OpenBox release asset.";
+    let trimmed = url.trim();
+    let parsed = validate_http_url(trimmed).map_err(|_| REFUSAL.to_owned())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().map(str::to_ascii_lowercase).as_deref() != Some(TRUSTED_RELEASE_HOST)
+        || parsed.port().is_some_and(|port| port != 443)
+        || parsed.fragment().is_some()
+    {
+        return Err(REFUSAL.to_owned());
+    }
+    let path = parsed.path();
+    // Reject percent-encoding outright: no release asset name needs it, and
+    // decoding before the segment check is the only way to see `%2e%2e`.
+    if path.contains('%') || path.contains('\\') {
+        return Err(REFUSAL.to_owned());
+    }
+    let Some(rest) = path.strip_prefix(TRUSTED_RELEASE_PATH) else {
+        return Err(REFUSAL.to_owned());
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.len() < 2
+        || segments
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(REFUSAL.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// True when `url` is a canonical OpenBox release-asset URL.
+pub fn is_trusted_release_url(url: &str) -> bool {
+    trusted_release_url(url).is_ok()
+}
+
 fn github_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut headers = vec![
         ("Accept", "application/vnd.github+json".to_owned()),
         ("User-Agent", format!("OpenBox/{VERSION}")),
     ];
-    let tok = github_token_from_env();
-    if !tok.is_empty() {
-        headers.push(("Authorization", format!("Bearer {tok}")));
+    // ``is_github_api_url`` (not a host substring match) keeps the bearer token
+    // off the release-asset redirect chain.
+    if is_github_api_url(url) {
+        let tok = github_token_from_env();
+        if !tok.is_empty() {
+            headers.push(("Authorization", format!("Bearer {tok}")));
+        }
     }
     let resp = http_get_raw(url, &headers, HttpRequestOpts::new(30, max_bytes))
         .map_err(|e| format!("Could not reach GitHub releases: {e}"))?;
@@ -256,7 +314,7 @@ pub fn check_update() -> Result<Value, String> {
     if available && (version.contains('-') || version.contains('+')) {
         available = false;
     }
-    if available && !artifact.starts_with(TRUSTED_RELEASE_PREFIX) {
+    if available && !is_trusted_release_url(&artifact) {
         return Err("The release is missing verified OpenBox update assets.".to_owned());
     }
     if available && checksum.is_empty() && checksum_url.is_empty() {
@@ -265,7 +323,7 @@ pub fn check_update() -> Result<Value, String> {
     if available && sig_url.is_empty() {
         return Err("The release is missing an Ed25519 signature.".to_owned());
     }
-    if available && !sig_url.starts_with(TRUSTED_RELEASE_PREFIX) {
+    if available && !is_trusted_release_url(&sig_url) {
         return Err("The release signature URL is not a trusted OpenBox release asset.".to_owned());
     }
     let notes: String = obj
@@ -317,7 +375,7 @@ pub fn install_update(update: &Value, app_root: Option<&Path>) -> Result<Value, 
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if !artifact.starts_with(TRUSTED_RELEASE_PREFIX) {
+    if !is_trusted_release_url(artifact) {
         return Err("The update URLs are not trusted OpenBox release assets.".to_owned());
     }
     let mut expected = update
@@ -332,7 +390,7 @@ pub fn install_update(update: &Value, app_root: Option<&Path>) -> Result<Value, 
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if !c_url.starts_with(TRUSTED_RELEASE_PREFIX) {
+        if !is_trusted_release_url(c_url) {
             return Err("The release checksum is unavailable.".to_owned());
         }
         let raw = github_get(c_url, 4096)?;
@@ -356,7 +414,7 @@ pub fn install_update(update: &Value, app_root: Option<&Path>) -> Result<Value, 
     if sig_url.is_empty() {
         return Err("The release is unsigned; refusing to install it.".to_owned());
     }
-    if !sig_url.starts_with(TRUSTED_RELEASE_PREFIX) {
+    if !is_trusted_release_url(sig_url) {
         return Err("The release signature URL is not a trusted OpenBox release asset.".to_owned());
     }
     let pubkey = release_public_key(app_root).ok_or_else(|| {
@@ -470,4 +528,48 @@ pub fn install_desktop_entry(app_root: &Path) -> Result<String, String> {
     atomic_write_text(&desktop, &entry, 0o755).map_err(|e| e.to_string())?;
     let _ = set_mode(&desktop, 0o755);
     Ok(desktop.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release_asset(name: &str) -> String {
+        format!("{TRUSTED_RELEASE_PREFIX}v9.9.9/{name}")
+    }
+
+    #[test]
+    fn trusted_release_urls_are_parsed_not_prefix_matched() {
+        let asset = release_asset("OpenBox-x86_64.AppImage");
+        assert_eq!(trusted_release_url(&asset).unwrap(), asset);
+        assert!(is_trusted_release_url(&release_asset(
+            "OpenBox-x86_64.AppImage.sig"
+        )));
+
+        for bad in [
+            // Traversal segments (the url crate normalizes some of them away,
+            // the rest are rejected by the segment check).
+            format!("{TRUSTED_RELEASE_PREFIX}../../../vindeckyy/OpenBoxGL/releases/download/v1/x"),
+            format!("{TRUSTED_RELEASE_PREFIX}v1/../../evil"),
+            format!("{TRUSTED_RELEASE_PREFIX}v1/%2e%2e/evil"),
+            // Lookalike host, alternate port, credentials, plain HTTP, fragment.
+            "https://github.com.evil.example/vindeckyy/OpenBoxGL/releases/download/v1/x".to_owned(),
+            "https://github.com:8443/vindeckyy/OpenBoxGL/releases/download/v1/x".to_owned(),
+            "https://user:pw@github.com/vindeckyy/OpenBoxGL/releases/download/v1/x".to_owned(),
+            "http://github.com/vindeckyy/OpenBoxGL/releases/download/v1/x".to_owned(),
+            "https://github.com/vindeckyy/OpenBoxGL/releases/download/v1/x#frag".to_owned(),
+            TRUSTED_RELEASE_PREFIX.to_owned(),
+        ] {
+            assert!(!is_trusted_release_url(&bad), "{bad} must not be trusted");
+        }
+    }
+
+    #[test]
+    fn github_token_is_scoped_to_the_api_origin() {
+        assert!(is_github_api_url(RELEASE_API));
+        assert!(!is_github_api_url(&release_asset(
+            "OpenBox-x86_64.AppImage.sig"
+        )));
+        assert!(!is_github_api_url("https://evil.example/releases/x"));
+    }
 }

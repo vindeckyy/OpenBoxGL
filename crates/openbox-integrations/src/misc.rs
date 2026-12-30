@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use openbox_io::{atomic_copy_stream, atomic_write_text};
-use openbox_platform::{contained_path, expand_user, home_dir, safe_filename_component, which};
+use openbox_platform::{
+    contained_path, expand_user, home_dir, safe_filename_component, user_symlink_component, which,
+};
 use serde_json::{Map, Value, json};
 
 pub fn mame_highscore_path(home: Option<&Path>) -> PathBuf {
@@ -138,7 +140,22 @@ pub fn import_highscores(
     import_dir: &Path,
     home: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    // `Path::new("")` is `.`, so an omitted `path` used to resolve to the
+    // server's own working directory and copy every regular file it found into
+    // the MAME high-score folder.
+    if import_dir.as_os_str().is_empty() || import_dir.to_string_lossy().trim().is_empty() {
+        return Err("An import folder is required.".to_owned());
+    }
+    if !import_dir.is_absolute() {
+        return Err("The import folder must be an absolute path.".to_owned());
+    }
+    if user_symlink_component(import_dir).is_some() {
+        return Err("The import folder may not contain symlinks.".to_owned());
+    }
     let folder = expand_user(import_dir);
+    if !folder.is_dir() {
+        return Err("The import folder does not exist.".to_owned());
+    }
     let manifest = folder.join("highscores.json");
     let files: Vec<String> = if manifest.is_file() {
         let raw = fs::read_to_string(&manifest)
@@ -156,6 +173,8 @@ pub fn import_highscores(
             })
             .unwrap_or_default()
     } else {
+        // A bundle without a manifest is a folder of `.hi` files, nothing
+        // more: every regular file used to be copied into the high-score dir.
         fs::read_dir(&folder)
             .ok()
             .into_iter()
@@ -163,6 +182,11 @@ pub fn import_highscores(
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("hi"))
+            })
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
     };

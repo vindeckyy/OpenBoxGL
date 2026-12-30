@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -64,7 +64,11 @@ def api_get(endpoint, params, credentials, opener=urlopen):
     except HTTPError as error:
         if error.code in (401, 403):
             raise ValueError("RetroAchievements rejected those credentials.") from None
-        raise
+        # The request URL carries ``y=<web API key>``; re-raising the HTTPError
+        # would attach that URL (and the key) to every traceback and log line.
+        raise ValueError(f"RetroAchievements request failed (HTTP {error.code}).") from None
+    except URLError as error:
+        raise ValueError(f"RetroAchievements request failed: {error.reason}") from None
 
 
 def load_credentials(directory):

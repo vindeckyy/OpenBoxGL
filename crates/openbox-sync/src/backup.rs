@@ -130,7 +130,37 @@ pub fn normalize_items(items: Option<&[String]>) -> Result<Vec<String>, ApiError
     Ok(clean)
 }
 
+pub const BACKUP_FOLDER: &str = "backups";
+pub const BACKUP_PREFIX: &str = "OpenBoxBackup";
+/// Automatic recovery points live apart from user backups so their rotation
+/// can never prune a full/weekly backup.
+pub const RECOVERY_FOLDER: &str = "backups/sync-recovery";
+pub const RECOVERY_PREFIX: &str = "OpenBoxSyncRecovery";
+
+/// One archive family: the prefix its files carry and the folder it lives in.
+#[derive(Debug, Clone, Copy)]
+pub struct BackupFamily<'a> {
+    pub prefix: &'a str,
+    pub folder: &'a str,
+}
+
+/// The user's own full/weekly backups.
+pub const USER_BACKUPS: BackupFamily<'static> = BackupFamily {
+    prefix: BACKUP_PREFIX,
+    folder: BACKUP_FOLDER,
+};
+
+/// Sync recovery snapshots, rotated independently of `USER_BACKUPS`.
+pub const RECOVERY_BACKUPS: BackupFamily<'static> = BackupFamily {
+    prefix: RECOVERY_PREFIX,
+    folder: RECOVERY_FOLDER,
+};
+
 pub fn backup_path(data_dir: &Path, prefix: &str) -> PathBuf {
+    backup_path_in(data_dir, prefix, BACKUP_FOLDER)
+}
+
+pub fn backup_path_in(data_dir: &Path, prefix: &str, folder: &str) -> PathBuf {
     let now = Timestamp::now();
     let dt = jiff::tz::TimeZone::UTC.to_datetime(now);
     let micros = now.subsec_nanosecond() / 1000;
@@ -144,9 +174,7 @@ pub fn backup_path(data_dir: &Path, prefix: &str) -> PathBuf {
         dt.second(),
         micros
     );
-    data_dir
-        .join("backups")
-        .join(format!("{prefix}-{stamp}.zip"))
+    data_dir.join(folder).join(format!("{prefix}-{stamp}.zip"))
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), ApiError> {
@@ -157,6 +185,45 @@ fn reject_symlink_components(path: &Path) -> Result<(), ApiError> {
         )));
     }
     Ok(())
+}
+
+/// The file a member restores to, refusing every symlink on the way.
+///
+/// `resolve_non_strict` dereferences symlinks, so a link inside the item folder
+/// could send a write to another directory while the resolved path still looked
+/// contained. Every component is therefore checked exactly as the archive spells
+/// it, both before and after the parent directory exists.
+fn restore_target(target_root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
+    let rel = Path::new(relative);
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ApiError::bad_request("Backup contains an unsafe path."));
+    }
+    let mut cursor = target_root.to_path_buf();
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            return Err(ApiError::bad_request("Backup contains an unsafe path."));
+        };
+        cursor.push(name);
+        if cursor
+            .symlink_metadata()
+            .map(|m| m.is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(ApiError::bad_request(
+                "Backup destination contains a symlink.",
+            ));
+        }
+    }
+    Ok(cursor)
+}
+
+/// The archive-relative POSIX path of a restore destination inside its item folder.
+fn archive_relative(target_root: &Path, target: &Path) -> String {
+    target
+        .strip_prefix(target_root)
+        .unwrap_or(target)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn plugin_secret_names_from_manifest(manifest: &Value) -> HashSet<String> {
@@ -295,7 +362,11 @@ fn write_archive_file<W: Write + io::Seek>(
     Ok((hex::encode(hasher.finalize()), size, mode_str))
 }
 
-fn write_private_archive<F>(archive: &Path, populate: F) -> Result<(), ApiError>
+fn write_private_archive<F>(
+    archive: &Path,
+    family_prefix: &str,
+    populate: F,
+) -> Result<(), ApiError>
 where
     F: FnOnce(&mut ZipWriter<&mut File>) -> Result<(), ApiError>,
 {
@@ -311,7 +382,7 @@ where
             let p = e.path();
             if p.file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with("OpenBoxBackup-") && n.ends_with(".zip"))
+                .is_some_and(|n| n.starts_with(&format!("{family_prefix}-")) && n.ends_with(".zip"))
                 && !p
                     .symlink_metadata()
                     .map(|m| m.file_type().is_symlink())
@@ -371,6 +442,32 @@ pub fn create_backup(
     has_running_games: bool,
     format_version: i64,
 ) -> Result<PathBuf, ApiError> {
+    create_backup_scoped(
+        data_dir,
+        state,
+        items,
+        keep,
+        has_running_games,
+        format_version,
+        USER_BACKUPS,
+    )
+}
+
+/// `create_backup` with an explicit archive family (prefix + folder).
+///
+/// The rotation only ever sees this family, so a caller that keeps a shallow
+/// history (the sync recovery points) cannot delete the user's backups.
+pub fn create_backup_scoped(
+    data_dir: &Path,
+    state: &Value,
+    items: Option<&[String]>,
+    keep: usize,
+    has_running_games: bool,
+    format_version: i64,
+    family: BackupFamily<'_>,
+) -> Result<PathBuf, ApiError> {
+    let prefix = family.prefix;
+    let folder = family.folder;
     if !WRITABLE_BACKUP_FORMATS.contains(&format_version) {
         if READABLE_BACKUP_FORMATS.contains(&format_version) {
             return Err(ApiError::backup_format_retired(format!(
@@ -393,7 +490,7 @@ pub fn create_backup(
     }
     let selected = normalize_items(items)?;
     reject_symlink_components(data_dir)?;
-    let archive = backup_path(data_dir, "OpenBoxBackup");
+    let archive = backup_path_in(data_dir, prefix, folder);
     let now = Timestamp::now();
     let dt = jiff::tz::TimeZone::UTC.to_datetime(now);
     let created = format!(
@@ -430,7 +527,7 @@ pub fn create_backup(
         manifest.insert("encryption".into(), Value::String("none".to_owned()));
     }
 
-    write_private_archive(&archive, |package| {
+    write_private_archive(&archive, prefix, |package| {
         let mut listed: Vec<Value> = Vec::new();
         let add_json = |pkg: &mut ZipWriter<&mut File>,
                         listed: &mut Vec<Value>,
@@ -560,12 +657,12 @@ pub fn create_backup(
     })?;
 
     if keep > 0 {
-        rotate_backups(&data_dir.join("backups"), keep)?;
+        rotate_backups(&data_dir.join(folder), keep, prefix)?;
     }
     Ok(archive)
 }
 
-pub fn rotate_backups(folder: &Path, keep: usize) -> Result<(), ApiError> {
+pub fn rotate_backups(folder: &Path, keep: usize, prefix: &str) -> Result<(), ApiError> {
     if keep < 1 {
         return Err(ApiError::bad_request(
             "Backup retention must be at least 1.",
@@ -581,7 +678,7 @@ pub fn rotate_backups(folder: &Path, keep: usize) -> Result<(), ApiError> {
         .filter(|p| {
             p.file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with("OpenBoxBackup-") && n.ends_with(".zip"))
+                .is_some_and(|n| n.starts_with(&format!("{prefix}-")) && n.ends_with(".zip"))
                 && p.symlink_metadata()
                     .map(|m| m.is_file() && !m.file_type().is_symlink())
                     .unwrap_or(false)
@@ -616,23 +713,31 @@ fn validate_backup_entries(package: &mut ZipArchive<File>) -> Result<Vec<(String
         let entry = package
             .by_index(i)
             .map_err(|_| ApiError::bad_request("Backup archive is invalid."))?;
-        let name = entry
+        let raw = entry
             .name()
             .map_err(|_| ApiError::bad_request("Backup archive is invalid."))?
-            .replace('\\', "/");
+            .into_owned();
+        let name = raw.replace('\\', "/");
         let p = Path::new(&name);
         let has_parent = p.components().any(|c| matches!(c, Component::ParentDir));
         if name.is_empty() || name.contains('\0') || p.is_absolute() || has_parent {
             return Err(ApiError::bad_request("Backup contains an unsafe path."));
         }
-        let norm = p
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
+        // Split the raw name, never a Path: `Path::components` drops the `.` in
+        // `plugins/./plugins-state.json`, which normalizes onto the real plugin
+        // state. A backup this module wrote never spells one.
+        let mut parts: Vec<&str> = name.split('/').collect();
+        if parts.len() > 1 && name.ends_with('/') {
+            parts.pop(); // a directory entry, not an empty component
+        }
+        if parts.iter().any(|part| part.is_empty() || *part == ".") || raw.contains('\\') {
+            return Err(ApiError::bad_request("Backup contains an unsafe path."));
+        }
+        // `C:foo` is relative on POSIX and drive-qualified on Windows.
+        if parts.first().is_some_and(|part| part.contains(':')) {
+            return Err(ApiError::bad_request("Backup contains an unsafe path."));
+        }
+        let norm = parts.join("/");
         if !seen.insert(norm) {
             return Err(ApiError::bad_request("Backup contains duplicate entries."));
         }
@@ -833,6 +938,25 @@ fn existing_local_settings(data_dir: &Path) -> Map<String, Value> {
     settings
 }
 
+/// Remaining cumulative expansion budget for a restore, capped per member.
+fn restore_budget(total_restored: u64) -> u64 {
+    MAX_BACKUP_TOTAL_BYTES
+        .saturating_sub(total_restored)
+        .min(MAX_BACKUP_MEMBER_BYTES)
+}
+
+/// Add a restored file's real size to the cumulative budget (RC-14).
+fn account_restored(total_restored: &mut u64, written: &Path) -> Result<(), ApiError> {
+    let len = fs::metadata(written).map(|m| m.len()).unwrap_or(0);
+    *total_restored = (*total_restored).saturating_add(len);
+    if *total_restored > MAX_BACKUP_TOTAL_BYTES {
+        return Err(ApiError::bad_request(
+            "Backup expands beyond the allowed size.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn restore_backup(
     archive_path: &Path,
     data_dir: &Path,
@@ -858,6 +982,9 @@ pub fn restore_backup(
     let infos = validate_backup_entries(&mut package)?;
     let manifest = load_backup_manifest(&mut package)?;
     let verified = verify_manifest_files(&mut package, &manifest, &infos)?;
+    // Format-1 backups carry no per-file manifest, so header sizes are
+    // untrusted; track real bytes written across every extracted member.
+    let mut total_restored: u64 = 0;
 
     let manifest_items: Option<Vec<String>> =
         manifest.get("items").and_then(Value::as_array).map(|a| {
@@ -913,7 +1040,7 @@ pub fn restore_backup(
                 src,
                 &data_dir.join("library.before-restore.json"),
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(MAX_BACKUP_MEMBER_BYTES),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         }
@@ -1011,7 +1138,7 @@ pub fn restore_backup(
                 Cursor::new(data.as_bytes()),
                 &library_file,
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(MAX_BACKUP_MEMBER_BYTES),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         } else {
@@ -1022,9 +1149,10 @@ pub fn restore_backup(
                 entry,
                 &library_file,
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(restore_budget(total_restored)),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
+            account_restored(&mut total_restored, &library_file)?;
         }
     }
 
@@ -1052,7 +1180,7 @@ pub fn restore_backup(
                 Cursor::new(data.as_bytes()),
                 &library_file,
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(MAX_BACKUP_MEMBER_BYTES),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         }
@@ -1064,7 +1192,7 @@ pub fn restore_backup(
                 Cursor::new(data.as_bytes()),
                 &settings_file,
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(MAX_BACKUP_MEMBER_BYTES),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         } else {
@@ -1075,9 +1203,10 @@ pub fn restore_backup(
                 entry,
                 &settings_file,
                 0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
+                Some(restore_budget(total_restored)),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
+            account_restored(&mut total_restored, &settings_file)?;
         }
     }
 
@@ -1102,18 +1231,20 @@ pub fn restore_backup(
         let target_root = resolve_non_strict(&raw_root);
         for member in members {
             let relative = &member[prefix.len()..];
-            let target = resolve_non_strict(&target_root.join(relative));
-            if !target.starts_with(&target_root) {
-                return Err(ApiError::bad_request("Backup contains an unsafe path."));
-            }
+            // Walk the path as spelled: resolving it first hides the symlink the
+            // write would have followed.
+            let mut target = restore_target(&target_root, relative)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
             }
-            let resolved = resolve_non_strict(&target);
-            if !resolved.starts_with(&target_root) {
+            // Re-walk after mkdir: a link planted in between would survive it.
+            target = restore_target(&target_root, relative)?;
+            if !resolve_non_strict(&target).starts_with(&target_root) {
                 return Err(ApiError::bad_request("Backup contains an unsafe path."));
             }
-            if key == "plugins" && relative == "plugins-state.json" {
+            // Compare the normalized path: `plugins/./plugins-state.json` is the
+            // same file but used to skip the merge and the JSON check below.
+            if key == "plugins" && archive_relative(&target_root, &target) == "plugins-state.json" {
                 let entry = package
                     .by_name(&member)
                     .map_err(|_| ApiError::bad_request("Backup plugin state is invalid."))?;
@@ -1142,18 +1273,15 @@ pub fn restore_backup(
                     + "\n";
                 atomic_write_text(&target, &text, 0o600)
                     .map_err(|e| ApiError::internal(e.to_string()))?;
+                account_restored(&mut total_restored, &target)?;
                 continue;
             }
             let entry = package
                 .by_name(&member)
                 .map_err(|_| ApiError::bad_request("Backup archive is invalid."))?;
-            atomic_copy_stream(
-                entry,
-                &target,
-                0o600,
-                Some(MAX_BACKUP_MEMBER_BYTES as usize),
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            atomic_copy_stream(entry, &target, 0o600, Some(restore_budget(total_restored)))
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            account_restored(&mut total_restored, &target)?;
         }
     }
 
@@ -1401,6 +1529,29 @@ mod restore_credentials_tests {
         dir
     }
 
+    #[test]
+    fn restore_budget_charges_real_bytes_and_fails_closed() {
+        let dir = temp_dir("restore-budget");
+        let first = dir.join("first.bin");
+        fs::write(&first, vec![0u8; 1024]).unwrap();
+        let mut total = 0u64;
+        account_restored(&mut total, &first).unwrap();
+        assert_eq!(total, 1024);
+        // The per-member cap wins while the cumulative budget is still large.
+        assert_eq!(restore_budget(total), MAX_BACKUP_MEMBER_BYTES);
+        // Only the remaining cumulative budget is left for the next member.
+        assert_eq!(
+            restore_budget(MAX_BACKUP_TOTAL_BYTES - 100),
+            100.min(MAX_BACKUP_MEMBER_BYTES)
+        );
+        // A member that would blow the cumulative budget fails closed.
+        let second = dir.join("second.bin");
+        fs::write(&second, vec![0u8; 2048]).unwrap();
+        let mut nearly_full = MAX_BACKUP_TOTAL_BYTES - 1024;
+        assert!(account_restored(&mut nearly_full, &second).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
     fn write_backup(path: &Path, manifest: Value, files: &[(&str, &str)]) {
         let file = File::create(path).expect("create archive");
         let mut writer = ZipWriter::new(file);
@@ -1467,6 +1618,85 @@ mod restore_credentials_tests {
                 .and_then(Value::as_str),
             Some("local-obs")
         );
+        fs::remove_dir_all(&data).ok();
+    }
+
+    // PP-30: `resolve_non_strict` dereferences symlinks, so the resolved-path
+    // check could never see a link that redirected the write.
+    #[test]
+    fn a_symlink_inside_the_item_folder_does_not_redirect_a_restore() {
+        let data = temp_dir("symlink-target");
+        let media = data.join("media");
+        fs::create_dir_all(&media).expect("media dir");
+        let important = media.join("important.png");
+        fs::write(&important, b"keep me").expect("important");
+        std::os::unix::fs::symlink(&important, media.join("cover.png")).expect("symlink");
+
+        let archive = data.join("backup.zip");
+        write_backup(
+            &archive,
+            json!({"format": 1, "items": ["media"]}),
+            &[("media/cover.png", "replacement")],
+        );
+
+        let error = restore_backup(&archive, &data, None, false, true)
+            .expect_err("a symlinked destination must be refused");
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            fs::read(&important).expect("read important"),
+            b"keep me",
+            "the link target was clobbered"
+        );
+        fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn a_directory_symlink_inside_the_item_folder_is_refused() {
+        let data = temp_dir("symlink-dir");
+        let media = data.join("media");
+        fs::create_dir_all(media.join("other")).expect("media dirs");
+        std::os::unix::fs::symlink(media.join("other"), media.join("sub")).expect("symlink");
+
+        let archive = data.join("backup.zip");
+        write_backup(
+            &archive,
+            json!({"format": 1, "items": ["media"]}),
+            &[("media/sub/game.png", "payload")],
+        );
+
+        let error = restore_backup(&archive, &data, None, false, true)
+            .expect_err("a symlinked directory must be refused");
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected error: {error}"
+        );
+        assert!(!media.join("other").join("game.png").exists());
+        fs::remove_dir_all(&data).ok();
+    }
+
+    // PP-32: `plugins/./plugins-state.json` normalizes onto the real plugin
+    // state, so it must be refused rather than written past the merge.
+    #[test]
+    fn a_dot_component_in_a_member_name_is_refused() {
+        let data = temp_dir("dot-component");
+        fs::create_dir_all(&data).expect("data dir");
+        let archive = data.join("backup.zip");
+        write_backup(
+            &archive,
+            json!({"format": 1, "items": ["plugins"]}),
+            &[("plugins/./plugins-state.json", r#"{"settings":{}}"#)],
+        );
+
+        let error = restore_backup(&archive, &data, None, false, true)
+            .expect_err("a dot component must be refused");
+        assert!(
+            error.to_string().contains("unsafe path"),
+            "unexpected error: {error}"
+        );
+        assert!(!data.join("plugins").join("plugins-state.json").exists());
         fs::remove_dir_all(&data).ok();
     }
 

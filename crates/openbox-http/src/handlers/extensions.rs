@@ -4,8 +4,6 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -34,12 +32,6 @@ use crate::handlers::metadata::metadata_db_path;
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, bytes_response, json_response, state_error_response};
 use crate::static_files::send_file;
-
-static PLUGIN_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-fn bump_plugin_epoch() -> u64 {
-    PLUGIN_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
-}
 
 fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     let mut file = File::open(path)?;
@@ -136,6 +128,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     match ctx.path {
         "/api/v2/theme.css" => {
             let name = ctx.query_first("name").unwrap_or_default();
+            // `file_stem` is only a convenience here: the name must already be the bare
+            // theme id, so `../../x.css`, `x.css` and subpaths never resolve a file.
             let stem = Path::new(&name)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -151,30 +145,15 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     &[],
                 ));
             }
-            let Ok(bytes) = fs::read(&theme) else {
-                return Some(bytes_response(
-                    StatusCode::OK,
-                    Vec::new(),
-                    "text/css; charset=utf-8",
-                    "public, max-age=0, must-revalidate",
-                    false,
-                    &[],
-                ));
-            };
-            let mtime_ns = fs::metadata(&theme)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let etag = format!("\"{mtime_ns:x}-{:x}\"", bytes.len());
-            Some(bytes_response(
-                StatusCode::OK,
-                bytes,
-                "text/css; charset=utf-8",
-                "public, max-age=0, must-revalidate",
+            // `send_file` answers If-None-Match/If-Modified-Since with 304 (RH-24).
+            Some(send_file(
+                ctx.headers,
+                &theme,
+                Some("text/css; charset=utf-8"),
+                Some("public, max-age=0, must-revalidate"),
                 false,
-                &[("ETag", &etag)],
+                ctx.request_id,
+                ctx.instance,
             ))
         }
         "/api/v2/theme-sounds" => {
@@ -314,7 +293,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 "api_version": PLUGIN_API_VERSION_SUPPORTED,
                 "sandbox": sandbox_status(),
                 "commands": plugin_commands(&plugins_dir, false),
-                "epoch": PLUGIN_EPOCH.load(Ordering::Acquire),
+                "epoch": ctx.app.cache.plugin_epoch(),
             }),
             ctx.instance,
         )),
@@ -446,7 +425,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             let id = manifest.get("id").and_then(Value::as_str).unwrap_or("");
             remember_plugin_source(&plugins_dir, id, source);
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"plugin": Value::Object(manifest)}),
@@ -508,7 +487,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             let id = manifest.get("id").and_then(Value::as_str).unwrap_or("");
             forget_plugin_source(&plugins_dir, id);
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"plugin": Value::Object(manifest)}),
@@ -531,7 +510,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if !enabled {
                 drop_plugin_games(&ctx.app, plugin_id);
             }
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"enabled": enabled}),
@@ -552,7 +531,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             forget_plugin_source(&plugins_dir, &removed);
             drop_plugin_games(&ctx.app, &removed);
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"removed": removed}),
@@ -634,7 +613,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }
                 }
             };
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"plugin": Value::Object(manifest), "repaired": true}),
@@ -661,7 +640,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         ));
                     }
                 };
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"id": plugin_id, "trusted": trusted}),
@@ -692,7 +671,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"id": plugin_id, "permissions": granted}),
@@ -781,7 +760,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             let mut body = match get_plugin_settings_public(&plugins_dir, plugin_id) {
                 Ok(v) => v,
                 Err(err) => {
@@ -850,7 +829,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            bump_plugin_epoch();
+            ctx.app.cache.bump_plugin_epoch();
             Some(json_response(
                 StatusCode::OK,
                 &json!({"id": plugin_id, "data": merged}),
@@ -1099,12 +1078,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let name = str_field(payload, "name").trim().to_owned();
             let platform = str_field(payload, "platform").trim().to_owned();
             if !name.is_empty() {
+                // The stored value is the bare theme id, the same rule
+                // `GET /api/v2/theme.css` applies. Accepting `Path::file_stem()` here
+                // used to persist `../../foo.css` (selecting `foo`) which the CSS
+                // route then refused to serve (RH-24).
                 let stem = Path::new(&name)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 let candidate = ctx.app.data_dir.join("themes").join(format!("{stem}.css"));
-                if !candidate.is_file() {
+                if stem != name || name.contains('/') || name.contains('\\') || !candidate.is_file()
+                {
                     return Some(api_error_response(
                         &ApiError::not_found("Theme not found."),
                         ctx.request_id,
@@ -1186,5 +1170,267 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header::ETAG};
+    use http_body_util::BodyExt;
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::{HttpState, build_router};
+
+    const TOKEN: &str = "plugin-epoch-token";
+
+    fn fresh_app(dir: &tempfile::TempDir) -> Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        app.store.save(&default_state()).unwrap();
+        app
+    }
+
+    fn write_plugin_package(root: &std::path::Path, plugin_id: &str) -> std::path::PathBuf {
+        let package = root.join(plugin_id);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            serde_json::to_vec(&json!({
+                "id": plugin_id,
+                "name": "Epoch Probe",
+                "version": "1.0.0",
+                "api_version": 2,
+                "entry": "plugin.py",
+                "hooks": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(package.join("plugin.py"), "print('ok')\n").unwrap();
+        package
+    }
+
+    async fn send(
+        app: Arc<AppState>,
+        method: Method,
+        uri: &str,
+        payload: Option<Value>,
+        extra: Option<(&str, String)>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN);
+        if payload.is_some() {
+            builder = builder.header("Content-Type", "application/json");
+        }
+        if let Some((name, value)) = extra {
+            builder = builder.header(name, value);
+        }
+        let body = payload
+            .map(|p| serde_json::to_vec(&p).unwrap())
+            .unwrap_or_default();
+        let request = builder.body(Body::from(body)).unwrap();
+        let response = build_router(HttpState::new(app, None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value, etag)
+    }
+
+    /// RH-16: plugin mutations must advance the shared cache epoch that keys the
+    /// `/api/v2/library` ETag, cache and pagination state.
+    #[tokio::test]
+    async fn plugin_mutations_bump_the_shared_library_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fresh_app(&dir);
+        let package = write_plugin_package(dir.path(), "epoch_probe");
+
+        let (status, _, etag_before) =
+            send(Arc::clone(&app), Method::GET, "/api/v2/library", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag_before = etag_before.expect("library responses carry an ETag");
+        assert_eq!(app.cache.plugin_epoch(), 0);
+
+        let (status, body, _) = send(
+            Arc::clone(&app),
+            Method::POST,
+            "/api/v2/plugins/install",
+            Some(json!({ "path": package.to_string_lossy() })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            app.cache.plugin_epoch(),
+            1,
+            "installing a plugin must advance the shared cache epoch"
+        );
+
+        // The pre-install ETag must not be answered with 304 any more: the library now
+        // has to re-project plugin-backed fields and discovery lists.
+        let (status, _, etag_after) = send(
+            Arc::clone(&app),
+            Method::GET,
+            "/api/v2/library",
+            None,
+            Some(("If-None-Match", etag_before.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "stale ETag must not be revalidated");
+        assert_ne!(etag_after.as_deref(), Some(etag_before.as_str()));
+
+        let (status, body, _) = send(
+            Arc::clone(&app),
+            Method::POST,
+            "/api/v2/plugins/toggle",
+            Some(json!({ "id": "epoch_probe", "enabled": true })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], json!(true));
+        assert_eq!(
+            app.cache.plugin_epoch(),
+            2,
+            "toggling a plugin must advance the shared cache epoch too"
+        );
+
+        // The epoch lives on the AppState, so a sibling instance never sees it.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = fresh_app(&other_dir);
+        assert_eq!(other.cache.plugin_epoch(), 0);
+    }
+
+    /// RH-15: `/api/v2/webhooks/test` must really deliver a `test.ping` and report the
+    /// outcome instead of answering a canned `{"ok": true, "event_id": ...}`.
+    #[tokio::test]
+    async fn webhook_test_reports_the_real_delivery_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fresh_app(&dir);
+        let (status, body, _) = send(
+            Arc::clone(&app),
+            Method::POST,
+            "/api/v2/webhooks/test",
+            Some(json!({
+                "webhook": {
+                    "url": "https://127.0.0.1:1/never-listens",
+                    "events": ["library.changed"],
+                    "attempts": 1,
+                    "timeout": 1,
+                }
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["ok"],
+            json!(false),
+            "unreachable target must not report ok"
+        );
+        assert!(
+            body.get("event_id").is_none(),
+            "the fake publish response is gone: {body}"
+        );
+        assert!(!body["error"].as_str().unwrap_or("").is_empty(), "{body}");
+
+        // An invalid configuration is still a 400, matching the Python route.
+        let (status, _, _) = send(
+            Arc::clone(&app),
+            Method::POST,
+            "/api/v2/webhooks/test",
+            Some(json!({"webhook": {"url": "", "events": []}})),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// RH-24: `themes/select` may only persist a bare theme id, and `theme.css`
+    /// answers conditional requests with 304.
+    #[tokio::test]
+    async fn theme_selection_rejects_path_forms_and_serves_304() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fresh_app(&dir);
+        let themes = app.data_dir.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("nord.css"), ":root{--bg:#000}").unwrap();
+
+        for bad in ["../nord", "../../nord", "sub/nord", "nord.css", "..\\nord"] {
+            let (status, body, _) = send(
+                Arc::clone(&app),
+                Method::POST,
+                "/api/v2/themes/select",
+                Some(json!({ "name": bad })),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bad} => {body}");
+        }
+        assert!(
+            app.load_state_view()
+                .unwrap()
+                .get("settings")
+                .and_then(|s| s.get("theme"))
+                .is_none(),
+            "a rejected selection must not be persisted"
+        );
+
+        let (status, body, _) = send(
+            Arc::clone(&app),
+            Method::POST,
+            "/api/v2/themes/select",
+            Some(json!({ "name": "nord" })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            app.load_state_view().unwrap()["settings"]["theme"],
+            json!("nord")
+        );
+
+        let (status, _, etag) = send(
+            Arc::clone(&app),
+            Method::GET,
+            "/api/v2/theme.css?name=nord",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("theme.css responses carry an ETag");
+        let (status, _, _) = send(
+            Arc::clone(&app),
+            Method::GET,
+            "/api/v2/theme.css?name=nord",
+            None,
+            Some(("If-None-Match", format!("W/{etag}"))),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_MODIFIED,
+            "weak ETag must revalidate"
+        );
     }
 }

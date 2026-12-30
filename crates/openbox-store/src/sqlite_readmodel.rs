@@ -515,14 +515,19 @@ impl SqliteReadModel {
     }
 
     fn build_fts_query(raw: &str) -> Option<String> {
+        // FTS5's unicode61 tokenizer splits on every non-alphanumeric
+        // character, so "Half-Life" is indexed as "half" + "life" and
+        // "Baldur's" as "baldur" + "s". Deleting the punctuation instead
+        // ("halflife"*) matched nothing at all (RC-16).
+        const MAX_TERMS: usize = 16;
         let mut terms = Vec::new();
-        for tok in raw.split_whitespace() {
-            let clean: String = tok
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !clean.is_empty() {
-                terms.push(format!("\"{clean}\"*"));
+        for tok in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if tok.is_empty() {
+                continue;
+            }
+            terms.push(format!("\"{tok}\"*"));
+            if terms.len() >= MAX_TERMS {
+                break;
             }
         }
         if terms.is_empty() {
@@ -576,6 +581,8 @@ impl SqliteReadModel {
             if let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT raw_json FROM games
                  WHERE lower(name) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
+                    OR lower(genre) LIKE ?1 ESCAPE '\\' OR lower(platform) LIKE ?1 ESCAPE '\\'
+                    OR lower(developer) LIKE ?1 ESCAPE '\\' OR lower(description) LIKE ?1 ESCAPE '\\'
                  ORDER BY library_order, rowid
                  LIMIT ?2",
             ) && let Ok(rows) =
@@ -646,6 +653,51 @@ impl SqliteReadModel {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn search_matches_hyphenated_and_apostrophe_titles_and_genres() {
+        let dir = tempfile::tempdir().unwrap();
+        let rm = SqliteReadModel::new(dir.path().join("sqlite_readmodel.db"));
+        rm.set_enabled(true);
+        let state = json!({
+            "games": [
+                {
+                    "game_id": "g1",
+                    "name": "Half-Life 2",
+                    "title": "Half-Life 2",
+                    "genre": "Sci-Fi",
+                    "developer": "Valve",
+                },
+                {
+                    "game_id": "g2",
+                    "name": "Baldur's Gate 3",
+                    "title": "Baldur's Gate 3",
+                    "genre": "RPG",
+                    "developer": "Larian Studios",
+                },
+                {
+                    "game_id": "g3",
+                    "name": "Spider-Man",
+                    "title": "Spider-Man",
+                    "genre": "Action",
+                },
+            ]
+        });
+        rm.rebuild(&state, None).unwrap();
+        let ids = |rows: Vec<Value>| -> Vec<String> {
+            rows.iter()
+                .map(|g| g["game_id"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        assert_eq!(ids(rm.search("Half-Life", 10)), vec!["g1".to_owned()]);
+        assert_eq!(ids(rm.search("Baldur's Gate", 10)), vec!["g2".to_owned()]);
+        assert_eq!(ids(rm.search("Spider-Man", 10)), vec!["g3".to_owned()]);
+        // Genres, developers and descriptions are searchable too.
+        assert_eq!(ids(rm.search("Sci-Fi", 10)), vec!["g1".to_owned()]);
+        assert_eq!(ids(rm.search("Larian", 10)), vec!["g2".to_owned()]);
+        // Multi-word queries keep every term separate.
+        assert_eq!(ids(rm.search("Half-Life Valve", 10)), vec!["g1".to_owned()]);
+    }
 
     #[test]
     fn enabled_invalidate_is_fresh_status_and_schedule_do_not_block_during_rebuild() {

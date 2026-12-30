@@ -282,6 +282,39 @@ function prefersReducedMotion() {
   return reducedMotionQuery()?.matches ?? false;
 }
 
+/**
+ * Turn a local filesystem path into a `file:///` URI (FE-18).
+ *
+ * A path is not a URL. `file://${encodeURI(path)}` rejected every document in
+ * the reader: `C:\docs\a.pdf` parses as the URI scheme `c:`, and `encodeURI`
+ * leaves `#` and `?` literal, which truncate the path at the fragment/query.
+ * This keeps the drive letter, splits on both separators, and encodes one
+ * segment at a time. Returns '' for anything that is not absolute, so callers
+ * fall back instead of handing the shell a relative path.
+ *
+ * @param {string} target
+ * @returns {string}
+ */
+function localFileUri(target) {
+  const raw = String(target ?? '').trim();
+  if (!raw) return '';
+  if (/^file:\/\//i.test(raw)) return raw;
+  const slashed = raw.replace(/\\/g, '/');
+  if (slashed.startsWith('//')) {
+    // UNC share: \\server\share\file -> file://server/share/file
+    const [host, ...rest] = slashed.slice(2).split('/');
+    if (!host) return '';
+    return `file://${encodeURIComponent(host)}/${rest.map(encodeURIComponent).join('/')}`;
+  }
+  const drive = /^([a-zA-Z]):\//.exec(slashed);
+  if (drive) {
+    const segments = slashed.slice(3).split('/').filter(segment => segment !== '');
+    return `file:///${drive[1].toUpperCase()}:/${segments.map(encodeURIComponent).join('/')}`;
+  }
+  if (!slashed.startsWith('/')) return '';
+  return `file://${slashed.split('/').map(encodeURIComponent).join('/')}`;
+}
+
     const FONT_STACKS = {
       system: ['system-ui, sans-serif', 'system-ui, sans-serif'],
       serif: ['Georgia, "Times New Roman", serif', 'Georgia, "Times New Roman", serif'],
@@ -295,4 +328,4 @@ function prefersReducedMotion() {
       document.documentElement.style.setProperty('--font-heading-family', heading);
     }
 
-export { $, escapeHtml, motionMs, prefersReducedMotion, reducedMotionQuery, duration, formatBytes, defaultControllerMap, defaultBadges, artworkKinds, RATIO_BUCKETS, RATIO_REP, coverBucketOf, fact, gameLinks, HTTP_URL_RE, badge, apiPath, gameInstalled, recentActivityValue, sortGames, parseQueryTokens, advancedQueryMatches, trigramsOf, expandTrigrams, trigramScore, applyFontFamily };
+export { $, escapeHtml, motionMs, prefersReducedMotion, reducedMotionQuery, duration, formatBytes, defaultControllerMap, defaultBadges, artworkKinds, RATIO_BUCKETS, RATIO_REP, coverBucketOf, fact, gameLinks, HTTP_URL_RE, localFileUri, badge, apiPath, gameInstalled, recentActivityValue, sortGames, parseQueryTokens, advancedQueryMatches, trigramsOf, expandTrigrams, trigramScore, applyFontFamily };

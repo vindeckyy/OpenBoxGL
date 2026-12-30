@@ -135,6 +135,35 @@ class ClipRouteTests(unittest.TestCase):
         self.assertEqual(handler.responses[-1], (202, {"state": "queued", "job_id": "job-1", "game_id": "g1"}))
         render.assert_called_once()
 
+    def test_destination_failure_is_a_fallback_not_an_unbound_local(self):
+        """`_destination()` raising used to escape as UnboundLocalError (HTTP 500)."""
+        with mock.patch.object(clips, "_destination", side_effect=OSError("mkdir failed")):
+            self.assertIsNone(clips._capture_screenshot_clip("g1"))
+        # A capture failure after the path exists still cleans the empty file up.
+        with mock.patch.object(
+            clips, "_destination", return_value=self.media / "shot.png"
+        ), mock.patch.object(clips, "capture_screenshot", side_effect=RuntimeError("no display")):
+            self.assertIsNone(clips._capture_screenshot_clip("g1"))
+
+    def test_numeric_id_lookup_works_on_clips_and_reels(self):
+        """`?id=` was passed as `game_id`, so every numeric lookup raised 400."""
+        handler = Handler()
+        with mock.patch.object(clips, "load_state_view", return_value=self.state):
+            clips.clips_list(handler, SimpleNamespace(query="id=0"))
+            self.assertEqual(handler.responses[-1][1]["game_id"], "g1")
+            clips.clips_list(handler, SimpleNamespace(query="game_id=g1"))
+            self.assertEqual(handler.responses[-1][1]["game_id"], "g1")
+            with mock.patch.object(
+                clips, "build_reel_manifest", return_value={"format": 1, "inputs": []}
+            ) as manifest:
+                clips.reel_manifest(handler, SimpleNamespace(query="id=0"))
+            manifest.assert_called_once()
+            # An out-of-range numeric id is still a clean 400, not a crash.
+            with self.assertRaises(BadRequest):
+                clips.clips_list(handler, SimpleNamespace(query="id=99"))
+            with self.assertRaises(BadRequest):
+                clips.clips_list(handler, SimpleNamespace(query=""))
+
     def test_clip_paths_outside_the_media_root_are_not_public(self):
         with mock.patch.object(clips, "approved_media_path", side_effect=ValueError("outside")):
             self.assertIsNone(clips._public_clip({"path": "/etc/passwd"}))

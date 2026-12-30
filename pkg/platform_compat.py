@@ -464,8 +464,11 @@ def terminate_process(pid, *, force: bool = False) -> bool:
     if pid <= 1:
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
-        if not force and _windows_graceful_close(pid):
-            return True
+        # A graceful request never escalates to TerminateProcess: console games
+        # and emulators that ignore WM_CLOSE would die before flushing saves.
+        # `/T` stays off here so single-process termination keeps children.
+        if not force:
+            return _windows_graceful_close(pid, tree=False)
         return _windows_terminate_process(pid)
     else:  # pragma: no cover if IS_WINDOWS
         try:
@@ -581,19 +584,38 @@ def _coerce_pgid(value) -> int | None:
     return number if number > 1 else None
 
 
+def _own_process_group() -> int | None:
+    """Return OpenBox's own POSIX process group, or None off POSIX."""
+    if IS_WINDOWS:  # pragma: no cover - Windows has no process groups
+        return None
+    try:
+        return int(os.getpgrp())
+    except (AttributeError, OSError):  # pragma: no cover - defensive
+        return None
+
+
 def _group_target(pid: int, pgid=None) -> int | None:
     """Return the process group to signal for *pid*, or None when unsafe.
 
     An explicit ``pgid`` wins only when it is a usable group id; otherwise the
     group is derived from the process itself, falling back to the PID.
+
+    OpenBox's own process group is never returned. A tracked game started
+    without ``setsid`` shares the launcher's group, and ``killpg(getpgrp())``
+    on that group sends SIGTERM/SIGKILL/SIGSTOP to OpenBox itself: a self-kill
+    or a permanent freeze. Returning None makes every caller fall back to
+    ``os.kill(pid, ...)``, which still terminates the game.
     """
-    explicit = _coerce_pgid(pgid)
-    if explicit is not None:
-        return explicit
-    derived = process_group_id(pid)
-    if derived > 1:
-        return derived
-    return pid if pid > 1 else None
+    own = _own_process_group()
+    candidate = _coerce_pgid(pgid)
+    if candidate is None:
+        derived = process_group_id(pid)
+        candidate = derived if derived > 1 else None
+    if candidate is None:
+        return pid if pid > 1 else None
+    if own is not None and candidate == own:
+        return None
+    return candidate
 
 
 def process_group_id(pid) -> int:
@@ -1745,25 +1767,34 @@ def windows_registry_tree(root: str, path: str) -> dict[str, dict[str, str]]:  #
     hive = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE}.get(str(root).upper())
     if hive is None:
         return {}
+    # Both views are merged: 32-bit installers (GOG, EA, Ubisoft) write under
+    # WOW6432Node only, so returning after the 64-bit view lost every one of
+    # their games. 64-bit values win; the 32-bit view fills the gaps.
+    tree: dict[str, dict[str, str]] = {}
     for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
         try:
             with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view) as key:
-                tree: dict[str, dict[str, str]] = {}
                 for index in range(winreg.QueryInfoKey(key)[0]):
                     try:
                         name = winreg.EnumKey(key, index)
                         with winreg.OpenKey(key, name) as child:
                             values = {}
                             for value_index in range(winreg.QueryInfoKey(child)[1]):
-                                value_name, value_data, _kind = winreg.EnumValue(child, value_index)
+                                try:
+                                    value_name, value_data, _kind = winreg.EnumValue(
+                                        child, value_index
+                                    )
+                                except OSError:
+                                    continue
                                 values[str(value_name)] = os.path.expandvars(str(value_data))
-                            tree[str(name)] = values
+                            merged = tree.setdefault(str(name), {})
+                            for value_name, value in values.items():
+                                merged.setdefault(value_name, value)
                     except OSError:
                         continue
-                return tree
         except OSError:
             continue
-    return {}
+    return tree
 
 
 # ---------------------------------------------------------------------------
@@ -1858,10 +1889,13 @@ if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
         finally:
             _kernel32.CloseHandle(handle)
 
-    def _windows_graceful_close(pid: int) -> bool:
+    def _windows_graceful_close(pid: int, *, tree: bool = True) -> bool:
+        command = ["taskkill", "/PID", str(int(pid))]
+        if tree:
+            command.append("/T")
         try:
             result = subprocess.run(
-                ["taskkill", "/PID", str(int(pid)), "/T"],
+                command,
                 capture_output=True,
                 check=False,
                 timeout=TASKKILL_TIMEOUT_SECONDS,
@@ -1879,8 +1913,10 @@ if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
         return False
 
     def _windows_terminate_tree(pid: int, *, force: bool) -> bool:
-        if not force and _windows_graceful_close(pid):
-            return True
+        # Graceful means graceful: report the close request's result instead of
+        # escalating to `/F` behind the caller's back (RC-20).
+        if not force:
+            return _windows_graceful_close(pid, tree=True)
         try:
             result = subprocess.run(
                 ["taskkill", "/PID", str(int(pid)), "/T", "/F"],

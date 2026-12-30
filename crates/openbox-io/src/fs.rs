@@ -69,7 +69,7 @@ pub fn atomic_copy_stream<R: Read>(
     mut source: R,
     path: &Path,
     mode: u32,
-    max_bytes: Option<usize>,
+    max_bytes: Option<u64>,
 ) -> io::Result<PathBuf> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -82,13 +82,13 @@ pub fn atomic_copy_stream<R: Read>(
         .suffix(".tmp")
         .tempfile_in(parent)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut total: usize = 0;
+    let mut total: u64 = 0;
     loop {
         let n = source.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        total += n;
+        total += n as u64;
         if let Some(limit) = max_bytes
             && total > limit
         {

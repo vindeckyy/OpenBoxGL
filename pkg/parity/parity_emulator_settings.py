@@ -305,20 +305,34 @@ def _retroarch_settings(values, warnings):
     return settings
 
 
+# RetroArch separates several ``--appendconfig`` files with a pipe, not a comma:
+# a comma-delimited list makes it load neither file.
+APPENDCONFIG_DELIMITER = "|"
+
+
+def _merge_appendconfig(existing, path):
+    """Join ``existing`` and ``path`` the way RetroArch expects, without duplicates."""
+    parts = [part.strip() for part in str(existing or "").split(APPENDCONFIG_DELIMITER)]
+    if path in parts:
+        return APPENDCONFIG_DELIMITER.join(part for part in parts if part)
+    kept = [part for part in parts if part]
+    kept.append(path)
+    return APPENDCONFIG_DELIMITER.join(kept)
+
+
 def _attach_appendconfig(argv, config_path):
     path = str(config_path)
     updated = list(argv)
     for index, argument in enumerate(updated):
         if argument == "--appendconfig":
             if index + 1 < len(updated):
-                existing = str(updated[index + 1])
-                updated[index + 1] = f"{existing},{path}" if existing else path
+                updated[index + 1] = _merge_appendconfig(updated[index + 1], path)
             else:
                 updated.append(path)
             return updated
         if isinstance(argument, str) and argument.startswith("--appendconfig="):
             existing = argument.split("=", 1)[1]
-            updated[index] = f"--appendconfig={existing},{path}" if existing else f"--appendconfig={path}"
+            updated[index] = f"--appendconfig={_merge_appendconfig(existing, path)}"
             return updated
     index = _rom_index(updated)
     return list(updated[:index]) + ["--appendconfig", path] + list(updated[index:])

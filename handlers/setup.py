@@ -11,6 +11,7 @@ from pkg.parity.parity_setup_preview import (
     DEFAULT_ITEMS_LIMIT,
     MAX_ITEMS_LIMIT,
     apply_decisions,
+    attach_preview_job_id,
     commit_preview,
     compute_summary,
     create_preview_record,
@@ -125,10 +126,11 @@ class SetupHandlers:
             operation_type="setup.scan",
             input_data={"preview_id": preview["preview_id"]},
         )
-        preview = load_preview(preview["preview_id"], allow_expired=True)
-        preview["job_id"] = job["job_id"]
-        preview["state"] = _preview_state_for_job(job["job_id"])
-        save_preview(preview)
+        # Attach the job id to a fresh copy: rebuilding the document from a
+        # pre-submit snapshot could clobber a worker that already finished (RH-19).
+        preview = attach_preview_job_id(
+            preview["preview_id"], job["job_id"], _preview_state_for_job(job["job_id"])
+        )
         self.send_json(
             202,
             {
@@ -201,9 +203,9 @@ class SetupHandlers:
             operation_type="setup.revalidate",
             input_data={"preview_id": preview_id},
         )
-        updated = load_preview(preview_id, allow_expired=True)
-        updated["job_id"] = job["job_id"]
-        save_preview(updated)
+        updated = attach_preview_job_id(
+            preview_id, job["job_id"], _preview_state_for_job(job["job_id"])
+        )
         self.send_json(
             202,
             {

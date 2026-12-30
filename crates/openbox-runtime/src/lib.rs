@@ -250,6 +250,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhooks_deliver_when_published_from_an_os_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        let mut state = openbox_core::default_state();
+        state["settings"]["webhooks"] = json!([{
+            "id": "w1",
+            "url": "http://127.0.0.1:1/hook",
+            "enabled": true,
+            "events": ["session.stopped"],
+        }]);
+        app.store.save(&state).unwrap();
+
+        let publisher = std::sync::Arc::clone(&app);
+        let event_id = std::thread::spawn(move || {
+            // No Tokio runtime context on this thread, exactly like session
+            // finalization does it.
+            publisher.publish_webhook_event("session.stopped", &json!({"game_id": "g1"}))
+        })
+        .join()
+        .unwrap();
+        assert!(!event_id.is_empty());
+
+        // The delivery loop has to actually run: a dispatcher cached without a
+        // receiver never reports a result (RC-09).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let recorded = app
+                .load_state_view()
+                .ok()
+                .and_then(|st| {
+                    st.get("settings")?
+                        .get("webhooks")?
+                        .as_array()?
+                        .first()?
+                        .get("last_error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            if !recorded.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no webhook delivery result was recorded from an OS thread"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        app.shutdown_webhooks(std::time::Duration::from_secs(5))
+            .await;
+    }
+
+    #[tokio::test]
     async fn job_manager_replace_does_not_leak_and_auto_import_does_not_starve() {
         let dir = tempfile::tempdir().unwrap();
         let ops = std::sync::Arc::new(openbox_store::OperationService::new(dir.path()));

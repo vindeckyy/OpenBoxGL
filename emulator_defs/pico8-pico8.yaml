@@ -5,7 +5,10 @@ label: PICO-8
 platform: PICO-8
 extensions:
   - p8
-  - png
+  # Not a bare "png": the generic folder scan would then import every cover
+  # art, boxart and screenshot in a ROM tree as a PICO-8 cartridge. Exported
+  # cartridges are <name>.p8.png, and the matcher honours the whole suffix.
+  - p8.png
 native_exe: pico8
 native_exe_windows: pico8.exe
 # PICO-8 has no native macOS program; the fantasy console runs in a browser.

@@ -7,7 +7,12 @@
 # native-host-then-web-app fallback ladder, and every CLI flag is forwarded.
 # Windows PowerShell 5.1 compatible (no PowerShell 7-only syntax).
 
-[CmdletBinding()]
+# PositionalBinding is off on purpose: with the default, `$Share` implicitly
+# takes Position 0, so every positional argument -- `openbox.cmd --web`,
+# `openbox.cmd --play 42`, and a `openbox://launch/42` protocol activation --
+# bound to `$Share` and never reached `$Arguments`. The share dir is a named
+# parameter only (`-Share C:\custom`) and everything else is forwarded verbatim.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string] $Share,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -95,6 +100,10 @@ if ($script:ServerBin) {
     $env:OPENBOX_SERVER_BIN = $script:ServerBin
 }
 $env:OPENBOX_ROOT = $script:ShareDir
+# openbox-native.ps1 resolves the share dir from OPENBOX_SHARE and never from
+# OPENBOX_ROOT, so an explicit -Share only survives the hand-off if it is
+# exported here. Without this the native host silently used its own directory.
+$env:OPENBOX_SHARE = $script:ShareDir
 
 # ``--web`` skips the native host entirely and forwards the remaining flags.
 # Library maintenance runs headless: no native host, no window.

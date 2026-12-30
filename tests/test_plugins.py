@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -620,8 +621,55 @@ class pytest_raises:
         return issubclass(exc_type, self.exception)
 
 
+def test_remote_catalog_pin_matches_the_bundled_catalog():
+    """Online and offline users must see the same plugin catalog.
+
+    Both backends fetch a commit-pinned copy and verify it against
+    REMOTE_CATALOG_SHA256, and a successful fetch wins over the bundled file.
+    The pin spent several releases on commit 566f57e2, whose catalog held only
+    the legacy openbox.library-stats entry, so every online user saw one plugin
+    while offline users saw all three.
+    """
+    import re
+
+    from plugin_catalog import REMOTE_CATALOG
+    import plugin_catalog
+
+    root = Path(__file__).resolve().parent.parent
+    bundled = (root / "plugins" / "catalog.json").read_bytes()
+    digest = hashlib.sha256(bundled).hexdigest()
+
+    assert plugin_catalog.REMOTE_CATALOG_SHA256 == digest, (
+        "REMOTE_CATALOG_SHA256 must be sha256(plugins/catalog.json); "
+        "re-pin both backends when the bundled catalog changes"
+    )
+    assert re.search(r"/OpenBoxGL/[0-9a-f]{40}/plugins/catalog\.json$", REMOTE_CATALOG), REMOTE_CATALOG
+    assert "/master/" not in REMOTE_CATALOG
+
+    entries = load_local_catalog()
+    ids = {entry["id"] for entry in entries}
+    assert {"openbox.library-stats", "openbox.hello-palette", "openbox.sample-v2"} <= ids, ids
+    assert all(entry.get("api_version") == 2 for entry in entries), entries
+
+    # The Rust backend pins the same pair; a one-sided edit is the drift this
+    # guards against.
+    rust = (root / "crates" / "openbox-plugins" / "src" / "catalog.rs").read_text(encoding="utf-8")
+    assert f'"{digest}"' in rust, "the Rust catalog pin must equal the bundled digest"
+    rust_url = re.search(r'pub const REMOTE_CATALOG: &str = "([^"]+)"', rust)
+    assert rust_url and rust_url.group(1) == REMOTE_CATALOG, "both backends must pin the same URL"
+
+    # The gate that keeps this true on every run.
+    gate = subprocess.run(
+        [sys.executable, "-B", str(root / "scripts" / "check_plugin_catalog.py")],
+        capture_output=True, text=True, check=False,
+    )
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    print("  plugin catalog pin: ok")
+
+
 def main():
     test()
+    test_remote_catalog_pin_matches_the_bundled_catalog()
     test_sandbox_permission_denial_surfaces()
     test_sandbox_plugin_error_carries_plugin_id()
     test_sandbox_slow_plugin_warns()

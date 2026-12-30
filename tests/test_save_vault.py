@@ -112,6 +112,37 @@ class SaveVaultUnitTests(unittest.TestCase):
         with self.assertRaises(VaultSnapshotMissing):
             sv.diff_snapshot(self.data_dir, self.game, snap_id)
 
+    def test_shared_save_paths_match_by_resolved_identity(self):
+        """RC-18: `~/...`, trailing slashes and separator variants still match."""
+        variant = dict(self.game)
+        variant["save_paths"] = [str(self.save_dir), f"{self.shared_file}/"]
+        roots = sv.resolve_game_save_roots(variant, include_shared=False)
+        self.assertEqual(
+            [Path(root["path"]) for root in roots],
+            [self.save_dir.resolve()],
+            "a differently spelled shared root was copied per game",
+        )
+        # Manual snapshots still include it on request.
+        manual = sv.resolve_game_save_roots(variant, include_shared=True)
+        self.assertIn(self.shared_file.resolve(), [Path(root["path"]) for root in manual])
+
+    def test_scan_all_saves_preserves_the_shared_flag(self):
+        from pkg.parity import parity_saves
+
+        shared_path = str(self.shared_file)
+        with mock.patch.object(
+            parity_saves,
+            "discover_save_paths",
+            return_value=[{"path": shared_path, "shared": True, "emulator_id": "pcsx2"}],
+        ):
+            game = {"game_id": "g-ps2", "name": "PS2 Game", "platform": "PS2"}
+            found = parity_saves.scan_all_saves([game], home=self.tmp)
+        self.assertEqual(found[0], [shared_path])
+        self.assertTrue(
+            game["save_sources"][shared_path]["shared"],
+            "scan_all_saves dropped the shared flag, so Save Vault copies it per game",
+        )
+
     def test_auto_trigger_skips_shared_roots_and_retention_exempts_pre_restore(self):
         t0 = datetime(2026, 10, 2, 10, 0, tzinfo=timezone.utc)
         auto_snap = sv.create_snapshot(

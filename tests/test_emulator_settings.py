@@ -191,15 +191,38 @@ class RetroArchCommandTests(unittest.TestCase):
             state = state_with("retroarch")
             path = settings.retroarch_config_path(temporary, "Arcade")
             for argv, expected in (
+                # RetroArch delimits several --appendconfig files with a pipe, not a comma.
                 (["retroarch", "--appendconfig", "/tmp/old.cfg", "rom.zip"],
-                 ["retroarch", "--appendconfig", f"/tmp/old.cfg,{path}", "rom.zip"]),
+                 ["retroarch", "--appendconfig", f"/tmp/old.cfg|{path}", "rom.zip"]),
                 (["retroarch", "--appendconfig=/tmp/old.cfg", "rom.zip"],
-                 ["retroarch", f"--appendconfig=/tmp/old.cfg,{path}", "rom.zip"]),
+                 ["retroarch", f"--appendconfig=/tmp/old.cfg|{path}", "rom.zip"]),
             ):
                 result, _env, _meta = settings.apply_to_command(
                     "retroarch", "Arcade", argv, state, temporary
                 )
                 self.assertEqual(result, expected)
+
+    def test_appendconfig_is_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = state_with("retroarch")
+            path = settings.retroarch_config_path(temporary, "Arcade")
+            for argv in (
+                ["retroarch", "--appendconfig", f"/tmp/old.cfg|{path}", "rom.zip"],
+                ["retroarch", f"--appendconfig=/tmp/old.cfg|{path}", "rom.zip"],
+            ):
+                result, _env, _meta = settings.apply_to_command(
+                    "retroarch", "Arcade", argv, state, temporary
+                )
+                value = ""
+                for index, arg in enumerate(result):
+                    if arg == "--appendconfig" and index + 1 < len(result):
+                        value = result[index + 1]
+                        break
+                    if arg.startswith("--appendconfig="):
+                        value = arg.split("=", 1)[1]
+                        break
+                self.assertEqual(value.split("|").count(str(path)), 1, result)
+                self.assertEqual(len(value.split("|")), 2, result)
 
     def test_io_failure_returns_original_argv(self):
         with tempfile.TemporaryDirectory() as temporary:

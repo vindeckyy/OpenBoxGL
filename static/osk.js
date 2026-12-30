@@ -90,12 +90,24 @@ function renderOsk() {
   highlightOsk();
 }
 
+// FE-27: `<input type="number">` and `type="date"` throw
+// `DOMException: InvalidStateError` on a `selectionStart` read, so typing through
+// the on-screen keyboard into a numeric field killed the OSK mid-word. Read the
+// caret defensively and fall back to appending at the end.
+function oskSelection(input, value) {
+  try {
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    if (Number.isInteger(start) && Number.isInteger(end)) return { start, end };
+  } catch { /* non-text input: no selection API */ }
+  return { start: value.length, end: value.length };
+}
+
 function emitOskText(text) {
   const input = oskTarget;
   if (!input) return;
   const value = input.value || '';
-  const start = input.selectionStart ?? value.length;
-  const end = input.selectionEnd ?? value.length;
+  const { start, end } = oskSelection(input, value);
   input.value = value.slice(0, start) + text + value.slice(end);
   const caret = start + text.length;
   try { input.setSelectionRange(caret, caret); } catch { /* non-text input */ }
@@ -107,8 +119,7 @@ function backspaceOsk() {
   const input = oskTarget;
   if (!input) return;
   const value = input.value || '';
-  const start = input.selectionStart ?? value.length;
-  const end = input.selectionEnd ?? value.length;
+  const { start, end } = oskSelection(input, value);
   let next = start;
   if (start !== end) {
     input.value = value.slice(0, start) + value.slice(end);

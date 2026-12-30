@@ -218,6 +218,42 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(issubclass(upd.SignatureError, upd.DefinitionError))
 
 
+class FetchGuardTests(unittest.TestCase):
+    """PP-29: the fetch never leaves HTTPS or reaches a private address."""
+
+    def test_a_plain_http_url_is_refused(self):
+        with self.assertRaises(upd.DefinitionError):
+            upd._fetch("http://127.0.0.1/community-defs.tar.gz")
+
+    def test_a_private_address_is_refused(self):
+        with self.assertRaises(upd.DefinitionError):
+            upd._fetch("https://127.0.0.1/community-defs.tar.gz")
+
+    def test_the_real_fetch_uses_the_guarded_https_opener(self):
+        seen = {}
+
+        def fake_guarded(request, timeout=None, **kwargs):
+            seen["url"] = request.full_url
+            seen["kwargs"] = kwargs
+            return io.BytesIO(b"payload")
+
+        original_url = upd.assert_public_url
+        original_guarded = upd.guarded_urlopen
+        upd.assert_public_url = lambda url: url
+        upd.guarded_urlopen = fake_guarded
+        self.addCleanup(lambda: setattr(upd, "assert_public_url", original_url))
+        self.addCleanup(lambda: setattr(upd, "guarded_urlopen", original_guarded))
+
+        self.assertEqual(b"payload", upd._fetch("https://example.test/pack.tar.gz"))
+        self.assertEqual("https://example.test/pack.tar.gz", seen["url"])
+        self.assertTrue(seen["kwargs"].get("https_only"), "the guard must stay HTTPS-only")
+
+    def test_an_injected_opener_is_used_as_given(self):
+        # Tests and the diff oracle inject their own transport; the guard is
+        # only for the real network.
+        self.assertEqual(b"x", upd._fetch("http://127.0.0.1/x", opener=fake_opener({"x": b"x"})))
+
+
 class UnpublishedChannelTests(unittest.TestCase):
     """A fresh channel has no pack yet: that is a normal state the UI words gently, never a crash."""
 
@@ -360,6 +396,41 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((local / "other.yaml").is_file(), "the rest of the pack stays installed")
         # Rollback then only has to clear what the latest pack owns.
         self.assertEqual(["other.yaml"], upd.rollback(self.data)["removed"])
+
+    def test_a_ledger_name_outside_the_definition_folder_is_not_deleted(self):
+        """PP-29: a tampered ledger must not reach outside the definition folder."""
+        local = self.data / "emulator_defs"
+        local.mkdir(parents=True)
+        outside = self.data / "important.yaml"
+        outside.write_text(VALID_DEF, encoding="utf-8")
+        (local / "new-emu.yaml").write_text(VALID_DEF, encoding="utf-8")
+        (local / upd.STATE_FILE).write_text(
+            json.dumps({"version": "2.0.0", "installed": ["new-emu.yaml", "../../important.yaml"]}),
+            encoding="utf-8",
+        )
+
+        result = upd.rollback(self.data)
+
+        self.assertEqual(["new-emu.yaml"], result["removed"])
+        self.assertIn("../../important.yaml", result["skipped"])
+        self.assertTrue(outside.is_file(), "rollback escaped the definition folder")
+
+    def test_a_ledger_name_outside_the_definition_folder_is_not_retracted(self):
+        """PP-29: the same ledger also drives retraction during an install."""
+        local = self.data / "emulator_defs"
+        local.mkdir(parents=True)
+        outside = self.data / "important.yaml"
+        outside.write_text(VALID_DEF, encoding="utf-8")
+        (local / upd.STATE_FILE).write_text(
+            json.dumps({"version": "1.0.0", "installed": ["../../important.yaml"]}),
+            encoding="utf-8",
+        )
+
+        result = self._install({"new-emu.yaml": VALID_DEF}, version="2.0.0")
+
+        self.assertEqual([], result["removed"])
+        self.assertTrue(outside.is_file(), "retraction escaped the definition folder")
+        self.assertTrue((local / "new-emu.yaml").is_file())
 
     def test_retraction_never_deletes_a_user_file(self):
         # A name the user owns is not channel-owned, so a pack that omits it

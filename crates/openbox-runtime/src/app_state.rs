@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use openbox_platform::resolved_data_dir;
 use openbox_store::{
@@ -336,8 +336,14 @@ pub struct AppState {
     pub cache: Arc<CacheCoordinator>,
     pub media_probe: Arc<MediaProbeService>,
     pub webhooks: Mutex<Option<WebhookDispatcher>>,
+    /// Handle captured at startup so webhook deliveries can be spawned from
+    /// OS threads that have no Tokio runtime context of their own (RC-09).
+    rt_handle: Mutex<Option<tokio::runtime::Handle>>,
     pub startup_errors: Mutex<Vec<String>>,
     pub bound_port: AtomicU16,
+    /// Whether the shell is in Big Box mode. Per-instance so two servers (or two
+    /// tests) in one process cannot observe each other's mode (RH-25).
+    bigbox_entered: AtomicBool,
     pub shutdown_notify: Arc<Notify>,
     capture_before_hook: Mutex<Option<CaptureBeforeHook>>,
     sync_hook: Mutex<Option<PostCommitHook>>,
@@ -379,8 +385,10 @@ impl AppState {
             cache,
             media_probe,
             webhooks: Mutex::new(None),
+            rt_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             startup_errors: Mutex::new(Vec::new()),
             bound_port: AtomicU16::new(0),
+            bigbox_entered: AtomicBool::new(false),
             shutdown_notify: Arc::new(Notify::new()),
             capture_before_hook: Mutex::new(None),
             sync_hook: Mutex::new(None),
@@ -392,6 +400,16 @@ impl AppState {
 
     pub fn set_sync_hook(&self, hook: PostCommitHook) {
         *self.sync_hook.lock() = Some(hook);
+    }
+
+    /// Record the server's Tokio runtime so webhooks work from any thread.
+    pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        *self.rt_handle.lock() = Some(handle);
+    }
+
+    /// The runtime handle used to drive webhook deliveries, if one is known.
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.rt_handle.lock().clone()
     }
 
     pub fn set_sync_hooks(&self, capture_before: CaptureBeforeHook, post_commit: PostCommitHook) {
@@ -584,51 +602,74 @@ impl AppState {
         if configs.is_empty() {
             return event_id;
         }
+        // Without a runtime handle the delivery loop would be dropped on the
+        // floor, so never cache a dispatcher in that case: a later event from
+        // a thread that does have a runtime must still be delivered (RC-09).
+        let Some(handle) = self.runtime_handle() else {
+            tracing::debug!(
+                event = %event,
+                "webhook event skipped: no Tokio runtime handle for deliveries"
+            );
+            return event_id;
+        };
         let mut guard = self.webhooks.lock();
         let dispatcher = guard.get_or_insert_with(|| {
             let app = Arc::clone(self);
-            WebhookDispatcher::spawn(Arc::new(
-                move |webhook_id, _ev_id, status, error, sent_at, terminal| {
-                    let _ = app.transact_local_state(|st| {
-                        if let Some(hooks) = st
-                            .get_mut("settings")
-                            .and_then(|s| s.get_mut("webhooks"))
-                            .and_then(Value::as_array_mut)
-                        {
-                            for hook in hooks {
-                                if hook.get("id").and_then(Value::as_str)
-                                    == Some(webhook_id.as_str())
-                                    && let Some(obj) = hook.as_object_mut()
+            WebhookDispatcher::spawn(
+                Arc::new(
+                    move |webhook_id, _ev_id, status, error, sent_at, terminal| {
+                        let app = Arc::clone(&app);
+                        // Recording the outcome transacts the state store: a
+                        // cross-process file lock plus fsync. Never run that on a
+                        // Tokio worker thread.
+                        // Fire-and-forget; the join handle is intentionally unused.
+                        let _join = tokio::task::spawn_blocking(move || {
+                            let _ = app.transact_local_state(|st| {
+                                if let Some(hooks) = st
+                                    .get_mut("settings")
+                                    .and_then(|s| s.get_mut("webhooks"))
+                                    .and_then(Value::as_array_mut)
                                 {
-                                    obj.insert(
-                                        "last_status".into(),
-                                        status.map(Value::from).unwrap_or(Value::Null),
-                                    );
-                                    obj.insert("last_error".into(), Value::String(error.clone()));
-                                    if !sent_at.is_empty() {
-                                        obj.insert(
-                                            "last_sent_at".into(),
-                                            Value::String(sent_at.clone()),
-                                        );
+                                    for hook in hooks {
+                                        if hook.get("id").and_then(Value::as_str)
+                                            == Some(webhook_id.as_str())
+                                            && let Some(obj) = hook.as_object_mut()
+                                        {
+                                            obj.insert(
+                                                "last_status".into(),
+                                                status.map(Value::from).unwrap_or(Value::Null),
+                                            );
+                                            obj.insert(
+                                                "last_error".into(),
+                                                Value::String(error.clone()),
+                                            );
+                                            if !sent_at.is_empty() {
+                                                obj.insert(
+                                                    "last_sent_at".into(),
+                                                    Value::String(sent_at.clone()),
+                                                );
+                                            }
+                                            if terminal {
+                                                obj.insert(
+                                                    "last_delivery_at".into(),
+                                                    Value::String(if sent_at.is_empty() {
+                                                        jiff::Timestamp::now().to_string()
+                                                    } else {
+                                                        sent_at.clone()
+                                                    }),
+                                                );
+                                            }
+                                            break;
+                                        }
                                     }
-                                    if terminal {
-                                        obj.insert(
-                                            "last_delivery_at".into(),
-                                            Value::String(if sent_at.is_empty() {
-                                                jiff::Timestamp::now().to_string()
-                                            } else {
-                                                sent_at.clone()
-                                            }),
-                                        );
-                                    }
-                                    break;
                                 }
-                            }
-                        }
-                        Ok(())
-                    });
-                },
-            ))
+                                Ok(())
+                            });
+                        });
+                    },
+                ),
+                &handle,
+            )
         });
         dispatcher.enqueue(&configs, &envelope);
         event_id
@@ -653,5 +694,17 @@ impl AppState {
 
     pub fn set_port(&self, port: u16) {
         self.bound_port.store(port, Ordering::Release);
+    }
+
+    /// Enter Big Box mode, returning the previous state.
+    pub fn enter_bigbox(&self) -> bool {
+        self.bigbox_entered.swap(true, Ordering::AcqRel)
+    }
+
+    /// Leave Big Box mode. Returns `true` only for the traversal that actually
+    /// entered it, so `bigbox_shutdown_commands` never run for a client that never
+    /// entered (RH-25).
+    pub fn leave_bigbox(&self) -> bool {
+        self.bigbox_entered.swap(false, Ordering::AcqRel)
     }
 }

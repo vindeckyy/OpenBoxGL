@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use jiff::Timestamp;
 use openbox_core::ApiError;
 use openbox_io::{atomic_write_text, fsync_directory};
-use openbox_platform::user_symlink_component;
+use openbox_platform::{path_identity_fold, user_symlink_component};
 use openbox_runtime::ProcessRegistry;
 use parking_lot::ReentrantMutex;
 use regex::Regex;
@@ -274,12 +274,20 @@ fn safe_snapshot_dir(
     Ok(candidate)
 }
 
+fn shared_path_key(raw: &str) -> String {
+    // Compare shared paths by resolved identity, not raw text: configured
+    // `save_paths` may use `~`, trailing separators, or alternate Windows
+    // separators while `discover_save_paths` reports plain paths (RC-18).
+    let resolved = resolve_non_strict(&expand_user_path(raw));
+    path_identity_fold(&resolved.to_string_lossy())
+}
+
 fn shared_paths_for_game(game: &Value, home: Option<&Path>) -> HashSet<String> {
     let mut shared = HashSet::new();
     if let Some(sources) = game.get("save_sources").and_then(Value::as_object) {
         for (path, meta) in sources {
             if meta.get("shared").and_then(Value::as_bool).unwrap_or(false) {
-                shared.insert(path.clone());
+                shared.insert(shared_path_key(path));
             }
         }
     }
@@ -290,7 +298,7 @@ fn shared_paths_for_game(game: &Value, home: Option<&Path>) -> HashSet<String> {
             && let Some(p) = item.get("path").and_then(Value::as_str)
             && !p.is_empty()
         {
-            shared.insert(p.to_owned());
+            shared.insert(shared_path_key(p));
         }
     }
     shared
@@ -314,7 +322,8 @@ pub fn resolve_game_save_roots(
         for raw in configured {
             let text = raw.as_str().map(str::trim).unwrap_or("");
             if !text.is_empty() && seen_raw.insert(text.to_owned()) {
-                candidates.push((text.to_owned(), shared_set.contains(text)));
+                let is_shared = shared_set.contains(&shared_path_key(text));
+                candidates.push((text.to_owned(), is_shared));
             }
         }
     }
@@ -327,7 +336,7 @@ pub fn resolve_game_save_roots(
             .map(str::trim)
             .unwrap_or("");
         let is_shared = item.get("shared").and_then(Value::as_bool).unwrap_or(false)
-            || shared_set.contains(text);
+            || shared_set.contains(&shared_path_key(text));
         if text.is_empty() || is_shared || !seen_raw.insert(text.to_owned()) {
             continue;
         }

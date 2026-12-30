@@ -550,6 +550,43 @@ class HouseholdRecordTests(unittest.TestCase):
         self.assertFalse(stats_sharing_enabled(None))
         self.assertTrue(stats_sharing_enabled({"household_stats_sharing": True}))
 
+    def test_all_time_stats_ignore_unplayed_backlog(self):
+        games = [
+            {"game_id": "g1", "playtime_seconds": 120, "play_count": 2},
+            {"game_id": "g2", "playtime_seconds": 0, "play_count": 0},
+            {"game_id": "g3"},
+            {"game_id": "g4"},
+        ]
+        history = [{"game_id": "g1", "seconds": 60}]
+        stats = collect_stats(games, history, period="all_time")
+        self.assertEqual(stats["games_played"], 1)
+        self.assertEqual(stats["playtime_seconds"], 120)
+        self.assertEqual(stats["sessions"], 1)
+
+    def test_open_challenge_participants_accept_every_member(self):
+        # An explicit empty participant list means "open to every member", the
+        # same way a missing key does.  Peers and older imports sync it.
+        challenge = {
+            "challenge_id": "c1",
+            "title": "Open challenge",
+            "metric": "completions",
+            "target": 1,
+            "created_by": "a",
+            "status": "open",
+            "participant_ids": [],
+        }
+        result = make_challenge_result_record("c1", "m1", 1, device_id="a", completed=True,
+                                              completed_at="2026-01-05T00:00:00+00:00")
+        progress = challenge_progress(challenge, [result])
+        self.assertEqual(progress["current"], 1)
+        self.assertTrue(progress["completed"])
+        self.assertEqual(progress["winner"]["member_id"], "m1")
+
+        restricted = dict(challenge, participant_ids=["m2"])
+        progress = challenge_progress(restricted, [result])
+        self.assertEqual(progress["current"], 0)
+        self.assertFalse(progress["completed"])
+
     def test_stats_share_windows_use_activity_timestamps(self):
         games = [
             {

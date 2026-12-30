@@ -371,7 +371,14 @@ class ProcessProbeTests(unittest.TestCase):
 
     def test_group_target_prefers_an_explicit_pgid(self):
         self.assertEqual(pc._group_target(os.getpid(), pgid="4242"), 4242)
-        self.assertEqual(pc._group_target(os.getpid(), pgid="broken"), pc.process_group_id(os.getpid()))
+        # A broken pgid falls back to the derived group, and a derived group
+        # that is OpenBox's own is refused outright (self-kill hazard).
+        if pc.IS_WINDOWS:
+            self.assertEqual(
+                pc._group_target(os.getpid(), pgid="broken"), pc.process_group_id(os.getpid())
+            )
+        else:
+            self.assertIsNone(pc._group_target(os.getpid(), pgid="broken"))
 
     def test_group_target_never_returns_group_zero_or_one(self):
         """Group 0 is the caller's own group and group 1 is init.
@@ -389,7 +396,40 @@ class ProcessProbeTests(unittest.TestCase):
             target = pc._group_target(os.getpid(), pgid=pgid)
             self.assertNotIn(target, (0, 1), msg=f"pgid={pgid!r} produced {target!r}")
         self.assertEqual(pc._group_target(os.getpid(), pgid="4242"), 4242)
-        self.assertEqual(pc._group_target(os.getpid(), pgid=1), pc.process_group_id(os.getpid()))
+        if pc.IS_WINDOWS:
+            self.assertEqual(pc._group_target(os.getpid(), pgid=1), pc.process_group_id(os.getpid()))
+        else:
+            self.assertIsNone(pc._group_target(os.getpid(), pgid=1))
+
+    @unittest.skipIf(pc.IS_WINDOWS, "Windows has no process groups to share")
+    def test_group_target_refuses_openbox_own_process_group(self):
+        """A game in OpenBox's group must never resolve to killpg(getpgrp())."""
+        own_group = os.getpgrp()
+        # Our own pid, its derived group, and an explicit pgid all point at our
+        # group: signal only the pid instead of the whole launcher group.
+        for pgid in (None, own_group, str(own_group)):
+            target = pc._group_target(os.getpid(), pgid=pgid)
+            self.assertIsNone(target, msg=f"pgid={pgid!r} returned our own group")
+        self.assertIsNone(pc._group_target(1, pgid=own_group))
+
+    @unittest.skipIf(pc.IS_WINDOWS, "Windows has no process groups to share")
+    def test_terminate_process_tree_spares_a_child_in_our_own_group(self):
+        """A non-setsid child shares our group; killing it must not kill OpenBox."""
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.assertEqual(pc.process_group_id(child.pid), os.getpgrp())
+            self.assertIsNone(pc._group_target(child.pid))
+            self.assertTrue(pc.terminate_process_tree(child.pid, force=True))
+            self.assertTrue(_wait_dead(child))
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        # The hazard: killpg(our group) would have terminated this process too.
+        self.assertTrue(pc.process_alive(os.getpid()))
 
     def test_process_signals_refuse_the_init_process(self):
         self.assertFalse(pc.terminate_process(1))
@@ -811,6 +851,80 @@ class WindowsRegistryTreeTests(unittest.TestCase):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
             except OSError:
                 pass
+
+
+class WindowsRegistryViewMergeTests(unittest.TestCase):
+    """Both registry views are read: 32-bit GOG/EA/Ubisoft games live in WOW6432Node."""
+
+    @staticmethod
+    def _fake_winreg(views):
+        import types
+
+        key64 = 0x0100
+        key32 = 0x0200
+
+        class FakeKey:
+            def __init__(self, values, children=None):
+                self.values = values
+                self.children = children or {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        def open_key(key, path, reserved=0, access=0):
+            if isinstance(key, FakeKey):
+                if path not in key.children:
+                    raise OSError(2, "not found")
+                return FakeKey(key.children[path])
+            view = access & (key64 | key32)
+            if view not in views:
+                raise OSError(2, "not found")
+            return FakeKey({}, views[view])
+
+        return types.SimpleNamespace(
+            HKEY_CURRENT_USER=1,
+            HKEY_LOCAL_MACHINE=2,
+            KEY_READ=0x20019,
+            KEY_WOW64_64KEY=key64,
+            KEY_WOW64_32KEY=key32,
+            OpenKey=open_key,
+            QueryInfoKey=lambda key: (len(key.children), len(key.values), 0),
+            EnumKey=lambda key, index: sorted(key.children)[index],
+            EnumValue=lambda key, index: (*sorted(key.values.items())[index], 1),
+        )
+
+    def test_reads_both_views_instead_of_returning_after_the_64_bit_one(self):
+        fake = self._fake_winreg(
+            {
+                0x0100: {"Vendor": {"InstallDir": r"C:\Games\Vendor", "Shared": "64"}},
+                0x0200: {
+                    "Vendor": {"Shared": "32", "Extra": "32-only"},
+                    "Legacy": {"InstallDir": r"C:\Games\Legacy"},
+                },
+            }
+        )
+        with mock.patch.object(pc, "IS_WINDOWS", True), mock.patch.dict(
+            sys.modules, {"winreg": fake}
+        ):
+            tree = pc.windows_registry_tree("HKLM", r"Software\WOW6432Node\Vendor")
+        # 32-bit-only installers are no longer dropped.
+        self.assertEqual(tree["Legacy"]["InstallDir"], r"C:\Games\Legacy")
+        # 64-bit values win when both views define the same value...
+        self.assertEqual(tree["Vendor"]["Shared"], "64")
+        # ...and the 32-bit view still fills the gaps.
+        self.assertEqual(tree["Vendor"]["Extra"], "32-only")
+        self.assertEqual(tree["Vendor"]["InstallDir"], r"C:\Games\Vendor")
+
+    def test_falls_back_to_the_32_bit_view_when_64_bit_is_absent(self):
+        fake = self._fake_winreg({0x0200: {"Legacy": {"InstallDir": r"C:\Games\Legacy"}}})
+        with mock.patch.object(pc, "IS_WINDOWS", True), mock.patch.dict(
+            sys.modules, {"winreg": fake}
+        ):
+            tree = pc.windows_registry_tree("HKCU", r"Software\Vendor")
+        self.assertEqual(tree, {"Legacy": {"InstallDir": r"C:\Games\Legacy"}})
 
 
 class TimestampParseTests(unittest.TestCase):

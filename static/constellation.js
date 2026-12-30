@@ -200,6 +200,15 @@ import { AppState, api, media, notify } from './state.js';
     }
 
     function startSim() {
+      // FE-29: nothing to lay out. `k` below divides by the node count, so the
+      // empty case has to leave before the first step -- `Relayout` re-runs this
+      // against whatever `data` the last response left behind, including an empty
+      // one.
+      if (!data?.nodes?.length) {
+        stopSim();
+        if (canvas) draw();
+        return;
+      }
       palette = resolveColors();
       stopSim();
       const gen = simGen;
@@ -210,14 +219,24 @@ import { AppState, api, media, notify } from './state.js';
       const MAX_STEP = 24;
       function clampStep(fx, fy) {
         const len = Math.hypot(fx, fy);
-        if (len > MAX_STEP && len > 0) {
+        // FE-29: a NaN/Infinity force (0-area canvas, 0 nodes, a poisoned pair)
+        // used to pass straight through -- `len > MAX_STEP` is false for NaN --
+        // and wrote NaN into the node coordinates, after which every connected
+        // node vanished from the graph.
+        if (!Number.isFinite(len) || len <= 0) return [0, 0];
+        if (len > MAX_STEP) {
           const scale = MAX_STEP / len;
           return [fx * scale, fy * scale];
         }
         return [fx, fy];
       }
       let alpha = 1.0;
-      const k = Math.sqrt((canvas.width * canvas.height) / data.nodes.length) * 0.5;
+      // FE-29: `k` is a divisor in the edge-attraction step and a factor of the
+      // repulsion, so it must never be 0 or NaN. Both inputs are legitimately
+      // zero while the dialog is still laying out (hidden canvas) or when the
+      // library has no nodes at all.
+      const area = Math.max(1, Number(canvas.width) * Number(canvas.height) || 0);
+      const k = Math.max(1, Math.sqrt(area / Math.max(1, data.nodes.length)) * 0.5);
       const repel = k * k;
       // One physics step. Returns whether the layout is still settling.
       function step() {

@@ -127,6 +127,26 @@ const ALLOWED_BADGES: &[&str] = &[
 ];
 const BUILTIN_PROVIDERS: &[&str] = &["launchbox", "screenscraper", "igdb", "steamgriddb"];
 
+/// Settings owned by a dedicated route, which `POST /api/v2/settings` must never write.
+///
+/// `museum_kiosk_pin_hash` is a salted PBKDF2 digest produced by
+/// `POST /api/v2/arcade/kiosk/pin`; accepting a raw value here let any client blank or
+/// replace the museum kiosk PIN without knowing the current one (RH-17).
+const ROUTE_OWNED_SETTINGS: &[&str] = &["museum_kiosk_pin_hash"];
+
+/// Mirror the tray settings into `<data_dir>/native-host-flags`.
+///
+/// The native host reads this file before it has a token or a WebSocket, so `server.rs`
+/// publishes it at startup. A settings save has to refresh it as well, otherwise a tray
+/// toggle only takes effect after a restart (RH-17).
+fn publish_native_host_flags(app: &openbox_runtime::AppState, settings: &Map<String, Value>) {
+    let flag = |key: &str| i32::from(settings.get(key).and_then(Value::as_bool).unwrap_or(false));
+    let _ = openbox_store::secure_text_write(
+        &app.data_dir.join("native-host-flags"),
+        &format!("{} {}\n", flag("tray_enabled"), flag("minimize_to_tray")),
+    );
+}
+
 static KEY_SPEC_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:Ctrl|Alt|Shift)\+)*(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2])|Arrow(?:Left|Right|Up|Down)|Page(?:Up|Down)|Home|End|Enter|Escape|Space|Tab|Backspace|[A-Za-z0-9,./;'\[\]\\=-])$")
         .expect("valid key spec regex")
@@ -138,8 +158,12 @@ static CC_RE: LazyLock<Regex> =
 
 fn safe_int(val: Option<&Value>, default: i64, msg: &str) -> Result<i64, ApiError> {
     match val {
-        None | Some(Value::Null) | Some(Value::Array(_)) | Some(Value::Object(_)) => Ok(default),
-        Some(Value::Bool(_)) => Err(ApiError::bad_request(msg)),
+        None | Some(Value::Null) => Ok(default),
+        // A container or a flag is never numeric input: silently falling back to the
+        // default made a rejected save look successful (RH-18).
+        Some(Value::Array(_)) | Some(Value::Object(_)) | Some(Value::Bool(_)) => {
+            Err(ApiError::bad_request(msg))
+        }
         Some(Value::Number(n)) => n
             .as_i64()
             .or_else(|| n.as_f64().map(|f| f as i64))
@@ -152,15 +176,25 @@ fn safe_int(val: Option<&Value>, default: i64, msg: &str) -> Result<i64, ApiErro
 }
 
 fn safe_float(val: Option<&Value>, default: f64, msg: &str) -> Result<f64, ApiError> {
-    match val {
-        None | Some(Value::Null) | Some(Value::Array(_)) | Some(Value::Object(_)) => Ok(default),
-        Some(Value::Bool(_)) => Err(ApiError::bad_request(msg)),
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| ApiError::bad_request(msg)),
+    let parsed = match val {
+        None | Some(Value::Null) => return Ok(default),
+        // See `safe_int`: containers/booleans are a client error, not a reset.
+        Some(Value::Array(_)) | Some(Value::Object(_)) | Some(Value::Bool(_)) => {
+            return Err(ApiError::bad_request(msg));
+        }
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| ApiError::bad_request(msg))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<f64>()
-            .map_err(|_| ApiError::bad_request(msg)),
+            .map_err(|_| ApiError::bad_request(msg))?,
+    };
+    // `"inf"`/`"NaN"` parse happily but cannot round-trip through JSON: serde_json
+    // serializes them as `null`, and a literal `Infinity` in `library.json` breaks
+    // every strict JSON reader including this server's own startup (RH-18).
+    if !parsed.is_finite() {
+        return Err(ApiError::bad_request(msg));
     }
+    Ok(parsed)
 }
 
 fn clean_bool(merged: &Map<String, Value>, key: &str, default: bool) -> Result<bool, ApiError> {
@@ -1617,6 +1651,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 {
                     continue;
                 }
+                // Route-owned keys keep the stored value: writing them here would let a
+                // settings save replace the museum kiosk PIN hash (RH-17).
+                if ROUTE_OWNED_SETTINGS.contains(&k.as_str()) {
+                    continue;
+                }
                 merged.insert(k.clone(), v.clone());
             }
             let normalized = match clean_settings(&merged) {
@@ -1653,6 +1692,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .iter()
                 .filter(|(k, v)| {
                     known.contains(k.as_str())
+                        && !ROUTE_OWNED_SETTINGS.contains(&k.as_str())
                         && (!matches!(k.as_str(), "gameyfin_password" | "obs_websocket_password")
                             || !v.as_str().unwrap_or("").trim().is_empty())
                 })
@@ -1680,6 +1720,22 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(())
             }) {
                 Ok((committed, _)) => {
+                    // Native hosts read the tray mode from this file, so a tray toggle
+                    // must republish it instead of waiting for the next restart (RH-17).
+                    let tray_flag = |s: &Map<String, Value>, key: &str| {
+                        s.get(key).and_then(Value::as_bool).unwrap_or(false)
+                    };
+                    let committed_settings = committed
+                        .get("settings")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let tray_changed = ["tray_enabled", "minimize_to_tray"].iter().any(|key| {
+                        tray_flag(&existing, key) != tray_flag(&committed_settings, key)
+                    });
+                    if tray_changed {
+                        publish_native_host_flags(&ctx.app, &committed_settings);
+                    }
                     let pub_s = public_settings(&ctx.app, &committed);
                     Some(json_response(StatusCode::OK, &pub_s, ctx.instance))
                 }
@@ -2058,5 +2114,116 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             Some(json_response(StatusCode::OK, &enhanced, ctx.instance))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{publish_native_host_flags, safe_float, safe_int};
+
+    /// RH-18: non-finite floats and containers are client errors, not silent resets.
+    #[test]
+    fn numeric_settings_reject_non_finite_and_containers() {
+        for bad in ["inf", "-inf", "NaN", "infinity"] {
+            assert!(
+                safe_float(Some(&json!(bad)), 0.0, "bad float").is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(safe_float(Some(&json!([])), 0.0, "bad float").is_err());
+        assert!(safe_float(Some(&json!({})), 0.0, "bad float").is_err());
+        assert!(safe_float(Some(&json!(true)), 0.0, "bad float").is_err());
+        assert!(safe_int(Some(&json!([])), 0, "bad int").is_err());
+        assert!(safe_int(Some(&json!({})), 0, "bad int").is_err());
+
+        // Stored nulls and ordinary scalars keep working.
+        assert_eq!(safe_int(Some(&Value::Null), 7, "bad int").unwrap(), 7);
+        assert_eq!(safe_int(Some(&json!("12")), 0, "bad int").unwrap(), 12);
+        assert_eq!(safe_float(Some(&json!("1.5")), 0.0, "bad").unwrap(), 1.5);
+    }
+
+    /// RH-17: the tray mirror is what the native host reads, so a save must rewrite it.
+    #[test]
+    fn native_host_flags_follow_the_tray_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = openbox_runtime::AppState::new(
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            Some("token".to_owned()),
+        );
+        let mut settings = serde_json::Map::new();
+        settings.insert("tray_enabled".into(), json!(true));
+        settings.insert("minimize_to_tray".into(), json!(false));
+        publish_native_host_flags(&app, &settings);
+        let flags = std::fs::read_to_string(app.data_dir.join("native-host-flags")).unwrap();
+        assert_eq!(flags, "1 0\n");
+
+        settings.insert("minimize_to_tray".into(), json!(true));
+        publish_native_host_flags(&app, &settings);
+        let flags = std::fs::read_to_string(app.data_dir.join("native-host-flags")).unwrap();
+        assert_eq!(flags, "1 1\n");
+    }
+
+    /// RH-17: a settings save may not replace the museum kiosk PIN hash, and a tray
+    /// change must republish `native-host-flags` for the running native host.
+    #[tokio::test]
+    async fn settings_save_protects_the_kiosk_pin_and_republishes_tray_flags() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use http_body_util::BodyExt;
+        use openbox_core::default_state;
+        use tower::ServiceExt;
+
+        use crate::{HttpState, build_router};
+
+        const TOKEN: &str = "settings-token";
+        let dir = tempfile::tempdir().unwrap();
+        let app = openbox_runtime::AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let mut state = default_state();
+        state["settings"] = json!({
+            "museum_kiosk_pin_hash": "pbkdf2$keep-me",
+            "tray_enabled": false,
+            "minimize_to_tray": false,
+        });
+        app.store.save(&state).unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/settings")
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "museum_kiosk_pin_hash": "attacker",
+                    "tray_enabled": true,
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let response = build_router(HttpState::new(Arc::clone(&app), None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        let committed = app.load_state_view().unwrap();
+        assert_eq!(
+            committed["settings"]["museum_kiosk_pin_hash"],
+            json!("pbkdf2$keep-me"),
+            "the kiosk PIN hash is owned by /api/v2/arcade/kiosk/pin"
+        );
+        assert_eq!(committed["settings"]["tray_enabled"], json!(true));
+        let flags = std::fs::read_to_string(app.data_dir.join("native-host-flags")).unwrap();
+        assert_eq!(flags, "1 0\n");
     }
 }

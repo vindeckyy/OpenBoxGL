@@ -507,6 +507,76 @@ class RevertTests(unittest.TestCase):
         reverts = tm.list_events(state, kind="revert")
         self.assertEqual(reverts["total"], 1)
 
+    def test_undoing_an_edit_of_a_deleted_game_is_refused(self):
+        """PP-36: the plan rebuilt only the edited field, so applying it appended
+        a ghost row with no game_id, name, or library_sync_id and every later
+        stable_sync_key raised."""
+        state = self._journal()
+        edit_event = self._event_for(state, index=-1)
+        # Delete the game after the edit, exactly as the UI would.
+        _record(state, state["games"], [], 30)
+        state["games"] = []
+        with self.assertRaises(SyncValidationError) as ctx:
+            tm.plan_revert(state, event_id=edit_event["event_id"], undo=True)
+        self.assertIn("deleted game", str(ctx.exception))
+        self.assertEqual([], state["games"])
+        # The library still renders: no partial row reached the catalog.
+        self.assertEqual(state_token(state), state_token(state))
+
+    def test_undoing_a_delete_still_restores_the_game(self):
+        state = self._journal()
+        _record(state, state["games"], [], 30)
+        state["games"] = []
+        delete_event = self._event_for(state, index=-1)
+        self.assertTrue(delete_event.get("tombstone"))
+        plan = tm.plan_revert(state, event_id=delete_event["event_id"], undo=True)
+        result = tm.apply_revert(state, plan)
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["restored"])
+        self.assertEqual("Quake II", state["games"][0]["name"])
+        self.assertEqual("g1", state["games"][0]["game_id"])
+        self.assertEqual("game:g1", stable_sync_key(state["games"][0]))
+
+    def test_a_partial_undo_of_an_add_keeps_the_rest_of_the_game(self):
+        """PP-36: ``fields=[...]`` on an add undo deleted the whole record."""
+        state = {"games": [], "settings": {"library_journal_enabled": True}}
+        bootstrap_local_catalog(state, now=_ts(0))
+        state["games"] = [_game("Quake", "g1", genre="FPS")]
+        _record(state, [], state["games"], 10)
+        add_event = self._event_for(state)
+
+        plan = tm.plan_revert(state, event_id=add_event["event_id"], fields=["genre"], undo=True)
+        self.assertIsNotNone(plan["target_catalog"], "a field undo must not delete the game")
+        result = tm.apply_revert(state, plan)
+        self.assertTrue(result["changed"])
+        self.assertFalse(result["deleted"])
+        self.assertEqual(1, len(state["games"]))
+        self.assertEqual("Quake", state["games"][0]["name"])
+        self.assertNotIn("genre", state["games"][0])
+
+    def test_a_restored_verified_game_keeps_its_identity(self):
+        """PP-36: make_event adds the identity to the event copy only."""
+        state = {"games": [], "settings": {"library_journal_enabled": True}}
+        bootstrap_local_catalog(state, now=_ts(0))
+        game = _game("Verified", "", library_sync_id="steam-42")
+        state["games"] = [game]
+        _record(state, [], state["games"], 10)
+        add_event = self._event_for(state, key="verified:steam-42")
+
+        plan = tm.plan_revert(state, event_id=add_event["event_id"], undo=True)
+        result = tm.apply_revert(state, plan)
+        self.assertTrue(result["deleted"])
+        self.assertEqual([], state["games"])
+
+        # Undo the delete: the record comes back with the identity the key names.
+        delete_event = self._event_for(state, key="verified:steam-42", index=-1)
+        restore = tm.apply_revert(
+            state, tm.plan_revert(state, event_id=delete_event["event_id"], undo=True)
+        )
+        self.assertTrue(restore["changed"])
+        self.assertEqual("steam-42", state["games"][0]["library_sync_id"])
+        self.assertEqual("verified:steam-42", stable_sync_key(state["games"][0]))
+
     def test_apply_revert_stale_token_rejected(self):
         state = self._journal()
         event = self._event_for(state, index=0)

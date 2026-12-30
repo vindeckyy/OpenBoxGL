@@ -11,9 +11,13 @@ use url::Url;
 
 use crate::host::is_valid_plugin_id;
 
-pub const REMOTE_CATALOG: &str = "https://raw.githubusercontent.com/vindeckyy/OpenBoxGL/566f57e276cd5fffb587675c970bc86f50dfbccb/plugins/catalog.json";
+/// Pinned to the commit whose `plugins/catalog.json` is byte-for-byte the
+/// bundled file below, so a successful online fetch and the offline fallback
+/// serve the same three plugins. `scripts/check_plugin_catalog.py` fails the
+/// build when this digest and the bundled file disagree.
+pub const REMOTE_CATALOG: &str = "https://raw.githubusercontent.com/vindeckyy/OpenBoxGL/f872e8b1473123e77de42aeaf8c46739c392699e/plugins/catalog.json";
 pub const REMOTE_CATALOG_SHA256: &str =
-    "8569fa78415cdd5b0042cfef36ed8ef40fe9df5cea3f536f1c6e5d79f5d95a78";
+    "b44965328028a180c824abed25cd1a92005f0f8f12eb88df780500d8832352ef";
 const BUNDLED_CATALOG_JSON: &str = include_str!("../../../plugins/catalog.json");
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -205,4 +209,44 @@ pub fn download_plugin_package(entry: &Value, dest_dir: &Path) -> Result<PathBuf
     };
     block_on_io(async { download_file(&url, &archive, &opts).await }).map_err(|e| e.to_string())?;
     Ok(archive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pin must describe the bundled catalog, or an online user sees a
+    /// different plugin set than an offline one: a successful fetch wins, and
+    /// the pin spent several releases on a commit whose catalog still listed
+    /// only the legacy `openbox.library-stats` entry.
+    #[test]
+    fn the_remote_catalog_pin_matches_the_bundled_catalog() {
+        let bundled = BUNDLED_CATALOG_JSON.as_bytes();
+        let digest = hex::encode(Sha256::digest(bundled));
+        assert_eq!(
+            digest, REMOTE_CATALOG_SHA256,
+            "re-pin REMOTE_CATALOG and REMOTE_CATALOG_SHA256 in both backends"
+        );
+        let pinned = REMOTE_CATALOG.split('/').nth(5).unwrap_or_default();
+        assert_eq!(
+            pinned.len(),
+            40,
+            "the URL must pin a commit: {REMOTE_CATALOG}"
+        );
+        assert!(!REMOTE_CATALOG.contains("/master/"));
+
+        let parsed = serde_json::from_str::<Value>(BUNDLED_CATALOG_JSON).expect("bundled catalog");
+        let entries = validate_catalog(&parsed).expect("valid catalog");
+        let ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains(&"openbox.hello-palette"), "{ids:?}");
+        assert!(ids.contains(&"openbox.sample-v2"), "{ids:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.get("api_version").and_then(Value::as_u64) == Some(2))
+        );
+    }
 }

@@ -183,6 +183,14 @@ GAMEYFIN_PASSWORD_REQUIRED_MESSAGE = (
     "Re-enter the Gameyfin password to test a different server or account."
 )
 
+# Fields a `/gameyfin/test` payload may override; anything else stays as saved.
+GAMEYFIN_TEST_KEYS = (
+    "gameyfin_url",
+    "gameyfin_username",
+    "gameyfin_password",
+    "gameyfin_provider",
+)
+
 
 def gameyfin_test_settings(settings, payload):
     """Merge a Gameyfin test payload over the saved settings.
@@ -204,6 +212,10 @@ def gameyfin_test_settings(settings, payload):
         if not same_origin or target_user != stored_user:
             raise GameyfinPasswordRequired(GAMEYFIN_PASSWORD_REQUIRED_MESSAGE)
     for key, value in supplied.items():
+        # A connection test only ever overrides the connection fields; arbitrary
+        # keys used to be merged into the settings dict the client is built from.
+        if key not in GAMEYFIN_TEST_KEYS:
+            continue
         if key == "gameyfin_password" and not str(value or "").strip():
             continue
         merged[key] = value

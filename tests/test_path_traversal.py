@@ -218,7 +218,7 @@ class HighScoreRestorePathTests(unittest.TestCase):
     def _bundle(self, directory: Path) -> tuple[Path, Path]:
         bundle = directory / "bundle"
         bundle.mkdir(parents=True, exist_ok=True)
-        payload = bundle / "highscores.dat"
+        payload = bundle / "highscores.hi"
         payload.write_bytes(b"scores")
         return bundle, payload
 
@@ -259,7 +259,7 @@ class HighScoreRestorePathTests(unittest.TestCase):
             self.assertEqual(len(restored), 1)
             target = Path(restored[0])
             self.assertTrue(target.is_file())
-            self.assertEqual(target.name, "Game (Disc 1)-highscores.dat")
+            self.assertEqual(target.name, "Game (Disc 1)-highscores.hi")
             self.assertEqual(
                 target.parent.resolve(),
                 Path(integrations.mame_highscore_path(home)).resolve(),

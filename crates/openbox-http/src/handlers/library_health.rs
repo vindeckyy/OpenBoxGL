@@ -657,9 +657,20 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .map(Vec::len)
                 .unwrap_or(0);
             let cache = get_health_cache(&state);
+            // `scanned` is a cache-completeness flag, not a "found problems"
+            // flag: a 100%-score library caches `deductions: []`, and a cache
+            // with pending dirty ids is stale even when it still holds a list.
+            let dirty = cache
+                .get("dirty_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || cache
+                    .get("full_rescan_needed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let (mut deductions, scanned) = if let Some(deds) =
                 cache.get("deductions").and_then(Value::as_array)
-                && !deds.is_empty()
+                && !dirty
                 && cache.get("game_count").and_then(Value::as_u64) == Some(games_len as u64)
             {
                 (deds.clone(), true)
@@ -1556,24 +1567,31 @@ fn find_hygiene_batch(app: &AppState, job_id: &str) -> Option<String> {
     if job_id.is_empty() {
         return None;
     }
+    // `JobManager` merges a worker's result into the job record at the top
+    // level, so `job["batch_id"]` is where it lives; the nested spelling is
+    // kept as a fallback for readers that wrap it themselves.
+    let batch_of = |job: &Value| -> Option<String> {
+        job.get("batch_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                job.get("result")
+                    .and_then(|r| r.get("batch_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+    };
     for job in app.jobs.snapshots().values() {
         if job.get("job_id").and_then(Value::as_str) == Some(job_id)
-            && let Some(bid) = job
-                .get("result")
-                .and_then(|r| r.get("batch_id"))
-                .and_then(Value::as_str)
+            && let Some(bid) = batch_of(job)
         {
-            return Some(bid.to_owned());
+            return Some(bid);
         }
     }
     for job in app.jobs.history(50) {
         if job.get("job_id").and_then(Value::as_str) == Some(job_id)
-            && let Some(bid) = job
-                .get("result")
-                .and_then(|r| r.get("batch_id"))
-                .and_then(Value::as_str)
+            && let Some(bid) = batch_of(&job)
         {
-            return Some(bid.to_owned());
+            return Some(bid);
         }
     }
     None

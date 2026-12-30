@@ -1879,6 +1879,36 @@
         "x-openbox-schema": "untyped"
       }
     },
+    "/api/v2/bigbox/music": {
+      "get": {
+        "operationId": "get_api_v2_bigbox_music",
+        "summary": "GET /api/v2/bigbox/music",
+        "tags": [
+          "bigbox"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
     "/api/v2/bigbox/startup-video": {
       "get": {
         "operationId": "get_api_v2_bigbox_startup_video",

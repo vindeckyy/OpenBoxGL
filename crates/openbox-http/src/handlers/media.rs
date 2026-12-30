@@ -49,6 +49,22 @@ static BADGE_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^A-Za-z0
 
 const BULK_MEDIA_BATCH_THRESHOLD: usize = 25;
 
+/// Fields a slow download actually produced, i.e. the keys that differ from the
+/// snapshot taken before the network I/O started.
+///
+/// These routes clone the whole game, spend seconds to minutes downloading, and used
+/// to write every key of that clone back — silently reverting concurrent edits
+/// (`favorite`, `progress`, `notes`, `playtime_seconds`, `tags`, …) (RH-23).
+fn changed_game_fields(target: &Map<String, Value>, original: &Value) -> Map<String, Value> {
+    let mut changed = Map::new();
+    for (key, value) in target {
+        if original.get(key) != Some(value) {
+            changed.insert(key.clone(), value.clone());
+        }
+    }
+    changed
+}
+
 const AUDIT_FIELDS: &[&str] = &[
     "cover",
     "background",
@@ -715,6 +731,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if !path.is_empty() {
                 record_media_manifest(&ctx.app, Path::new(&path), "steam-trailer");
             }
+            let changed = changed_game_fields(&target, &state["games"][idx]);
             if let Err(e) = ctx.app.transact_state(|st| {
                 if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
                     && let Some(g) = games
@@ -722,7 +739,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
                     && let Some(m) = g.as_object_mut()
                 {
-                    for (k, v) in &target {
+                    for (k, v) in &changed {
                         m.insert(k.clone(), v.clone());
                     }
                 }
@@ -759,6 +776,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let changed = changed_game_fields(&target, &state["games"][idx]);
             if let Err(e) = ctx.app.transact_state(|st| {
                 if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
                     && let Some(g) = games
@@ -766,7 +784,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
                     && let Some(m) = g.as_object_mut()
                 {
-                    for (k, v) in &target {
+                    for (k, v) in &changed {
                         m.insert(k.clone(), v.clone());
                     }
                 }
@@ -1174,12 +1192,16 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if queued > 0 {
                 start_media_queue_worker(Arc::clone(&ctx.app));
             }
+            let previous_job;
             let (completed_ids, failed_ids) = {
                 let mut job = MEDIA_JOB.lock();
                 if job.get("state").and_then(Value::as_str) == Some("running") {
                     let cur = Value::Object(job.clone());
                     return Some(json_response(StatusCode::OK, &cur, ctx.instance));
                 }
+                // Keep the finished panel so a rejected `jobs.submit` can restore it
+                // instead of leaving `MEDIA_JOB` wedged on "running" (RH-22).
+                previous_job = job.clone();
                 let comp: Vec<String> = if retry_failed {
                     job.get("completed_game_ids")
                         .and_then(Value::as_array)
@@ -1216,7 +1238,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
 
             let app = Arc::clone(&ctx.app);
-            let _ = ctx
+            let submitted = ctx
                 .app
                 .jobs
                 .submit("media-bulk", false, None, None, move |jctx| {
@@ -1438,6 +1460,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     );
                     Ok(json!({"state": final_state, "updated": updated_count}))
                 });
+            if let Err(err) = submitted {
+                // A busy queue used to be swallowed: the caller got 202 while the
+                // panel stayed "running" forever and blocked every later bulk
+                // download until a restart (RH-22).
+                let mut job = MEDIA_JOB.lock();
+                *job = previous_job;
+                job.insert("state".into(), Value::String("error".to_owned()));
+                job.insert("errors".into(), json!([err.clone()]));
+                drop(job);
+                return Some(api_error_response(
+                    &ApiError::job_state_conflict(err),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             Some(json_response(
                 StatusCode::ACCEPTED,
                 &json!({"state": "running", "queued": queued}),
@@ -1504,5 +1541,50 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::changed_game_fields;
+
+    /// RH-23: a slow download may only write back the fields it produced, so a
+    /// concurrent `favorite`/`progress`/`notes` edit survives.
+    #[test]
+    fn changed_game_fields_returns_only_downloaded_keys() {
+        // The handler clones the record, downloads, then diffs against that snapshot.
+        let original = json!({
+            "game_id": "game-1",
+            "name": "Doom",
+            "favorite": true,
+            "progress": "Playing",
+            "video_trailer": "",
+        });
+        let mut target = original.as_object().cloned().unwrap_or_default();
+        target.insert("video_trailer".into(), json!("/media/doom/trailer.mp4"));
+
+        let changed = changed_game_fields(&target, &original);
+        assert_eq!(
+            changed,
+            json!({"video_trailer": "/media/doom/trailer.mp4"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            "only the downloaded field is written back; editing nothing else"
+        );
+        for untouched in ["game_id", "name", "favorite", "progress"] {
+            assert!(!changed.contains_key(untouched));
+        }
+        assert_eq!(original["favorite"], Value::Bool(true));
+    }
+
+    #[test]
+    fn changed_game_fields_is_empty_without_a_change() {
+        let mut target = Map::new();
+        target.insert("cover".into(), json!("/media/cover.png"));
+        let original = json!({"cover": "/media/cover.png"});
+        assert!(changed_game_fields(&target, &original).is_empty());
     }
 }

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
 from pkg.parity.parity_library_sync import (
+    MAX_EVENT_BYTES,
     SYNC_DIRECTORY,
     SyncFolderError,
     SyncStaleError,
@@ -451,12 +452,150 @@ class LibrarySyncTests(unittest.TestCase):
                 read_events(directory)
             self.assertEqual(bad.read_text(encoding="utf-8"), "not json")
 
+    def test_a_symlinked_event_file_is_refused_not_read(self):
+        """PP-34: a link to /dev/zero reports size 0 and reads forever."""
+        event = make_event(device_id="a", sequence=1, sync_key="game:g1", catalog={"game_id": "g1"})
+        with tempfile.TemporaryDirectory() as directory:
+            target = write_event(directory, event)
+            # A link to a device is the OOM route; a link to a real file is the
+            # containment route. Both must be refused.
+            link = target.parent / f"{'a' * 64}.json"
+            link.symlink_to("/dev/zero")
+            with self.assertRaises(SyncValidationError):
+                read_events(directory)
+            self.assertTrue(link.is_symlink(), "the source link is left intact")
+            link.unlink()
+
+            real = target.parent / "real.json"
+            real.write_text('{"not": "an event"}', encoding="utf-8")
+            link.symlink_to(real)
+            with self.assertRaises(SyncValidationError):
+                read_events(directory)
+            link.unlink()
+
+    def test_a_symlinked_event_directory_is_refused(self):
+        event = make_event(device_id="a", sequence=1, sync_key="game:g1", catalog={"game_id": "g1"})
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
+            target = write_event(directory, event)
+            events_dir = target.parent
+            moved = Path(elsewhere) / "events"
+            events_dir.rename(moved)
+            events_dir.symlink_to(moved)
+            with self.assertRaises(SyncFolderError):
+                read_events(directory)
+
+    def test_a_symlinked_event_target_is_never_published_through(self):
+        event = make_event(device_id="a", sequence=1, sync_key="game:g1", catalog={"game_id": "g1"})
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
+            target = write_event(directory, event)
+            outside = Path(elsewhere) / "outside.json"
+            outside.write_text("{}", encoding="utf-8")
+            target.unlink()
+            target.symlink_to(outside)
+            with self.assertRaises(SyncValidationError):
+                write_event(directory, event)
+            self.assertEqual("{}", outside.read_text(encoding="utf-8"))
+
+    def test_an_oversized_event_file_is_refused(self):
+        event = make_event(device_id="a", sequence=1, sync_key="game:g1", catalog={"game_id": "g1"})
+        with tempfile.TemporaryDirectory() as directory:
+            target = write_event(directory, event)
+            big = target.parent / f"{'b' * 64}.json"
+            big.write_text("x" * (MAX_EVENT_BYTES + 1), encoding="utf-8")
+            with self.assertRaises(SyncValidationError) as ctx:
+                read_events(directory)
+            self.assertIn("too large", str(ctx.exception))
+
     def test_validation_rejects_missing_parent_duplicate_and_missing_folder(self):
         event = make_event(device_id="a", sequence=1, sync_key="game:g1", parents=["0" * 64], catalog={"game_id": "g1"})
         with self.assertRaises(SyncValidationError):
             validate_event_set([event])
         with self.assertRaises(SyncFolderError):
             read_events(Path(tempfile.gettempdir()) / "openbox-sync-folder-does-not-exist")
+
+    def test_bootstrap_publishes_games_the_journal_never_saw(self):
+        """PP-38: a non-empty journal short-circuited the bootstrap, so every
+        game that predated journaling was silently never published."""
+        games = [game(f"Game {index}", game_id=f"g{index}") for index in range(5)]
+        state = {"games": games, "settings": {}}
+        bootstrap_local_catalog(state, now="2026-01-01T00:00:00+00:00", device="device-a")
+        self.assertEqual(len(state["library_sync"]["events"]), 5)
+
+        # A v6 migration: games exist, the marker is unset, and one edit already
+        # produced a journal event of its own.
+        migrated = copy.deepcopy(state)
+        migrated["games"] = games + [game("New", game_id="g9")]
+        record_local_changes(
+            migrated,
+            [game("New", game_id="g9")],
+            [game("New II", game_id="g9")],
+            now="2026-01-01T00:00:05+00:00",
+            device="device-a",
+        )
+        migrated["games"] = [game(f"Game {index}", game_id=f"g{index}") for index in range(5)] + [
+            game("New II", game_id="g9")
+        ]
+        migrated["library_sync"].pop("catalog_bootstrapped", None)
+        before = len(migrated["library_sync"]["events"])
+
+        result = bootstrap_local_catalog(migrated, now="2026-01-01T00:00:09+00:00", device="device-a")
+
+        self.assertTrue(migrated["library_sync"]["catalog_bootstrapped"])
+        self.assertEqual(result["changed"], 0, "a fully journalled library needs no new events")
+        self.assertEqual(len(migrated["library_sync"]["events"]), before)
+        self.assertEqual(
+            set(migrated["library_sync"]["heads"]),
+            {f"game:g{index}" for index in range(5)} | {"game:g9"},
+        )
+
+    def test_bootstrap_adds_the_events_a_partial_journal_missed(self):
+        """PP-38: only the un-journaled games get an initial event."""
+        games = [game("Journalled", game_id="g1"), game("Silent", game_id="g2")]
+        state = {"games": [games[0]], "settings": {}}
+        bootstrap_local_catalog(state, now="2026-01-01T00:00:00+00:00", device="device-a")
+
+        # A library migrated from v6: one journalled game, one new game, no marker.
+        state["games"] = games
+        state["library_sync"].pop("catalog_bootstrapped", None)
+        result = bootstrap_local_catalog(state, now="2026-01-01T00:00:05+00:00", device="device-a")
+
+        self.assertEqual(result["changed"], 1)
+        self.assertIn("game:g2", state["library_sync"]["heads"])
+        self.assertTrue(state["library_sync"]["catalog_bootstrapped"])
+
+    def test_a_long_event_chain_does_not_recurse(self):
+        """PP-37: the DAG walk was recursive and MAX_EVENTS allows 50,000 links."""
+        chain = []
+        parents = []
+        for sequence in range(1, 501):
+            event = make_event(
+                device_id="a", sequence=sequence, sync_key="game:g1",
+                parents=list(parents), catalog={"game_id": "g1", "name": f"V{sequence}"},
+            )
+            chain.append(event)
+            parents = [event["event_id"]]
+
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(120)
+        try:
+            # A recursive walk blows the stack here; an explicit stack does not.
+            self.assertEqual(len(validate_event_set(chain)), 500)
+        finally:
+            sys.setrecursionlimit(limit)
+
+    def test_a_tampered_ancestry_is_refused(self):
+        # A true cycle cannot survive content addressing (an event's ID hashes
+        # its parents), so a rewritten ancestry is caught by the hash check. The
+        # walk's own cycle guard stays as defence in depth.
+        first = make_event(device_id="a", sequence=1, sync_key="game:g1", catalog={"game_id": "g1"})
+        second = make_event(
+            device_id="b", sequence=2, sync_key="game:g1",
+            parents=[first["event_id"]], catalog={"game_id": "g1", "name": "B"},
+        )
+        looped_first = copy.deepcopy(first)
+        looped_first["parents"] = [second["event_id"]]
+        with self.assertRaises(SyncValidationError):
+            validate_event_set([looped_first, second])
 
     def test_catalog_and_event_validation_limits(self):
         with self.assertRaises(SyncValidationError):

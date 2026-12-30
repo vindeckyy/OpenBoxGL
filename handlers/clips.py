@@ -156,12 +156,17 @@ def _copy_clip(source, stable_id, *, settings=None):
 
 
 def _capture_screenshot_clip(stable_id):
+    # ``destination`` must exist before the ``try``: if ``_destination`` raises
+    # (mkdir failure, symlinked clip dir) the cleanup path referenced an unbound
+    # local and the route answered 500 UnboundLocalError instead of falling back.
+    destination = None
     try:
         destination = _destination(stable_id, ".png")
         return str(capture_screenshot(destination))
     except (OSError, RuntimeError, ValueError):
         try:
-            destination.unlink(missing_ok=True)
+            if destination is not None:
+                destination.unlink(missing_ok=True)
         except OSError:
             pass
         return None
@@ -186,6 +191,21 @@ def _public_clip(value):
     return result
 
 
+def _query_game(state, query):
+    """Resolve ``?game_id=``/``?id=`` without collapsing one into the other.
+
+    Passing the numeric ``id`` under the ``game_id`` key made every numeric
+    lookup fail ("?id=0" -> 400) because a stable ID never parses as an index.
+    """
+    return _game(
+        state,
+        {
+            "game_id": (query.get("game_id", [""])[0] or ""),
+            "id": (query.get("id", [""])[0] or ""),
+        },
+    )
+
+
 def _clips_for_game(game):
     values = game.get("clips", []) if isinstance(game, dict) else []
     if not isinstance(values, list):
@@ -197,7 +217,7 @@ def _clips_for_game(game):
 def clips_list(handler, parsed):
     query = parse_qs(parsed.query or "")
     state = load_state_view()
-    game = _game(state, {"game_id": (query.get("game_id", [""])[0] or query.get("id", [""])[0])})
+    game = _query_game(state, query)
     clips = _clips_for_game(game)
     handler.send_json(200, {"game_id": _stable_id(game), "clips": clips, "total": len(clips)})
 
@@ -262,7 +282,7 @@ def capture_clip(handler, payload):
 def reel_manifest(handler, parsed):
     query = parse_qs(parsed.query or "")
     state = load_state_view()
-    game = _game(state, {"game_id": (query.get("game_id", [""])[0] or query.get("id", [""])[0])})
+    game = _query_game(state, query)
     manifest = build_reel_manifest(game=game)
     handler.send_json(200, manifest)
 

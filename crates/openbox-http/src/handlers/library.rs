@@ -54,6 +54,26 @@ static ENV_KEY_RE: LazyLock<Regex> =
 static DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("valid date regex"));
 
+/// Unicode-aware case folding for the library search fallback.
+///
+/// Python's `/api/v2/library/search` matches with `str.casefold()`, which is not the
+/// same as `to_lowercase()`: `ß` folds to `ss`, so searching "strasse" must find
+/// "Straße" on both backends (RH-26).
+fn casefold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.to_lowercase().chars() {
+        match ch {
+            // `to_lowercase` already folds capital ẞ (U+1E9E) down to ß (U+00DF).
+            '\u{00df}' => out.push_str("ss"),
+            // Greek final sigma folds to sigma.
+            '\u{03c2}' => out.push('\u{03c3}'),
+            '\u{0149}' => out.push_str("\u{02bc}n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn allowed_progress(state: &Value) -> HashSet<String> {
     state
         .get("settings")
@@ -144,18 +164,62 @@ fn validate_media_fields(
     Ok(())
 }
 
+/// `FIELDS` entries that hold a boolean flag rather than display text.
+///
+/// They are read back with `Value::as_bool()` (doctor, library health, sync) and by
+/// truthiness in query filters, so storing them as the strings `"True"`/`"False"` made
+/// `manual_entry: false` read as a shelf entry (RH-14).
+const FLAG_FIELDS: &[&str] = &["manual_entry", "owned", "store_catalog", "store_installed"];
+
+/// Coerce a client-supplied flag value to a real boolean.
+///
+/// Returns `None` for values that cannot be interpreted as a flag (arrays/objects or
+/// unrecognised strings) so the caller can leave the stored value untouched instead of
+/// persisting junk.
+fn clean_flag_value(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Null => Some(false),
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "0" | "no" | "off" => Some(false),
+            "true" | "1" | "yes" | "on" => Some(true),
+            _ => None,
+        },
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
 fn clean_game_fields(
     source: &Map<String, Value>,
     allowed: &HashSet<String>,
 ) -> Result<Map<String, Value>, ApiError> {
     let mut game = Map::new();
     for &key in FIELDS {
-        if let Some(v) = source.get(key) {
-            game.insert(
-                key.to_owned(),
-                Value::String(value_to_str(v).trim().to_owned()),
-            );
+        let Some(v) = source.get(key) else {
+            continue;
+        };
+        if FLAG_FIELDS.contains(&key) {
+            if let Some(flag) = clean_flag_value(v) {
+                game.insert(key.to_owned(), Value::Bool(flag));
+            }
+            continue;
         }
+        // `notes` is a dated `[{ts, text}]` list in the API, the editor, and every list
+        // card; stringifying it here replaced structured notes with JSON text.
+        if key == "notes" {
+            game.insert("notes".into(), Value::Array(normalize_notes(Some(v))));
+            continue;
+        }
+        // Scalars only: `null` clears the field, while arrays/objects are not valid text
+        // and used to be persisted as their JSON encoding.
+        if matches!(v, Value::Array(_) | Value::Object(_)) {
+            continue;
+        }
+        game.insert(
+            key.to_owned(),
+            Value::String(value_to_str(v).trim().to_owned()),
+        );
     }
     if let Some(ss) = source.get("save_sources").and_then(Value::as_object) {
         let mut cleaned = Map::new();
@@ -173,6 +237,9 @@ fn clean_game_fields(
                     "emulator_id": m.get("emulator_id").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>(),
                     "core": m.get("core").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>(),
                     "slot": m.get("slot").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>(),
+                    // Keep the shared-folder hint: Save Vault skips these roots
+                    // on automatic snapshots (RC-18).
+                    "shared": m.get("shared").and_then(Value::as_bool).unwrap_or(false),
                 }),
             );
         }
@@ -443,7 +510,11 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .trim();
-            if offset_str.is_none() && limit_str.is_none() && !etag.is_empty() && inm == etag {
+            if offset_str.is_none()
+                && limit_str.is_none()
+                && !etag.is_empty()
+                && crate::static_files::etag_matches(inm, &etag)
+            {
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::NOT_MODIFIED;
                 let h = resp.headers_mut();
@@ -634,14 +705,10 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     .read_model
                     .schedule_rebuild_from_store(Arc::clone(&ctx.app.store));
             }
-            let q_lower = query.to_lowercase();
+            let q_lower = casefold(&query);
             let mut results = Vec::new();
             for game in games {
-                if game
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase()
+                if casefold(game.get("name").and_then(Value::as_str).unwrap_or(""))
                     .contains(&q_lower)
                 {
                     results.push(game.clone());
@@ -1118,14 +1185,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                     existing.remove("price_paid_cents");
                                     existing.remove("price_currency");
                                 }
+                                // Legacy entries without a persisted id used to come
+                                // out of an edit with `game_id: ""`, so the store minted
+                                // a brand-new identity from the *edited* fields. Keep the
+                                // id the record always had instead (RH-21).
                                 let existing_gid = existing
                                     .get("game_id")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!(""));
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or_else(|| stable_game_id(existing));
                                 for (k, v) in &game {
                                     existing.insert(k.clone(), v.clone());
                                 }
-                                existing.insert("game_id".into(), existing_gid);
+                                existing.insert("game_id".into(), Value::String(existing_gid));
                             }
                         }
                         Err(err) => {
@@ -1158,39 +1232,53 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let mut media_paths = Vec::new();
             let mut referenced = HashSet::new();
             let mut removed_name = String::new();
+            let mut removed_game_id = String::new();
             let mut mut_err: Option<ApiError> = None;
             let tx = ctx.app.transact_state(|state| {
-                let Some(Value::Array(games)) = state.get_mut("games") else {
-                    mut_err = Some(ApiError::game_not_found("Game not found."));
-                    return Err(openbox_store::StateError::Corrupt("not found".into()));
-                };
-                match find_game_index(games, payload) {
-                    Ok(idx) => {
-                        let game = games.remove(idx);
-                        removed_name = game
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        if delete_media {
-                            media_paths = game_media_paths(&game);
-                            for other in games.iter() {
-                                for p in game_media_paths(other) {
-                                    let canon = fs::canonicalize(&p)
-                                        .unwrap_or_else(|_| Path::new(&p).to_path_buf())
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    referenced.insert(canon);
+                let removed = {
+                    let Some(Value::Array(games)) = state.get_mut("games") else {
+                        mut_err = Some(ApiError::game_not_found("Game not found."));
+                        return Err(openbox_store::StateError::Corrupt("not found".into()));
+                    };
+                    match find_game_index(games, payload) {
+                        Ok(idx) => {
+                            let game = games.remove(idx);
+                            removed_name = game
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            removed_game_id = game
+                                .get("game_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if delete_media {
+                                media_paths = game_media_paths(&game);
+                                for other in games.iter() {
+                                    for p in game_media_paths(other) {
+                                        let canon = fs::canonicalize(&p)
+                                            .unwrap_or_else(|_| Path::new(&p).to_path_buf())
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        referenced.insert(canon);
+                                    }
                                 }
                             }
+                            Ok(())
                         }
-                        Ok(())
+                        Err(err) => {
+                            mut_err = Some(err);
+                            Err(openbox_store::StateError::Corrupt("not found".into()))
+                        }
                     }
-                    Err(err) => {
-                        mut_err = Some(err);
-                        Err(openbox_store::StateError::Corrupt("not found".into()))
-                    }
+                };
+                // A deleted game must not keep a continue-shelf pin on disk; its
+                // `game_id` would otherwise linger until the next pin mutation (RH-21).
+                if removed.is_ok() {
+                    crate::handlers::pins::drop_pins_for_deleted_game(state, &removed_game_id);
                 }
+                removed
             });
             if let Some(err) = mut_err {
                 return Some(api_error_response(&err, ctx.request_id, ctx.instance));
@@ -1884,6 +1972,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if let Err(err) = clean_game_lists_and_misc(ctx, &mut game, &source, &settings) {
                 return Some(api_error_response(&err, ctx.request_id, ctx.instance));
             }
+            // Mint the canonical identity here so the caller can address the new
+            // entry immediately; the store would otherwise assign it on commit and
+            // the response carried no id at all (RH-21).
+            let new_gid = stable_game_id(&game);
+            game.insert("game_id".into(), Value::String(new_gid.clone()));
+            // `POST /api/v2/game` stamps new entries; this append bypassed it, so
+            // shelf entries had no `added_at` (PC-16).
+            game.insert(
+                "added_at".into(),
+                Value::String(
+                    jiff::Timestamp::now()
+                        .strftime("%Y-%m-%dT%H:%M:%S")
+                        .to_string(),
+                ),
+            );
             match ctx.app.transact_state(|state| {
                 if let Some(obj) = state.as_object_mut() {
                     let games = obj
@@ -1899,7 +2002,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.app.media_probe.clear_caches();
                     Some(json_response(
                         StatusCode::OK,
-                        &json!({"ok": true, "name": name}),
+                        &json!({"ok": true, "name": name, "game_id": new_gid, "manual_entry": true}),
                         ctx.instance,
                     ))
                 }
@@ -2048,6 +2151,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
+                            // Omitting the price clears it, exactly like
+                            // `POST /api/v2/game`; otherwise a shelf entry could never
+                            // drop a price once it had one (RH-21).
+                            if !game.contains_key("price_paid_cents") {
+                                existing.remove("price_paid_cents");
+                                existing.remove("price_currency");
+                            }
                             for (k, v) in &game {
                                 existing.insert(k.clone(), v.clone());
                             }
@@ -2571,6 +2681,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 let mut member_keys = HashSet::new();
                 if let Some(gid) = entry.get("game_id").and_then(Value::as_str) {
                     member_keys.insert(gid.to_owned());
+                    // The game left the library, so its continue-shelf pin is dead
+                    // weight on disk until the next pin mutation (RH-21).
+                    crate::handlers::pins::drop_pins_for_deleted_game(state, gid);
                 }
                 member_keys.insert(idx.to_string());
                 if let Some(Value::Array(games)) = state.get_mut("games") {
@@ -3163,27 +3276,6 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 )),
             }
         }
-        "/api/v2/webhooks/test" => {
-            let cfg = payload
-                .get("webhook")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(payload.clone()));
-            if let Err(err) = validate_webhook(&cfg, Some(ctx.app.port())) {
-                return Some(api_error_response(
-                    &ApiError::bad_request(err),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
-            let event_id = ctx
-                .app
-                .publish_webhook_event("webhook.test", &json!({"ping": true}));
-            Some(json_response(
-                StatusCode::OK,
-                &json!({"ok": true, "event_id": event_id}),
-                ctx.instance,
-            ))
-        }
         "/api/v2/filter-presets" => {
             let name = str_field(payload, "name").trim().to_owned();
             let rules = payload.get("rules").cloned().unwrap_or_else(|| json!({}));
@@ -3336,6 +3428,37 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
     }
 }
 
+/// POST routes that perform real outbound network I/O.
+///
+/// `router.rs` awaits these on the Tokio worker (like `/api/v2/netplay/lobby`) instead of
+/// the blocking pool, so a slow webhook target cannot stall a blocking thread.
+pub async fn handle_post_async(
+    ctx: &RequestCtx<'_>,
+    payload: &Map<String, Value>,
+) -> Option<Response> {
+    match ctx.path {
+        // RH-15: actually deliver a `test.ping` to the supplied (possibly unsaved)
+        // webhook, matching `handlers/extensions.py::test_webhook`. Returning a fake
+        // `ok: true` reported success for unreachable or never-saved URLs.
+        "/api/v2/webhooks/test" => {
+            let cfg = payload
+                .get("webhook")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(payload.clone()));
+            if let Err(err) = validate_webhook(&cfg, Some(ctx.app.port())) {
+                return Some(api_error_response(
+                    &ApiError::bad_request(err),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            let result = openbox_runtime::webhooks::test_ping(&cfg, Some(ctx.app.port())).await;
+            Some(json_response(StatusCode::OK, &result, ctx.instance))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -3433,5 +3556,142 @@ mod tests {
 
         let saved = app.store.load().unwrap();
         assert_eq!(saved["games"][0]["name"], json!("Super Mario World"));
+    }
+
+    /// RH-14: `clean_game_fields` must not stringify flags or structured notes.
+    #[test]
+    fn clean_game_fields_keeps_flags_and_notes_typed() {
+        use std::collections::HashSet;
+
+        use super::clean_game_fields;
+
+        let mut source = serde_json::Map::new();
+        source.insert("name".into(), json!("Shelf thing"));
+        source.insert("manual_entry".into(), json!(false));
+        source.insert("owned".into(), json!("yes"));
+        source.insert(
+            "notes".into(),
+            json!([{"ts": "2026-01-01T00:00:00", "text": "first"}]),
+        );
+        source.insert("year".into(), Value::Null);
+        source.insert("genre".into(), json!(["RPG"]));
+
+        let game = clean_game_fields(&source, &HashSet::new()).unwrap();
+        assert_eq!(
+            game["manual_entry"],
+            json!(false),
+            "a false flag must stay a false boolean, not the truthy string \"false\""
+        );
+        assert_eq!(game["owned"], json!(true));
+        assert_eq!(
+            game["notes"],
+            json!([{"ts": "2026-01-01T00:00:00", "text": "first"}]),
+            "structured notes must survive a save instead of becoming JSON text"
+        );
+        assert_eq!(game["year"], json!(""), "null clears a text field");
+        assert!(
+            !game.contains_key("genre"),
+            "non-scalar text fields are ignored instead of being stringified"
+        );
+    }
+
+    fn shelf_app(dir: &tempfile::TempDir, games: Value) -> Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let mut state = default_state();
+        state["games"] = games;
+        app.store.save(&state).unwrap();
+        app
+    }
+
+    async fn post_any(app: Arc<AppState>, uri: &str, payload: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let response = build_router(HttpState::new(app, None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// RH-21: a new shelf entry gets (and returns) its canonical id, and an update that
+    /// omits the price clears it, exactly like `POST /api/v2/game`.
+    #[tokio::test]
+    async fn manual_entry_returns_an_id_and_update_can_clear_the_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = shelf_app(&dir, json!([]));
+
+        let (status, body) = post_any(
+            Arc::clone(&app),
+            "/api/v2/library/manual-entry",
+            json!({"game": {"name": "Board Game", "platform": "Tabletop"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let game_id = body["game_id"].as_str().expect("game_id in the response");
+        assert!(game_id.starts_with("game-"));
+        let saved = app.store.load().unwrap();
+        assert_eq!(saved["games"][0]["game_id"], json!(game_id));
+        assert_eq!(saved["games"][0]["manual_entry"], json!(true));
+
+        // Give it a price, then save again without one.
+        let mut state = app.store.load().unwrap();
+        state["games"][0]["price_paid_cents"] = json!(1999);
+        state["games"][0]["price_currency"] = json!("USD");
+        app.store.save(&state).unwrap();
+
+        let (status, body) = post_any(
+            Arc::clone(&app),
+            "/api/v2/library/manual-entry/update",
+            json!({"game_id": game_id, "game": {"name": "Board Game", "platform": "Tabletop"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut saved = app.store.load().unwrap();
+        assert!(
+            saved["games"][0].get("price_paid_cents").is_none(),
+            "{saved}"
+        );
+        assert!(saved["games"][0].get("price_currency").is_none(), "{saved}");
+
+        // A game that left the library must not keep a continue-shelf pin.
+        saved["ui_state"] = json!({
+            "continue_shelf": {"revision": 2, "pins": [{"game_id": game_id}]}
+        });
+        app.store.save(&saved).unwrap();
+        let (status, body) = post_any(
+            Arc::clone(&app),
+            "/api/v2/game/delete",
+            json!({"game_id": game_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shelf = app.load_state_view().unwrap()["ui_state"]["continue_shelf"].clone();
+        assert_eq!(shelf["pins"], json!([]));
+        assert_eq!(shelf["revision"], json!(3));
+    }
+
+    /// RH-26: the JSON search fallback now matches with case folding, like Python.
+    #[test]
+    fn search_casefold_matches_python_semantics() {
+        assert_eq!(super::casefold("Straße"), "strasse");
+        assert_eq!(super::casefold("STRASSE"), "strasse");
+        assert!(super::casefold("Straße").contains(&super::casefold("strasse")));
+        assert_eq!(super::casefold("ΣΟΦΟΣ"), "σοφοσ");
+        assert_eq!(super::casefold("Pokémon"), "pokémon");
     }
 }

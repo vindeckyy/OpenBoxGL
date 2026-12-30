@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 from openbox import STATE_STORE, load_state, recover_state as recover_library_state
 from pkg.parity.launch_tokens import build_launch_args
 from pkg.parity.parity_insights import timeline_groups
-from pkg.platform_compat import IS_WINDOWS, launch_kwargs, open_path, split_command
+from pkg.platform_compat import IS_WINDOWS, launch_kwargs, open_path, split_command, user_symlink_component
 from routes.registry import route
 from webapp_state import EVENT_SEQUENCE, PROCESS_LOCK, RUNNING, SESSION_EVENTS, STATE_LOCK, bump_media_epoch, control_game_session, game_from_payload, load_state_view, start_game
 
@@ -186,13 +186,36 @@ class SessionHandlers:
         return
 
     def launch_extra(self, payload):
+        from api_errors import BadRequest
+
         state = load_state()
         game = game_from_payload(state, payload)
         kind = payload.get("kind")
         if kind not in {"applications", "versions", "documents"}:
             raise ValueError("Unknown extra type.")
-        extra = game.get(kind, [])[int(payload["index"])]
-        path = Path(extra["path"])
+        # A negative index used to index from the end of the list, so
+        # `{"index": -1}` launched the *last* extra instead of failing (RH-25).
+        try:
+            index = int(payload.get("index"))
+        except (TypeError, ValueError):
+            raise BadRequest("index must be a non-negative integer.") from None
+        if index < 0:
+            raise BadRequest("index must be a non-negative integer.")
+        entries = game.get(kind) or []
+        if not isinstance(entries, list) or index >= len(entries):
+            raise BadRequest("Extra entry not found.")
+        extra = entries[index]
+        if not isinstance(extra, dict):
+            raise BadRequest("Extra entry not found.")
+        raw_path = str(extra.get("path") or "").strip()
+        path = Path(raw_path).expanduser()
+        # The entry is launched (and its directory becomes the child's cwd), so it
+        # must be a real absolute path: a symlinked or relative target let a
+        # hand-edited library point the launcher at anything (RH-25).
+        if not raw_path or not path.is_absolute():
+            raise BadRequest("Extra path must be absolute.")
+        if user_symlink_component(path) is not None:
+            raise BadRequest("Extra path may not contain symlinks.")
         if not path.exists():
             raise FileNotFoundError(f"File does not exist: {path}")
         if kind == "documents":

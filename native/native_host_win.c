@@ -114,6 +114,7 @@ static HANDLE g_server_job;
 static DWORD g_server_pid;
 static HANDLE g_pipe;
 static HANDLE g_pipe_thread;
+static HANDLE g_pipe_stop;      /* manual-reset: the listener must return */
 static wchar_t *g_pipe_name;
 static char *g_geometry_path;
 static wchar_t *g_icon_path;
@@ -127,6 +128,7 @@ static int g_tray_added;
 static char *g_recent_ids[RECENT_GAME_LIMIT];
 static int g_webview_ready;
 static int g_closing;
+static int g_exit_code;         /* set when a failure must reach the launcher */
 static int g_pending_focus;
 static NativeRequest g_pending_request = { NATIVE_REQUEST_NONE, NULL };
 static RECT g_saved_window_rect;
@@ -164,6 +166,31 @@ log_line(const char *format, ...)
         fclose(handle);
     }
     LeaveCriticalSection(&g_log_lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shutdown                                                            */
+/* ------------------------------------------------------------------ */
+
+static void quit_host(void);
+
+/*
+ * The WebView2 failures this host must survive arrive asynchronously, from COM
+ * completion handlers running inside the message loop, so they cannot return a
+ * status to wWinMain. PostQuitMessage(1) alone left the loop as the *only*
+ * thing that ran: the child server, the tray icon and the single-instance pipe
+ * were never torn down, a headless openbox-server.exe stayed behind, and
+ * wWinMain returned 0 -- which made openbox-native.ps1 report success and skip
+ * the browser fallback. Recording the code and running the normal quit path
+ * fixes both halves.
+ */
+static void
+fail_host(int code)
+{
+    if (code != 0) {
+        g_exit_code = code;
+    }
+    quit_host();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1041,7 +1068,17 @@ native_request_to_uri(const NativeRequest *request)
     if (request->kind == NATIVE_REQUEST_START) {
         return dup_str("openbox://start");
     }
-    const char *action = native_request_action(request->kind);
+    /*
+     * This URI is what a second instance sends to the instance that owns the
+     * window, and the receiving host parses it back into a request. So it must
+     * round-trip: native_request_action() maps LAUNCH to "showgame" for the
+     * web URL (the host POSTs /api/host/launch separately), but sending that
+     * over the pipe turned `--play 42` on a running instance into "highlight
+     * the game and never launch it". native_host.c does the same override.
+     */
+    const char *action = request->kind == NATIVE_REQUEST_LAUNCH
+        ? "launch"
+        : native_request_action(request->kind);
     if (!action) {
         return NULL;
     }
@@ -1092,6 +1129,46 @@ native_authenticated_url(const NativeRequest *request)
 /* Filesystem and data dir                                             */
 /* ------------------------------------------------------------------ */
 
+/*
+ * How many leading characters of an absolute path are the volume designator
+ * rather than a directory: 2 for "C:", and the "\\server\share" (or
+ * "\\?\UNC\server\share") of a UNC path. ensure_directory's parent loop starts
+ * here, because CreateDirectoryW on a designator either fails or means "the
+ * current directory on that drive". A relative path has no designator.
+ */
+static size_t
+volume_prefix_length(const wchar_t *path)
+{
+    size_t length = wcslen(path);
+    if (length == 0) {
+        return 0;
+    }
+    if (length > 1 && path[1] == L':') {
+        return 2;                                   /* C: */
+    }
+    if (length < 3 || path[0] != L'\\' || path[1] != L'\\') {
+        return 0;                                   /* relative */
+    }
+    size_t index = 2;
+    size_t components = 2;                          /* \\server\share */
+    if (length > 4 && path[2] == L'?' && path[3] == L'\\' &&
+        _wcsnicmp(path + 4, L"UNC\\", 4) == 0) {
+        index = 8;                                  /* \\?\UNC\ */
+    } else if (length > 3 && path[2] == L'?' && path[3] == L'\\') {
+        return 4;                                   /* \\?\ */
+    }
+    while (index < length && components > 0) {
+        if (path[index] == L'\\' || path[index] == L'/') {
+            components--;
+            if (components == 0) {
+                return index;
+            }
+        }
+        index++;
+    }
+    return index;
+}
+
 static int
 ensure_directory(const wchar_t *path)
 {
@@ -1104,13 +1181,18 @@ ensure_directory(const wchar_t *path)
         return 0;
     }
     wcscpy(buffer, path);
-    for (size_t index = 0; index < length; index++) {
+    /*
+     * Create every missing parent, not only the leaf: on a drive path the
+     * designator check used to be "buffer[1] != ':'", which is false for every
+     * prefix of C:\..., so nothing above the leaf was ever created and a
+     * multi-level path failed with ERROR_PATH_NOT_FOUND.
+     */
+    size_t start = volume_prefix_length(buffer);
+    for (size_t index = start; index < length; index++) {
         if (buffer[index] == L'\\' || buffer[index] == L'/') {
             wchar_t saved = buffer[index];
             buffer[index] = L'\0';
-            if (buffer[0] != L'\0' && buffer[1] != L':' ) {
-                CreateDirectoryW(buffer, NULL);
-            }
+            CreateDirectoryW(buffer, NULL);
             buffer[index] = saved;
         }
     }
@@ -1781,6 +1863,16 @@ pipe_server_thread(LPVOID parameter)
     (void)parameter;
     for (;;) {
         /*
+         * The owner sets this event from release_single_instance before it
+         * frees g_pipe_name, so the listener stops naming the pipe while the
+         * name is still allocated. Without it, shutdown waited the full two
+         * seconds and then freed the name under a thread that could loop back
+         * into CreateNamedPipeW(g_pipe_name, ...).
+         */
+        if (WaitForSingleObject(g_pipe_stop, 0) == WAIT_OBJECT_0) {
+            return 0;
+        }
+        /*
          * The first pass takes the instance that acquire_single_instance
          * already created: the guard holds the name, so creating another
          * first-instance pipe here would fail with ERROR_PIPE_BUSY. Later
@@ -1888,9 +1980,21 @@ acquire_single_instance(const NativeRequest *request)
         return 1;
     }
     g_pipe = pipe;
+    /*
+     * The listener blocks in ConnectNamedPipe with no timeout, so teardown
+     * wakes it explicitly instead of waiting for the two-second timeout.
+     */
+    g_pipe_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_pipe_stop) {
+        log_line("native_host: could not create the IPC stop event (error %lu)\n",
+                 GetLastError());
+        return 1;
+    }
     g_pipe_thread = CreateThread(NULL, 0, pipe_server_thread, NULL, 0, NULL);
     if (!g_pipe_thread) {
         log_line("native_host: could not start the IPC thread (error %lu)\n", GetLastError());
+        CloseHandle(g_pipe_stop);
+        g_pipe_stop = NULL;
     }
     return 1;
 }
@@ -1898,15 +2002,51 @@ acquire_single_instance(const NativeRequest *request)
 static void
 release_single_instance(void)
 {
+    if (g_pipe_stop) {
+        SetEvent(g_pipe_stop);
+    }
     if (g_pipe) {
-        /* Unblock ConnectNamedPipe in the listener thread, then let it exit. */
+        /* An instance the listener has not taken yet. */
         CloseHandle(g_pipe);
         g_pipe = NULL;
     }
     if (g_pipe_thread) {
-        WaitForSingleObject(g_pipe_thread, 2000);
+        /*
+         * The listener is normally parked in ConnectNamedPipe, which has no
+         * timeout: a client connecting to our own pipe wakes it, and it then
+         * sees the stop event, closes the instance and returns. The retry loop
+         * covers the window where the listener has not created its next
+         * instance yet. The old code closed g_pipe here -- always NULL,
+         * because the thread clears it on entry -- so every clean exit waited
+         * the full two seconds and then freed the name under a live thread.
+         */
+        for (int attempt = 0; attempt < 10 && g_pipe_name; attempt++) {
+            HANDLE waker = CreateFileW(g_pipe_name, GENERIC_WRITE, 0, NULL,
+                                       OPEN_EXISTING, 0, NULL);
+            if (waker != INVALID_HANDLE_VALUE) {
+                CloseHandle(waker);
+                break;
+            }
+            if (WaitForSingleObject(g_pipe_thread, 200) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+        if (WaitForSingleObject(g_pipe_thread, 2000) != WAIT_OBJECT_0) {
+            /*
+             * Never free the name while the listener may still read it: a
+             * leaked handle is recoverable, a use-after-free is not.
+             */
+            log_line("native_host: the IPC listener did not stop; keeping its pipe name\n");
+            CloseHandle(g_pipe_thread);
+            g_pipe_thread = NULL;
+            return;
+        }
         CloseHandle(g_pipe_thread);
         g_pipe_thread = NULL;
+    }
+    if (g_pipe_stop) {
+        CloseHandle(g_pipe_stop);
+        g_pipe_stop = NULL;
     }
     if (g_pipe_name) {
         /* The pipe name is kernel-scoped; there is no filesystem node to remove. */
@@ -2330,9 +2470,16 @@ handle_reveal(const char *id, const char *path)
 static void
 handle_dialog(const char *id, const char *kind, const char *title, const char *start_path)
 {
+    /*
+     * A save dialog must be CLSID_FileSaveDialog: CLSID_FileOpenDialog defaults
+     * to FOS_FILEMUSTEXIST, so an "open" picker refuses a new filename and a
+     * backup/export could never be written to one.
+     */
+    int saving = kind && strcmp(kind, "save") == 0;
     IFileDialog *dialog = NULL;
-    HRESULT result = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
-                                      &IID_IFileDialog, (void **)&dialog);
+    HRESULT result = CoCreateInstance(
+        saving ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IFileDialog, (void **)&dialog);
     if (FAILED(result) || !dialog) {
         log_line("native_host: could not create the file dialog (0x%08lx)\n", (unsigned long)result);
         resolve_bridge(id, "{\"path\":null,\"cancelled\":true}");
@@ -2341,11 +2488,15 @@ handle_dialog(const char *id, const char *kind, const char *title, const char *s
 
     FILEOPENDIALOGOPTIONS options = 0;
     IFileDialog_GetOptions(dialog, &options);
-    int saving = kind && strcmp(kind, "save") == 0;
-    if (kind && strcmp(kind, "file") == 0) {
+    if (saving) {
+        /*
+         * FOS_FILEMUSTEXIST comes set on the open dialog, and it is what makes
+         * the picker reject a filename that does not exist yet.
+         */
+        options &= ~(FOS_FILEMUSTEXIST | FOS_PICKFOLDERS);
+        options |= FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST;
+    } else if (kind && strcmp(kind, "file") == 0) {
         options |= FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM;
-    } else if (saving) {
-        options |= FOS_OVERWRITEPROMPT;
     } else {
         options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
     }
@@ -2554,7 +2705,7 @@ environment_handler_invoke(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHa
                  "Install the WebView2 runtime: "
                  "https://developer.microsoft.com/microsoft-edge/webview2/\n",
                  (unsigned long)error_code);
-        PostQuitMessage(1);
+        fail_host(1);
         return S_OK;
     }
     create_controller(environment);
@@ -2610,14 +2761,14 @@ controller_handler_invoke(ICoreWebView2CreateCoreWebView2ControllerCompletedHand
     if (FAILED(error_code) || !controller) {
         log_line("native_host: WebView2 controller creation failed (0x%08lx)\n",
                  (unsigned long)error_code);
-        PostQuitMessage(1);
+        fail_host(1);
         return S_OK;
     }
     g_controller = controller;
     ICoreWebView2Controller_AddRef(g_controller);
     if (FAILED(ICoreWebView2Controller_get_CoreWebView2(g_controller, &g_webview)) || !g_webview) {
         log_line("native_host: could not obtain the WebView2 core\n");
-        PostQuitMessage(1);
+        fail_host(1);
         return S_OK;
     }
     ICoreWebView2_AddRef(g_webview);
@@ -3008,7 +3159,7 @@ create_controller(ICoreWebView2Environment *environment)
 {
     ControllerHandler *handler = (ControllerHandler *)calloc(1, sizeof(ControllerHandler));
     if (!handler) {
-        PostQuitMessage(1);
+        fail_host(1);
         return;
     }
     handler->lpVtbl = &controller_vtbl;
@@ -3021,7 +3172,7 @@ create_controller(ICoreWebView2Environment *environment)
                  (unsigned long)result);
         controller_handler_release(
             (ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)handler);
-        PostQuitMessage(1);
+        fail_host(1);
     }
 }
 
@@ -3706,6 +3857,9 @@ wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line, int show_c
                  (unsigned long)result);
         environment_handler_release(
             (ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)handler);
+        /* Same teardown as every other failure: no orphaned server or pipe. */
+        stop_server();
+        release_single_instance();
         DestroyWindow(g_window);
         return 1;
     }
@@ -3717,6 +3871,12 @@ wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line, int show_c
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    /*
+     * Quitting normally leaves g_exit_code at 0. An async WebView2 failure set
+     * it through fail_host() and already ran the teardown, which is what makes
+     * openbox-native.ps1 receive a non-zero status and fall back to the
+     * browser instead of reporting a silent success.
+     */
 
     if (g_webview) {
         ICoreWebView2_Release(g_webview);
@@ -3745,5 +3905,5 @@ wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line, int show_c
     native_request_clear(&startup_request);
     DeleteCriticalSection(&g_log_lock);
     WSACleanup();
-    return 0;
+    return g_exit_code;
 }

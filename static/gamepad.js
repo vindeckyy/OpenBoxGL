@@ -156,7 +156,12 @@ function pollActiveModalDialog() {
       controls[index].focus();
     }
   } else if (edge('play')) {
-    const target = index >= 0 ? controls[index] : (dialog.querySelector('.primary:not([disabled])') || controls[0]);
+    // FE-28: the `.primary` fallback could resolve to a control the dialog had
+    // hidden (a step-2 confirm button, a section collapsed behind `[hidden]`),
+    // and activating it walked into a branch the user could not see.
+    const primary = [...dialog.querySelectorAll('.primary:not([disabled])')]
+      .find(el => !el.hidden && !el.closest('[hidden]'));
+    const target = index >= 0 ? controls[index] : (primary || controls[0]);
     if (target) {
       if (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(target.type))) {
         target.focus();
@@ -170,11 +175,15 @@ function pollActiveModalDialog() {
   } else if (edge('back')) {
     consumeGamepadButtons();
     const cancelBtn = dialog.querySelector('[data-dialog-cancel], #a11yConfirmCancel, #a11yChoiceCancel, #a11yInputCancel, #recapDone, #closeRecap');
-    if (cancelBtn instanceof HTMLElement && !cancelBtn.hidden) {
+    if (cancelBtn instanceof HTMLElement && !cancelBtn.hidden && !cancelBtn.closest('[hidden]')) {
       cancelBtn.click();
     } else {
-      dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
-      if (dialog.open) dialog.close();
+      // FE-28: a `cancel` listener that calls `preventDefault()` is saying "this
+      // dialog must not close" -- the Game Editor's unsaved-changes prompt does
+      // exactly that. `dispatchEvent` reports it (false); the old code threw that
+      // answer away and closed the dialog, discarding the edits behind the prompt.
+      const allowed = dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+      if (allowed && dialog.open) dialog.close();
     }
     return;
   }

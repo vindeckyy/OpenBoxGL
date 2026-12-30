@@ -641,8 +641,15 @@ class ExtensionsHandlers:
     def select_theme(self, payload):
         name = str(payload.get("name", "")).strip()
         platform = str(payload.get("platform", "")).strip()
-        if name and not (DATA.parent / "themes" / f"{Path(name).stem}.css").is_file():
-            raise FileNotFoundError("Theme not found.")
+        if name:
+            # The stored value is the bare theme id, the same rule `GET /api/theme.css`
+            # applies. Accepting `Path(name).stem` alone used to persist
+            # "../../foo.css" (selecting "foo") which the CSS route then refused to
+            # serve (RH-24).
+            if name != Path(name).stem or "/" in name or "\\" in name:
+                raise FileNotFoundError("Theme not found.")
+            if not (DATA.parent / "themes" / f"{name}.css").is_file():
+                raise FileNotFoundError("Theme not found.")
         def mutate(state):
             settings = state.setdefault("settings", {})
             if platform:
