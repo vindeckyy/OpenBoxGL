@@ -3,10 +3,12 @@
 The Steam shortcut file is a small binary KeyValues document.  Its wire
 format uses four one-byte tags: ``0x00`` for a record, ``0x01`` for a
 NUL-terminated string, ``0x02`` for an unsigned four-byte integer, and
-``0x08`` to close a record.  Steam adds fields over time, so this module
-keeps the complete ordered record tree instead of projecting entries onto a
-fixed schema.  That makes an OpenBox update safe around fields it does not
-know about.
+``0x08`` to close a record.  Valve additionally wraps the ``shortcuts``
+record in an implicit root document object closed by a final ``0x08``, so an
+empty file is ``b"\x00shortcuts\x00\x08\x08"``.  Steam adds fields over time,
+so this module keeps the complete ordered record tree instead of projecting
+entries onto a fixed schema.  That makes an OpenBox update safe around fields
+it does not know about.
 
 Only this module owns the optional file mutation helpers.  They are
 deliberately conservative: previews never write, malformed or oversized
@@ -347,8 +349,11 @@ def parse_shortcuts(
     """Parse a shortcuts.vdf byte string or file path losslessly.
 
     An empty file is a valid empty fixture and remains empty when encoded
-    again until a record is added.  Non-empty files must contain exactly one
-    root ``shortcuts`` object with no trailing bytes.
+    again until a record is added.  Otherwise the data must contain exactly one
+    root ``shortcuts`` object followed by the root document ``0x08``
+    terminator (an empty Steam file is ``b"\\x00shortcuts\\x00\\x08\\x08"``) and
+    no other trailing bytes.  Files written by older builds that omit the
+    final terminator still parse and are repaired by the next encode.
     """
 
     data = _source_bytes(source, max_bytes=max_bytes)
@@ -362,6 +367,11 @@ def parse_shortcuts(
     if root_key.casefold() != ROOT_KEY:
         raise ShortcutsCorruptError("shortcuts.vdf has an unexpected root key.")
     records = parser._object_children(0)
+    # Valve closes the implicit root document object with one more ``0x08``
+    # after the ``shortcuts`` record.  Accept exactly that byte; anything else
+    # is still a corrupt file.
+    if parser.position < len(data) and data[parser.position] == TYPE_END:
+        parser.position += 1
     if parser.position != len(data):
         raise ShortcutsCorruptError("Trailing bytes after the shortcuts.vdf root.")
     return ShortcutsVDF(records=records, root_key=root_key, raw_root_key=raw_root_key)
@@ -554,7 +564,13 @@ def encode_shortcuts(
     max_bytes: int = MAX_SHORTCUTS_BYTES,
     preserve_empty: bool = True,
 ) -> bytes:
-    """Encode a lossless document or familiar mapping to shortcuts.vdf bytes."""
+    """Encode a lossless document or familiar mapping to shortcuts.vdf bytes.
+
+    The output always carries the root document ``0x08`` terminator, so even an
+    empty document is the canonical 13-byte
+    ``b"\\x00shortcuts\\x00\\x08\\x08"`` Steam expects rather than a file that
+    ends mid-document.
+    """
 
     limit = _validate_limit(max_bytes)
     parsed = _document_from_python(document)
@@ -563,6 +579,8 @@ def encode_shortcuts(
     output = bytearray()
     root = VDFRecord(parsed.root_key, TYPE_RECORD, parsed.records, raw_key=parsed.raw_root_key)
     _encode_record(root, output, max_bytes=limit, depth=0, count=[0])
+    # Close the implicit root document object that wraps ``shortcuts``.
+    _append_checked(output, bytes((TYPE_END,)), max_bytes=limit)
     return bytes(output)
 
 

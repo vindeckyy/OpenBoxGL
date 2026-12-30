@@ -35,6 +35,9 @@ mod tests {
         raw.extend_from_slice(&[0x41, 0xff, 0xfe, 0x42, 0x00]);
         raw.push(steam_bridge::TYPE_END);
         raw.push(steam_bridge::TYPE_END);
+        // Valve also closes the implicit root document object; without this
+        // byte Steam treats the file as truncated.
+        raw.push(steam_bridge::TYPE_END);
 
         let parsed =
             steam_bridge::parse_shortcuts_bytes(&raw, steam_bridge::MAX_SHORTCUTS_BYTES).unwrap();

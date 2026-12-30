@@ -289,6 +289,14 @@ pub fn parse_shortcuts_bytes(
         ));
     }
     let records = parser.object_children(0)?;
+    // Valve closes the implicit root document object with one more TYPE_END
+    // after the `shortcuts` record: an empty file is b"\x00shortcuts\x00\x08\x08".
+    // Accept exactly that byte; anything else is still a corrupt file.  Files
+    // written by older builds that omit it still parse and are repaired by the
+    // next encode.
+    if parser.pos < data.len() && data[parser.pos] == TYPE_END {
+        parser.pos += 1;
+    }
     if parser.pos != data.len() {
         return Err(SteamBridgeError::Corrupt(
             "Trailing bytes after the shortcuts.vdf root.".to_owned(),
@@ -398,6 +406,9 @@ pub fn encode_shortcuts(
     let mut out = Vec::new();
     let mut count = 0usize;
     encode_record(&root, &mut out, max_bytes, 0, &mut count)?;
+    // Close the implicit root document object that wraps `shortcuts`, otherwise
+    // Steam reads EOF mid-document and resets the user's shortcuts.
+    push_checked(&mut out, &[TYPE_END], max_bytes)?;
     Ok(out)
 }
 
@@ -1323,4 +1334,94 @@ pub fn copy_grid_art(grid_dir: &Path, appid: u32, game: &Map<String, Value>) -> 
         }
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steam's real empty `shortcuts.vdf`: the `shortcuts` record and the
+    /// implicit root document object each carry their own `TYPE_END` byte.
+    const EMPTY_FILE: &[u8] = b"\x00shortcuts\x00\x08\x08";
+
+    fn non_empty_file() -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(TYPE_RECORD);
+        raw.extend_from_slice(b"shortcuts\0");
+        raw.push(TYPE_RECORD);
+        raw.extend_from_slice(b"0\0");
+        raw.push(TYPE_INT32);
+        raw.extend_from_slice(b"appid\0");
+        raw.extend_from_slice(&0x8000_002A_u32.to_le_bytes());
+        raw.push(TYPE_STRING);
+        raw.extend_from_slice(b"AppName\0");
+        raw.extend_from_slice(b"Fixture\0");
+        raw.push(TYPE_END); // closes the "0" record
+        raw.push(TYPE_END); // closes the "shortcuts" record
+        raw.push(TYPE_END); // closes the implicit root document object
+        raw
+    }
+
+    #[test]
+    fn empty_file_round_trips_with_the_root_document_terminator() {
+        assert_eq!(EMPTY_FILE.len(), 13);
+        let parsed = parse_shortcuts_bytes(EMPTY_FILE, MAX_SHORTCUTS_BYTES).unwrap();
+        assert!(parsed.records.is_empty());
+        assert!(!parsed.source_empty);
+        let encoded = encode_shortcuts(&parsed, MAX_SHORTCUTS_BYTES, true).unwrap();
+        assert_eq!(encoded, EMPTY_FILE);
+        assert_eq!(
+            encode_shortcuts(&ShortcutsVdf::default(), MAX_SHORTCUTS_BYTES, false).unwrap(),
+            EMPTY_FILE
+        );
+    }
+
+    #[test]
+    fn non_empty_file_round_trips_with_the_root_document_terminator() {
+        let raw = non_empty_file();
+        let parsed = parse_shortcuts_bytes(&raw, MAX_SHORTCUTS_BYTES).unwrap();
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(
+            parsed.records[0].children()[0].key,
+            "appid",
+            "the record tree must survive parsing"
+        );
+        let encoded = encode_shortcuts(&parsed, MAX_SHORTCUTS_BYTES, true).unwrap();
+        assert_eq!(encoded, raw);
+        assert_eq!(&encoded[encoded.len() - 2..], &[TYPE_END, TYPE_END]);
+    }
+
+    #[test]
+    fn legacy_file_without_the_root_terminator_is_repaired_on_encode() {
+        let legacy = &EMPTY_FILE[..EMPTY_FILE.len() - 1];
+        let parsed = parse_shortcuts_bytes(legacy, MAX_SHORTCUTS_BYTES).unwrap();
+        assert!(parsed.records.is_empty());
+        let encoded = encode_shortcuts(&parsed, MAX_SHORTCUTS_BYTES, true).unwrap();
+        assert_eq!(encoded, EMPTY_FILE);
+    }
+
+    #[test]
+    fn trailing_bytes_other_than_the_root_terminator_are_rejected() {
+        let wrong_byte: &[u8] = b"\x00shortcuts\x00\x08\x00";
+        let mut extra_end = EMPTY_FILE.to_vec();
+        extra_end.push(TYPE_END);
+        let mut nul_tail = EMPTY_FILE.to_vec();
+        nul_tail.push(0);
+        let mut junk_tail = EMPTY_FILE.to_vec();
+        junk_tail.extend_from_slice(b"junk");
+        let truncated = &EMPTY_FILE[..EMPTY_FILE.len() - 2];
+        for payload in [
+            extra_end.as_slice(),
+            nul_tail.as_slice(),
+            junk_tail.as_slice(),
+            wrong_byte,
+            truncated,
+        ] {
+            let error = parse_shortcuts_bytes(payload, MAX_SHORTCUTS_BYTES).unwrap_err();
+            assert!(
+                matches!(error, SteamBridgeError::Corrupt(_)),
+                "{payload:?} must be rejected, got {error:?}"
+            );
+        }
+    }
 }

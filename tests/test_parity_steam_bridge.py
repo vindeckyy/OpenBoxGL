@@ -48,7 +48,9 @@ def _record(tag: int, key: str, value=b"") -> bytes:
 
 
 def _document(*entries: bytes) -> bytes:
-    return _record(TYPE_RECORD, "shortcuts", b"".join(entries))
+    # Valve wraps the ``shortcuts`` record in an implicit root document object
+    # closed by one more 0x08, so a canonical file ends with two 0x08 bytes.
+    return _record(TYPE_RECORD, "shortcuts", b"".join(entries)) + bytes((TYPE_END,))
 
 
 class BinaryCodecTests(unittest.TestCase):
@@ -60,12 +62,44 @@ class BinaryCodecTests(unittest.TestCase):
             b"\x000\x00"
             b"\x01AppName\x00Fixture\x00"
             b"\x02appid\x00\x2a\x00\x00\x80"
-            b"\x08\x08"
+            b"\x08"  # closes the "0" record
+            b"\x08"  # closes the "shortcuts" record
+            b"\x08"  # closes the implicit root document object
         )
         parsed = parse_shortcuts(canonical)
         self.assertEqual(parsed.to_dict()["shortcuts"]["0"]["AppName"], "Fixture")
         self.assertEqual(parsed.to_dict()["shortcuts"]["0"]["appid"], 0x8000002A)
         self.assertEqual(encode_shortcuts(parsed), canonical)
+
+    def test_real_empty_file_is_the_thirteen_byte_root_document(self):
+        # Steam writes b"\x00shortcuts\x00\x08\x08": the ``shortcuts`` record
+        # and the implicit root document object each carry their own 0x08.
+        canonical = b"\x00shortcuts\x00\x08\x08"
+        self.assertEqual(len(canonical), 13)
+        parsed = parse_shortcuts(canonical)
+        self.assertEqual(parsed.records, [])
+        self.assertFalse(parsed.source_empty)
+        self.assertEqual(encode_shortcuts(parsed), canonical)
+        self.assertEqual(encode_shortcuts({"shortcuts": {}}), canonical)
+
+    def test_non_empty_file_round_trips_with_both_terminators(self):
+        data = _document(
+            _record(TYPE_RECORD, "0", b"".join(
+                (
+                    _record(TYPE_INT32, "appid", 0x8000002A),
+                    _record(TYPE_STRING, "AppName", b"Fixture"),
+                )
+            ))
+        )
+        self.assertTrue(data.endswith(b"\x08\x08"))
+        parsed = parse_shortcuts(data)
+        self.assertEqual(encode_shortcuts(parsed), data)
+
+    def test_legacy_file_without_the_root_terminator_is_repaired_on_encode(self):
+        legacy = _document(_record(TYPE_STRING, "x", b"y"))[:-1]
+        parsed = parse_shortcuts(legacy)
+        self.assertEqual(parsed.to_dict()["shortcuts"]["x"], "y")
+        self.assertEqual(encode_shortcuts(parsed), legacy + b"\x08")
 
     def test_parses_and_encodes_record_int32_string_tags(self):
         nested = _document(
@@ -301,12 +335,25 @@ class RejectionTests(unittest.TestCase):
     def test_corrupt_streams_are_rejected(self):
         valid = _document(_record(TYPE_STRING, "x", b"y"))
         corrupt = (
-            valid[:-1],
+            valid[:-2],
             valid + b"\x00",
             b"\x01shortcuts\x00" + struct.pack("<I", 1),
             b"\x00wrong\x00\x08",
             b"\x00shortcuts\x00\x09",
             b"\x00shortcuts\x00\x02field\x00missing",
+        )
+        for payload in corrupt:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ShortcutsCorruptError):
+                    parse_shortcuts(payload)
+
+    def test_trailing_bytes_other_than_the_root_terminator_are_rejected(self):
+        canonical = b"\x00shortcuts\x00\x08\x08"
+        corrupt = (
+            canonical + b"\x08",
+            canonical + b"\x00",
+            canonical + b"junk",
+            b"\x00shortcuts\x00\x08\x00",
         )
         for payload in corrupt:
             with self.subTest(payload=payload):
