@@ -89,8 +89,33 @@ fn canonical_path_loose(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Stable identity for a file: device/inode on Unix, canonical path elsewhere.
+fn file_identity(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some(canonical_path_loose(path).to_string_lossy().into_owned())
+    }
+}
+
+fn inside_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = canonical_path_loose(path);
+    roots
+        .iter()
+        .any(|root| resolved == *root || resolved.starts_with(root))
+}
+
 pub fn find_duplicate_media(games: &[Value], allowed_roots: &[PathBuf]) -> Vec<Value> {
-    let mut size_buckets: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    // One entry per physical file: aliases (spellings, links, hardlinks) collapse to
+    // the same identity, so they can never become a keep/duplicate pair that cleanup
+    // would then unlink (RH-96).
+    let mut size_buckets: HashMap<u64, HashMap<String, PathBuf>> = HashMap::new();
     for game in games {
         let mut paths: Vec<String> = Vec::new();
         for field in MEDIA_PATH_FIELDS {
@@ -118,22 +143,17 @@ pub fn find_duplicate_media(games: &[Value], allowed_roots: &[PathBuf]) -> Vec<V
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            size_buckets.entry(meta.len()).or_default().push(p);
-        }
-    }
-
-    let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
-    for paths in size_buckets.values() {
-        if paths.len() <= 1 {
-            continue;
-        }
-        for p in paths {
-            if let Ok(key) = fingerprint_file(p) {
-                buckets
-                    .entry(key)
-                    .or_default()
-                    .push(p.to_string_lossy().into_owned());
-            }
+            let Ok(resolved) = fs::canonicalize(&p) else {
+                continue;
+            };
+            let Some(identity) = file_identity(&resolved) else {
+                continue;
+            };
+            size_buckets
+                .entry(meta.len())
+                .or_default()
+                .entry(identity)
+                .or_insert(resolved);
         }
     }
 
@@ -142,33 +162,37 @@ pub fn find_duplicate_media(games: &[Value], allowed_roots: &[PathBuf]) -> Vec<V
         .map(|r| canonical_path_loose(&expand_user(r)))
         .collect();
     let mut groups = Vec::new();
-    for paths in buckets.into_values() {
-        let mut unique: Vec<String> = Vec::new();
-        for p in paths {
-            if !unique.contains(&p) {
-                unique.push(p);
-            }
-        }
-        if unique.len() <= 1 {
+    for files in size_buckets.into_values() {
+        if files.len() <= 1 {
             continue;
         }
-        let mut keep = unique[0].clone();
-        if !roots.is_empty()
-            && let Some(in_root) = unique.iter().find(|cand| {
-                let res = canonical_path_loose(&expand_user(Path::new(cand)));
-                roots
-                    .iter()
-                    .any(|root| res == *root || res.starts_with(root))
-            })
-        {
-            keep = in_root.clone();
+        let mut buckets: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for (_, path) in files {
+            if let Ok(key) = fingerprint_file(&path) {
+                buckets.entry(key).or_default().push(path);
+            }
         }
-        let duplicates: Vec<Value> = unique
-            .into_iter()
-            .filter(|p| *p != keep)
-            .map(Value::String)
-            .collect();
-        groups.push(json!({"keep": keep, "duplicates": duplicates}));
+        for mut paths in buckets.into_values() {
+            if paths.len() <= 1 {
+                continue;
+            }
+            paths.sort();
+            paths.dedup();
+            let keep = paths
+                .iter()
+                .find(|candidate| inside_roots(candidate, &roots))
+                .cloned()
+                .unwrap_or_else(|| paths[0].clone());
+            let duplicates: Vec<Value> = paths
+                .into_iter()
+                .filter(|p| *p != keep)
+                .map(|p| Value::String(p.to_string_lossy().into_owned()))
+                .collect();
+            if duplicates.is_empty() {
+                continue;
+            }
+            groups.push(json!({"keep": keep.to_string_lossy(), "duplicates": duplicates}));
+        }
     }
     groups
 }
@@ -257,8 +281,17 @@ pub fn cleanup_duplicates(
         .iter()
         .map(|r| canonical_path_loose(&expand_user(r)))
         .collect();
+    if roots.is_empty() && !dry_run {
+        return Vec::new();
+    }
     let mut deleted = Vec::new();
     for group in duplicate_groups {
+        let keep_identity = group
+            .get("keep")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .and_then(|keep| fs::canonicalize(expand_user(keep)).ok())
+            .and_then(|resolved| file_identity(&resolved));
         let Some(dups) = group.get("duplicates").and_then(Value::as_array) else {
             continue;
         };
@@ -266,27 +299,32 @@ pub fn cleanup_duplicates(
             let Some(ps) = pval.as_str() else {
                 continue;
             };
-            let target = Path::new(ps);
-            if dry_run {
-                deleted.push(ps.to_owned());
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(target) else {
+            let target = expand_user(Path::new(ps));
+            let Ok(meta) = fs::symlink_metadata(&target) else {
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            let resolved = canonical_path_loose(&expand_user(target));
-            if !roots.is_empty()
-                && !roots
-                    .iter()
-                    .any(|r| resolved == *r || resolved.starts_with(r))
+            let Ok(resolved) = fs::canonicalize(&target) else {
+                continue;
+            };
+            if let (Some(keep), Some(identity)) = (&keep_identity, file_identity(&resolved))
+                && *keep == identity
             {
+                // Same physical file as the keep entry: unlinking it would destroy it.
+                continue;
+            }
+            if !roots.is_empty() && !inside_roots(&resolved, &roots) {
+                continue;
+            }
+            let display = resolved.to_string_lossy().into_owned();
+            if dry_run {
+                deleted.push(display);
                 continue;
             }
             if fs::remove_file(&resolved).is_ok() {
-                deleted.push(ps.to_owned());
+                deleted.push(display);
             }
         }
     }
@@ -1449,4 +1487,66 @@ pub fn apply_media_pack(state: &mut Value, pack_id: &str) -> Result<Value, Strin
         }
     }
     Ok(pack)
+}
+
+#[cfg(test)]
+mod duplicate_media_tests {
+    use super::*;
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn aliases_of_one_file_are_never_a_duplicate_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let original = media.join("cover.png");
+        write(&original, b"same-bytes");
+        let alias = media.join("link.png");
+        std::fs::hard_link(&original, &alias).unwrap();
+        let games = vec![
+            json!({"game_id": "g1", "cover": original.to_string_lossy()}),
+            json!({"game_id": "g2", "cover": alias.to_string_lossy()}),
+        ];
+        let groups = find_duplicate_media(&games, std::slice::from_ref(&media));
+        assert!(
+            groups.is_empty(),
+            "same inode must not form a group: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn cleanup_skips_the_keep_inode_and_outside_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let outside = dir.path().join("outside");
+        let keep = media.join("keep.png");
+        let duplicate = media.join("dup.png");
+        let external = outside.join("external.png");
+        write(&keep, b"identical");
+        write(&duplicate, b"identical");
+        write(&external, b"identical");
+        let keep_alias = media.join("keep-alias.png");
+        std::fs::hard_link(&keep, &keep_alias).unwrap();
+        let groups = vec![json!({
+            "keep": keep.to_string_lossy(),
+            "duplicates": [
+                keep_alias.to_string_lossy(),
+                duplicate.to_string_lossy(),
+                external.to_string_lossy()
+            ]
+        })];
+        let deleted = cleanup_duplicates(&groups, false, std::slice::from_ref(&media));
+        assert_eq!(
+            deleted.len(),
+            1,
+            "only the in-root duplicate may go: {deleted:?}"
+        );
+        assert!(keep.exists(), "kept file must survive");
+        assert!(keep_alias.exists(), "same-inode alias must survive");
+        assert!(external.exists(), "outside-root file must survive");
+        assert!(!duplicate.exists());
+    }
 }

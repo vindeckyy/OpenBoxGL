@@ -922,7 +922,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .collect()
                 })
                 .unwrap_or_default();
-            let allowed = vec![ctx.app.data_dir.clone()];
+            let media_root = ctx.app.data_dir.join("media");
+            let allowed = vec![media_root];
             let groups = find_duplicate_media(&games, &allowed);
             let apply = bool_field(payload, "apply");
             let deleted = cleanup_duplicates(&groups, !apply, &allowed);

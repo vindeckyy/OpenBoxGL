@@ -74,7 +74,20 @@ def _fingerprint(path: Path):
     return f"{size}:{digest}"
 
 
+def _file_identity(path):
+    """Identity of the file a path names: ``(st_dev, st_ino)`` (aliases collapse)."""
+    info = path.stat()
+    return (info.st_dev, info.st_ino)
+
+
 def find_duplicate_media(games, allowed_roots=None):
+    """Groups of *distinct files* with identical content.
+
+    Paths are canonicalized and deduplicated by device/inode, so two spellings
+    (``sub/../cover.png``, a symlinked directory, a hardlink) of the same file
+    can never be reported as a keep/duplicate pair that cleanup could then
+    unlink (PP-20).
+    """
     from catalog import MEDIA_FIELDS
     size_buckets = {}
     for game in games:
@@ -89,37 +102,45 @@ def find_duplicate_media(games, allowed_roots=None):
             if path.is_symlink() or not path.is_file():
                 continue
             try:
-                size_buckets.setdefault(path.stat().st_size, []).append(path)
+                resolved = path.resolve(strict=True)
+                identity = _file_identity(resolved)
+                size = resolved.stat().st_size
             except OSError:
                 continue
+            size_buckets.setdefault(size, {}).setdefault(identity, resolved)
 
-    buckets = {}
-    for paths in size_buckets.values():
-        if len(paths) <= 1:
+    roots = [Path(root).expanduser().resolve(strict=False) for root in (allowed_roots or [])]
+    groups = []
+    seen_groups = set()
+    for files in size_buckets.values():
+        if len(files) <= 1:
             continue
-        for path in paths:
+        buckets = {}
+        for identity, path in files.items():
             try:
                 key = _fingerprint(path)
             except OSError:
                 continue
-            buckets.setdefault(key, []).append(str(path))
-    roots = [Path(root).expanduser().resolve(strict=False) for root in (allowed_roots or [])]
-    groups = []
-    for paths in buckets.values():
-        unique = list(dict.fromkeys(paths))
-        if len(unique) > 1:
-            # Keep a copy inside the allowed roots when present, so the retained file is the one the library can reference.
-            keep = unique[0]
+            buckets.setdefault(key, []).append((identity, path))
+        for entries in buckets.values():
+            if len(entries) <= 1:
+                continue
+            identities = frozenset(identity for identity, _ in entries)
+            if identities in seen_groups:
+                continue
+            seen_groups.add(identities)
+            keep = str(entries[0][1])
             if roots:
-                in_root = next(
-                    (candidate for candidate in unique
-                     if any(Path(candidate).expanduser().resolve() == root or root in Path(candidate).expanduser().resolve().parents for root in roots)),
+                inside = next(
+                    (str(candidate) for _, candidate in entries
+                     if any(candidate == root or root in candidate.parents for root in roots)),
                     None,
                 )
-                if in_root:
-                    keep = in_root
-            duplicates = [path for path in unique if path != keep]
-            groups.append({"keep": keep, "duplicates": duplicates})
+                if inside:
+                    keep = inside
+            duplicates = [str(candidate) for _, candidate in entries if str(candidate) != keep]
+            if duplicates:
+                groups.append({"keep": keep, "duplicates": duplicates})
     return groups
 
 
@@ -158,22 +179,45 @@ def cleanup_generated_cache(data_root, *, days=30, now=None):
 
 
 def cleanup_duplicates(duplicate_groups, dry_run=True, allowed_roots=None):
+    """Delete duplicate files, never the kept copy and never outside *allowed_roots*.
+
+    Deletion requires an explicit containment root: a missing/empty list is a
+    programming error, not a licence to unlink arbitrary paths.
+    """
+    if not allowed_roots and not dry_run:
+        raise ValueError("allowed_roots is required to clean up duplicates.")
     deleted = []
     roots = [Path(root).expanduser().resolve(strict=False) for root in (allowed_roots or [])]
     for group in duplicate_groups:
+        keep = str(group.get("keep") or "").strip()
+        keep_identity = None
+        if keep:
+            try:
+                keep_path = Path(keep).expanduser()
+                if keep_path.is_file() and not keep_path.is_symlink():
+                    keep_identity = _file_identity(keep_path.resolve(strict=True))
+            except OSError:
+                keep_identity = None
         for path in group.get("duplicates", []):
-            target = Path(path)
-            if dry_run:
-                deleted.append(str(target))
-                continue
-            resolved = target.expanduser().resolve(strict=False)
+            target = Path(str(path)).expanduser()
             if target.is_symlink() or not target.is_file():
+                continue
+            try:
+                resolved = target.resolve(strict=True)
+                identity = _file_identity(resolved)
+            except OSError:
+                continue
+            if keep_identity is not None and identity == keep_identity:
+                # Same physical file as the keep entry: unlinking it would destroy it.
                 continue
             if roots and not any(resolved == root or root in resolved.parents for root in roots):
                 continue
+            if dry_run:
+                deleted.append(str(resolved))
+                continue
             try:
                 resolved.unlink(missing_ok=True)
-                deleted.append(str(target))
+                deleted.append(str(resolved))
             except OSError:
                 pass
     return deleted

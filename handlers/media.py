@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from api_errors import BadgeNotFound, MediaNotFound, RangeParseError
+from catalog import MEDIA_FIELDS
 from metadata import apply_game_metadata
 from openbox import load_state
 from routes.registry import route
@@ -586,12 +587,52 @@ class MediaHandlers:
     def cleanup_media(self, payload):
         platform = str(payload.get("platform", "")).strip()
         state = load_state()
+        media_root = DATA.parent / "media"
         games = state.get("games", [])
         if platform and platform != "all":
             games = [g for g in games if str(g.get("platform", "")).strip() == platform]
-        groups = find_duplicate_media(games, allowed_roots=[DATA.parent])
+        groups = find_duplicate_media(games, allowed_roots=[media_root])
         apply = bool(payload.get("apply"))
-        deleted = cleanup_duplicates(groups, dry_run=not apply, allowed_roots=[DATA.parent])
+        deleted = cleanup_duplicates(groups, dry_run=not apply, allowed_roots=[media_root])
+        if apply and deleted:
+            # Point every reference at the kept file; otherwise cleanup leaves the
+            # library pointing at paths it just unlinked (PP-20).
+            keep_for = {}
+            for group in groups:
+                keep = str(group.get("keep") or "")
+                for duplicate in group.get("duplicates", []):
+                    if keep:
+                        keep_for[str(duplicate)] = keep
+
+            def remap_references(current):
+                changed = False
+                for game in current.get("games", []) if isinstance(current.get("games"), list) else []:
+                    if not isinstance(game, dict):
+                        continue
+                    for field in MEDIA_FIELDS:
+                        value = str(game.get(field) or "")
+                        if not value:
+                            continue
+                        try:
+                            key = str(Path(value).expanduser().resolve(strict=False))
+                        except OSError:
+                            continue
+                        if key in keep_for:
+                            game[field] = keep_for[key]
+                            changed = True
+                    shots = game.get("screenshots")
+                    if isinstance(shots, list):
+                        for index, value in enumerate(list(shots)):
+                            try:
+                                key = str(Path(str(value)).expanduser().resolve(strict=False))
+                            except OSError:
+                                continue
+                            if key in keep_for:
+                                shots[index] = keep_for[key]
+                                changed = True
+                return changed
+
+            transact_state(remap_references)
         cache = None
         if apply or "cache_days" in payload:
             try:
