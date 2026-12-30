@@ -638,6 +638,9 @@ class MatchPreviewV2Tests(unittest.TestCase):
         self.assertEqual(preview["import_batch_id"], "batch-1")
         with self.assertRaises(PreviewNotFound):
             load_match_preview("missing-preview", data_dir=self.openbox.DATA)
+        for bad_id in ("../escape", "/tmp/escape", "..", ".hidden"):
+            with self.assertRaises(PreviewNotFound, msg=bad_id):
+                load_match_preview(bad_id, data_dir=self.openbox.DATA)
         expired = create_match_preview_record(game_ids=["g-batch"], data_dir=self.openbox.DATA)
         expired["expires_at"] = "2000-01-01T00:00:00+00:00"
         from metadata import save_match_preview

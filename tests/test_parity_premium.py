@@ -22,6 +22,13 @@ from pkg.parity.parity_premium import (
 
 
 class PremiumFeatureTests(unittest.TestCase):
+    def test_gog_media_rejects_traversal_app_ids(self):
+        from pkg.parity.parity_premium import download_gog_media
+        with tempfile.TemporaryDirectory() as directory:
+            for bad in ("../../escape", "gog_../x", "a/b", "gog_" + "x" * 200):
+                with self.assertRaises(ValueError, msg=bad):
+                    download_gog_media({"heroic_app_id": bad}, Path(directory))
+
     def test_custom_field_defs(self):
         defs = custom_field_defs({"custom_field_defs": [{"name": "Cabinet", "options": ["Upright", "Cocktail"]}]})
         self.assertEqual(defs[0]["name"], "Cabinet")

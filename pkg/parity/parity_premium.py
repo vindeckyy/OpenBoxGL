@@ -283,11 +283,27 @@ def download_steam_trailer(game, media_root, opener=urlopen):
     return game["video_trailer"]
 
 
+def _gog_media_url(value):
+    text = str(value or "").strip()
+    if text.startswith("//"):
+        text = "https:" + text
+    return text
+
+
 def download_gog_media(game, media_root, opener=urlopen):
     app_id = str(game.get("heroic_app_id", ""))
     if not app_id:
+        app_id = str(game.get("gog_id", ""))
+    if not app_id:
         raise ValueError("Heroic/GOG app id required.")
     slug = app_id.replace("gog_", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", slug):
+        raise ValueError("GOG app id is invalid.")
+    from pkg.platform_compat import UnsafeIdentifier, contained_path
+    try:
+        root = contained_path(Path(media_root) / "gog", slug)
+    except UnsafeIdentifier as error:
+        raise ValueError("GOG media path escapes the media root.") from error
     request = Request(
         f"https://embed.gog.com/games/ajax/filtered?mediaType=game&search={quote(slug)}",
         headers={"User-Agent": "OpenBox/1"},
@@ -298,11 +314,14 @@ def download_gog_media(game, media_root, opener=urlopen):
     product = next((item for item in products if str(item.get("id", "")) == slug or slug in str(item.get("slug", ""))), None)
     if not product:
         raise ValueError("GOG metadata lookup returned no product.")
-    root = Path(media_root) / "gog" / slug
     if product.get("img"):
-        game["cover"] = download_bytes(product["img"], root / "cover.jpg", opener=opener)
+        game["cover"] = download_bytes(
+            _gog_media_url(product["img"]), root / "cover.jpg", opener=opener
+        )
     if product.get("background"):
-        game["background"] = download_bytes(product["background"], root / "background.jpg", opener=opener)
+        game["background"] = download_bytes(
+            _gog_media_url(product["background"]), root / "background.jpg", opener=opener
+        )
     return game
 
 

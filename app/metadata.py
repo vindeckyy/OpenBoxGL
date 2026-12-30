@@ -694,7 +694,12 @@ def match_previews_dir(data_dir=None):
 
 
 def _match_preview_path(preview_id, data_dir=None):
-    return match_previews_dir(data_dir) / f"{preview_id}.json"
+    from pkg.platform_compat import UnsafeIdentifier, contained_path, safe_identifier
+    try:
+        clean_id = safe_identifier(preview_id, field="preview_id")
+        return contained_path(match_previews_dir(data_dir), f"{clean_id}.json")
+    except UnsafeIdentifier as error:
+        raise PreviewNotFound("Preview not found.") from error
 
 
 def _match_now_iso():
