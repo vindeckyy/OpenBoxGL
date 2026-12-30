@@ -2,7 +2,7 @@
 //! and emulator credential injection (`retroachievements.py`, `parity_integrations.py`,
 //! `parity_premium.py`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -804,20 +804,165 @@ pub fn enhanced_ra_profile(progress: &Value, credentials: &RaCredentials) -> Val
     Value::Object(out)
 }
 
+fn reject_config_injection(label: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '"')) {
+        return Err(format!(
+            "{label} may not contain line breaks or double quotes."
+        ));
+    }
+    Ok(())
+}
+
+/// True when the emulator's config file or its config directory exists.
+///
+/// Injection must not create a config tree for an emulator the user does not
+/// have: the stub files it leaves behind are what corrupt emulator settings.
+fn config_target_present(path: &Path) -> bool {
+    path.is_file() || path.parent().is_some_and(Path::is_dir)
+}
+
+fn kv_text(out: Vec<String>) -> String {
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    }
+}
+
+/// Rewrite flat `key = value` configs (`retroarch.cfg`) in place.
+fn rewrite_flat_keys(existing: &str, mapping: &[(&str, String)]) -> String {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for line in existing.lines() {
+        let trimmed = line.trim_start();
+        let mut matched = false;
+        for (k, v) in mapping {
+            if let Some(rest) = trimmed.strip_prefix(*k)
+                && rest.trim_start().starts_with('=')
+            {
+                out.push(format!("{k} = {v}"));
+                seen.insert(*k);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            out.push(line.to_owned());
+        }
+    }
+    for (k, v) in mapping {
+        if !seen.contains(*k) {
+            out.push(format!("{k} = {v}"));
+        }
+    }
+    kv_text(out)
+}
+
+/// Rewrite keys inside one INI section and leave every other section alone.
+///
+/// `Dolphin.ini` and `PCSX2.ini` repeat keys such as `Enabled` in dozens of
+/// unrelated sections, so matching keys file-wide flips features the user never
+/// asked to change. Keys are updated in place, missing keys are added at the end
+/// of the section, and a missing section is appended to the file.
+fn rewrite_ini_section(existing: &str, section: &str, mapping: &[(&str, String)]) -> String {
+    let target = section.trim().to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut insert_at: Option<usize> = None;
+    let mut current: Option<String> = None;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current = Some(trimmed[1..trimmed.len() - 1].trim().to_lowercase());
+            out.push(line.to_owned());
+            if current.as_deref() == Some(target.as_str()) {
+                insert_at = Some(out.len());
+            }
+            continue;
+        }
+        if current.as_deref() != Some(target.as_str()) {
+            out.push(line.to_owned());
+            continue;
+        }
+        let mut matched = None;
+        for (k, v) in mapping {
+            if trimmed
+                .get(..k.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(k))
+                && trimmed
+                    .get(k.len()..)
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            {
+                matched = Some((k, v));
+                break;
+            }
+        }
+        if let Some((k, v)) = matched {
+            out.push(format!("{k} = {v}"));
+            seen.insert(k);
+            insert_at = Some(out.len());
+            continue;
+        }
+        out.push(line.to_owned());
+        if !trimmed.is_empty() {
+            insert_at = Some(out.len());
+        }
+    }
+    let missing: Vec<String> = mapping
+        .iter()
+        .filter(|(k, _)| !seen.contains(*k))
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect();
+    if !missing.is_empty() {
+        match insert_at {
+            Some(index) => {
+                for (offset, line) in missing.into_iter().enumerate() {
+                    out.insert(index + offset, line);
+                }
+            }
+            None => {
+                while out.last().is_some_and(|line| line.trim().is_empty()) {
+                    out.pop();
+                }
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                out.push(format!("[{section}]"));
+                out.extend(missing);
+            }
+        }
+    }
+    kv_text(out)
+}
+
 pub fn inject_retroachievements(
     credentials: &RaCredentials,
     hardcore: bool,
+) -> Result<Value, String> {
+    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    inject_retroachievements_into(credentials, hardcore, &home)
+}
+
+fn inject_retroachievements_into(
+    credentials: &RaCredentials,
+    hardcore: bool,
+    home: &Path,
 ) -> Result<Value, String> {
     let username = credentials.username.trim();
     let api_key = credentials.api_key.trim();
     if username.is_empty() || api_key.is_empty() {
         return Err("RetroAchievements credentials are required.".to_owned());
     }
-    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    reject_config_injection("The RetroAchievements username", username)?;
+    reject_config_injection("The RetroAchievements API key", api_key)?;
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
 
-    let mut write_kv = |path: PathBuf, mapping: BTreeMap<&str, String>| {
+    let mut write_kv = |path: PathBuf, mapping: &[(&str, String)], section: Option<&str>| {
+        if !config_target_present(&path) {
+            skipped.push(format!("{}: emulator config not found", path.display()));
+            return;
+        }
         if let Some(p) = path.parent()
             && let Err(e) = fs::create_dir_all(p)
         {
@@ -825,34 +970,9 @@ pub fn inject_retroachievements(
             return;
         }
         let existing = fs::read_to_string(&path).unwrap_or_default();
-        let mut out = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for line in existing.lines() {
-            let trimmed = line.trim_start();
-            let mut matched = false;
-            for (&k, v) in &mapping {
-                if let Some(rest) = trimmed.strip_prefix(k)
-                    && rest.trim_start().starts_with('=')
-                {
-                    out.push(format!("{k} = {v}"));
-                    seen.insert(k);
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                out.push(line.to_owned());
-            }
-        }
-        for (&k, v) in &mapping {
-            if !seen.contains(k) {
-                out.push(format!("{k} = {v}"));
-            }
-        }
-        let body = if out.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", out.join("\n"))
+        let body = match section {
+            Some(section) => rewrite_ini_section(&existing, section, mapping),
+            None => rewrite_flat_keys(&existing, mapping),
         };
         match atomic_write_text(&path, &body, 0o600) {
             Ok(_) => updated.push(path.to_string_lossy().into_owned()),
@@ -864,36 +984,42 @@ pub fn inject_retroachievements(
         home.join(".config/retroarch/retroarch.cfg"),
         home.join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg"),
     ] {
-        let mut map = BTreeMap::new();
-        map.insert("cheevos_enable", "true".to_owned());
-        map.insert("cheevos_username", format!("\"{username}\""));
-        map.insert("cheevos_password", format!("\"{api_key}\""));
-        map.insert("cheevos_token", format!("\"{api_key}\""));
-        map.insert(
-            "cheevos_hardcore_enabled",
-            if hardcore { "true" } else { "false" }.to_owned(),
-        );
-        write_kv(cfg, map);
+        let map = [
+            ("cheevos_enable", "true".to_owned()),
+            ("cheevos_username", format!("\"{username}\"")),
+            ("cheevos_password", format!("\"{api_key}\"")),
+            ("cheevos_token", format!("\"{api_key}\"")),
+            (
+                "cheevos_hardcore_enabled",
+                if hardcore { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        write_kv(cfg, &map, None);
     }
+    // Dolphin reads RetroAchievements settings from its own RetroAchievements.ini
+    // (`ApiToken`), not from Dolphin.ini, whose `Enabled` keys belong to unrelated
+    // sections such as [Analytics] and [BluetoothPassthrough].
     for ini in [
-        home.join(".config/dolphin-emu/Dolphin.ini"),
-        home.join(".var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu/Dolphin.ini"),
+        home.join(".config/dolphin-emu/RetroAchievements.ini"),
+        home.join(".var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu/RetroAchievements.ini"),
     ] {
-        let mut map = BTreeMap::new();
-        map.insert("Enabled", "True".to_owned());
-        map.insert("Username", username.to_owned());
-        map.insert("Password", api_key.to_owned());
-        write_kv(ini, map);
+        let map = [
+            ("Enabled", "True".to_owned()),
+            ("Username", username.to_owned()),
+            ("ApiToken", api_key.to_owned()),
+        ];
+        write_kv(ini, &map, Some("Achievements"));
     }
     for ini in [
         home.join(".config/PCSX2/inis/PCSX2.ini"),
         home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini"),
     ] {
-        let mut map = BTreeMap::new();
-        map.insert("Enabled", "true".to_owned());
-        map.insert("Username", username.to_owned());
-        map.insert("Token", api_key.to_owned());
-        write_kv(ini, map);
+        let map = [
+            ("Enabled", "true".to_owned()),
+            ("Username", username.to_owned()),
+            ("Token", api_key.to_owned()),
+        ];
+        write_kv(ini, &map, Some("Achievements"));
     }
     Ok(json!({"updated": updated, "skipped": skipped}))
 }
@@ -930,3 +1056,148 @@ pub fn write_ra_game_cache(data_dir: &Path, game_id: &str, progress: &Value) {
 }
 
 pub fn _unused_map_marker(_: &Map<String, Value>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credentials(username: &str, api_key: &str) -> RaCredentials {
+        RaCredentials {
+            username: username.to_owned(),
+            api_key: api_key.to_owned(),
+        }
+    }
+
+    fn temp_home() -> TempDir {
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    fn write(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn ini_section_keeps_unrelated_enabled_keys() {
+        let existing = "[EmuCore]\nEnabled = false\nFastBoot = true\n\n\
+                        [Achievements]\nEnabled = false\nUsername =\nToken =\n\n\
+                        [USB1]\nEnabled = false\n";
+        let mapping = [
+            ("Enabled", "true".to_owned()),
+            ("Username", "player1".to_owned()),
+            ("Token", "secret".to_owned()),
+        ];
+        let body = rewrite_ini_section(existing, "Achievements", &mapping);
+        assert_eq!(
+            body,
+            "[EmuCore]\nEnabled = false\nFastBoot = true\n\n\
+             [Achievements]\nEnabled = true\nUsername = player1\nToken = secret\n\n\
+             [USB1]\nEnabled = false\n"
+        );
+        // Re-running the same edit must not duplicate keys or sections.
+        assert_eq!(rewrite_ini_section(&body, "Achievements", &mapping), body);
+    }
+
+    #[test]
+    fn ini_section_appends_missing_section() {
+        let existing = "[Analytics]\nEnabled = false\n\n[General]\nISOPaths = 0\n\n";
+        let mapping = [
+            ("Enabled", "True".to_owned()),
+            ("ApiToken", "secret".to_owned()),
+        ];
+        let body = rewrite_ini_section(existing, "Achievements", &mapping);
+        assert_eq!(
+            body,
+            "[Analytics]\nEnabled = false\n\n[General]\nISOPaths = 0\n\n\
+             [Achievements]\nEnabled = True\nApiToken = secret\n"
+        );
+        assert_eq!(rewrite_ini_section(&body, "Achievements", &mapping), body);
+    }
+
+    #[test]
+    fn inject_skips_missing_emulator_paths() {
+        let home = temp_home();
+        let result =
+            inject_retroachievements_into(&credentials("player1", "secret"), false, home.path())
+                .unwrap();
+        assert_eq!(result["updated"].as_array().unwrap().len(), 0);
+        assert!(!result["skipped"].as_array().unwrap().is_empty());
+        // Nothing may be created for an emulator the user does not have.
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn inject_updates_only_the_achievements_sections() {
+        let home = temp_home();
+        let dolphin_dir = home.path().join(".config/dolphin-emu");
+        let dolphin_ini = dolphin_dir.join("Dolphin.ini");
+        let dolphin_body = "[Analytics]\nEnabled = False\n[BluetoothPassthrough]\nEnabled = False\n\
+                            [General]\nISOPaths = 0\n";
+        write(&dolphin_ini, dolphin_body);
+        let retro_ini = dolphin_dir.join("RetroAchievements.ini");
+        write(
+            &retro_ini,
+            "[Achievements]\nEnabled = False\n\n[RichPresence]\nEnabled = False\n",
+        );
+        let pcsx2_ini = home.path().join(".config/PCSX2/inis/PCSX2.ini");
+        let pcsx2_body = "[EmuCore]\nEnabled = false\n\n[Achievements]\nEnabled = false\n\n\
+                          [USB1]\nEnabled = false\n";
+        write(&pcsx2_ini, pcsx2_body);
+
+        let result =
+            inject_retroachievements_into(&credentials("player1", "secret"), false, home.path())
+                .unwrap();
+        assert_eq!(result["updated"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read_to_string(&dolphin_ini).unwrap(), dolphin_body);
+        assert_eq!(
+            fs::read_to_string(&retro_ini).unwrap(),
+            "[Achievements]\nEnabled = True\nUsername = player1\nApiToken = secret\n\n\
+             [RichPresence]\nEnabled = False\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&pcsx2_ini).unwrap(),
+            "[EmuCore]\nEnabled = false\n\n[Achievements]\nEnabled = true\nUsername = player1\n\
+             Token = secret\n\n[USB1]\nEnabled = false\n"
+        );
+        // The Flatpak copies of uninstalled emulators are left alone.
+        assert!(!home.path().join(".var").exists());
+        // A second run writes the same bytes.
+        let first = fs::read_to_string(&retro_ini).unwrap();
+        inject_retroachievements_into(&credentials("player1", "secret"), false, home.path())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&retro_ini).unwrap(), first);
+    }
+
+    #[test]
+    fn inject_updates_retroarch_flat_keys() {
+        let home = temp_home();
+        let cfg = home.path().join(".config/retroarch/retroarch.cfg");
+        write(&cfg, "video_driver = \"gl\"\ncheevos_enable = \"false\"\n");
+        let result =
+            inject_retroachievements_into(&credentials("player1", "secret"), true, home.path())
+                .unwrap();
+        assert_eq!(result["updated"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            "video_driver = \"gl\"\ncheevos_enable = true\ncheevos_username = \"player1\"\n\
+             cheevos_password = \"secret\"\ncheevos_token = \"secret\"\n\
+             cheevos_hardcore_enabled = true\n"
+        );
+    }
+
+    #[test]
+    fn inject_rejects_credentials_that_could_inject_lines() {
+        let home = temp_home();
+        let path = home.path().join(".config/PCSX2/inis/PCSX2.ini");
+        write(&path, "[Achievements]\nEnabled = false\n");
+        let before = fs::read_to_string(&path).unwrap();
+        for bad in [
+            credentials("player\n1", "secret"),
+            credentials("player1", "sec\"ret"),
+        ] {
+            let error = inject_retroachievements_into(&bad, false, home.path()).unwrap_err();
+            assert!(error.contains("line breaks"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+}

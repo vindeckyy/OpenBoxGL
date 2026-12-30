@@ -21,6 +21,7 @@ from pkg.parity.parity_integrations import (
     export_highscores,
     find_latest_recording,
     import_highscores,
+    inject_retroachievements,
     obs_recording_status,
 )
 
@@ -139,6 +140,124 @@ class IntegrationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     download_bezel("NES", root, opener=good_opener)
             self.assertTrue(Path(first, "bezels", "bezel.png").is_file())
+
+
+class RetroAchievementsInjectionTests(unittest.TestCase):
+    def test_pcsx2_injection_is_scoped_to_the_achievements_section(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            ini = home / ".config/PCSX2/inis/PCSX2.ini"
+            ini.parent.mkdir(parents=True)
+            ini.write_text(
+                "[EmuCore]\nEnabled = false\nFastBoot = true\n\n"
+                "[Achievements]\nEnabled = false\nUsername =\nToken =\n\n"
+                "[USB1]\nEnabled = false\n",
+                encoding="utf-8",
+            )
+            result = inject_retroachievements(
+                {"username": "player1", "api_key": "secret"}, home=home,
+            )
+            self.assertEqual(result["updated"], [str(ini)])
+            self.assertEqual(
+                ini.read_text(encoding="utf-8"),
+                "[EmuCore]\nEnabled = false\nFastBoot = true\n\n"
+                "[Achievements]\nEnabled = true\nUsername = player1\nToken = secret\n\n"
+                "[USB1]\nEnabled = false\n",
+            )
+
+    def test_dolphin_writes_retroachievements_ini_not_dolphin_ini(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            dolphin_dir = home / ".config/dolphin-emu"
+            dolphin_dir.mkdir(parents=True)
+            dolphin_ini = dolphin_dir / "Dolphin.ini"
+            dolphin_body = (
+                "[Analytics]\nEnabled = False\n"
+                "[BluetoothPassthrough]\nEnabled = False\n"
+                "[General]\nISOPaths = 0\n"
+            )
+            dolphin_ini.write_text(dolphin_body, encoding="utf-8")
+            retro_ini = dolphin_dir / "RetroAchievements.ini"
+            retro_ini.write_text(
+                "[Achievements]\nEnabled = False\n\n[RichPresence]\nEnabled = False\n",
+                encoding="utf-8",
+            )
+            result = inject_retroachievements(
+                {"username": "player1", "api_key": "secret"}, home=home,
+            )
+            self.assertEqual(result["updated"], [str(retro_ini)])
+            # Dolphin.ini keeps every unrelated Enabled key untouched.
+            self.assertEqual(dolphin_ini.read_text(encoding="utf-8"), dolphin_body)
+            self.assertEqual(
+                retro_ini.read_text(encoding="utf-8"),
+                "[Achievements]\nEnabled = True\nUsername = player1\nApiToken = secret\n\n"
+                "[RichPresence]\nEnabled = False\n",
+            )
+
+    def test_injection_creates_nothing_for_uninstalled_emulators(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            result = inject_retroachievements(
+                {"username": "player1", "api_key": "secret"}, home=home,
+            )
+            self.assertEqual(result["updated"], [])
+            self.assertTrue(result["skipped"])
+            # No stub configs, and no config directories either.
+            self.assertEqual(list(home.rglob("*")), [])
+
+    def test_injection_is_idempotent(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            ini = home / ".config/PCSX2/inis/PCSX2.ini"
+            ini.parent.mkdir(parents=True)
+            ini.write_text("[EmuCore]\nEnabled = false\n", encoding="utf-8")
+            credentials = {"username": "player1", "api_key": "secret"}
+            inject_retroachievements(credentials, home=home)
+            first = ini.read_text(encoding="utf-8")
+            inject_retroachievements(credentials, home=home)
+            self.assertEqual(ini.read_text(encoding="utf-8"), first)
+            self.assertEqual(
+                first,
+                "[EmuCore]\nEnabled = false\n\n"
+                "[Achievements]\nEnabled = true\nUsername = player1\nToken = secret\n",
+            )
+
+    def test_injection_rejects_line_breaks_and_quotes(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            ini = home / ".config/PCSX2/inis/PCSX2.ini"
+            ini.parent.mkdir(parents=True)
+            ini.write_text("[Achievements]\nEnabled = false\n", encoding="utf-8")
+            for credentials in (
+                {"username": "player\n1", "api_key": "secret"},
+                {"username": "player1", "api_key": "sec\rret"},
+                {"username": 'play"er', "api_key": "secret"},
+                {"username": "player1", "api_key": 'sec"ret'},
+            ):
+                with self.assertRaises(ValueError):
+                    inject_retroachievements(credentials, home=home)
+            self.assertEqual(ini.read_text(encoding="utf-8"), "[Achievements]\nEnabled = false\n")
+
+    def test_retroarch_cfg_updates_flat_keys(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            cfg = home / ".config/retroarch/retroarch.cfg"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text('video_driver = "gl"\ncheevos_enable = "false"\n', encoding="utf-8")
+            result = inject_retroachievements(
+                {"username": "player1", "api_key": "secret"}, home=home, hardcore=True,
+            )
+            self.assertEqual(result["updated"], [str(cfg)])
+            self.assertEqual(
+                cfg.read_text(encoding="utf-8"),
+                'video_driver = "gl"\ncheevos_enable = true\ncheevos_username = "player1"\n'
+                'cheevos_password = "secret"\ncheevos_token = "secret"\n'
+                "cheevos_hardcore_enabled = true\n",
+            )
+            # The Flatpak copy of an emulator that is not installed stays absent.
+            self.assertFalse(
+                (home / ".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg").exists()
+            )
 
 
 if __name__ == "__main__":

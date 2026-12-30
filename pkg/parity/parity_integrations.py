@@ -29,35 +29,106 @@ PLATFORM_BEZEL_REPO = {
 }
 
 
+CONFIG_INJECTION_CHARS = ("\r", "\n", '"')
+
+
+def _reject_config_injection(label, value):
+    if any(char in value for char in CONFIG_INJECTION_CHARS):
+        raise ValueError(f"{label} may not contain line breaks or double quotes.")
+
+
+def _config_target_present(path: Path):
+    """True when the emulator's config file or its config directory exists.
+
+    Injection must not create a config tree for an emulator the user does not
+    have: the stub files it leaves behind are what corrupt emulator settings.
+    """
+    return path.is_file() or path.parent.is_dir()
+
+
+def _flat_kv_text(existing, mapping, separator=" = "):
+    """Rewrite flat `key = value` configs (retroarch.cfg) in place."""
+    out, seen = [], set()
+    for line in existing.splitlines():
+        for key in mapping:
+            if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                out.append(f"{key}{separator}{mapping[key]}")
+                seen.add(key)
+                break
+        else:
+            out.append(line)
+    for key, value in mapping.items():
+        if key not in seen:
+            out.append(f"{key}{separator}{value}")
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def _ini_section_text(existing, section, mapping, separator=" = "):
+    """Rewrite keys inside one INI section and leave every other section alone.
+
+    Dolphin.ini and PCSX2.ini repeat keys such as `Enabled` in dozens of
+    unrelated sections, so matching keys file-wide flips features the user never
+    asked to change. Keys are updated in place, missing keys are added at the end
+    of the section, and a missing section is appended to the file.
+    """
+    target = section.strip().lower()
+    out, seen, insert_at, current = [], set(), None, None
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current = stripped[1:-1].strip().lower()
+            out.append(line)
+            if current == target:
+                insert_at = len(out)
+            continue
+        if current != target:
+            out.append(line)
+            continue
+        for key, value in mapping.items():
+            if re.match(rf"^\s*{re.escape(key)}\s*=", line, re.IGNORECASE):
+                out.append(f"{key}{separator}{value}")
+                seen.add(key)
+                insert_at = len(out)
+                break
+        else:
+            out.append(line)
+            if stripped:
+                insert_at = len(out)
+    missing = [f"{key}{separator}{value}" for key, value in mapping.items() if key not in seen]
+    if missing:
+        if insert_at is None:
+            while out and not out[-1].strip():
+                out.pop()
+            if out:
+                out.append("")
+            out.append(f"[{section}]")
+            out.extend(missing)
+        else:
+            out[insert_at:insert_at] = missing
+    return "\n".join(out) + ("\n" if out else "")
+
+
 def inject_retroachievements(credentials, home=None, *, hardcore=False):
     home = Path(home or Path.home())
     username = str(credentials.get("username") or "").strip()
     api_key = str(credentials.get("api_key") or "").strip()
     if not username or not api_key:
         raise ValueError("RetroAchievements credentials are required.")
+    _reject_config_injection("The RetroAchievements username", username)
+    _reject_config_injection("The RetroAchievements API key", api_key)
     updated, skipped = [], []
 
-    def write_kv(path: Path, mapping: dict, separator=" = "):
+    def write_kv(path: Path, mapping: dict, *, section=None):
+        if not _config_target_present(path):
+            skipped.append(f"{path}: emulator config not found")
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-        lines = existing.splitlines()
-        keys = set(mapping)
-        out = []
-        seen = set()
-        for line in lines:
-            matched = False
-            for key in keys:
-                if re.match(rf"^\s*{re.escape(key)}\s*=", line):
-                    out.append(f"{key}{separator}{mapping[key]}")
-                    seen.add(key)
-                    matched = True
-                    break
-            if not matched:
-                out.append(line)
-        for key, value in mapping.items():
-            if key not in seen:
-                out.append(f"{key}{separator}{value}")
-        atomic_write_text(path, "\n".join(out) + ("\n" if out else ""), mode=0o600)
+        if section is None:
+            text = _flat_kv_text(existing, mapping)
+        else:
+            text = _ini_section_text(existing, section, mapping)
+        atomic_write_text(path, text, mode=0o600)
         updated.append(str(path))
 
     retro_cfgs = [
@@ -72,21 +143,24 @@ def inject_retroachievements(credentials, home=None, *, hardcore=False):
                 "cheevos_password": f'"{api_key}"',
                 "cheevos_token": f'"{api_key}"',
                 "cheevos_hardcore_enabled": "true" if hardcore else "false",
-            }, separator=" = ")
+            })
         except OSError as error:
             skipped.append(f"{cfg}: {error}")
 
+    # Dolphin reads RetroAchievements settings from its own RetroAchievements.ini
+    # (`ApiToken`), not from Dolphin.ini, whose `Enabled` keys belong to unrelated
+    # sections such as [Analytics] and [BluetoothPassthrough].
     dolphin_inis = [
-        home / ".config/dolphin-emu/Dolphin.ini",
-        home / ".var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu/Dolphin.ini",
+        home / ".config/dolphin-emu/RetroAchievements.ini",
+        home / ".var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu/RetroAchievements.ini",
     ]
     for ini in dolphin_inis:
         try:
             write_kv(ini, {
                 "Enabled": "True",
                 "Username": username,
-                "Password": api_key,
-            }, separator=" = ")
+                "ApiToken": api_key,
+            }, section="Achievements")
         except OSError as error:
             skipped.append(f"{ini}: {error}")
 
@@ -100,7 +174,7 @@ def inject_retroachievements(credentials, home=None, *, hardcore=False):
                 "Enabled": "true",
                 "Username": username,
                 "Token": api_key,
-            }, separator=" = ")
+            }, section="Achievements")
         except OSError as error:
             skipped.append(f"{ini}: {error}")
 
