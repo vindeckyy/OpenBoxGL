@@ -1,7 +1,7 @@
 //! Bulk find/replace, bulk wizard, custom fields, ROM ranking, and premium import helpers
 //! (`pkg/parity/parity_bulk_edit.py` + `pkg/parity/parity_premium.py` subset).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -10,6 +10,8 @@ use openbox_core::ApiError;
 use openbox_platform::{expand_user, join_command, which};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+
+use crate::catalog::is_valid_progress;
 
 pub const BULK_EDIT_FIELDS: &[&str] = &[
     "name",
@@ -25,6 +27,10 @@ pub const BULK_EDIT_FIELDS: &[&str] = &[
 ];
 
 pub const MAX_SELECTION: usize = 50_000;
+
+/// A literal replace can multiply a short field many times over (replacing `a`
+/// with 500 characters); bound the result so one request cannot bloat the state.
+pub const MAX_FIELD_LENGTH: usize = 500;
 
 pub const BULK_WIZARD_FIELDS: &[&str] = &[
     "platform",
@@ -90,6 +96,89 @@ static BAD_TAGS_RE: LazyLock<Regex> = LazyLock::new(|| {
 static VITA_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z0-9]{9}$").expect("valid vita id regex"));
 
+/// Text form of a selected id; `0` stays `"0"` instead of collapsing to `""`.
+fn id_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim().to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Every id a client may use to name a game besides its array position.
+fn stable_keys(obj: &Map<String, Value>) -> Vec<String> {
+    let mut keys = vec![id_text(obj.get("game_id").unwrap_or(&Value::Null))];
+    if let Some(Value::Array(aliases)) = obj.get("legacy_game_ids") {
+        keys.extend(aliases.iter().map(id_text));
+    }
+    keys.push(id_text(obj.get("id").unwrap_or(&Value::Null)));
+    keys.retain(|key| !key.is_empty());
+    keys
+}
+
+/// Array position named by `text`, or `None` when it names no game.
+fn selected_index(text: &str, total: usize) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Parsing also rejects ids too large to be any position.
+    let index: usize = text.parse().ok()?;
+    (index < total).then_some(index)
+}
+
+/// Resolve selected ids to game indexes, preferring stable ids over positions.
+///
+/// The library UI sends numeric array positions (`0, 1, 2, ...` from the
+/// projection's `id`), API clients send stable `game_id`s. Ids that name
+/// nothing are ignored, and a stable id always wins over an array position so a
+/// game whose id happens to look numeric is never edited by an unrelated index.
+fn resolve_selection(games: &[Value], ids: &[Value]) -> Result<HashSet<usize>, ApiError> {
+    let requested: HashSet<String> = ids
+        .iter()
+        .map(id_text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if requested.is_empty() || requested.len() > MAX_SELECTION {
+        return Err(ApiError::bad_request("Select between 1 and 50,000 games."));
+    }
+    let mut stable: HashMap<String, usize> = HashMap::new();
+    for (index, game) in games.iter().enumerate() {
+        let Some(obj) = game.as_object() else {
+            continue;
+        };
+        for key in stable_keys(obj) {
+            stable.entry(key).or_insert(index);
+        }
+    }
+    let mut selected = HashSet::new();
+    for text in requested {
+        if let Some(&index) = stable.get(&text) {
+            selected.insert(index);
+            continue;
+        }
+        if let Some(index) = selected_index(&text, games.len()) {
+            selected.insert(index);
+        }
+    }
+    Ok(selected)
+}
+
+/// Reject a replacement the ordinary game editor would refuse to save.
+fn check_result(field: &str, before: &str, after: &str) -> Result<(), ApiError> {
+    if after.chars().count() > MAX_FIELD_LENGTH.max(before.chars().count()) {
+        return Err(ApiError::bad_request(
+            "The replaced value is too long for that field.",
+        ));
+    }
+    if field == "name" && after.trim().is_empty() {
+        return Err(ApiError::bad_request("Name is required."));
+    }
+    if field == "progress" && !is_valid_progress(after) {
+        return Err(ApiError::bad_request("Unknown progress value."));
+    }
+    Ok(())
+}
+
 pub fn find_replace(
     games: &mut [Value],
     ids: &[Value],
@@ -112,36 +201,16 @@ pub fn find_replace(
             "Find and replace text must be 500 characters or fewer.",
         ));
     }
-    let selected: HashSet<String> = ids
-        .iter()
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            other => other.to_string(),
-        })
-        .collect();
-    if selected.is_empty() || selected.len() > MAX_SELECTION {
-        return Err(ApiError::bad_request("Select between 1 and 50,000 games."));
-    }
+    let selected = resolve_selection(games, ids)?;
     let mut matches = Vec::new();
     let mut changed = 0usize;
-    for game in games.iter_mut() {
+    for (index, game) in games.iter_mut().enumerate() {
+        if !selected.contains(&index) {
+            continue;
+        }
         let Some(obj) = game.as_object_mut() else {
             continue;
         };
-        let identity = obj
-            .get("game_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                obj.get("id")
-                    .map(|v| v.to_string().trim_matches('"').to_owned())
-            })
-            .unwrap_or_default();
-        if !selected.contains(&identity) {
-            continue;
-        }
         let before = obj
             .get(field)
             .and_then(Value::as_str)
@@ -151,6 +220,11 @@ pub fn find_replace(
             continue;
         }
         let after = before.replace(find, replacement);
+        check_result(field, &before, &after)?;
+        let identity = stable_keys(obj)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| index.to_string());
         let name = obj
             .get("name")
             .and_then(Value::as_str)

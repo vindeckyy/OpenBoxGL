@@ -189,6 +189,93 @@ mod tests {
     }
 
     #[test]
+    fn find_replace_accepts_ui_array_indexes_and_numeric_zero() {
+        let mut games = vec![
+            json!({"game_id": "g1", "name": "Super Mario World"}),
+            json!({"game_id": "g2", "name": "Chrono Trigger"}),
+            json!({"name": "Zelda", "platform": "SNES"}),
+        ];
+        // The library UI sends numeric array positions, not game_ids.
+        let fr = find_replace(
+            &mut games,
+            &[json!(0), json!(2)],
+            "name",
+            "Super ",
+            "",
+            true,
+        )
+        .unwrap();
+        assert_eq!(fr["matched"], json!(1));
+        assert_eq!(fr["games"][0]["game_id"], json!("g1"));
+        assert_eq!(fr["games"][0]["after"], json!("Mario World"));
+
+        // Index 0 is a real selection, and a numeric replacement is text "0".
+        let fr = find_replace(&mut games, &[json!(0)], "name", "Super ", "0", false).unwrap();
+        assert_eq!(fr["matched"], json!(1));
+        assert_eq!(games[0]["name"], json!("0Mario World"));
+        assert_eq!(games[1]["name"], json!("Chrono Trigger"));
+        assert_eq!(games[2]["name"], json!("Zelda"));
+
+        // A game with no stable id is reported by its position.
+        let fr = find_replace(
+            &mut games,
+            &[json!(2)],
+            "platform",
+            "SNES",
+            "Super NES",
+            false,
+        )
+        .unwrap();
+        assert_eq!(fr["games"][0]["game_id"], json!("2"));
+        assert_eq!(games[2]["platform"], json!("Super NES"));
+
+        // Unknown selections match nothing instead of failing.
+        let fr = find_replace(
+            &mut games,
+            &[json!(99), json!("gone")],
+            "name",
+            "a",
+            "b",
+            true,
+        )
+        .unwrap();
+        assert_eq!(fr["matched"], json!(0));
+    }
+
+    #[test]
+    fn find_replace_prefers_a_stable_id_over_a_lookalike_index() {
+        let mut games = vec![
+            json!({"game_id": "g1", "name": "Alpha Game"}),
+            json!({"game_id": "0", "name": "Zero Game"}),
+        ];
+        let fr = find_replace(&mut games, &[json!(0)], "name", "Game", "Entry", false).unwrap();
+        assert_eq!(fr["games"][0]["game_id"], json!("0"));
+        assert_eq!(games[0]["name"], json!("Alpha Game"));
+        assert_eq!(games[1]["name"], json!("Zero Entry"));
+    }
+
+    #[test]
+    fn find_replace_rejects_unknown_fields_and_invalid_results() {
+        let mut games = vec![json!({
+            "game_id": "g1",
+            "name": "Zelda",
+            "progress": "Playing",
+        })];
+        for field in ["path", "game_id", "favorite", "__proto__"] {
+            let err = find_replace(&mut games, &[json!(0)], field, "a", "b", true).unwrap_err();
+            assert_eq!(err.status, 400, "{field} must not be writable in bulk");
+        }
+        let blank = find_replace(&mut games, &[json!(0)], "name", "Zelda", "", true).unwrap_err();
+        assert_eq!(blank.message, "Name is required.");
+        let progress =
+            find_replace(&mut games, &[json!(0)], "progress", "ing", "", true).unwrap_err();
+        assert_eq!(progress.message, "Unknown progress value.");
+        let long = find_replace(&mut games, &[json!(0)], "name", "a", &"b".repeat(500), true);
+        assert!(long.is_err());
+        assert_eq!(games[0]["name"], json!("Zelda"));
+    }
+
+    #[test]
     fn platform_rename_delete_and_find_replace_work() {
         let dir = tempdir().unwrap();
         let mut state = json!({

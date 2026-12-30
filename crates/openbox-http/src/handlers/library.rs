@@ -1414,22 +1414,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         }
         "/api/v2/bulk/find-replace" => {
             let dry_run = payload.get("dry_run") != Some(&Value::Bool(false));
-            let ids = payload
-                .get("ids")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let ids = match payload.get("ids") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Selected games must be a list of ids."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             let field = str_field(payload, "field").to_owned();
-            let find = payload
-                .get("find")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let replace = payload
-                .get("replace")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            // A numeric find/replace is still text ("0" replaces, it does not erase).
+            let find = payload.get("find").map(value_to_str).unwrap_or_default();
+            let replace = payload.get("replace").map(value_to_str).unwrap_or_default();
             if dry_run {
                 let state = match ctx.app.load_state_view() {
                     Ok(s) => s,
@@ -3334,5 +3333,105 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::{HttpState, build_router};
+
+    const TOKEN: &str = "bulk-find-replace-token";
+
+    fn seeded_app(dir: &tempfile::TempDir) -> Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let mut state = default_state();
+        state["games"] = json!([
+            {"game_id": "game-1", "name": "Super Mario World", "platform": "SNES"},
+            {"game_id": "game-2", "name": "Chrono Trigger", "platform": "SNES"},
+        ]);
+        app.store.save(&state).unwrap();
+        app
+    }
+
+    async fn post_bulk_find_replace(app: Arc<AppState>, payload: Value) -> (StatusCode, Value) {
+        let router = build_router(HttpState::new(app, None));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/bulk/find-replace")
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn bulk_find_replace_route_resolves_ui_indexes_and_numeric_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app(&dir);
+        let (status, body) = post_bulk_find_replace(
+            Arc::clone(&app),
+            json!({"ids": [0], "field": "name", "find": "Super ", "replace": 0, "dry_run": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["matched"], json!(1));
+        assert_eq!(body["games"][0]["game_id"], json!("game-1"));
+        assert_eq!(body["games"][0]["after"], json!("0Mario World"));
+        let saved = app.store.load().unwrap();
+        assert_eq!(saved["games"][0]["name"], json!("0Mario World"));
+        assert_eq!(saved["games"][1]["name"], json!("Chrono Trigger"));
+
+        // A stable game_id selects the same game as its array position.
+        let (status, body) = post_bulk_find_replace(
+            Arc::clone(&app),
+            json!({"ids": ["game-2"], "field": "name", "find": "Chrono", "replace": "Chrono", "dry_run": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["matched"], json!(1));
+        assert_eq!(body["applied"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn bulk_find_replace_route_rejects_bad_fields_and_non_list_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app(&dir);
+        let (status, body) = post_bulk_find_replace(
+            Arc::clone(&app),
+            json!({"ids": [0], "field": "launch", "find": "a", "replace": "b"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], json!("That field cannot be edited in bulk."));
+
+        let (status, _) = post_bulk_find_replace(
+            Arc::clone(&app),
+            json!({"ids": 42, "field": "name", "find": "a", "replace": "b"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let saved = app.store.load().unwrap();
+        assert_eq!(saved["games"][0]["name"], json!("Super Mario World"));
     }
 }

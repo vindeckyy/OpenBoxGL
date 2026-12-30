@@ -290,6 +290,35 @@ class AdminHttpTests(unittest.TestCase):
         _, library = self.request("/api/v2/library")
         self.assertEqual({game["name"] for game in library["games"]}, {"ALPHA", "Beta"})
 
+    def test_bulk_find_replace_accepts_the_library_ui_numeric_selection(self):
+        # The library grid puts projected array positions in selectedIds, so the
+        # UI's payload carries [0, 1, ...] instead of game_ids.
+        _, library = self.request("/api/v2/library")
+        projected = {game["name"]: game for game in library["games"]}
+        status, preview = self.request("/api/v2/bulk/find-replace", {
+            "ids": [1], "field": "name", "find": "Beta", "replace": "Beta", "dry_run": True,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["matched"], 1)
+        self.assertEqual(preview["games"][0]["game_id"], projected["Beta"]["game_id"])
+        status, applied = self.request("/api/v2/bulk/find-replace", {
+            "ids": [0], "field": "name", "find": "Alpha", "replace": 0, "dry_run": False,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(applied["matched"], 1)
+        _, library = self.request("/api/v2/library")
+        self.assertEqual({game["name"] for game in library["games"]}, {"0", "Beta"})
+
+    def test_bulk_find_replace_rejects_an_unknown_field(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request("/api/v2/bulk/find-replace", {
+                "ids": [0], "field": "game_id", "find": "game-", "replace": "x", "dry_run": False,
+            })
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+        _, library = self.request("/api/v2/library")
+        self.assertEqual({game["name"] for game in library["games"]}, {"Alpha", "Beta"})
+
     def test_achievement_override_is_projected_and_clearable(self):
         _, library = self.request("/api/v2/library")
         game_id = next(item["game_id"] for item in library["games"] if item["name"] == "Alpha")
