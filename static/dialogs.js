@@ -131,17 +131,18 @@ document.addEventListener('cancel', event => {
   closeDialog(dialog);               // re-enter the exit animation and focus restore
 });
 
-// A click on ::backdrop retargets to the dialog element itself, and the spec
-// only treats it as a close request when the click landed outside the dialog's
-// border box -- a click on the dialog's own padding must not close it.
-document.addEventListener('click', event => {
+// A ::backdrop press retargets to the dialog element itself. Remember that the
+// press started outside the dialog's border box so a drag-selection that ends
+// past the border is not treated as a close request (FE-06).
+let backdropPressDialog = null;
+document.addEventListener('pointerdown', event => {
   const dialog = event.target;
-  if (event.target !== dialog || !(dialog instanceof HTMLDialogElement) || !dialog.open) return;
+  backdropPressDialog = null;
+  if (!(dialog instanceof HTMLDialogElement) || !dialog.open) return;
   const rect = dialog.getBoundingClientRect();
   const outside = event.clientX < rect.left || event.clientX > rect.right
     || event.clientY < rect.top || event.clientY > rect.bottom;
-  if (!outside) return;
-  closeDialog(dialog);
+  if (outside) backdropPressDialog = dialog;
 });
 
 let a11yHostsReady = false;
@@ -529,17 +530,20 @@ document.addEventListener('mousedown', event => {
   // silently — a real stacking-order comparator is 1.14 work.
   const topDialog = [...document.querySelectorAll('dialog[open]')].at(-1);
   if (topDialog) {
-    if (!(topDialog.id === 'gameDialog' && gameFormDirty()) && !topDialog.contains(event.target)) {
-      const rect = topDialog.getBoundingClientRect();
-      const inside = event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
-      if (!inside) {
+    const rect = topDialog.getBoundingClientRect();
+    const inside = event.clientX >= rect.left && event.clientX <= rect.right
+      && event.clientY >= rect.top && event.clientY <= rect.bottom;
+    if (!inside && backdropPressDialog === topDialog) {
+      backdropPressDialog = null;
+      if (!(topDialog.id === 'gameDialog' && gameFormDirty())) {
         if (topDialog.id === 'setupCenter') {
           AppState.setupDismissed = true;
           try { localStorage.setItem('openbox.setup.dismissed', '1'); } catch {}
         }
-        // G-D2: always route through closeDialog() so focus restoration
-        // and the recorded-trigger contract match every other close path.
-        closeDialog(topDialog);
+        // Run the dialog's own cancel guard (the editor's unsaved-changes
+        // prompt) exactly as Escape would, then close through the shared path.
+        const cancel = new Event('cancel', { bubbles: true, cancelable: true });
+        if (topDialog.dispatchEvent(cancel)) closeDialog(topDialog);
       }
     }
   }
