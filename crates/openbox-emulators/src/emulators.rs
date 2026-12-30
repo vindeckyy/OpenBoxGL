@@ -3,7 +3,8 @@
 use std::process::{Command, Stdio};
 
 use openbox_platform::{
-    flatpak_app_installed, join_command, resolve_native_executable, split_command, which,
+    apply_scrubbed_env, flatpak_app_installed, join_command, resolve_native_executable,
+    split_command, which,
 };
 use serde_json::{Map, Value, json};
 
@@ -122,24 +123,28 @@ pub fn launch_emulator(adapters: &[Adapter], app_id: &str) -> Result<Value, Stri
     if !native_name.is_empty()
         && let Some(resolved) = resolve_native_executable(native_name)
     {
-        Command::new(&resolved)
+        let mut native_cmd = Command::new(&resolved);
+        native_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(Stdio::null());
+        // RH-07: the emulator gets an explicit environment, never `OPENBOX_TOKEN`
+        // or provider credentials inherited from the launcher.
+        apply_scrubbed_env(&mut native_cmd);
+        native_cmd.spawn().map_err(|e| e.to_string())?;
         return Ok(json!({"mode": "native", "command": resolved}));
     }
     if let Some(fp) = which("flatpak")
         && flatpak_app_installed(app_id)
     {
-        Command::new(&fp)
+        let mut flatpak_cmd = Command::new(&fp);
+        flatpak_cmd
             .args(["run", app_id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(Stdio::null());
+        apply_scrubbed_env(&mut flatpak_cmd);
+        flatpak_cmd.spawn().map_err(|e| e.to_string())?;
         return Ok(json!({"mode": "flatpak", "command": format!("flatpak run {app_id}")}));
     }
     let name = emu.get("name").and_then(Value::as_str).unwrap_or(app_id);

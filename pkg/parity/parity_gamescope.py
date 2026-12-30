@@ -661,7 +661,7 @@ def merge_gamescope_preset(name, extra_args=None, custom_presets=None):
 
 
 _SECRET_ENV_MARKERS = (
-    "TOKEN", "PASSWORD", "SECRET", "API_KEY",
+    "TOKEN", "PASSWORD", "SECRET", "API_KEY", "WEBHOOK",
     "OPENBOX_", "RETROACHIEVEMENTS_", "EMUMOVIES_", "GITHUB_", "STRIPE_",
     "IGDB_", "GAMEYFIN_", "SCREENSCRAPER_", "STEAMGRIDDB_",
 )
@@ -675,14 +675,24 @@ def _strip_secret_env(env: dict) -> None:
             env.pop(key, None)
 
 
+def scrubbed_env(env=None):
+    """Return a copy of *env* (default: ``os.environ``) without credentials.
+
+    Launched games and emulators must never inherit ``OPENBOX_TOKEN`` or provider
+    secrets, so their spawn sites pass this instead of the launcher environment.
+    """
+    base = dict(env if env is not None else os.environ)
+    _strip_secret_env(base)
+    return base
+
+
 def apply_mangohud_env(env=None, enabled=False):
     """Return a copy of *env* with MangoHud enabled or disabled.
 
     When enabled, sets MANGOHUD=1 and MANGOHUD_CONFIG=font_size=24,no_display.
     When disabled, removes both keys.
     """
-    base = dict(env if env is not None else os.environ)
-    _strip_secret_env(base)
+    base = scrubbed_env(env)
     if enabled:
         base["MANGOHUD"] = "1"
         base["MANGOHUD_CONFIG"] = "font_size=24,no_display"

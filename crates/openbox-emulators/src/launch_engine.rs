@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use openbox_core::{ApiError, SESSION_ABANDONED, SESSION_ACTIVE, SESSION_STOPPING};
 use openbox_platform::{
-    process_alive, process_command_argv, process_command_line, process_group_id, process_is_zombie,
-    process_start_token, resume_process_tree, suspend_process_tree, terminate_process_tree,
+    apply_scrubbed_env, process_alive, process_command_argv, process_command_line,
+    process_group_id, process_is_zombie, process_start_token, resume_process_tree,
+    suspend_process_tree, terminate_process_tree,
 };
 use openbox_runtime::{
     AppState, PostSessionEvent, SessionEventParams, SessionExitKind, SessionExitOutcome,
@@ -777,6 +778,11 @@ fn start_game_internal(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // RH-07: games, Wine/Proton binaries, and third-party mods must not inherit the
+    // server token or provider secrets. The child gets an explicit scrubbed
+    // environment (PATH/HOME/DISPLAY/WAYLAND_DISPLAY/XDG_*/locale survive) instead
+    // of an implicit copy of the launcher's.
+    apply_scrubbed_env(&mut cmd);
     if !plan.cwd.is_empty() && Path::new(&plan.cwd).is_dir() {
         cmd.current_dir(&plan.cwd);
     }
@@ -1967,6 +1973,73 @@ mod tests {
         );
         // Second take returns zero (cleaned up).
         assert_eq!(pause_tracker_take_duration(lid), Duration::ZERO);
+    }
+
+    #[test]
+    fn game_launch_env_drops_server_token_and_provider_secrets() {
+        // RH-07: the spawn site hands the child `scrub_child_env()` output, never the
+        // inherited launcher environment.
+        let vars: Vec<(String, String)> = [
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("HOME", "/home/gamer"),
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_DATA_HOME", "/home/gamer/.local/share"),
+            ("LANG", "en_US.UTF-8"),
+            ("STEAM_COMPAT_DATA_PATH", "/home/gamer/.steam/compatdata/1"),
+            ("OPENBOX_TOKEN", "server-token"),
+            ("RETROACHIEVEMENTS_API_KEY", "ra-key"),
+            ("IGDB_CLIENT_SECRET", "igdb-secret"),
+            ("EMUMOVIES_PASSWORD", "emu-password"),
+            ("SCREENSCRAPER_DEV_PASSWORD", "ss-dev-password"),
+            ("STEAMGRIDDB_API_KEY", "sgdb-key"),
+            ("GITHUB_TOKEN", "gh-token"),
+            ("GAMEYFIN_PASSWORD", "gameyfin-password"),
+            ("DISCORD_WEBHOOK_URL", "https://discord.example/hook"),
+        ]
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+        let mut cmd = Command::new("true");
+        cmd.env_clear()
+            .envs(openbox_platform::scrub_child_env(vars));
+        let applied: Vec<(String, String)> = cmd
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.unwrap_or_default().to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let name_of = |wanted: &str| applied.iter().any(|(name, _)| name == wanted);
+        for kept in [
+            "PATH",
+            "HOME",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_DATA_HOME",
+            "LANG",
+            "STEAM_COMPAT_DATA_PATH",
+        ] {
+            assert!(name_of(kept), "{kept} must reach the launched game");
+        }
+        for dropped in [
+            "OPENBOX_TOKEN",
+            "RETROACHIEVEMENTS_API_KEY",
+            "IGDB_CLIENT_SECRET",
+            "EMUMOVIES_PASSWORD",
+            "SCREENSCRAPER_DEV_PASSWORD",
+            "STEAMGRIDDB_API_KEY",
+            "GITHUB_TOKEN",
+            "GAMEYFIN_PASSWORD",
+            "DISCORD_WEBHOOK_URL",
+        ] {
+            assert!(
+                !name_of(dropped),
+                "{dropped} must not reach the launched game"
+            );
+        }
     }
 
     #[test]

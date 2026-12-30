@@ -190,6 +190,50 @@ class TestEmulatorCli(unittest.TestCase):
         self.assertEqual(result["mode"], "flatpak")
         popen.assert_called_once()
 
+    def test_launch_emulator_native_env_has_no_secrets(self):
+        """RH-07: the emulator must not inherit OPENBOX_TOKEN or provider secrets."""
+        native = EMULATORS["org.ppsspp.PPSSPP"]["native"]
+        secret_env = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/gamer",
+            "DISPLAY": ":0",
+            "OPENBOX_TOKEN": "server-token",
+            "STEAMGRIDDB_API_KEY": "sgdb-key",
+            "RETROACHIEVEMENTS_API_KEY": "ra-key",
+            "IGDB_CLIENT_SECRET": "igdb-secret",
+            "DISCORD_WEBHOOK_URL": "https://discord.example/hook",
+        }
+        with mock.patch.dict(os.environ, secret_env, clear=True), \
+             mock.patch("emulators.subprocess.Popen") as popen, \
+             mock.patch("pkg.platform_compat.IS_MACOS", False):
+            launch_emulator(
+                "org.ppsspp.PPSSPP",
+                which=lambda name: f"/usr/bin/{name}" if name == native else None,
+            )
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["HOME"], "/home/gamer")
+        self.assertEqual(env["DISPLAY"], ":0")
+        for key in (
+            "OPENBOX_TOKEN", "STEAMGRIDDB_API_KEY", "RETROACHIEVEMENTS_API_KEY",
+            "IGDB_CLIENT_SECRET", "DISCORD_WEBHOOK_URL",
+        ):
+            self.assertNotIn(key, env)
+        self.assertIsNot(os.environ, env, "the launcher environment must be copied, not aliased")
+
+    def test_launch_emulator_flatpak_env_has_no_secrets(self):
+        """RH-07: the Flatpak launch path scrubs the environment too."""
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "OPENBOX_TOKEN": "server-token"}, clear=True), \
+             mock.patch("emulators.subprocess.Popen") as popen, \
+             mock.patch("emulators.subprocess.run", return_value=Result()):
+            launch_emulator(
+                "org.ppsspp.PPSSPP",
+                which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None,
+            )
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertNotIn("OPENBOX_TOKEN", env)
+
     def test_install_emulator_success(self):
         calls = []
 

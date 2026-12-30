@@ -24,6 +24,7 @@ from pkg.parity.parity_gamescope import (  # noqa: E402
     merge_gamescope_preset,
     apply_mangohud_env,
     is_mangohud_available,
+    scrubbed_env,
 )
 
 
@@ -190,6 +191,56 @@ def test_is_mangohud_available_with_fake_which():
     assert is_mangohud_available(which=lambda name: None) is False
 
 
+def test_scrubbed_env_drops_credentials_keeps_launch_vars():
+    """scrubbed_env() must drop secrets and keep PATH/HOME/DISPLAY (RH-07)."""
+    source = {
+        "PATH": "/usr/local/bin:/usr/bin",
+        "HOME": "/home/gamer",
+        "DISPLAY": ":0",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "LANG": "en_US.UTF-8",
+        "OPENBOX_TOKEN": "server-token",
+        "OPENBOX_DATA_DIR": "/home/gamer/.local/share/openbox",
+        "RETROACHIEVEMENTS_API_KEY": "ra-key",
+        "IGDB_CLIENT_SECRET": "igdb-secret",
+        "EMUMOVIES_PASSWORD": "emu-password",
+        "SCREENSCRAPER_DEV_PASSWORD": "ss-dev-password",
+        "STEAMGRIDDB_API_KEY": "sgdb-key",
+        "GITHUB_TOKEN": "gh-token",
+        "GAMEYFIN_PASSWORD": "gameyfin-password",
+        "DISCORD_WEBHOOK_URL": "https://discord.example/hook",
+        "MY_VENDOR_API_KEY": "vendor-key",
+    }
+    env = scrubbed_env(source)
+    for kept in ("PATH", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "LANG"):
+        assert env.get(kept) == source[kept], f"{kept} must survive the scrub"
+    for dropped in (
+        "OPENBOX_TOKEN", "OPENBOX_DATA_DIR", "RETROACHIEVEMENTS_API_KEY",
+        "IGDB_CLIENT_SECRET", "EMUMOVIES_PASSWORD", "SCREENSCRAPER_DEV_PASSWORD",
+        "STEAMGRIDDB_API_KEY", "GITHUB_TOKEN", "GAMEYFIN_PASSWORD",
+        "DISCORD_WEBHOOK_URL", "MY_VENDOR_API_KEY",
+    ):
+        assert dropped not in env, f"{dropped} must not reach a launched child"
+    assert "OPENBOX_TOKEN" in source, "scrubbed_env() must not modify its input"
+
+
+def test_scrubbed_env_defaults_to_process_environment():
+    """scrubbed_env() with no argument copies os.environ without the token."""
+    original = os.environ.get("OPENBOX_TOKEN")
+    os.environ["OPENBOX_TOKEN"] = "server-token"
+    try:
+        env = scrubbed_env()
+    finally:
+        if original is None:
+            os.environ.pop("OPENBOX_TOKEN", None)
+        else:
+            os.environ["OPENBOX_TOKEN"] = original
+    assert "OPENBOX_TOKEN" not in env
+    assert env.get("PATH") == os.environ.get("PATH")
+
+
+
 def test_deck_preset_has_fsr():
     """Steam Deck preset should use FSR upscaling."""
     preset = get_gamescope_preset("deck")
@@ -220,6 +271,8 @@ def run_all_tests():
         test_apply_mangohud_no_modify_original,
         test_is_mangohud_available,
         test_is_mangohud_available_with_fake_which,
+        test_scrubbed_env_drops_credentials_keeps_launch_vars,
+        test_scrubbed_env_defaults_to_process_environment,
         test_deck_preset_has_fsr,
         test_all_presets_have_unique_labels,
         test_custom_preset_resolution,

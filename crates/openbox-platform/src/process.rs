@@ -1,6 +1,8 @@
-//! Cross-platform process liveness, signaling, process-group trees, and session identity inspection.
+//! Cross-platform process liveness, signaling, process-group trees, session identity
+//! inspection, and child-process environment scrubbing.
 //! Mirrors `pkg/platform_compat.py` lines 425-1015 & 1770-1969.
 
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 /// Verified OS process identity pairing PID with an OS-level start token
@@ -544,6 +546,70 @@ pub fn find_identities_in_folder(folder: &Path) -> Vec<ProcessIdentity> {
         .filter(|&pid| pid != self_pid)
         .filter_map(process_identity)
         .collect()
+}
+
+/// Name markers that make an environment variable a credential (RH-07).
+/// Mirrors `parity_gamescope._SECRET_ENV_MARKERS` so the Rust and Python launch
+/// paths hand launched children the same scrubbed environment.
+pub const SECRET_ENV_MARKERS: &[&str] = &[
+    "TOKEN",
+    "PASSWORD",
+    "SECRET",
+    "API_KEY",
+    "WEBHOOK",
+    "OPENBOX_",
+    "RETROACHIEVEMENTS_",
+    "EMUMOVIES_",
+    "GITHUB_",
+    "STRIPE_",
+    "IGDB_",
+    "GAMEYFIN_",
+    "SCREENSCRAPER_",
+    "STEAMGRIDDB_",
+];
+
+/// True when `name` names a credential or an OpenBox-internal variable that a
+/// launched game, emulator, or third-party mod must never inherit.
+///
+/// Names are compared case-insensitively and lossily, so a non-UTF-8 environment
+/// never fails a launch. macOS also drops `DYLD_*` so an injected dynamic library
+/// cannot follow the launcher into the child.
+pub fn is_secret_env_name(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref().to_string_lossy();
+    if crate::features::IS_MACOS && name.starts_with("DYLD_") {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    SECRET_ENV_MARKERS
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+/// Return `vars` without credential entries, ready for `Command::env_clear().envs()`.
+///
+/// Everything else (PATH, HOME, DISPLAY, WAYLAND_DISPLAY, XDG_*, locale, and any
+/// game-specific variable) is preserved.
+pub fn scrub_child_env<I, K, V>(vars: I) -> Vec<(K, V)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+{
+    vars.into_iter()
+        .filter(|(name, _)| !is_secret_env_name(name))
+        .collect()
+}
+
+/// The launcher environment with every credential removed.
+///
+/// Uses `vars_os` so a non-UTF-8 entry cannot panic the launch path.
+pub fn scrubbed_child_env() -> Vec<(OsString, OsString)> {
+    scrub_child_env(std::env::vars_os())
+}
+
+/// Replace `cmd`'s environment with [`scrubbed_child_env`], blocking inheritance of
+/// `OPENBOX_TOKEN` and provider secrets while keeping the variables a launch needs.
+pub fn apply_scrubbed_env(cmd: &mut std::process::Command) {
+    cmd.env_clear().envs(scrubbed_child_env());
 }
 
 #[cfg(target_os = "macos")]

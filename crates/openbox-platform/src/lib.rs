@@ -25,11 +25,12 @@ pub use paths::{
     windows_install_dir,
 };
 pub use process::{
-    ProcessIdentity, child_pids, find_identities_by_name, find_identities_in_folder,
-    find_pids_by_name, find_pids_in_folder, process_alive, process_command_argv,
-    process_command_line, process_cwd, process_exe, process_group_id, process_identity,
-    process_identity_alive, process_is_zombie, process_name, process_start_token,
-    resume_process_tree, suspend_process_tree, terminate_process, terminate_process_tree,
+    ProcessIdentity, SECRET_ENV_MARKERS, apply_scrubbed_env, child_pids, find_identities_by_name,
+    find_identities_in_folder, find_pids_by_name, find_pids_in_folder, is_secret_env_name,
+    process_alive, process_command_argv, process_command_line, process_cwd, process_exe,
+    process_group_id, process_identity, process_identity_alive, process_is_zombie, process_name,
+    process_start_token, resume_process_tree, scrub_child_env, scrubbed_child_env,
+    suspend_process_tree, terminate_process, terminate_process_tree,
 };
 pub use shell::{
     EXTERNAL_OPEN_DISABLED_ENV, browser_application_commands, executable_paths,
@@ -146,6 +147,89 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(!process_command_argv(pid).is_empty());
         assert!(!terminate_process(1, true));
+    }
+
+    #[test]
+    fn child_env_scrub_drops_credentials_and_keeps_launch_vars() {
+        let vars: Vec<(String, String)> = [
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("HOME", "/home/gamer"),
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("LANG", "en_US.UTF-8"),
+            ("PULSE_SERVER", "unix:/run/user/1000/pulse/native"),
+            ("OPENBOX_TOKEN", "server-token"),
+            ("OPENBOX_DATA_DIR", "/home/gamer/.local/share/openbox"),
+            ("STEAMGRIDDB_API_KEY", "sgdb-key"),
+            ("IGDB_CLIENT_SECRET", "igdb-secret"),
+            ("SCREENSCRAPER_PASSWORD", "ss-password"),
+            ("RETROACHIEVEMENTS_API_KEY", "ra-key"),
+            ("GITHUB_TOKEN", "gh-token"),
+            ("DISCORD_WEBHOOK_URL", "https://discord.example/hook"),
+            ("MY_VENDOR_API_KEY", "vendor-key"),
+        ]
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+        let scrubbed: Vec<String> = scrub_child_env(vars).into_iter().map(|(k, _)| k).collect();
+        for kept in [
+            "PATH",
+            "HOME",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "LANG",
+            "PULSE_SERVER",
+        ] {
+            assert!(
+                scrubbed.iter().any(|name| name == kept),
+                "{kept} must survive the child environment scrub"
+            );
+        }
+        for dropped in [
+            "OPENBOX_TOKEN",
+            "OPENBOX_DATA_DIR",
+            "STEAMGRIDDB_API_KEY",
+            "IGDB_CLIENT_SECRET",
+            "SCREENSCRAPER_PASSWORD",
+            "RETROACHIEVEMENTS_API_KEY",
+            "GITHUB_TOKEN",
+            "DISCORD_WEBHOOK_URL",
+            "MY_VENDOR_API_KEY",
+        ] {
+            assert!(
+                !scrubbed.iter().any(|name| name == dropped),
+                "{dropped} must not reach a launched child"
+            );
+        }
+        assert!(is_secret_env_name("openbox_token"));
+        assert!(!is_secret_env_name("PATH"));
+        // A non-UTF-8 entry must be classified, never panic the launch path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let secret = std::ffi::OsStr::from_bytes(b"OPENBOX_TOKEN_\xff").to_owned();
+            assert!(is_secret_env_name(&secret));
+            let plain = std::ffi::OsStr::from_bytes(b"PATH_\xff").to_owned();
+            assert!(!is_secret_env_name(&plain));
+        }
+
+        // `Command::env_clear()` + the scrubbed map leaves nothing inherited.
+        let mut cmd = std::process::Command::new("true");
+        cmd.env("OPENBOX_TOKEN", "leaked");
+        apply_scrubbed_env(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            !envs
+                .iter()
+                .any(|(name, _)| name.to_str() == Some("OPENBOX_TOKEN")),
+            "apply_scrubbed_env must drop an already-set credential"
+        );
+        assert!(
+            !envs.iter().any(|(_, value)| value.is_none()),
+            "every variable must be set explicitly, never inherited"
+        );
     }
 
     #[cfg(unix)]

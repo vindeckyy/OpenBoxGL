@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 from pkg.parity.parity_emulator_defs import EMULATORS, PLATFORM_EMULATORS
+from pkg.parity.parity_gamescope import scrubbed_env
 from pkg.platform_compat import (
     flatpak_app_installed,
     join_command,
@@ -53,11 +54,14 @@ def launch_emulator(app_id, which=shutil.which):
     emulator = EMULATORS[app_id]
     native = resolve_native_executable(emulator["native"], which=which)
     flatpak = which("flatpak")
+    # RH-07: pass an explicit scrubbed environment so the emulator never inherits
+    # OPENBOX_TOKEN or provider credentials from the launcher.
+    env = scrubbed_env()
     if native:
-        subprocess.Popen([native], **launch_kwargs())
+        subprocess.Popen([native], env=env, **launch_kwargs())
         return {"mode": "native", "command": native}
     if flatpak and flatpak_app_installed(app_id, flatpak=flatpak):
-        subprocess.Popen([flatpak, "run", app_id], **launch_kwargs())
+        subprocess.Popen([flatpak, "run", app_id], env=env, **launch_kwargs())
         return {"mode": "flatpak", "command": f"flatpak run {app_id}"}
     raise FileNotFoundError(f"{emulator['name']} is not installed.")
 
