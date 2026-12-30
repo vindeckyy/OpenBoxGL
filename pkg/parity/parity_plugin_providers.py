@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
+import math
 import re
 import socket
 from pathlib import Path
@@ -99,6 +100,8 @@ def _slug(value, limit=60):
 
 def _text(value, limit):
     if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return ""
+    if isinstance(value, float) and not math.isfinite(value):
         return ""
     return str(value).strip()[:limit]
 
@@ -222,6 +225,7 @@ def download_plugin_media(plugin_id, game, kind, candidate, destination_root, *,
         max_bytes=max_bytes,
         timeout=timeout,
         opener=opener,
+        https_only=True,
     )
     contained_path(destination, [root], must_exist=True)
     return str(destination)
@@ -241,6 +245,9 @@ def _clean_fields(raw):
             continue
         if isinstance(value, bool) or not isinstance(value, (str, int, float)):
             continue
+        if isinstance(value, float) and not math.isfinite(value):
+            # NaN/Infinity would be written as bare tokens and corrupt library.json.
+            continue
         if isinstance(value, str):
             value = value.strip()[:MAX_FIELD_TEXT]
             if not value:
@@ -253,6 +260,8 @@ def _clean_candidate(raw, manifest, capability):
     if not isinstance(raw, dict):
         return None
     candidate_id = raw.get("id")
+    if isinstance(candidate_id, float) and not math.isfinite(candidate_id):
+        return None
     if isinstance(candidate_id, (int, float)) and not isinstance(candidate_id, bool):
         candidate_id = str(int(candidate_id))
     name = _text(raw.get("name"), MAX_CANDIDATE_TEXT)

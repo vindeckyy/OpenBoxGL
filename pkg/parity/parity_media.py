@@ -594,8 +594,18 @@ def download_media_for_item(game, kind, item, state, data_dir=None):
     if source in {"screenscraper", "igdb"} or source.startswith("plugin:"):
         if source.startswith("plugin:"):
             from pkg.parity.parity_plugin_providers import download_plugin_media, plugin_media_search
+            from pkg.parity.parity_plugin_storefront import (
+                default_plugins_dir,
+                plugin_manifest,
+                require_network_grant,
+            )
 
             plugin_id = source.split(":", 1)[1]
+            # Re-check the plugin at download time: a queued URL must not
+            # outlive a disabled/removed plugin or a revoked network grant.
+            plugin_root = default_plugins_dir()
+            plugin = plugin_manifest(plugin_root, plugin_id)
+            require_network_grant(plugin, plugin_root)
             url = str(item.get("url") or "").strip()
             if url:
                 return download_plugin_media(plugin_id, game, kind, {"url": url}, media_root)

@@ -5,7 +5,9 @@ import os
 import threading
 import time
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from backend_io import provider_urlopen as urlopen
 
 from backend_io import read_limited
 from env_config import ensure_env_loaded

@@ -23,7 +23,9 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from backend_io import provider_urlopen as urlopen
 
 from backend_io import atomic_write_text, read_limited
 from pkg.platform_compat import parse_timestamp, resolved_data_dir

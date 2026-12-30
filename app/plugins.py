@@ -1527,6 +1527,11 @@ def _invoke_hook(root, manifest, hook, payload, *, timeout=None):
     return _invoke_hook_v2(root, manifest, hook, payload, timeout=timeout)
 
 
+def _reject_json_constant(value):
+    """Reject NaN/Infinity so plugin output cannot corrupt library.json."""
+    raise ValueError(f"Plugin JSON may not contain {value}.")
+
+
 def _parse_v2_response(output):
     """Read the JSON Lines response of one v2 hook call."""
     for line in output.splitlines():
@@ -1534,8 +1539,8 @@ def _parse_v2_response(output):
         if not text:
             continue
         try:
-            message = json.loads(text)
-        except json.JSONDecodeError:
+            message = json.loads(text, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
             return None, "Plugin returned invalid JSON."
         if not isinstance(message, dict):
             return None, "Plugin output must be a JSON object."

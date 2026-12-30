@@ -219,7 +219,9 @@ def test_queued_plugin_media_url_skips_provider_search():
             "url": "https://img.example/queued.jpg",
         }
         with mock.patch.object(providers, "plugin_media_search", side_effect=AssertionError("must not search")), \
-             mock.patch.object(providers, "download_plugin_media", return_value="/tmp/cover.jpg") as download:
+             mock.patch.object(providers, "download_plugin_media", return_value="/tmp/cover.jpg") as download, \
+             mock.patch("pkg.parity.parity_plugin_storefront.plugin_manifest", return_value={"id": "vendor.meta"}), \
+             mock.patch("pkg.parity.parity_plugin_storefront.require_network_grant") as grant:
             result = download_media_for_item(
                 {"game_id": "g1", "name": "Game"},
                 "cover",
@@ -229,7 +231,37 @@ def test_queued_plugin_media_url_skips_provider_search():
             )
         assert result == "/tmp/cover.jpg"
         download.assert_called_once()
+        grant.assert_called_once()
         assert download.call_args.args[3] == {"url": "https://img.example/queued.jpg"}
+
+
+def test_queued_plugin_media_requires_a_live_network_grant():
+    from pkg.parity.parity_media import download_media_for_item
+
+    with TemporaryDirectory() as directory:
+        item = {
+            "source": "plugin:vendor.meta",
+            "kind": "cover",
+            "url": "https://img.example/queued.jpg",
+        }
+        with mock.patch.object(providers, "download_plugin_media") as download, \
+             mock.patch("pkg.parity.parity_plugin_storefront.plugin_manifest", return_value={"id": "vendor.meta"}), \
+             mock.patch(
+                 "pkg.parity.parity_plugin_storefront.require_network_grant",
+                 side_effect=ValueError("Plugin network access was not granted."),
+             ):
+            try:
+                download_media_for_item(
+                    {"game_id": "g1", "name": "Game"},
+                    "cover",
+                    item,
+                    {},
+                    data_dir=directory,
+                )
+                raise AssertionError("revoked grant must block a queued URL")
+            except ValueError:
+                pass
+        download.assert_not_called()
 
 
 def test_metadata_candidate_inherits_capability_platform():
@@ -291,6 +323,21 @@ class _Response:
     def read(self, size=-1):
         body, self.body = self.body, b""
         return body
+
+
+def test_non_finite_numbers_are_rejected_before_state_write():
+    fields = providers._clean_fields({
+        "rating": float("nan"),
+        "year": float("inf"),
+        "name": "kept",
+    })
+    assert fields == {"name": "kept"}
+    manifest = {"id": "vendor.meta", "capabilities": {}}
+    assert providers._clean_candidate({"id": float("nan"), "name": "X"}, manifest, {}) is None
+    assert providers._clean_candidate({"id": 7, "name": "X"}, manifest, {})["id"] == "7"
+    from plugins import _parse_v2_response
+
+    assert _parse_v2_response('{"type":"result","result":{"rating": NaN}}')[0] is None
 
 
 def test_download_plugin_media_uses_download_file():

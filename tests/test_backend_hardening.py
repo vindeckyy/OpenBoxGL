@@ -14,7 +14,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
-from backend_io import download_file, read_limited
+from backend_io import (
+    Request,
+    _PublicRedirectHandler,
+    download_file,
+    is_public_ip,
+    provider_urlopen,
+    read_limited,
+)
 from catalog import bulk_update
 from pkg.parity.parity_gameyfin import GameyfinError, uninstall_gameyfin_game
 from state_store import JsonStateStore, StateCorruptError, STATE_SCHEMA_VERSION
@@ -30,6 +37,42 @@ class FakeResponse(io.BytesIO):
 
     def __exit__(self, *_):
         self.close()
+
+
+class BackendGuardTests(unittest.TestCase):
+    def test_deprecated_ipv6_site_local_is_not_public(self):
+        self.assertFalse(is_public_ip("fec0::1"))
+        self.assertFalse(is_public_ip("fec0:0:0:1::1"))
+        self.assertTrue(is_public_ip("2606:4700:4700::1111"))
+
+    def test_provider_opener_rejects_plain_http(self):
+        with self.assertRaises(ValueError):
+            provider_urlopen(Request("http://api.example.com/x"))
+
+    def test_redirects_cannot_downgrade_or_leave_the_host(self):
+        handler = _PublicRedirectHandler(https_only=True, allowed_host="api.example.com")
+        req = Request("https://api.example.com/v1/search?key=secret")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://api.example.com/x")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/x")
+
+    def test_https_only_download_refuses_http_before_the_opener(self):
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request.full_url)
+            raise AssertionError("opener must not be reached")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                download_file(
+                    "http://example.com/a.png",
+                    Path(directory) / "a.png",
+                    opener=opener,
+                    https_only=True,
+                )
+        self.assertEqual(calls, [])
 
 
 class BackendHardeningTests(unittest.TestCase):

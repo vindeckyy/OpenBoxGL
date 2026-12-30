@@ -34,6 +34,9 @@ _NAT64_NETWORKS = (
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
 _6TO4_NETWORK = ipaddress.ip_network("2002::/16")
+# Deprecated IPv6 site-local fec0::/10. `ipaddress` reports it as global on
+# some Python versions, so reject it explicitly.
+_SITE_LOCAL_NETWORK = ipaddress.ip_network("fec0::/10")
 
 
 def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
@@ -56,6 +59,8 @@ def is_public_ip(address) -> bool:
     if isinstance(address, str):
         address = ipaddress.ip_address(address.split("%", 1)[0])
     if isinstance(address, ipaddress.IPv6Address):
+        if address in _SITE_LOCAL_NETWORK:
+            return False
         embedded = _embedded_ipv4(address)
         if embedded is not None:
             address = embedded
@@ -122,18 +127,59 @@ def public_https_url(url: str) -> str:
 
 
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Re-check every redirect target before following it."""
+    """Re-check every redirect target before following it.
+
+    HTTPS -> HTTP downgrades are always refused. ``https_only`` and
+    ``allowed_host`` pin provider API calls to their own origin so query-string
+    credentials and Authorization headers never travel to another host.
+    """
+
+    def __init__(self, *, https_only=False, allowed_host=""):
+        super().__init__()
+        self.https_only = bool(https_only)
+        self.allowed_host = str(allowed_host or "").casefold()
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         absolute = urljoin(getattr(req, "full_url", "") or "", newurl)
+        origin = urlparse(str(getattr(req, "full_url", "") or ""))
+        target = urlparse(validate_http_url(absolute))
+        if origin.scheme == "https" and target.scheme != "https":
+            raise ValueError("Redirects may not downgrade from HTTPS.")
+        if self.https_only and target.scheme != "https":
+            raise ValueError("Redirects must stay on HTTPS.")
+        if self.allowed_host and (target.hostname or "").casefold() != self.allowed_host:
+            raise ValueError("Redirect left the provider host.")
         assert_public_url(absolute)
         return super().redirect_request(req, fp, code, msg, headers, absolute)
 
 
-def guarded_urlopen(request, timeout=30):
+def guarded_urlopen(request, timeout=30, *, https_only=False, allowed_host=""):
     """urlopen that refuses redirects onto a private or unresolved host."""
-    opener = urllib.request.build_opener(_PublicRedirectHandler)
+    url = str(getattr(request, "full_url", "") or "")
+    parsed = urlparse(validate_http_url(url))
+    expected_host = str(allowed_host or "").casefold()
+    if https_only and parsed.scheme != "https":
+        raise ValueError("Only HTTPS requests are allowed.")
+    if expected_host and (parsed.hostname or "").casefold() != expected_host:
+        raise ValueError("The request host is not allowlisted.")
+    assert_public_url(url)
+    handler = _PublicRedirectHandler(https_only=https_only, allowed_host=expected_host)
+    opener = urllib.request.build_opener(handler)
     return opener.open(request, timeout=timeout)
+
+
+def provider_urlopen(request, timeout=30):
+    """HTTPS-only, same-origin opener for credentialed provider API calls."""
+    url = str(getattr(request, "full_url", "") or "")
+    parsed = urlparse(validate_http_url(url))
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Provider requests must use HTTPS.")
+    return guarded_urlopen(
+        request,
+        timeout=timeout,
+        https_only=True,
+        allowed_host=parsed.hostname,
+    )
 
 
 def read_limited(response, max_bytes=MAX_RESPONSE_BYTES) -> bytes:
@@ -242,12 +288,17 @@ def download_file(
     headers=None,
     sha256="",
     mode=0o644,
+    https_only=False,
 ) -> Path:
     use_guard = opener is None or opener is urlopen
     url = assert_public_url(url) if use_guard else validate_http_url(url)
+    if https_only and urlparse(url).scheme != "https":
+        raise ValueError("Only HTTPS downloads are allowed.")
     request = Request(url, headers={"User-Agent": "OpenBox/1", **(headers or {})})
     if use_guard:
-        opener = guarded_urlopen
+        opener = lambda req, timeout=timeout: guarded_urlopen(  # noqa: E731
+            req, timeout=timeout, https_only=https_only
+        )
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_name = None

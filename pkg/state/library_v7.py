@@ -83,7 +83,10 @@ def _sha256(data: bytes) -> str:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    atomic_write_bytes(path, (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    atomic_write_bytes(
+        path,
+        (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"),
+    )
 
 
 def _read_json_file(path: Path) -> dict[str, Any] | None:

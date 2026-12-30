@@ -22,7 +22,9 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from backend_io import provider_urlopen as urlopen
 
 from backend_io import read_limited
 from env_config import ensure_env_loaded, env_value

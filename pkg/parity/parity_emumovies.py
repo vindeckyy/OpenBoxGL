@@ -19,12 +19,13 @@ import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request
 
-from backend_io import contained_path, download_file
+from backend_io import contained_path, download_file, provider_urlopen as urlopen
 
 EMUMOVIES_ENDPOINT = "https://api.emumovies.com/v1/media"
+EMUMOVIES_HOST = "api.emumovies.com"
 EMUMOVIES_MAX_RETRIES = 2
 EMUMOVIES_RETRY_DELAYS = (2, 8)
 EMUMOVIES_RATE_LIMIT_SECONDS = 1.0
@@ -304,10 +305,13 @@ def download(candidate, destination_root, *, opener=urlopen, timeout=EMUMOVIES_T
     destination = destination_for(candidate, destination_root)
     headers = {"User-Agent": "OpenBox/1"}
     candidate_headers = candidate.get("headers")
-    if isinstance(candidate_headers, dict):
-        auth = str(candidate_headers.get("Authorization") or "").strip()
-        if auth.startswith("Basic "):
-            headers["Authorization"] = auth
+    # Never forward EmuMovies credentials to a third-party host named by a
+    # search candidate (PP-11).
+    if (urlsplit(url).hostname or "").casefold() == EMUMOVIES_HOST:
+        if isinstance(candidate_headers, dict):
+            auth = str(candidate_headers.get("Authorization") or "").strip()
+            if auth.startswith("Basic "):
+                headers["Authorization"] = auth
     try:
         download_file(
             url,
