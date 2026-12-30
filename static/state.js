@@ -528,8 +528,13 @@ try {
     function raiseToasts() {
       const layer = $('toasts');
       if (!layer || !toastEntries.size) return;
-      if (typeof layer.showPopover !== 'function' || popoverOpen(layer)) return;
-      try { layer.showPopover(); } catch {}
+      if (typeof layer.showPopover !== 'function') return;
+      try {
+        // Re-showing moves an already-open popover above a newly opened
+        // dialog; showPopover() alone throws while it is open (FE-05).
+        if (popoverOpen(layer)) layer.hidePopover();
+        layer.showPopover();
+      } catch {}
     }
 
     // Compatibility surface for the three migrated writers and for callers
