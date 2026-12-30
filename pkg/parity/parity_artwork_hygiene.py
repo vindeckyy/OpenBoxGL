@@ -23,6 +23,9 @@ import struct
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pkg.platform_compat import contained_path
+from pkg.state.media_probe import approved_media_path
+
 PROVIDER_ATTRIBUTION = "SteamGridDB"
 UNDO_DIRECTORY = "artwork-hygiene"
 
@@ -302,6 +305,16 @@ def undo_root(cache_dir):
 _BATCH_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 
+_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ART_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
+
+
+def _safe_component(value, fallback, limit=40):
+    """Return ``value`` as one harmless path component for the undo journal."""
+    text = _SAFE_COMPONENT_RE.sub("_", str(value or "")).strip("._-")
+    return (text[:limit] or fallback)
+
+
 def _batch_id(batch_id):
     """Return ``batch_id`` as a single safe path component, else ValueError.
 
@@ -315,28 +328,44 @@ def _batch_id(batch_id):
     return text
 
 
-def snapshot_for_replacement(cache_dir, batch_id, game_id, field, current_path, backup=True):
+def snapshot_for_replacement(
+    cache_dir,
+    batch_id,
+    game_id,
+    field,
+    current_path,
+    backup=True,
+    media_root=None,
+):
     """Copy the current file into the undo journal before it is replaced.
 
     Returns a journal record. ``created`` marks a file that did not exist, so
-    undo removes it instead of restoring bytes.
+    undo removes it instead of restoring bytes. ``current_path`` may be a
+    library-relative artwork value; ``media_root`` resolves it the same way as
+    :func:`build_report`, so a relative path is backed up instead of being
+    mistaken for a brand-new file.
     """
     root = undo_root(cache_dir) / _batch_id(batch_id)
     root.mkdir(parents=True, exist_ok=True)
-    current = Path(current_path) if current_path else None
+    current = resolve_artwork_path(current_path, media_root)
     record = {
         "game_id": str(game_id),
         "field": str(field),
-        "previous": str(current_path or ""),
+        "previous": str(current) if current is not None else "",
         "created": not (current and current.is_file()),
         "backup": "",
     }
     if not record["created"] and backup:
-        target = root / f"{str(game_id)[:40]}-{field}{current.suffix or '.bin'}"
+        suffix = current.suffix if _ART_SUFFIX_RE.fullmatch(current.suffix or "") else ".bin"
+        name = f"{_safe_component(game_id, 'game')}-{_safe_component(field, 'art')}{suffix}"
         try:
+            # game_id and field arrive from state and are sanitized above; the
+            # containment check keeps a crafted value out of the cache root
+            # even if that ever regresses (PP-21).
+            target = contained_path(root, name)
             shutil.copy2(current, target)
             record["backup"] = str(target)
-        except OSError:
+        except (OSError, ValueError):
             record["created"] = True
     return record
 
@@ -367,32 +396,81 @@ def load_undo_manifest(cache_dir, batch_id):
         raise ValueError("The artwork undo journal is invalid.")
     if str(payload.get("batch_id")) != str(batch_id):
         raise ValueError("The artwork undo journal does not match the requested batch.")
+    if payload.get("consumed"):
+        raise ValueError("This artwork undo batch was already restored.")
     return payload
 
 
-def undo_batch(cache_dir, batch_id):
-    """Restore replaced artwork files. Returns the list of restored records."""
+def _mark_manifest_consumed(cache_dir, batch_id):
+    """Mark the journal consumed so Undo cannot replay the same batch twice."""
+    path = undo_root(cache_dir) / f"{_batch_id(batch_id)}.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    payload["consumed"] = True
+    payload["consumed_at"] = _utc_now()
+    try:
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _restore_one(cache_dir, batch_id, record, media_root):
+    batch_root = contained_path(undo_root(cache_dir), _batch_id(batch_id))
+    entry = {"game_id": record.get("game_id"), "field": record.get("field"), "action": "skipped"}
+    new_path = resolve_artwork_path(record.get("new"), media_root)
+    if record.get("created"):
+        # The field had no artwork before the batch, so undo clears it and
+        # removes the downloaded file instead of leaving an orphan (PP-21).
+        if new_path is None:
+            entry["action"] = "removed"
+            return entry
+        try:
+            target = approved_media_path(new_path, must_exist=False)
+            if not target.is_file():
+                entry["action"] = "removed"
+                return entry
+            target.unlink()
+            entry["action"] = "removed"
+        except (OSError, ValueError):
+            entry["action"] = "failed"
+        return entry
+    previous = resolve_artwork_path(record.get("previous"), media_root)
+    backup = Path(str(record.get("backup") or ""))
+    if previous is None or not str(record.get("backup") or "").strip():
+        return entry
+    try:
+        backup_path = contained_path(batch_root, backup.name)
+        if backup.is_symlink() or not backup_path.is_file() or backup_path != backup.resolve(strict=False):
+            return entry
+        destination = approved_media_path(previous, must_exist=False)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(backup_path, destination)
+        entry["action"] = "restored"
+    except OSError:
+        entry["action"] = "failed"
+    except ValueError:
+        entry["action"] = "skipped"
+    return entry
+
+
+def undo_batch(cache_dir, batch_id, media_root=None):
+    """Restore replaced artwork files. Returns the list of restored records.
+
+    Backups must live inside this batch's journal directory and destinations
+    must resolve under an approved media root without symlinks; a manifest is
+    marked consumed once replayed so a second Undo cannot repeat it.
+    """
     manifest = load_undo_manifest(cache_dir, batch_id)
     restored = []
     for record in manifest["records"]:
         if not isinstance(record, dict):
             continue
-        previous = str(record.get("previous") or "")
-        backup = str(record.get("backup") or "")
-        entry = {"game_id": record.get("game_id"), "field": record.get("field"), "action": ""}
-        if record.get("created"):
-            entry["action"] = "removed"
-        elif backup and Path(backup).is_file() and previous:
-            destination = Path(previous)
-            try:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(backup, destination)
-                entry["action"] = "restored"
-            except OSError:
-                entry["action"] = "failed"
-        else:
-            entry["action"] = "skipped"
-        restored.append(entry)
+        restored.append(_restore_one(cache_dir, batch_id, record, media_root))
+    _mark_manifest_consumed(cache_dir, batch_id)
     return restored
 
 
@@ -405,6 +483,8 @@ def list_undo_batches(cache_dir, limit=20):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("consumed"):
             continue
         batches.append({
             "batch_id": payload.get("batch_id", path.stem),

@@ -685,7 +685,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                                 let mroot =
                                                     media_root_for(&app.data_dir, game, &gid);
                                                 let mut rec = snapshot_for_replacement(
-                                                    &cdir, &batch_id, &gid, &field, prev, true,
+                                                    &cdir,
+                                                    &batch_id,
+                                                    &gid,
+                                                    &field,
+                                                    prev,
+                                                    true,
+                                                    Some(&mroot_base),
                                                 )?;
                                                 let dest = mroot.join(format!(
                                                     "{field}{}",
@@ -818,7 +824,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let restored = match undo_batch(&cache_dir, batch_id) {
+            let media_root = ctx.app.data_dir.join("media");
+            let restored = match undo_batch(
+                &cache_dir,
+                batch_id,
+                &media_root,
+                ctx.app.media_probe.as_ref(),
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     return Some(api_error_response(

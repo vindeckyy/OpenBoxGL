@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """F5: Artwork Doctor report, selection, and undo journal tests."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
+
+import unittest.mock  # noqa: E402
 
 from pkg.parity.parity_artwork_hygiene import (  # noqa: E402
     build_report,
@@ -38,11 +41,27 @@ def _png(width, height, seed=0):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+def _approved_media_root(testcase):
+    """Opt the test tempdir into approved media roots for undo containment."""
+
+    previous = os.environ.get("OPENBOX_MEDIA_ROOTS")
+    os.environ["OPENBOX_MEDIA_ROOTS"] = str(testcase.root)
+
+    def restore():
+        if previous is None:
+            os.environ.pop("OPENBOX_MEDIA_ROOTS", None)
+        else:
+            os.environ["OPENBOX_MEDIA_ROOTS"] = previous
+
+    testcase.addCleanup(restore)
+
+
 class ArtworkHygieneTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.root = Path(self.tempdir.name)
+        _approved_media_root(self)
 
     def test_image_dimensions_reads_png(self):
         path = self.root / "cover.png"
@@ -115,7 +134,10 @@ class ArtworkHygieneTests(unittest.TestCase):
         restored = undo_batch(cache, "batch1")
         self.assertEqual(restored[0]["action"], "restored")
         self.assertEqual(image_dimensions(artwork), (600, 900))
-        self.assertEqual(list_undo_batches(cache)[0]["count"], 1)
+        # The journal is consumed so the same Undo cannot replay twice.
+        self.assertEqual(list_undo_batches(cache), [])
+        with self.assertRaises(ValueError):
+            undo_batch(cache, "batch1")
 
     def test_snapshot_and_undo_removes_new_files(self):
         cache = self.root / "cache"
@@ -123,9 +145,11 @@ class ArtworkHygieneTests(unittest.TestCase):
         self.assertTrue(record["created"])
         new_file = self.root / "downloaded.png"
         new_file.write_bytes(_png(600, 900))
+        record["new"] = str(new_file)
         write_undo_manifest(cache, "batch2", [record])
         restored = undo_batch(cache, "batch2")
         self.assertEqual(restored[0]["action"], "removed")
+        self.assertFalse(new_file.exists())
 
     def test_missing_or_mismatched_manifest_is_rejected(self):
         cache = self.root / "cache"
@@ -149,6 +173,7 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.root = Path(self.tempdir.name)
+        _approved_media_root(self)
 
     def test_parsers_reject_truncated_or_wrong_blobs(self):
         import struct
@@ -319,7 +344,8 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         cache = self.root / "cache"
         root = cache / UNDO_DIRECTORY
         root.mkdir(parents=True)
-        backup = root / "backup.bin"
+        (root / "b9").mkdir()
+        backup = root / "b9" / "backup.bin"
         backup.write_bytes(b"orig")
         previous = self.root / "cover.png"
         import json
@@ -333,7 +359,7 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
                 {"game_id": "g2", "field": "cover", "previous": "",
                  "backup": "", "created": False},
                 {"game_id": "g3", "field": "cover", "previous": str(previous),
-                 "backup": str(self.root / "gone.bin"), "created": False},
+                 "backup": str(root / "b9" / "gone.bin"), "created": False},
             ],
         }
         (root / "b9.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -352,7 +378,8 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         cache = self.root / "cache"
         root = cache / UNDO_DIRECTORY
         root.mkdir(parents=True)
-        backup = root / "backup.bin"
+        (root / "b10").mkdir()
+        backup = root / "b10" / "backup.bin"
         backup.write_bytes(b"orig")
         manifest = {
             "batch_id": "b10",
@@ -366,6 +393,89 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         with mock.patch.object(shutil, "copy2", side_effect=OSError("ro")):
             restored = undo_batch(cache, "b10")
         self.assertEqual(restored[0]["action"], "failed")
+
+    def test_snapshot_sanitizes_game_id_and_field_path_components(self):
+        cache = self.root / "cache"
+        artwork = self.root / "art" / "cover.png"
+        artwork.parent.mkdir(parents=True)
+        artwork.write_bytes(b"orig")
+        record = snapshot_for_replacement(
+            cache, "b11", "../../escaped", "../field", str(artwork)
+        )
+        self.assertFalse(record["created"])
+        backup = Path(record["backup"]).resolve()
+        batch_root = (cache / "artwork-hygiene" / "b11").resolve()
+        self.assertIn(batch_root, backup.parents)
+        self.assertFalse((cache / "escaped-cover.png").exists())
+
+    def test_snapshot_resolves_relative_artwork_against_media_root(self):
+        media = self.root / "media"
+        artwork = media / "steamgrid" / "one" / "cover.png"
+        artwork.parent.mkdir(parents=True)
+        artwork.write_bytes(b"orig")
+        record = snapshot_for_replacement(
+            self.root / "cache",
+            "b12",
+            "g1",
+            "cover",
+            "steamgrid/one/cover.png",
+            media_root=media,
+        )
+        self.assertFalse(record["created"])
+        self.assertTrue(Path(record["backup"]).is_file())
+
+    def test_undo_rejects_backups_outside_the_batch_directory(self):
+        import json
+
+        cache = self.root / "cache"
+        root = cache / "artwork-hygiene"
+        root.mkdir(parents=True)
+        outside_backup = cache / "evil.bin"
+        outside_backup.write_bytes(b"evil")
+        destination = self.root / "cover.png"
+        destination.write_bytes(b"current")
+        manifest = {
+            "batch_id": "b13",
+            "records": [{
+                "game_id": "g1", "field": "cover", "previous": str(destination),
+                "backup": str(outside_backup), "created": False,
+            }],
+        }
+        (root / "b13.json").write_text(json.dumps(manifest), encoding="utf-8")
+        restored = undo_batch(cache, "b13")
+        self.assertEqual(restored[0]["action"], "skipped")
+        self.assertEqual(destination.read_bytes(), b"current")
+
+    def test_undo_rejects_symlinked_destination_outside_media_root(self):
+        import json
+        import os
+
+        media = self.root / "media"
+        media.mkdir()
+        victim = self.root / "victim.txt"
+        victim.write_bytes(b"safe")
+        link = media / "cover.png"
+        try:
+            os.symlink(victim, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are unavailable")
+        cache = self.root / "cache"
+        root = cache / "artwork-hygiene" / "b14"
+        root.mkdir(parents=True)
+        backup = root / "g1-cover.png"
+        backup.write_bytes(b"restored")
+        manifest = {
+            "batch_id": "b14",
+            "records": [{
+                "game_id": "g1", "field": "cover", "previous": str(link),
+                "backup": str(backup), "created": False,
+            }],
+        }
+        (cache / "artwork-hygiene" / "b14.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"OPENBOX_MEDIA_ROOTS": str(media)}):
+            restored = undo_batch(cache, "b14", media_root=media)
+        self.assertEqual(restored[0]["action"], "skipped")
+        self.assertEqual(victim.read_bytes(), b"safe")
 
     def test_list_undo_batches_skips_corrupt_and_respects_limit(self):
         import json

@@ -1237,7 +1237,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             ));
                         }
                     };
-                    let restored = match undo_batch(&cache_dir, &bid) {
+                    let media_root = ctx.app.data_dir.join("media");
+                    let restored = match undo_batch(
+                        &cache_dir,
+                        &bid,
+                        &media_root,
+                        ctx.app.media_probe.as_ref(),
+                    ) {
                         Ok(r) => r,
                         Err(msg) => {
                             return Some(api_error_response(

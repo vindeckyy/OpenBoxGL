@@ -59,6 +59,11 @@ def _cache_dir():
     return openbox.DATA.parent / "cache"
 
 
+def _library_media_root():
+    """Root that library-relative artwork paths resolve against."""
+    return openbox.DATA.parent / "media"
+
+
 def _settings():
     return openbox.load_state().get("settings", {})
 
@@ -381,7 +386,14 @@ def _hygiene_replace_one(game, target, batch_id, records, entry):
         return
     previous = str(game.get(field) or "")
     media_root = _media_root(game, stable_id)
-    record = snapshot_for_replacement(_cache_dir(), batch_id, stable_id, field, previous)
+    record = snapshot_for_replacement(
+        _cache_dir(),
+        batch_id,
+        stable_id,
+        field,
+        previous,
+        media_root=_library_media_root(),
+    )
     downloaded = download_bytes(media_url, media_root / f"{field}{_ext_for(media_url, '.png')}")
     record["new"] = str(downloaded)
 
@@ -409,7 +421,7 @@ def steamgrid_hygiene_undo(handler, payload):
         raise BadRequest("batch_id is required.")
     try:
         manifest = load_undo_manifest(_cache_dir(), batch_id)
-        restored = undo_batch(_cache_dir(), batch_id)
+        restored = undo_batch(_cache_dir(), batch_id, media_root=_library_media_root())
     except ValueError as error:
         raise BadRequest(str(error), code="ARTWORK_UNDO_MISSING") from None
     previous_by_key = {

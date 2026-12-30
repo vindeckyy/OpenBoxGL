@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use openbox_platform::expand_user;
+use openbox_platform::{contained_path, expand_user, resolve_non_strict, user_symlink_component};
+use openbox_runtime::MediaProbeService;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha1::{Digest as _, Sha1};
@@ -425,6 +426,52 @@ fn validate_batch_id(batch_id: &str) -> Result<&str, String> {
     Ok(batch_id)
 }
 
+/// One harmless path component for the undo journal (PP-21).
+fn safe_component(value: &str, fallback: &str, limit: usize) -> String {
+    let filtered: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = filtered.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    let limited: String = trimmed.chars().take(limit).collect();
+    if limited.is_empty() {
+        fallback.to_owned()
+    } else {
+        limited
+    }
+}
+
+fn safe_extension(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    if !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        format!(".{ext}")
+    } else {
+        ".bin".to_owned()
+    }
+}
+
+fn resolve_stored(value: &str, media_root: Option<&Path>) -> Option<PathBuf> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let path = expand_user(Path::new(text));
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        media_root.map(|root| root.join(path))
+    }
+}
+
 pub fn snapshot_for_replacement(
     cache_dir: &Path,
     batch_id: &str,
@@ -432,29 +479,27 @@ pub fn snapshot_for_replacement(
     field: &str,
     current_path: &str,
     backup: bool,
+    media_root: Option<&Path>,
 ) -> Result<Value, String> {
     let bid = validate_batch_id(batch_id)?;
     let root = undo_root(cache_dir).join(bid);
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let current = if current_path.is_empty() {
-        None
-    } else {
-        Some(Path::new(current_path))
-    };
-    let mut created = !current.is_some_and(Path::is_file);
+    let current = resolve_stored(current_path, media_root);
+    let mut created = !current.as_deref().is_some_and(Path::is_file);
     let mut backup_path = String::new();
     if !created
         && backup
-        && let Some(cur) = current
+        && let Some(cur) = current.as_deref()
     {
-        let ext = cur
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| format!(".{s}"))
-            .unwrap_or_else(|| ".bin".to_owned());
-        let gid_prefix: String = game_id.chars().take(40).collect();
-        let target = root.join(format!("{gid_prefix}-{field}{ext}"));
-        if fs::copy(cur, &target).is_ok() {
+        let name = format!(
+            "{}-{}{}",
+            safe_component(game_id, "game", 40),
+            safe_component(field, "art", 40),
+            safe_extension(cur)
+        );
+        if let Ok(target) = contained_path(&root, &[name.as_str()])
+            && fs::copy(cur, &target).is_ok()
+        {
             backup_path = target.to_string_lossy().into_owned();
         } else {
             created = true;
@@ -463,7 +508,10 @@ pub fn snapshot_for_replacement(
     Ok(json!({
         "game_id": game_id,
         "field": field,
-        "previous": current_path,
+        "previous": current
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         "created": created,
         "backup": backup_path,
     }))
@@ -503,10 +551,109 @@ pub fn load_undo_manifest(cache_dir: &Path, batch_id: &str) -> Result<Value, Str
     if payload.get("batch_id").and_then(Value::as_str) != Some(bid) {
         return Err("The artwork undo journal does not match the requested batch.".to_owned());
     }
+    if payload.get("consumed").and_then(Value::as_bool) == Some(true) {
+        return Err("This artwork undo batch was already restored.".to_owned());
+    }
     Ok(payload)
 }
 
-pub fn undo_batch(cache_dir: &Path, batch_id: &str) -> Result<Vec<Value>, String> {
+fn mark_manifest_consumed(cache_dir: &Path, batch_id: &str) {
+    let path = undo_root(cache_dir).join(format!("{batch_id}.json"));
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    obj.insert("consumed".to_owned(), Value::Bool(true));
+    obj.insert("consumed_at".to_owned(), Value::String(utc_now_secs()));
+    if let Ok(body) = serde_json::to_string_pretty(&payload) {
+        let _ = fs::write(&path, body + "\n");
+    }
+}
+
+fn restore_one(
+    cache_dir: &Path,
+    batch_id: &str,
+    rec: &Value,
+    media_root: &Path,
+    probe: &MediaProbeService,
+) -> Value {
+    let mut action = "skipped";
+    if rec.get("created").and_then(Value::as_bool).unwrap_or(false) {
+        let Some(new_path) = rec
+            .get("new")
+            .and_then(Value::as_str)
+            .and_then(|v| resolve_stored(v, Some(media_root)))
+        else {
+            action = "removed";
+            return json!({
+                "game_id": rec.get("game_id").cloned().unwrap_or(Value::Null),
+                "field": rec.get("field").cloned().unwrap_or(Value::Null),
+                "action": action,
+            });
+        };
+        let new_text = new_path.to_string_lossy().into_owned();
+        match probe.approved_media_path(&new_text, false) {
+            Ok(target) if !target.is_file() => action = "removed",
+            Ok(target) => {
+                if fs::remove_file(&target).is_ok() {
+                    action = "removed";
+                } else {
+                    action = "failed";
+                }
+            }
+            Err(_) => action = "failed",
+        }
+    } else {
+        let previous = rec
+            .get("previous")
+            .and_then(Value::as_str)
+            .and_then(|v| resolve_stored(v, Some(media_root)));
+        let backup_raw = rec.get("backup").and_then(Value::as_str).unwrap_or("");
+        if let (Some(previous), false) = (previous, backup_raw.trim().is_empty()) {
+            let backup = Path::new(backup_raw);
+            let batch_root = undo_root(cache_dir).join(batch_id);
+            let name = backup.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.is_empty()
+                && let Ok(contained) = contained_path(&batch_root, &[name])
+                && resolve_non_strict(backup) == contained
+                && !user_symlink_component(&contained).is_some()
+                && contained.is_file()
+            {
+                let previous_text = previous.to_string_lossy().into_owned();
+                match probe.approved_media_path(&previous_text, false) {
+                    Ok(destination) => {
+                        if let Some(parent) = destination.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if fs::copy(&contained, &destination).is_ok() {
+                            action = "restored";
+                        } else {
+                            action = "failed";
+                        }
+                    }
+                    Err(_) => action = "skipped",
+                }
+            }
+        }
+    }
+    json!({
+        "game_id": rec.get("game_id").cloned().unwrap_or(Value::Null),
+        "field": rec.get("field").cloned().unwrap_or(Value::Null),
+        "action": action,
+    })
+}
+
+pub fn undo_batch(
+    cache_dir: &Path,
+    batch_id: &str,
+    media_root: &Path,
+    probe: &MediaProbeService,
+) -> Result<Vec<Value>, String> {
     let manifest = load_undo_manifest(cache_dir, batch_id)?;
     let records = manifest["records"]
         .as_array()
@@ -514,32 +661,11 @@ pub fn undo_batch(cache_dir: &Path, batch_id: &str) -> Result<Vec<Value>, String
         .unwrap_or(&[]);
     let mut restored = Vec::new();
     for rec in records {
-        if !rec.is_object() {
-            continue;
+        if rec.is_object() {
+            restored.push(restore_one(cache_dir, batch_id, rec, media_root, probe));
         }
-        let previous = rec.get("previous").and_then(Value::as_str).unwrap_or("");
-        let backup = rec.get("backup").and_then(Value::as_str).unwrap_or("");
-        let action = if rec.get("created").and_then(Value::as_bool).unwrap_or(false) {
-            "removed"
-        } else if !backup.is_empty() && Path::new(backup).is_file() && !previous.is_empty() {
-            let dest = Path::new(previous);
-            if let Some(p) = dest.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            if fs::copy(backup, dest).is_ok() {
-                "restored"
-            } else {
-                "failed"
-            }
-        } else {
-            "skipped"
-        };
-        restored.push(json!({
-            "game_id": rec.get("game_id").cloned().unwrap_or(Value::Null),
-            "field": rec.get("field").cloned().unwrap_or(Value::Null),
-            "action": action,
-        }));
     }
+    mark_manifest_consumed(cache_dir, batch_id);
     Ok(restored)
 }
 
@@ -552,6 +678,13 @@ pub fn list_undo_batches(cache_dir: &Path, limit: usize) -> Vec<Value> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter(|p| {
+            fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|payload| payload.get("consumed").and_then(Value::as_bool))
+                != Some(true)
+        })
         .filter_map(|p| {
             let mtime = fs::metadata(&p).ok()?.modified().ok()?;
             Some((mtime, p))
@@ -582,4 +715,129 @@ pub fn list_undo_batches(cache_dir: &Path, limit: usize) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(root: &Path) -> MediaProbeService {
+        MediaProbeService::new(root.join("data"))
+    }
+
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    #[test]
+    fn snapshot_keeps_hostile_game_ids_inside_the_batch_directory() {
+        let root = temp_root();
+        let artwork = root.path().join("art/cover.png");
+        fs::create_dir_all(artwork.parent().unwrap()).unwrap();
+        fs::write(&artwork, b"orig").unwrap();
+        let cache = root.path().join("cache");
+        let record = snapshot_for_replacement(
+            &cache,
+            "b1",
+            "../../escaped",
+            "../field",
+            artwork.to_str().unwrap(),
+            true,
+            None,
+        )
+        .unwrap();
+        let backup = PathBuf::from(record["backup"].as_str().unwrap());
+        let batch = cache.join(UNDO_DIRECTORY).join("b1");
+        assert!(backup.starts_with(&batch));
+        assert!(!cache.join("escaped-cover.png").exists());
+    }
+
+    #[test]
+    fn undo_restores_approved_destinations_and_consumes_the_manifest() {
+        let root = temp_root();
+        let media = root.path().join("data/media");
+        fs::create_dir_all(&media).unwrap();
+        let destination = media.join("cover.png");
+        fs::write(&destination, b"current").unwrap();
+        let cache = root.path().join("cache");
+        let batch_dir = cache.join(UNDO_DIRECTORY).join("b2");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let backup = batch_dir.join("g1-cover.png");
+        fs::write(&backup, b"orig").unwrap();
+        write_undo_manifest(
+            &cache,
+            "b2",
+            &[json!({
+                "game_id": "g1",
+                "field": "cover",
+                "previous": destination.to_string_lossy(),
+                "created": false,
+                "backup": backup.to_string_lossy(),
+            })],
+            PROVIDER_ATTRIBUTION,
+        )
+        .unwrap();
+        let restored = undo_batch(&cache, "b2", &media, &probe(root.path())).unwrap();
+        assert_eq!(restored[0]["action"], "restored");
+        assert_eq!(fs::read(&destination).unwrap(), b"orig");
+        assert!(list_undo_batches(&cache, 20).is_empty());
+        assert!(undo_batch(&cache, "b2", &media, &probe(root.path())).is_err());
+    }
+
+    #[test]
+    fn undo_ignores_backups_outside_the_batch_directory() {
+        let root = temp_root();
+        let media = root.path().join("data/media");
+        fs::create_dir_all(&media).unwrap();
+        let destination = media.join("cover.png");
+        fs::write(&destination, b"current").unwrap();
+        let cache = root.path().join("cache");
+        let batch_dir = cache.join(UNDO_DIRECTORY).join("b3");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let outside = cache.join("evil.bin");
+        fs::write(&outside, b"evil").unwrap();
+        write_undo_manifest(
+            &cache,
+            "b3",
+            &[json!({
+                "game_id": "g1",
+                "field": "cover",
+                "previous": destination.to_string_lossy(),
+                "created": false,
+                "backup": outside.to_string_lossy(),
+            })],
+            PROVIDER_ATTRIBUTION,
+        )
+        .unwrap();
+        let restored = undo_batch(&cache, "b3", &media, &probe(root.path())).unwrap();
+        assert_eq!(restored[0]["action"], "skipped");
+        assert_eq!(fs::read(&destination).unwrap(), b"current");
+    }
+
+    #[test]
+    fn undo_removes_downloaded_files_for_created_records() {
+        let root = temp_root();
+        let media = root.path().join("data/media");
+        fs::create_dir_all(&media).unwrap();
+        let downloaded = media.join("new.png");
+        fs::write(&downloaded, b"new").unwrap();
+        let cache = root.path().join("cache");
+        write_undo_manifest(
+            &cache,
+            "b4",
+            &[json!({
+                "game_id": "g1",
+                "field": "cover",
+                "previous": "",
+                "created": true,
+                "backup": "",
+                "new": downloaded.to_string_lossy(),
+            })],
+            PROVIDER_ATTRIBUTION,
+        )
+        .unwrap();
+        let restored = undo_batch(&cache, "b4", &media, &probe(root.path())).unwrap();
+        assert_eq!(restored[0]["action"], "removed");
+        assert!(!downloaded.exists());
+    }
 }
