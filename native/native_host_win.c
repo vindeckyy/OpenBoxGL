@@ -803,6 +803,7 @@ native_request_copy(NativeRequest *destination, const NativeRequest *source)
     return !source->value || destination->value != NULL;
 }
 
+/* Takes ownership of value: it is freed on rejection and by native_request_clear(). */
 static int
 native_request_set_value(NativeRequest *request, NativeRequestKind kind,
                          char *value, int allow_empty)
@@ -2031,9 +2032,120 @@ webview_at_expected_origin(void)
 /* Bridge methods                                                      */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Security: a file:// URI may only name a path on this machine. A non-empty
+ * authority becomes a UNC path (file://host/share/x -> \\host\share\x), so
+ * PathCreateFromUrlW/GetFileAttributesW would open an SMB connection, leak the
+ * user's NTLM credentials, and ShellExecuteW would run the remote file.
+ * native_host.c applies the same host/userinfo rules through GUri.
+ */
+static int
+file_uri_authority_is_local(const char *uri)
+{
+    if (!text_starts_with_ci(uri, "file://")) {
+        return 0;
+    }
+    const char *authority = uri + strlen("file://");
+    const char *end = authority;
+    while (*end && *end != '/' && *end != '?' && *end != '#') {
+        end++;
+    }
+    size_t length = (size_t)(end - authority);
+    /* A backslash is not valid in a URL authority, but the Win32 URL helpers
+     * accept it as a path separator, so file://\\host\share must not pass. */
+    if (memchr(authority, '\\', length)) {
+        return 0;
+    }
+    if (length == 0) {
+        return 1; /* file:///C:/... belongs to this machine. */
+    }
+    /* Security: never hand a URI with embedded credentials to the shell. */
+    if (memchr(authority, '@', length)) {
+        return 0;
+    }
+    return length == strlen("localhost") &&
+           _strnicmp(authority, "localhost", length) == 0;
+}
+
+/*
+ * Security: after conversion the path must still be rooted on a local volume.
+ * Two leading separators mean a UNC share (\\host\share) or a device path
+ * (\\?\, \\.\), both of which can reach another machine; a relative path would
+ * resolve against the process directory, which can itself be a share, and an
+ * alternate data stream (C:\x.txt:payload) is not a document either.
+ */
+static int
+path_is_local_target(const wchar_t *path)
+{
+    if (!path || path[0] == L'\0') {
+        return 0;
+    }
+    const wchar_t *rest = path;
+    if (path[0] == L'\\' || path[0] == L'/') {
+        if (path[1] == L'\0' || path[1] == L'\\' || path[1] == L'/') {
+            return 0;
+        }
+    } else if (path[1] == L':') {
+        rest = path + 2; /* Drive-qualified: C:\... */
+    } else {
+        return 0; /* Relative: resolves against the process directory. */
+    }
+    return wcschr(rest, L':') == NULL;
+}
+
+/*
+ * Security: ShellExecuteW("open") runs whatever the extension selects, so an
+ * executable or script handed over as a file:// URI is a launch primitive.
+ * Trailing dots and spaces are stripped because Windows resolves them away.
+ */
+static int
+path_has_launchable_extension(const wchar_t *path)
+{
+    static const wchar_t *const blocked[] = {
+        L"exe", L"com", L"bat", L"cmd", L"ps1", L"ps1xml", L"psm1", L"vbs",
+        L"vbe", L"js", L"jse", L"wsf", L"wsh", L"wsc", L"msi", L"msp",
+        L"scr", L"hta", L"lnk", L"pif", L"cpl", L"msc", L"reg", L"jar",
+        L"py", L"pyw", L"gadget", L"application", L"scf", L"url",
+        L"website", L"library-ms", L"search-ms",
+        NULL
+    };
+    const wchar_t *extension = NULL;
+    size_t end = wcslen(path);
+    while (end > 0 && (path[end - 1] == L'.' || path[end - 1] == L' ')) {
+        end--; /* Windows resolves trailing dots and spaces away. */
+    }
+    for (size_t cursor = end; cursor > 0; cursor--) {
+        wchar_t character = path[cursor - 1];
+        if (character == L'\\' || character == L'/') {
+            return 0; /* The last component has no extension. */
+        }
+        if (character == L'.') {
+            extension = path + cursor;
+            break;
+        }
+    }
+    if (!extension) {
+        return 0;
+    }
+    size_t length = end - (size_t)(extension - path);
+    for (int index = 0; blocked[index]; index++) {
+        if (wcslen(blocked[index]) == length &&
+            _wcsnicmp(extension, blocked[index], length) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int
 local_file_uri_allowed(const char *uri)
 {
+    /* Security: reject a remote authority before the first Win32 call, so no
+     * code path below can resolve a UNC share (GetFileAttributesW on one
+     * leaks the user's NTLM credentials to the remote host). */
+    if (!uri || !file_uri_authority_is_local(uri)) {
+        return 0;
+    }
     wchar_t *wide = utf8_to_wide(uri);
     if (!wide) {
         return 0;
@@ -2041,7 +2153,8 @@ local_file_uri_allowed(const char *uri)
     wchar_t path[32768];
     DWORD length = (DWORD)(sizeof(path) / sizeof(path[0]));
     int ok = 0;
-    if (SUCCEEDED(PathCreateFromUrlW(wide, path, &length, 0))) {
+    if (SUCCEEDED(PathCreateFromUrlW(wide, path, &length, 0)) &&
+        path_is_local_target(path) && !path_has_launchable_extension(path)) {
         DWORD attributes = GetFileAttributesW(path);
         ok = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
     }
@@ -3245,7 +3358,10 @@ window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
             int index = LOWORD(wparam) - IDM_TRAY_RECENT_BASE;
             if (g_recent_ids[index]) {
                 NativeRequest request = { NATIVE_REQUEST_NONE, NULL };
-                if (native_request_set_value(&request, NATIVE_REQUEST_LAUNCH, g_recent_ids[index], 0)) {
+                /* The setter takes ownership of its value, so hand it a copy:
+                 * the menu keeps g_recent_ids[index] until the next popup. */
+                if (native_request_set_value(&request, NATIVE_REQUEST_LAUNCH,
+                                             dup_str(g_recent_ids[index]), 0)) {
                     dispatch_native_request(&request);
                 }
                 native_request_clear(&request);

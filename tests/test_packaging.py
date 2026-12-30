@@ -805,6 +805,39 @@ def test_release_workflow():
     assert "arm64-windows-sbom" in content
     assert "scripts/install.ps1" in content
     print("  Release workflow: ok")
+
+
+def test_macos_installer_verifier_pin():
+    """scripts/install-macos.sh hashes the downloaded verifier before running it.
+
+    The verifier arrives over the same untrusted release URL as the bundle, so
+    executing it unchecked is remote code execution that also bypasses the
+    pinned key anchor and the Ed25519 check. The pin must be the SHA-256 of the
+    scripts/verify_release.py the release workflow ships beside the installer.
+    """
+    installer = (ROOT / "scripts" / "install-macos.sh").read_text(encoding="utf-8")
+    digest = hashlib.sha256((ROOT / "scripts" / "verify_release.py").read_bytes()).hexdigest()
+    pinned = re.search(r'^VERIFIER_SHA256="([0-9a-f]{64})"$', installer, re.MULTILINE)
+    assert pinned, "install-macos.sh must pin the release verifier's SHA-256"
+    assert pinned.group(1) == digest, "VERIFIER_SHA256 must equal sha256(scripts/verify_release.py)"
+    hash_check = 'shasum -a 256 "$TMP_DIR/$VERIFIER_ASSET"'
+    assert hash_check in installer, "install-macos.sh must hash the downloaded verifier"
+    assert "actual_verifier_hash" in installer and "$VERIFIER_SHA256" in installer, \
+        "install-macos.sh must compare the verifier hash to the pin"
+    run = re.search(r'^python3 "\$TMP_DIR/\$VERIFIER_ASSET"', installer, re.MULTILINE)
+    assert run, "install-macos.sh must run the downloaded verifier"
+    assert installer.index(hash_check) < run.start(), \
+        "the verifier hash check must happen before python3 executes the download"
+    fetch = installer.index('fetch "$BASE/$VERIFIER_ASSET"')
+    assert fetch < installer.index(hash_check), "the verifier must be hashed after it is downloaded"
+    assert installer.count('python3 "$TMP_DIR/') == 1, \
+        "the downloaded verifier may only be executed once, behind the hash check"
+    key_pin = re.search(r'^RELEASE_KEY_SHA256="([0-9a-f]{64})"$', installer, re.MULTILINE)
+    assert key_pin, "install-macos.sh must keep the pinned release key"
+    assert key_pin.group(1) == hashlib.sha256((ROOT / "openbox-release.pub").read_bytes()).hexdigest()
+    print("  macOS installer verifier pin: ok")
+
+
 def test_markdown_locations():
     root_md = {p.name for p in ROOT.glob("*.md")}
     approved_root_md = {"README.md", "AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md"}
@@ -841,6 +874,7 @@ def main():
     test_windows_launchers()
     test_windows_installer_contract()
     test_windows_installer_rollback()
+    test_macos_installer_verifier_pin()
     test_markdown_locations()
     test_sbom_hash_verification()
     test_build_appimage_validation()

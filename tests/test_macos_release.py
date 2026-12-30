@@ -8,6 +8,7 @@ fails the test suite as well as `make check`.
 
 from __future__ import annotations
 
+import hashlib
 import plistlib
 import sys
 import unittest
@@ -58,6 +59,40 @@ class SigningOutputTests(unittest.TestCase):
         self.assertTrue(gate.notarized(0, "/path: accepted\nsource=Notarized Developer ID"))
         self.assertFalse(gate.notarized(0, "/path: accepted\nsource=Developer ID"))
         self.assertFalse(gate.notarized(3, "/path: rejected\nsource=Unnotarized Developer ID"))
+
+
+class VerifierPinTests(unittest.TestCase):
+    """The downloaded verify_release.py must never run before its hash is checked."""
+
+    RUN = 'python3 "$TMP_DIR/$VERIFIER_ASSET" --key "$TMP_DIR/$KEY_ASSET" \\\n'
+    CHECK = 'actual="$(shasum -a 256 "$TMP_DIR/$VERIFIER_ASSET" | awk \'{print $1}\')"\n'
+    DIGEST = "a" * 64
+
+    def _pin(self, digest):
+        return f'VERIFIER_SHA256="{digest}"\n'
+
+    def test_the_shipped_installer_pins_the_shipped_verifier(self):
+        installer = gate.INSTALLER.read_text(encoding="utf-8")
+        digest = hashlib.sha256(gate.VERIFIER.read_bytes()).hexdigest()
+        self.assertEqual(gate.verifier_problems(installer, digest), [])
+
+    def test_a_stale_pin_is_reported(self):
+        problems = gate.verifier_problems(self._pin("0" * 64) + self.CHECK + self.RUN, self.DIGEST)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("does not match scripts/verify_release.py", problems[0])
+
+    def test_a_run_without_a_pin_is_reported(self):
+        problems = gate.verifier_problems(self.CHECK + self.RUN, self.DIGEST)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("must pin VERIFIER_SHA256", problems[0])
+
+    def test_a_run_before_the_hash_check_is_reported(self):
+        problems = gate.verifier_problems(self._pin(self.DIGEST) + self.RUN + self.CHECK, self.DIGEST)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("before hash-checking", problems[0])
+
+    def test_local_verification_without_a_download_reports_nothing(self):
+        self.assertEqual(gate.verifier_problems("openssl pkeyutl -verify -rawin\n", self.DIGEST), [])
 
 
 if __name__ == "__main__":

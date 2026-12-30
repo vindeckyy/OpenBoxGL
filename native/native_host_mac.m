@@ -135,6 +135,28 @@ static BOOL parse_server_port(NSString *text, uint16_t *parsed)
     return YES;
 }
 
+/* Security: RFC 3986 userinfo (user:password@host) is the classic way to make
+ * an attacker host look like the destination, and native_host.c and
+ * native_host_win.c reject it too. NSURL's own -user/-password are deprecated,
+ * so the authority is scanned instead. */
+static BOOL uri_has_credentials(NSString *value)
+{
+    NSRange separator = [value rangeOfString:@"://"];
+    if (separator.location == NSNotFound) {
+        return NO;
+    }
+    for (NSUInteger index = separator.location + separator.length; index < value.length; index++) {
+        unichar character = [value characterAtIndex:index];
+        if (character == '/' || character == '?' || character == '#') {
+            return NO;
+        }
+        if (character == '@') {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL token_is_valid(NSString *value)
 {
     if (value.length < 16 || value.length > 256) {
@@ -301,6 +323,8 @@ static NSString *BridgeScript(void)
 - (void)serverDidExit;
 - (NSString *)serverOrigin;
 - (NSString *)serverToken;
+- (BOOL)uriMatchesExpectedOrigin:(NSString *)value;
+- (BOOL)uriSchemeAllowed:(NSString *)value;
 - (void)setDataDirectory:(NSString *)path;
 @end
 
@@ -1350,6 +1374,9 @@ static NSString *BridgeScript(void)
     }];
 }
 
+/* Security: an external open may hand the shell a web URL or a plain local
+ * file, nothing else. Linux and Windows reject the same shapes, so the three
+ * hosts never disagree about what leaves the app. */
 - (BOOL)uriSchemeAllowed:(NSString *)value
 {
     if (value.length == 0) {
@@ -1363,14 +1390,42 @@ static NSString *BridgeScript(void)
     }
     NSURL *url = [NSURL URLWithString:value];
     NSString *scheme = url.scheme.lowercaseString;
+    if (url == nil || scheme.length == 0) {
+        return NO;
+    }
+    /* Never hand a URI with embedded credentials to the shell. */
+    if (uri_has_credentials(value)) {
+        return NO;
+    }
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
         return url.host.length > 0;
     }
-    if ([scheme isEqualToString:@"file"]) {
-        NSString *path = url.path;
-        return path.length > 0 && [[NSFileManager defaultManager] isReadableFileAtPath:path];
+    if (![scheme isEqualToString:@"file"]) {
+        return NO;
     }
-    return NO;
+    /* Only the local machine: file:///path or file://localhost/path. */
+    if (url.host.length > 0 && ![url.host.lowercaseString isEqualToString:@"localhost"]) {
+        return NO;
+    }
+    NSString *path = url.path;
+    if (path.length == 0) {
+        return NO;
+    }
+    /* A directory or an application bundle is not a document: opening one
+     * launches a program (or a folder) instead of showing a file. */
+    NSFileManager *manager = [NSFileManager defaultManager];
+    BOOL is_directory = NO;
+    if (![manager fileExistsAtPath:path isDirectory:&is_directory] || is_directory ||
+        ![manager isReadableFileAtPath:path]) {
+        return NO;
+    }
+    NSString *extension = path.pathExtension.lowercaseString;
+    for (NSString *blocked in @[ @"app", @"command", @"sh", @"tool" ]) {
+        if ([extension isEqualToString:blocked]) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 - (void)handleOpenExternal:(NSString *)identifier arguments:(NSDictionary *)arguments
@@ -1454,10 +1509,18 @@ static NSString *BridgeScript(void)
         return;
     }
     NSDictionary *body = [message.body isKindOfClass:[NSDictionary class]] ? message.body : nil;
+    NSString *identifier = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;
+    if (![self bridgeMessageFromExpectedOrigin:message]) {
+        /* Security: only the exact booted app origin may drive the bridge. */
+        fprintf(stderr, "native_host: rejecting bridge message from unexpected origin\n");
+        if (identifier.length > 0) {
+            [self resolveBridge:identifier result:@"{\"ok\":false}"];
+        }
+        return;
+    }
     if (body == nil) {
         return;
     }
-    NSString *identifier = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;
     NSString *method = [body[@"method"] isKindOfClass:[NSString class]] ? body[@"method"] : nil;
     NSDictionary *arguments = [body[@"args"] isKindOfClass:[NSDictionary class]] ? body[@"args"] : @{};
     if (identifier.length == 0 || method.length == 0) {
@@ -1478,6 +1541,20 @@ static NSString *BridgeScript(void)
 
 #pragma mark Navigation
 
+/* Security: the bridge is privileged, so the sending frame and the document
+ * on screen must both sit on the booted loopback origin. about:blank, a file
+ * URL, or a page reached through a redirect is never the authenticated app. */
+- (BOOL)bridgeMessageFromExpectedOrigin:(WKScriptMessage *)message
+{
+    if (_web_view == nil || message.frameInfo == nil) {
+        return NO;
+    }
+    if (![self uriMatchesExpectedOrigin:message.frameInfo.request.URL.absoluteString]) {
+        return NO;
+    }
+    return [self uriMatchesExpectedOrigin:_web_view.URL.absoluteString];
+}
+
 - (BOOL)uriMatchesExpectedOrigin:(NSString *)value
 {
     if (_origin == nil || value.length == 0) {
@@ -1487,10 +1564,9 @@ static NSString *BridgeScript(void)
     if (url == nil) {
         return NO;
     }
-    if ([url.scheme.lowercaseString isEqualToString:@"about"]) {
-        return [url.absoluteString isEqualToString:@"about:blank"];
-    }
-    if (![url.scheme.lowercaseString isEqualToString:@"http"]) {
+    /* Only the exact http://127.0.0.1:<port> origin matches. Credentials would
+     * let a lookalike URL claim the origin, so they never match either. */
+    if (![url.scheme.lowercaseString isEqualToString:@"http"] || uri_has_credentials(value)) {
         return NO;
     }
     return [url.host isEqualToString:@"127.0.0.1"] && url.port.unsignedIntegerValue == (NSUInteger)_server_port;
@@ -1506,11 +1582,25 @@ static NSString *BridgeScript(void)
         return;
     }
     decisionHandler(WKNavigationActionPolicyCancel);
-    if ([value hasPrefix:@"http://"] || [value hasPrefix:@"https://"]) {
-        NSURL *url = [NSURL URLWithString:value];
-        if (url != nil) {
-            [[NSWorkspace sharedWorkspace] openURL:url];
-        }
+    /* Security: only a clicked link in the top frame may leave the app for the
+     * default browser. A subframe, a redirect, or a script-driven navigation
+     * never opens one, and the URL still has to pass the openExternal allowlist. */
+    WKFrameInfo *target = navigationAction.targetFrame;
+    if (target != nil && !target.isMainFrame) {
+        fprintf(stderr, "native_host: blocked subframe navigation away from the app origin\n");
+        return;
+    }
+    if (navigationAction.navigationType != WKNavigationTypeLinkActivated) {
+        fprintf(stderr, "native_host: blocked navigation away from the app origin\n");
+        return;
+    }
+    if (![self uriSchemeAllowed:value]) {
+        fprintf(stderr, "native_host: open external rejected scheme in '%s'\n", value.UTF8String);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:value];
+    if (url != nil) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
     }
 }
 
@@ -1722,6 +1812,35 @@ static void print_log_tail(NSString *label, NSString *path)
     fprintf(stderr, "native_host: %s:\n%s\n", label.UTF8String, tail.UTF8String);
 }
 
+/* The bridge gates are plain URL checks, so the self test proves them without
+ * a window: the booted origin passes, and every shape the bridge must refuse
+ * (about:blank, credentials, a lookalike host, a remote file authority, a
+ * bundle) does not. */
+static BOOL selftest_origin_gates(OpenBoxHost *host)
+{
+    NSString *origin = [host serverOrigin];
+    NSString *credentialed = [origin stringByReplacingOccurrencesOfString:@"http://"
+                                                                withString:@"http://user:pass@"];
+    NSString *lookalike = [origin stringByReplacingOccurrencesOfString:@"127.0.0.1"
+                                                             withString:@"127.0.0.1.evil.example"];
+    BOOL ok = origin.length > 0 &&
+              [host uriMatchesExpectedOrigin:origin] &&
+              [host uriMatchesExpectedOrigin:[origin stringByAppendingString:@"/?token=abc"]] &&
+              ![host uriMatchesExpectedOrigin:@"about:blank"] &&
+              ![host uriMatchesExpectedOrigin:credentialed] &&
+              ![host uriMatchesExpectedOrigin:lookalike] &&
+              ![host uriMatchesExpectedOrigin:@"file:///etc/hosts"] &&
+              [host uriSchemeAllowed:@"https://example.com/report"] &&
+              ![host uriSchemeAllowed:@"https://user:pass@example.com/report"] &&
+              ![host uriSchemeAllowed:@"file://evil.example/etc/hosts"] &&
+              ![host uriSchemeAllowed:@"file:///Applications/Terminal.app"] &&
+              ![host uriSchemeAllowed:@"javascript:alert(1)"];
+    if (!ok) {
+        fprintf(stderr, "native_host: selftest saw a bridge gate accept a URL it must reject\n");
+    }
+    return ok;
+}
+
 static int selftest_server(OpenBoxHost *host)
 {
     /* The self test drives the same boot path, but without a window. */
@@ -1741,6 +1860,9 @@ static int selftest_server(OpenBoxHost *host)
     NSString *token = [host serverToken];
     if (origin == nil || token == nil) {
         fprintf(stderr, "native_host: selftest could not read the server identity\n");
+        return 1;
+    }
+    if (!selftest_origin_gates(host)) {
         return 1;
     }
     NSURL *url = [NSURL URLWithString:

@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -30,6 +31,23 @@ def _decode_single_quoted_js(literal):
         out.append(char)
         index += 1
     return "".join(out)
+
+
+WIN_HOST = Path(__file__).resolve().parent.parent / 'native' / 'native_host_win.c'
+
+
+def _win_host_source():
+    return WIN_HOST.read_text(encoding='utf-8')
+
+
+def _win_function(source, signature):
+    """One helper's definition, from its signature to its closing brace."""
+    start = source.index(signature)
+    return source[start:source.index('\n}\n', start) + 3]
+
+
+def _c_literal(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
 @unittest.skipIf(
@@ -552,6 +570,348 @@ int main(int argc, char **argv) {
                 ['--play', 'game;$(touch should-not-exist)', '--uri', 'openbox://search/a b'],
             )
             self.assertFalse((directory / 'should-not-exist').exists())
+
+
+class TestNativeHostWindowsSecurity(unittest.TestCase):
+    """The WebView2 host's tray ownership and file:// launch policy.
+
+    The Windows host needs windows.h and the WebView2 SDK, so it cannot be
+    compiled here: these tests read the shipped source and, for the URI policy,
+    compile the extracted helpers against stand-in Win32 calls.
+    """
+
+    #: uri -> (allowed, PathCreateFromUrlW calls, GetFileAttributesW calls)
+    URI_CASES = (
+        ('file://attacker.example/share/x.exe', 0, 0, 0),
+        ('file://attacker.example/share/readme.txt', 0, 0, 0),
+        ('file://user@localhost/C:/tmp/note.txt', 0, 0, 0),
+        (r'file://\\attacker.example\share\x.exe', 0, 0, 0),
+        ('file://LOCALHOST/C:/tmp/cover.png', 1, 1, 1),
+        ('file://localhost/C:/tmp/cover.png', 1, 1, 1),
+        ('file:////attacker.example/share/x.exe', 0, 1, 0),
+        (r'file:///\\attacker.example\share\x.txt', 0, 1, 0),
+        ('file:///C:/tmp/cover.png', 1, 1, 1),
+        ('file:///local/path', 1, 1, 1),
+        ('file:///C:/tmp/payload.exe', 0, 1, 0),
+        ('file:///C:/tmp/payload.EXE', 0, 1, 0),
+        ('file:///C:/tmp/payload.exe.', 0, 1, 0),
+        ('file:///C:/tmp/payload.exe ', 0, 1, 0),
+        ('file:///C:/x.txt:payload', 0, 1, 0),
+        ('https://example.com/x', 1, 0, 0),
+        ('https://user:pass@example.com/x', 0, 0, 0),
+        ('file:/C:/tmp/cover.png', 0, 0, 0),
+    )
+
+    def test_tray_recent_click_hands_the_engine_a_copy(self):
+        """native_request_set_value() owns its value: never pass the global."""
+        source = _win_host_source()
+        self.assertIn('Takes ownership of value', source,
+                      'the setter must document that it frees its argument')
+        command = source[source.index('case WM_COMMAND:'):source.index('case WM_ENDSESSION:')]
+        self.assertIn('dup_str(g_recent_ids[index])', command,
+                      'the tray callback must hand the setter a duplicate of the recents id')
+        self.assertLess(command.index('if (g_recent_ids[index])'),
+                        command.index('dup_str(g_recent_ids[index])'))
+        for call in re.finditer(r'native_request_set_value\(.*?\);', source, re.S):
+            for reference in re.finditer(r'g_recent_ids\[[^\]]*\]', call.group(0)):
+                prefix = call.group(0)[:reference.start()]
+                self.assertTrue(prefix.endswith('dup_str('),
+                                'an owning setter must receive a copy, never the recents global')
+
+    def test_file_uri_authority_is_checked_before_any_win32_call(self):
+        """A remote file:// authority must never reach URLMON or the shell."""
+        source = _win_host_source()
+        local = _win_function(source, 'local_file_uri_allowed(const char *uri)')
+        guard = local.index('file_uri_authority_is_local(uri)')
+        for call in ('utf8_to_wide(uri)', 'PathCreateFromUrlW(', 'GetFileAttributesW('):
+            self.assertLess(guard, local.index(call), f'{call} must follow the authority guard')
+        self.assertLess(local.index('path_is_local_target(path)'),
+                        local.index('GetFileAttributesW('),
+                        'a UNC/device path must be rejected before it is resolved')
+        self.assertLess(local.index('path_has_launchable_extension(path)'),
+                        local.index('GetFileAttributesW('),
+                        'executables must be rejected before the file is resolved')
+        authority = _win_function(source, 'file_uri_authority_is_local(const char *uri)')
+        self.assertIn("strlen(\"localhost\")", authority)
+        self.assertIn('memchr(authority, \'@\'', authority)
+        self.assertIn("memchr(authority, '\\\\'", authority)
+        path = _win_function(source, 'path_is_local_target(const wchar_t *path)')
+        self.assertIn("path[1] == L'\\\\'", path, 'UNC and \\\\?\\ device paths must be rejected')
+        extensions = _win_function(source, 'path_has_launchable_extension(const wchar_t *path)')
+        for name in ('exe', 'com', 'bat', 'cmd', 'ps1', 'vbs', 'js', 'msi', 'scr', 'hta', 'lnk', 'pif'):
+            self.assertIn(f'L"{name}"', extensions)
+        self.assertIn('_wcsnicmp(extension, blocked[index], length)', extensions,
+                      'the extension match must ignore case and trailing dots/spaces')
+        external = _win_function(source, 'handle_open_external(const char *id, const char *target)')
+        self.assertLess(external.index('uri_scheme_allowed(target)'),
+                        external.index('ShellExecuteW('),
+                        'the shell must only see an allowlisted URI')
+
+    def _compile_policy_harness(self):
+        """Build the real helpers against stand-in URLMON/Win32 calls."""
+        import shutil
+        import subprocess
+
+        source = _win_host_source()
+        start = source.index('file_uri_authority_is_local(const char *uri)')
+        start = source.rfind('\n/*', 0, start) + 1
+        policy = source[start:source.index('\nstatic void\nhandle_open_external(')]
+        self.assertIn('local_file_uri_allowed(const char *uri)', policy)
+        self.assertIn('uri_scheme_allowed(const char *uri)', policy)
+        driver = ''.join(
+            f'  check({index}, {_c_literal(uri)});\n'
+            for index, (uri, *_rest) in enumerate(self.URI_CASES)
+        )
+        harness = f'''
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <wctype.h>
+
+typedef unsigned long DWORD;
+#define INVALID_FILE_ATTRIBUTES ((DWORD)0xFFFFFFFF)
+#define FILE_ATTRIBUTE_NORMAL 0x00000080
+#define FILE_ATTRIBUTE_DIRECTORY 0x00000010
+#define SUCCEEDED(hr) ((long)(hr) >= 0)
+#define _strnicmp test_strncasecmp
+#define _wcsnicmp test_wcsncasecmp
+
+static int g_conversions;
+static int g_attribute_calls;
+static char g_attribute_path[512];
+
+/* The CRT's _strnicmp/_wcsnicmp, in portable C so this compiles with MinGW. */
+static int test_strncasecmp(const char *left, const char *right, size_t length)
+{{
+    for (size_t index = 0; index < length; index++) {{
+        int a = tolower((unsigned char)left[index]);
+        int b = tolower((unsigned char)right[index]);
+        if (a != b || a == 0) {{
+            return a - b;
+        }}
+    }}
+    return 0;
+}}
+
+static int test_wcsncasecmp(const wchar_t *left, const wchar_t *right, size_t length)
+{{
+    for (size_t index = 0; index < length; index++) {{
+        wchar_t a = left[index];
+        wchar_t b = right[index];
+        if (a >= L'A' && a <= L'Z') {{
+            a = (wchar_t)(a - L'A' + L'a');
+        }}
+        if (b >= L'A' && b <= L'Z') {{
+            b = (wchar_t)(b - L'A' + L'a');
+        }}
+        if (a != b || a == 0) {{
+            return (int)a - (int)b;
+        }}
+    }}
+    return 0;
+}}
+
+static int text_starts_with_ci(const char *text, const char *prefix)
+{{
+    return test_strncasecmp(text, prefix, strlen(prefix)) == 0;
+}}
+
+static wchar_t *utf8_to_wide(const char *text)
+{{
+    size_t size = strlen(text) + 1;
+    wchar_t *wide = (wchar_t *)malloc(size * sizeof(wchar_t));
+    if (!wide) {{
+        return NULL;
+    }}
+    if (mbstowcs(wide, text, size) == (size_t)-1) {{
+        free(wide);
+        return NULL;
+    }}
+    return wide;
+}}
+
+/* Stand-in for URLMON: file:///C:/x -> C:\\x, file:////host/share/x -> \\\\host\\share\\x. */
+static long PathCreateFromUrlW(const wchar_t *url, wchar_t *path, DWORD *length, DWORD flags)
+{{
+    (void)flags;
+    g_conversions++;
+    const wchar_t *rest = url + 5; /* past "file:" */
+    size_t slashes = 0;
+    while (rest[slashes] == L'/') {{
+        slashes++;
+    }}
+    const wchar_t *target = rest + slashes;
+    if (slashes == 2 && _wcsnicmp(target, L"localhost", 9) == 0 &&
+        (target[9] == L'/' || target[9] == L'\\0')) {{
+        target += 9; /* URLMON drops a local authority. */
+        while (*target == L'/') {{
+            target++;
+        }}
+    }}
+    wcscpy(path, slashes >= 4 ? L"\\\\\\\\" : L"");
+    if (slashes == 3 && !(iswalpha(target[0]) && target[1] == L':')) {{
+        wcscat(path, L"\\\\"); /* file:///local/path is root-relative, not UNC. */
+    }}
+    wcscat(path, target);
+    for (wchar_t *cursor = path; *cursor != L'\\0'; cursor++) {{
+        if (*cursor == L'/') {{
+            *cursor = L'\\\\';
+        }}
+    }}
+    *length = (DWORD)wcslen(path);
+    return 0;
+}}
+
+/* Stand-in for the filesystem: every path that survives the guards exists. */
+static DWORD GetFileAttributesW(const wchar_t *path)
+{{
+    g_attribute_calls++;
+    wcstombs(g_attribute_path, path, sizeof(g_attribute_path));
+    return FILE_ATTRIBUTE_NORMAL;
+}}
+
+{policy}
+static void check(int index, const char *uri)
+{{
+    g_conversions = 0;
+    g_attribute_calls = 0;
+    g_attribute_path[0] = '\\0';
+    int allowed = uri_scheme_allowed(uri);
+    printf("%d|%d|%d|%d|%s\\n", index, allowed, g_conversions, g_attribute_calls, g_attribute_path);
+}}
+
+int main(void)
+{{
+{driver}  return 0;
+}}
+'''
+        if not shutil.which("gcc"):
+            self.skipTest("gcc is not available")
+        with tempfile.TemporaryDirectory() as build:
+            src = Path(build) / 'win_file_uri_harness.c'
+            src.write_text(harness, encoding='utf-8')
+            binary = Path(build) / 'win_file_uri_harness'
+            compiled = subprocess.run(
+                ['gcc', '-Wall', '-Wextra', '-Werror', '-o', str(binary), str(src)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            output = subprocess.check_output([str(binary)], text=True)
+        return [line.split('|') for line in output.splitlines()]
+
+    def test_file_uri_policy_rejects_remote_authorities_and_executables(self):
+        """file://attacker.example/share/x.exe must die before the shell sees it."""
+        rows = self._compile_policy_harness()
+        self.assertEqual(len(rows), len(self.URI_CASES))
+        for row, (uri, allowed, conversions, attributes) in zip(rows, self.URI_CASES, strict=True):
+            with self.subTest(uri=uri):
+                self.assertEqual(
+                    (int(row[1]), int(row[2]), int(row[3])),
+                    (allowed, conversions, attributes),
+                    f'{uri} resolved as {row[4]!r}',
+                )
+                if not allowed:
+                    self.assertFalse(row[4].startswith('\\\\'),
+                                     f'{uri} still reached a UNC path {row[4]!r}')
+
+
+MAC_HOST = Path(__file__).resolve().parent.parent / 'native' / 'native_host_mac.m'
+
+
+def _mac_host_source():
+    return MAC_HOST.read_text(encoding='utf-8')
+
+
+class TestNativeHostMacSecurity(unittest.TestCase):
+    """The WKWebView host's origin, scheme, and navigation gates.
+
+    The macOS host needs AppKit and WKWebView, so it cannot be compiled here:
+    these are source tripwires for the checks that mirror native_host.c and
+    native_host_win.c and must not be dropped again.
+    """
+
+    #: Anchored on the definitions, not the @interface declarations above them.
+    ORIGIN_DEFINITION = '- (BOOL)uriMatchesExpectedOrigin:(NSString *)value\n{'
+    SCHEME_DEFINITION = '- (BOOL)uriSchemeAllowed:(NSString *)value\n{'
+
+    def _section(self, start_marker, end_marker):
+        source = _mac_host_source()
+        start = source.index(start_marker)
+        return source[start:source.index(end_marker, start)]
+
+    def test_bridge_message_requires_the_loopback_origin(self):
+        """A privileged bridge call may only come from the booted app origin."""
+        handler = self._section('- (void)userContentController:', '#pragma mark Navigation')
+        self.assertIn('message.frameInfo.isMainFrame', handler)
+        self.assertIn('[self bridgeMessageFromExpectedOrigin:message]', handler)
+        self.assertLess(
+            handler.index('[self bridgeMessageFromExpectedOrigin:message]'),
+            handler.index('isEqualToString:@"dialog"'),
+            'the origin gate must run before any privileged bridge action',
+        )
+        self.assertIn('[self resolveBridge:identifier result:@"{\\"ok\\":false}"]', handler)
+        gate = self._section('- (BOOL)bridgeMessageFromExpectedOrigin:',
+                             self.ORIGIN_DEFINITION)
+        self.assertIn('message.frameInfo.request.URL.absoluteString', gate)
+        self.assertIn('_web_view.URL.absoluteString', gate)
+
+    def test_about_blank_is_not_an_accepted_origin(self):
+        """Only http://127.0.0.1:<port> matches; about:blank never does."""
+        origin = self._section(self.ORIGIN_DEFINITION,
+                               'decidePolicyForNavigationAction:')
+        self.assertNotIn('about:blank', origin)
+        self.assertNotIn('isEqualToString:@"about"', origin)
+        self.assertIn('isEqualToString:@"http"', origin)
+        self.assertIn('uri_has_credentials(value)', origin)
+        self.assertIn('url.port.unsignedIntegerValue == (NSUInteger)_server_port', origin)
+
+    def test_credentials_are_read_from_the_authority(self):
+        """user:password@host is refused without NSURL's deprecated accessors."""
+        helper = self._section('static BOOL uri_has_credentials(NSString *value)',
+                               'static BOOL token_is_valid(NSString *value)')
+        self.assertIn('rangeOfString:@"://"', helper)
+        self.assertIn("character == '@'", helper)
+        source = _mac_host_source()
+        self.assertNotIn('url.user', source)
+        self.assertNotIn('url.password', source)
+
+    def test_open_external_rejects_credentials_bundles_and_scripts(self):
+        """openExternal takes web URLs and plain local files, nothing else."""
+        scheme = self._section(self.SCHEME_DEFINITION, '- (void)handleOpenExternal:')
+        self.assertIn('uri_has_credentials(value)', scheme)
+        self.assertIn('isEqualToString:@"localhost"', scheme)
+        self.assertIn('fileExistsAtPath:path isDirectory:&is_directory', scheme)
+        self.assertIn('is_directory ||', scheme)
+        for blocked in ('app', 'command', 'sh', 'tool'):
+            self.assertIn(f'@"{blocked}"', scheme)
+
+    def test_navigation_policy_never_opens_the_browser_from_a_subframe(self):
+        """Only a clicked top-frame link hands a URL to NSWorkspace."""
+        policy = self._section('- (void)webView:(WKWebView *)webView',
+                               '#pragma mark Window delegate')
+        frame_gate = policy.index('WKFrameInfo *target = navigationAction.targetFrame;')
+        self.assertIn('!target.isMainFrame', policy[frame_gate:])
+        link_gate = policy.index('navigationType != WKNavigationTypeLinkActivated')
+        scheme_gate = policy.index('[self uriSchemeAllowed:value]')
+        open_url = policy.index('[[NSWorkspace sharedWorkspace] openURL:url]')
+        self.assertLess(frame_gate, open_url)
+        self.assertLess(link_gate, open_url)
+        self.assertLess(scheme_gate, open_url)
+
+    def test_the_host_self_test_exercises_the_bridge_gates(self):
+        """scripts/macos_bundle_smoke.py runs OpenBox --selftest on the bundle."""
+        source = _mac_host_source()
+        gates = self._section('static BOOL selftest_origin_gates(OpenBoxHost *host)',
+                              'static int selftest_server(OpenBoxHost *host)')
+        self.assertIn('[host uriMatchesExpectedOrigin:@"about:blank"]', gates)
+        self.assertIn('[host uriMatchesExpectedOrigin:credentialed]', gates)
+        self.assertIn('[host uriSchemeAllowed:@"https://user:pass@example.com/report"]', gates)
+        self.assertIn('[host uriSchemeAllowed:@"file:///Applications/Terminal.app"]', gates)
+        server = source[source.index('static int selftest_server(OpenBoxHost *host)'):]
+        self.assertIn('selftest_origin_gates(host)', server)
+
 
 if __name__ == "__main__":
     unittest.main()

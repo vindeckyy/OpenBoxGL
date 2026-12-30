@@ -8,6 +8,8 @@ Static checks, run by `make check`:
     the entitlements file, notarytool submission, stapling, and the Gatekeeper assessment.
   - scripts/install-macos.sh sets NOTARIZED_BUILD=0 exactly once; the notarized release job
     rewrites that line to 1 in the installer it ships, which removes the install caveat.
+  - scripts/install-macos.sh hash-checks the verify_release.py it downloads against
+    VERIFIER_SHA256 before running it, and that pin matches scripts/verify_release.py.
 
 With --bundle PATH, the built bundle is checked too: its signature verifies, and with
 --require-notarized the main executable carries the hardened-runtime flag and Gatekeeper
@@ -16,6 +18,7 @@ accepts the bundle as notarized. Without that flag an ad-hoc bundle passes.
 
 from __future__ import annotations
 
+import hashlib
 import plistlib
 import re
 import subprocess
@@ -26,6 +29,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTITLEMENTS = ROOT / "scripts" / "macos" / "OpenBox.entitlements"
 BUILD_SCRIPT = ROOT / "scripts" / "build_macos_app.sh"
 INSTALLER = ROOT / "scripts" / "install-macos.sh"
+VERIFIER = ROOT / "scripts" / "verify_release.py"
+
+# The installer downloads the verifier from the release URL, so it is
+# attacker-controlled until it matches this pin.
+VERIFIER_PIN = re.compile(r'^VERIFIER_SHA256="([0-9a-f]{64})"$', re.MULTILINE)
+VERIFIER_HASH_COMMAND = 'shasum -a 256 "$TMP_DIR/$VERIFIER_ASSET"'
+VERIFIER_RUN = re.compile(r'^\s*python3 "\$TMP_DIR/\$VERIFIER_ASSET"', re.MULTILINE)
 
 # Keys ADR 0094 allows, each with its reason. Empty: the dry run needed none.
 ENTITLEMENT_REASONS: dict[str, str] = {}
@@ -53,6 +63,27 @@ def pipeline_problems(script_text: str) -> list[str]:
         for step in REQUIRED_PIPELINE
         if step not in script_text
     ]
+
+
+def verifier_problems(script_text: str, verifier_sha256: str) -> list[str]:
+    """The downloaded release verifier must be hash-checked before it runs.
+
+    The verifier itself arrives over the same untrusted release URL as the
+    bundle, so running it unverified is remote code execution that bypasses
+    both the key anchor and the signature. The pin is the SHA-256 of the
+    scripts/verify_release.py the installer ships beside.
+    """
+    problems = []
+    pins = VERIFIER_PIN.findall(script_text)
+    runs = [match.start() for match in VERIFIER_RUN.finditer(script_text)]
+    if runs and not pins:
+        problems.append("install-macos.sh must pin VERIFIER_SHA256 before running the release verifier")
+    if pins and pins != [verifier_sha256]:
+        problems.append("install-macos.sh VERIFIER_SHA256 does not match scripts/verify_release.py")
+    checks = [script_text.index(VERIFIER_HASH_COMMAND)] if VERIFIER_HASH_COMMAND in script_text else []
+    if any(not any(check < run for check in checks) for run in runs):
+        problems.append("install-macos.sh runs the release verifier before hash-checking it")
+    return problems
 
 
 def runtime_flag_set(codesign_details: str) -> bool:
@@ -101,9 +132,11 @@ def main(argv: list[str]) -> int:
     problems = []
     problems += entitlement_problems(plistlib.loads(ENTITLEMENTS.read_bytes()))
     problems += pipeline_problems(BUILD_SCRIPT.read_text(encoding="utf-8"))
-    defaults = re.findall(r"^NOTARIZED_BUILD=(\S+)$", INSTALLER.read_text(encoding="utf-8"), re.MULTILINE)
+    installer = INSTALLER.read_text(encoding="utf-8")
+    defaults = re.findall(r"^NOTARIZED_BUILD=(\S+)$", installer, re.MULTILINE)
     if defaults != ["0"]:
         problems.append("install-macos.sh must set NOTARIZED_BUILD=0 exactly once")
+    problems += verifier_problems(installer, hashlib.sha256(VERIFIER.read_bytes()).hexdigest())
     if "--bundle" in argv:
         bundle = Path(argv[argv.index("--bundle") + 1])
         problems += bundle_problems(bundle, require_notarized="--require-notarized" in argv)
@@ -112,7 +145,7 @@ def main(argv: list[str]) -> int:
         for problem in problems:
             print("  " + problem)
         return 1
-    print("macOS release gate OK: entitlements, notarization pipeline, installer caveat")
+    print("macOS release gate OK: entitlements, notarization pipeline, installer caveat, verifier pin")
     return 0
 
 

@@ -15,6 +15,12 @@ DEST_DIR="${OPENBOX_INSTALL_DIR:-$HOME/Applications}"
 # Bootstrap trust anchor for the committed production release key: the
 # SHA-256 of openbox-release.pub, the same constant scripts/install.sh uses.
 RELEASE_KEY_SHA256="39db9c52aa2e6e24b06ac845c29e0aeda60f3facf1ee30007913d7e93368d9ea"
+# Bootstrap trust anchor for the release verifier: the download URL is
+# untrusted, so the verifier is only run after it matches the SHA-256 of the
+# scripts/verify_release.py this installer shipped with. The release workflow
+# uploads both files from the same commit; scripts/check_macos_release.py
+# keeps this pin honest.
+VERIFIER_SHA256="c20b1c90a51696973bcf0ed27831d4044dfe4aca4d9dff09c3ba184be5a0e411"
 
 umask 077
 TMP_DIR="$(mktemp -d)"
@@ -55,10 +61,13 @@ fetch "$BASE/$SIG_ASSET" "$TMP_DIR/$SIG_ASSET" || die "Could not fetch the Ed255
 fetch "$BASE/$KEY_ASSET" "$TMP_DIR/$KEY_ASSET" || die "Could not fetch the release public key."
 fetch "$BASE/$VERIFIER_ASSET" "$TMP_DIR/$VERIFIER_ASSET" || die "Could not fetch the release verifier."
 
-say "Verifying the release key, the bundle checksum, and the signature..."
+say "Verifying the release key, the release verifier, the bundle checksum, and the signature..."
 actual_key_hash="$(shasum -a 256 "$TMP_DIR/$KEY_ASSET" | awk '{print $1}')"
 [[ "$actual_key_hash" = "$RELEASE_KEY_SHA256" ]] \
   || die "The release public key does not match the pinned trust anchor."
+actual_verifier_hash="$(shasum -a 256 "$TMP_DIR/$VERIFIER_ASSET" | awk '{print $1}')"
+[[ "$actual_verifier_hash" = "$VERIFIER_SHA256" ]] \
+  || die "The release verifier does not match the pinned checksum."
 ( cd "$TMP_DIR" && shasum -a 256 -c "$ASSET.sha256" ) \
   || die "The app bundle checksum does not match."
 python3 "$TMP_DIR/$VERIFIER_ASSET" --key "$TMP_DIR/$KEY_ASSET" \
