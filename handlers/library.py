@@ -174,6 +174,21 @@ def _clean_game_fields(source, allowed_progress=None):
     return game
 
 
+def _validate_media_paths(game):
+    """Route every media field/document through approved_media_path (RH-02)."""
+    for field in MEDIA_PATH_FIELDS:
+        if game.get(field):
+            game[field] = str(approved_media_path(game[field], must_exist=False))
+    documents = game.get("documents")
+    if isinstance(documents, list):
+        for document in documents:
+            if isinstance(document, dict) and document.get("path"):
+                document["path"] = str(
+                    approved_media_path(document["path"], must_exist=False)
+                )
+    return game
+
+
 def _apply_game_extras(game, applications, versions, documents):
     game["applications"] = applications
     game["versions"] = versions
@@ -967,7 +982,7 @@ class LibraryHandlers:
         differently in the UI.
         """
         source = payload.get("game", {})
-        game = _clean_game_fields(source, _allowed_progress())
+        game = _validate_media_paths(_clean_game_fields(source, _allowed_progress()))
         if not game.get("name"):
             raise BadRequest("Name is required.")
         game["manual_entry"] = True
@@ -992,7 +1007,13 @@ class LibraryHandlers:
         if not path_value:
             raise BadRequest("path is required to convert a shelf entry.")
         candidate = Path(path_value).expanduser()
-        if not candidate.is_absolute() or not candidate.is_file():
+        from pkg.platform_compat import user_symlink_component
+        if (
+            user_symlink_component(candidate) is not None
+            or candidate.is_symlink()
+            or not candidate.is_absolute()
+            or not candidate.is_file()
+        ):
             raise BadRequest("path must be an existing absolute file.")
 
         def mutate(state):
@@ -1011,7 +1032,7 @@ class LibraryHandlers:
     def _api_post_api_v2_library_manual_entry_update(self, payload):
         """Update a shelf entry while retaining its stable identity and pathless type."""
         source = payload.get("game", {})
-        game = _clean_game_fields(source, _allowed_progress())
+        game = _validate_media_paths(_clean_game_fields(source, _allowed_progress()))
         if not game.get("name"):
             raise BadRequest("Name is required.")
         _clean_game_lists(game, source)

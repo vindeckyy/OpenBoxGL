@@ -119,6 +119,31 @@ fn clean_launch_env(val: Option<&Value>) -> Result<Map<String, Value>, ApiError>
     Ok(clean)
 }
 
+fn validate_media_fields(
+    ctx: &RequestCtx<'_>,
+    game: &mut Map<String, Value>,
+) -> Result<(), ApiError> {
+    for &field in MEDIA_PATH_FIELDS {
+        if let Some(p) = game
+            .get(field)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            && !p.is_empty()
+        {
+            let approved = ctx
+                .app
+                .media_probe
+                .approved_media_path(&p, false)
+                .map_err(ApiError::bad_request)?;
+            game.insert(
+                field.to_owned(),
+                Value::String(approved.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn clean_game_fields(
     source: &Map<String, Value>,
     allowed: &HashSet<String>,
@@ -970,29 +995,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(v) => v,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
-            for &field in MEDIA_PATH_FIELDS {
-                if let Some(p) = game
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    && !p.is_empty()
-                {
-                    match ctx.app.media_probe.approved_media_path(&p, false) {
-                        Ok(ap) => {
-                            game.insert(
-                                field.to_owned(),
-                                Value::String(ap.to_string_lossy().into_owned()),
-                            );
-                        }
-                        Err(e) => {
-                            return Some(api_error_response(
-                                &ApiError::bad_request(e),
-                                ctx.request_id,
-                                ctx.instance,
-                            ));
-                        }
-                    }
-                }
+            if let Err(err) = validate_media_fields(ctx, &mut game) {
+                return Some(api_error_response(&err, ctx.request_id, ctx.instance));
             }
             for doc in &mut docs {
                 if let Some(p) = doc
@@ -1856,6 +1860,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(g) => g,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
+            if let Err(err) = validate_media_fields(ctx, &mut game) {
+                return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+            }
             let name = game
                 .get("name")
                 .and_then(Value::as_str)
@@ -1914,7 +1921,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             }
             let cand = expand_user(Path::new(path_val));
-            if !cand.is_absolute() || !cand.is_file() {
+            if user_symlink_component(&cand).is_some()
+                || cand.is_symlink()
+                || !cand.is_absolute()
+                || !cand.is_file()
+            {
                 return Some(api_error_response(
                     &ApiError::bad_request("path must be an existing absolute file."),
                     ctx.request_id,
@@ -1994,6 +2005,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(g) => g,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
+            if let Err(err) = validate_media_fields(ctx, &mut game) {
+                return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+            }
             if game
                 .get("name")
                 .and_then(Value::as_str)
