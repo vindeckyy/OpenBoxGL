@@ -87,28 +87,9 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-pub fn resolve_non_strict(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut cur = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    let mut base = fs::canonicalize(&cur).unwrap_or(cur);
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
-}
+// Single source of truth: the platform resolver walks components and dereferences
+// symlinks (including broken ones) before collapsing `..`, matching Path.resolve(strict=False).
+pub use openbox_platform::resolve_non_strict;
 
 fn open_regular_nofollow(path: &Path) -> Result<(File, fs::Metadata), SaveError> {
     if path

@@ -90,7 +90,50 @@ pub fn safe_filename_component(value: &str, field: &str) -> Result<String, Unsaf
     Ok(text.to_owned())
 }
 
-/// Resolve a path lexically + via `canonicalize` on the deepest existing ancestor, matching Python's `Path.resolve(strict=False)`.
+/// Maximum number of symlink dereferences performed while resolving a single path.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// One queued path component while walking a path component-by-component.
+enum PendingComponent {
+    Prefix(std::ffi::OsString),
+    Root,
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn enqueue_components(
+    path: &Path,
+    front: bool,
+    queue: &mut std::collections::VecDeque<PendingComponent>,
+) {
+    let components: Vec<PendingComponent> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => {
+                Some(PendingComponent::Prefix(prefix.as_os_str().to_os_string()))
+            }
+            Component::RootDir => Some(PendingComponent::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PendingComponent::Parent),
+            Component::Normal(name) => Some(PendingComponent::Normal(name.to_os_string())),
+        })
+        .collect();
+    if front {
+        for component in components.into_iter().rev() {
+            queue.push_front(component);
+        }
+    } else {
+        queue.extend(components);
+    }
+}
+
+/// Resolve a path lexically + through symlinks, matching Python's `Path.resolve(strict=False)`.
+///
+/// The path is walked component-by-component: `.` is dropped, `..` pops the previous
+/// component *after* symlink resolution, and every symlinked component is dereferenced via
+/// `read_link` even when the link target does not exist, so a `..` behind a symlink can
+/// never smuggle a path outside its permitted directory. Dereferencing is bounded by
+/// [`MAX_SYMLINK_HOPS`]; beyond that the remainder is resolved lexically.
 pub fn resolve_non_strict(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -99,27 +142,43 @@ pub fn resolve_non_strict(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
-    }
-    // Walk up until we find an existing ancestor to canonicalize, then append normalized remainder.
-    let mut existing = abs.clone();
-    let mut remainder = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            remainder.push(name.to_os_string());
-        } else {
-            break;
+    let mut queue = std::collections::VecDeque::new();
+    enqueue_components(&abs, false, &mut queue);
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(component) = queue.pop_front() {
+        match component {
+            PendingComponent::Prefix(prefix) => resolved.push(prefix),
+            PendingComponent::Root => resolved.push(Path::new(std::path::MAIN_SEPARATOR_STR)),
+            PendingComponent::Parent => {
+                resolved.pop();
+            }
+            PendingComponent::Normal(name) => {
+                let candidate = resolved.join(&name);
+                let is_symlink = fs::symlink_metadata(&candidate)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink {
+                    resolved.push(&name);
+                    continue;
+                }
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    // Pathological symlink loop: stop dereferencing and keep walking
+                    // lexically so the result stays deterministic.
+                    resolved.push(&name);
+                } else if let Ok(target) = fs::read_link(&candidate) {
+                    if target.is_absolute() {
+                        resolved = PathBuf::new();
+                    }
+                    enqueue_components(&target, true, &mut queue);
+                } else {
+                    resolved.push(&name);
+                }
+            }
         }
-        if !existing.pop() {
-            break;
-        }
     }
-    let mut base = fs::canonicalize(&existing).unwrap_or(existing);
-    for comp in remainder.into_iter().rev() {
-        base.push(comp);
-    }
-    normalize_lexical(&base)
+    resolved
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -529,4 +588,94 @@ pub fn macos_screenshot_command(dest: &Path) -> Option<Vec<String>> {
         "-x".to_owned(),
         dest.to_string_lossy().into_owned(),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let base = env::temp_dir().join(format!(
+            "openbox-paths-{tag}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&base).expect("create temp root");
+        base
+    }
+
+    #[test]
+    fn resolve_non_strict_keeps_missing_tail() {
+        let root = temp_root("missing-tail");
+        let resolved_root = resolve_non_strict(&root);
+        let target = root.join("missing").join("child.txt");
+        assert_eq!(
+            resolve_non_strict(&target),
+            resolved_root.join("missing").join("child.txt")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_non_strict_collapses_parent_components() {
+        let root = temp_root("lexical-parent");
+        let resolved_root = resolve_non_strict(&root);
+        let target = root.join("a").join("..").join("b.txt");
+        assert_eq!(resolve_non_strict(&target), resolved_root.join("b.txt"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_non_strict_dereferences_relative_symlink() {
+        let root = temp_root("relative-link");
+        let real = root.join("real");
+        fs::create_dir_all(&real).expect("create real dir");
+        std::os::unix::fs::symlink("real", root.join("link")).expect("create symlink");
+        let resolved_real = resolve_non_strict(&real);
+        assert_eq!(
+            resolve_non_strict(&root.join("link").join("file.bin")),
+            resolved_real.join("file.bin")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_path_rejects_parent_dir_behind_symlink() {
+        let root = temp_root("symlink-parent");
+        let outside = temp_root("symlink-outside");
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("create symlink");
+        // `<root>/escape/missing/../payload` lexically looks contained but resolves
+        // through `escape` to `<outside>/payload`.
+        let result = contained_path(&root, &["escape/missing/../payload"]);
+        assert!(result.is_err(), "expected escape rejection, got {result:?}");
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_path_rejects_broken_symlink_outside_root() {
+        let root = temp_root("broken-link");
+        let outside = temp_root("broken-outside");
+        std::os::unix::fs::symlink(outside.join("missing"), root.join("broken"))
+            .expect("create broken symlink");
+        let result = contained_path(&root, &["broken"]);
+        assert!(result.is_err(), "expected escape rejection, got {result:?}");
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn contained_path_accepts_plain_child() {
+        let root = temp_root("plain-child");
+        fs::create_dir_all(root.join("dir")).expect("create dir");
+        let resolved = contained_path(&root, &["dir/file.txt"]).expect("contained child");
+        assert!(resolved.ends_with(Path::new("dir/file.txt")));
+        fs::remove_dir_all(&root).ok();
+    }
 }
