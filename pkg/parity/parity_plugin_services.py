@@ -65,14 +65,20 @@ def describe_services():
     return {name: dict(spec) for name, spec in SERVICE_DESCRIPTORS.items()}
 
 
-def handle_service(service, params, state, *, version=None):
-    """Run one allowlisted service and return a bounded JSON object."""
+def handle_service(service, params, state, *, version=None, network_granted=True):
+    """Run one allowlisted service and return a bounded JSON object.
+
+    Network-backed services require an explicit plugin network grant: without one a
+    sandboxed plugin could otherwise use the host's stored provider credentials (PP-15).
+    """
     if service not in SERVICES:
         raise ValueError(f"Unknown plugin service: {service!r}.")
     if version is not None:
         descriptor = SERVICE_DESCRIPTORS.get(service)
         if descriptor is None or str(version) != str(descriptor["version"]):
             raise ValueError(f"Plugin service {service!r} has no version {version}.")
+    if service in {"metadata.search", "media.search"} and not network_granted:
+        raise ValueError("Grant network access to this plugin first.")
     if params is None:
         params = {}
     if not isinstance(params, dict):

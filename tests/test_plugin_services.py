@@ -267,6 +267,42 @@ def test_service_state_does_not_recurse_during_build():
     assert state["games"][0]["name"] == "Zelda"
 
 
+def test_network_services_require_an_explicit_grant():
+    """PP-15: metadata/media services must not run without a network grant."""
+    for action in ("metadata.search", "media.search"):
+        try:
+            services.handle_service(action, {"query": "x"}, _state(), network_granted=False)
+        except ValueError as error:
+            assert "network" in str(error).lower(), error
+        else:
+            raise AssertionError(f"{action} must require a network grant")
+    result = services.handle_service(
+        "metadata.search", {"query": "x"}, _state(), network_granted=True
+    )
+    assert isinstance(result, dict)
+
+
+def test_service_requests_cannot_recurse():
+    """PP-15: nested service execution is refused instead of spawning $8^N children."""
+    import plugins as _plugins
+    try:
+        _plugins._execute_service_requests([{"id": "1", "action": "library.query", "params": {}}])
+    except Exception as error:  # unrelated state failures are not the subject here
+        raise AssertionError(f"top-level service failed: {error}") from error
+    _plugins._SERVICE_DEPTH.depth = 1
+    try:
+        try:
+            _plugins._execute_service_requests(
+                [{"id": "1", "action": "library.query", "params": {}}]
+            )
+        except ValueError as error:
+            assert "recursiv" in str(error), error
+        else:
+            raise AssertionError("nested service execution must be refused")
+    finally:
+        _plugins._SERVICE_DEPTH.depth = 0
+
+
 def test_service_descriptors():
     # Every service is described, versioned, and read-only (ADR 0092).
     catalog = services.describe_services()
@@ -296,6 +332,8 @@ def test():
     test_metadata_search()
     test_media_search_and_url_safety()
     test_service_state_does_not_recurse_during_build()
+    test_network_services_require_an_explicit_grant()
+    test_service_requests_cannot_recurse()
     test_service_descriptors()
     print("plugin services: ok")
 

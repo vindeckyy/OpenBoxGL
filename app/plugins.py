@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import tempfile
 import os
 from datetime import datetime, timezone
@@ -1086,14 +1087,31 @@ def _service_state():
         return {}
 
 
-def _execute_service_requests(requests):
-    """Run at most eight allowlisted read-only host services."""
+_SERVICE_DEPTH = threading.local()
+
+
+def _execute_service_requests(requests, *, network_granted=True):
+    """Run at most eight allowlisted read-only host services.
+
+    Service execution is never re-entrant: metadata/media services can invoke other
+    plugins, and letting those issue services again turns into an $8^N process bomb.
+    """
     from pkg.parity.parity_plugin_services import handle_service
 
+    if getattr(_SERVICE_DEPTH, "depth", 0) > 0:
+        raise ValueError("service_requests cannot run recursively.")
     if not isinstance(requests, list) or len(requests) > 8:
         raise ValueError("service_requests must be a list of at most 8 requests.")
     state = _service_state()
     results = {}
+    _SERVICE_DEPTH.depth = 1
+    try:
+        return _service_loop(requests, state, results, handle_service, network_granted)
+    finally:
+        _SERVICE_DEPTH.depth = 0
+
+
+def _service_loop(requests, state, results, handle_service, network_granted):
     for request in requests:
         if not isinstance(request, dict):
             raise ValueError("Every service request must be an object.")
@@ -1109,7 +1127,9 @@ def _execute_service_requests(requests):
         if not isinstance(params, dict):
             raise ValueError("Service request params must be an object.")
         try:
-            results[request_id] = handle_service(action, params, state)
+            results[request_id] = handle_service(
+                action, params, state, network_granted=network_granted
+            )
         except Exception as error:
             # A failing optional service is reported for that request; the
             # hook still gets its single second invocation.
@@ -1479,7 +1499,12 @@ def _run_manifest_hook(root, manifest, hook, payload, *, timeout=None):
         if hook not in PRIVILEGED_HOOK_NAMES:
             return None, "service_requests are only available to capability hooks."
         try:
-            results = _execute_service_requests(candidate.get("service_requests"))
+            network_granted = "network" in plugin_permission_grants(
+                root, str(manifest.get("id") or "")
+            )
+            results = _execute_service_requests(
+                candidate.get("service_requests"), network_granted=network_granted
+            )
         except ValueError as service_error:
             return None, str(service_error)
         forwarded = dict(payload) if isinstance(payload, dict) else {}
