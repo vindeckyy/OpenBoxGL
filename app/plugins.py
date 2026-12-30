@@ -1273,6 +1273,9 @@ def merge_library_source_games(games, data_parent):
                 continue
             try:
                 game = _clean_game_fields(entry)
+                if game.get("launch"):
+                    from pkg.parity.parity_plugin_storefront import _clean_launch
+                    game["launch"] = _clean_launch(game["launch"])
             except (ValueError, TypeError, AttributeError) as validation_error:
                 LOGGER.warning("Plugin %s library_source entry rejected: %s", manifest["id"], validation_error)
                 continue

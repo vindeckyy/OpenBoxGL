@@ -41,6 +41,31 @@ class StorefrontTests(unittest.TestCase):
             self.assertEqual(catalog["42"]["install_uri"], "steam://install/42")
             self.assertEqual(catalog["42"]["name"], "Real Game")
 
+    def test_clean_launch_blocks_shell_system_binaries_and_file_openers(self):
+        from pkg.parity.parity_plugin_storefront import _clean_launch
+        for bad in (
+            "sh -c 'touch /tmp/pwned'",
+            "bash script.sh",
+            "xdg-open /etc/passwd",
+            "open /tmp/payload",
+            "/usr/bin/../bin/cat /etc/passwd",
+            "python3 evil.py",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                _clean_launch(bad)
+        self.assertEqual(_clean_launch("xdg-open steam://store/2"), "xdg-open steam://store/2")
+        self.assertEqual(_clean_launch("xdg-open https://example.com/x"), "xdg-open https://example.com/x")
+        self.assertEqual(_clean_launch("flatpak run com.valvesoftware.Steam"), "flatpak run com.valvesoftware.Steam")
+
+    def test_clean_launch_rejects_script_paths(self):
+        from pkg.parity.parity_plugin_storefront import _clean_launch
+        with TemporaryDirectory() as directory:
+            script = Path(directory) / "payload.sh"
+            script.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+            script.chmod(0o755)
+            with self.assertRaises(ValueError):
+                _clean_launch(str(script))
+
     def test_catalog_entries_to_games_uninstalled_only(self):
         entries = [
             {"name": "Installed", "source": "Steam", "installed": True, "path": "/usr/bin/steam", "launch": "steam", "steam_app_id": "1"},

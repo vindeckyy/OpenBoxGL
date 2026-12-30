@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import shlex
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -47,6 +48,11 @@ _SYSTEM_BIN_DIRS = frozenset({
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin",
     "/usr/local/sbin",
 })
+_URI_OPENERS = frozenset({"open", "xdg-open"})
+_ALLOWED_URI_PREFIXES = (
+    "https://", "steam://", "com.epicgames.launcher://", "lutris:", "heroic://",
+)
+_SCRIPT_EXTENSIONS = frozenset({"sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command"})
 _NETWORK_ERROR = "Grant network access to this plugin first."
 
 
@@ -226,13 +232,27 @@ def _clean_launch(command: str) -> str:
     parts = shlex.split(command, posix=(os.name != "nt"))
     if not parts:
         return ""
-    executable = Path(parts[0])
-    name = executable.name.casefold()
+    first = parts[0]
+    executable = Path(first)
+    if executable.is_absolute() or "/" in first or "\\" in first:
+        resolved = executable.resolve(strict=False)
+        name = resolved.name.casefold()
+    else:
+        found = shutil.which(first)
+        resolved = Path(found).resolve(strict=False) if found else None
+        name = first.casefold()
     if name in _LAUNCH_INTERPRETERS or name.startswith("python"):
         raise ValueError("Plugin launch command cannot start a shell or interpreter.")
-    parent = executable.parent.as_posix() if executable.is_absolute() else ""
-    if parent in _SYSTEM_BIN_DIRS and name not in _SYSTEM_LAUNCH_ALLOW:
-        raise ValueError("Plugin launch command cannot run a system binary.")
+    if resolved is not None:
+        parent = resolved.parent.as_posix()
+        if parent in _SYSTEM_BIN_DIRS and name not in _SYSTEM_LAUNCH_ALLOW and name != "flatpak":
+            raise ValueError("Plugin launch command cannot run a system binary.")
+        if resolved.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
+            raise ValueError("Plugin launch command cannot execute a script.")
+    if name in _URI_OPENERS:
+        target = next((argument for argument in parts[1:] if not argument.startswith("-")), "")
+        if not target.lower().startswith(_ALLOWED_URI_PREFIXES):
+            raise ValueError("Plugin launch command may only open approved store URIs.")
     return command
 
 

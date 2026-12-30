@@ -1,9 +1,9 @@
 //! Plugin-provided storefronts (`pkg/parity/parity_plugin_storefront.py`).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use openbox_platform::split_command;
+use openbox_platform::{split_command, which};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -240,6 +240,36 @@ fn text_field(val: Option<&Value>, limit: usize) -> String {
     }
 }
 
+const URI_OPENERS: &[&str] = &["open", "xdg-open"];
+const ALLOWED_URI_PREFIXES: &[&str] = &[
+    "https://",
+    "steam://",
+    "com.epicgames.launcher://",
+    "lutris:",
+    "heroic://",
+];
+const SCRIPT_EXTENSIONS: &[&str] = &["sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command"];
+
+/// Resolve the program a launch command starts: bare names through `PATH`, paths
+/// through the symlink-aware resolver, so the allowlist cannot be bypassed by
+/// relative components or links.
+fn launch_program(first: &str) -> (String, Option<PathBuf>) {
+    let path = Path::new(first);
+    if path.is_absolute() || first.contains('/') || first.contains('\\') {
+        let resolved = openbox_platform::resolve_non_strict(path);
+        let name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        (name, Some(resolved))
+    } else {
+        let name = first.to_lowercase();
+        let resolved = which(first).map(|p| openbox_platform::resolve_non_strict(&p));
+        (name, resolved)
+    }
+}
+
 pub fn clean_launch(command: &str) -> Result<String, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -249,21 +279,38 @@ pub fn clean_launch(command: &str) -> Result<String, String> {
     let Some(first) = parts.first() else {
         return Ok(String::new());
     };
-    let executable = Path::new(first);
-    let name = executable
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let (name, resolved) = launch_program(first);
     if LAUNCH_INTERPRETERS.contains(&name.as_str()) || name.starts_with("python") {
         return Err("Plugin launch command cannot start a shell or interpreter.".to_owned());
     }
-    if (executable.is_absolute() || executable.has_root())
-        && let Some(parent) = executable.parent()
-    {
-        let p = parent.to_string_lossy().replace('\\', "/");
-        if SYSTEM_BIN_DIRS.contains(&p.as_str()) && !SYSTEM_LAUNCH_ALLOW.contains(&name.as_str()) {
-            return Err("Plugin launch command cannot run a system binary.".to_owned());
+    if let Some(ref path) = resolved {
+        if let Some(parent) = path.parent() {
+            let p = parent.to_string_lossy().replace('\\', "/");
+            let in_system = SYSTEM_BIN_DIRS.contains(&p.as_str());
+            let allowed = SYSTEM_LAUNCH_ALLOW.contains(&name.as_str()) || name == "flatpak";
+            if in_system && !allowed {
+                return Err("Plugin launch command cannot run a system binary.".to_owned());
+            }
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && SCRIPT_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+        {
+            return Err("Plugin launch command cannot execute a script.".to_owned());
+        }
+    }
+    if URI_OPENERS.contains(&name.as_str()) {
+        let target = parts
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("");
+        let lower = target.to_ascii_lowercase();
+        if !ALLOWED_URI_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return Err("Plugin launch command may only open approved store URIs.".to_owned());
         }
     }
     Ok(trimmed.to_owned())

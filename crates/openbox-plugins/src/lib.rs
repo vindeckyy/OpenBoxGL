@@ -192,6 +192,31 @@ mod tests {
     }
 
     #[test]
+    fn clean_launch_blocks_shells_system_binaries_and_file_openers() {
+        for bad in [
+            "sh -c 'touch /tmp/pwned'",
+            "bash script.sh",
+            "xdg-open /etc/passwd",
+            "open /tmp/payload",
+            "/usr/bin/../bin/cat /etc/passwd",
+            "python3 evil.py",
+        ] {
+            assert!(
+                storefront::clean_launch(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            storefront::clean_launch("xdg-open steam://store/2").unwrap(),
+            "xdg-open steam://store/2"
+        );
+        assert_eq!(
+            storefront::clean_launch("flatpak run com.valvesoftware.Steam").unwrap(),
+            "flatpak run com.valvesoftware.Steam"
+        );
+    }
+
+    #[test]
     fn resolve_plugin_dir_rejects_traversal_and_spoofed_manifest_id() {
         let dir = tempfile::tempdir().unwrap();
         let plugins = dir.path();

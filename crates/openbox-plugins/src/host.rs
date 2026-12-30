@@ -3265,6 +3265,18 @@ pub fn clean_plugin_game_fields(entry: &Map<String, Value>) -> Result<Map<String
             }
         }
     }
+    if let Some(launch) = game
+        .get("launch")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        let cleaned = crate::storefront::clean_launch(&launch)?;
+        if cleaned.is_empty() {
+            game.remove("launch");
+        } else {
+            game.insert("launch".to_owned(), Value::String(cleaned));
+        }
+    }
     Ok(game)
 }
 
