@@ -194,6 +194,22 @@ pub fn open_db(database_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Decode the body of an `Event::GeneralRef` (`&amp;`, `&apos;`, `&#39;`, `&#x26;`, ...).
+///
+/// quick-xml reports entity and character references as their own events instead of folding
+/// them into `Event::Text`, so each one has to be resolved and appended to the current field.
+/// References that do not resolve are kept verbatim rather than silently dropped.
+fn resolve_general_ref(content: &str) -> String {
+    if content.starts_with('#') {
+        if let Ok(Some(decoded)) = quick_xml::events::BytesRef::new(content).resolve_char_ref() {
+            return decoded.to_string();
+        }
+    } else if let Some(decoded) = quick_xml::escape::resolve_xml_entity(content) {
+        return decoded.to_owned();
+    }
+    format!("&{content};")
+}
+
 /// Build the schema-identical LaunchBox metadata SQLite DB by streaming XML entries out of `metadata_zip`.
 pub fn build_database(metadata_zip: &Path, destination: &Path) -> Result<(), String> {
     let temporary = destination.with_extension("tmp");
@@ -272,6 +288,12 @@ pub fn build_database(metadata_zip: &Path, destination: &Path) -> Result<(), Str
                             let decoded = quick_xml::escape::unescape(raw_s)
                                 .map(|c| c.into_owned())
                                 .unwrap_or_else(|_| raw_s.to_owned());
+                            fields.entry(f.clone()).or_default().push_str(&decoded);
+                        }
+                    }
+                    Ok(Event::GeneralRef(r)) => {
+                        if let Some(ref f) = current_field {
+                            let decoded = resolve_general_ref(r.as_ref());
                             fields.entry(f.clone()).or_default().push_str(&decoded);
                         }
                     }
@@ -2055,6 +2077,137 @@ mod tests {
         let db_path = dir.join("launchbox.db");
         build_database(&zip_path, &db_path).unwrap();
         db_path
+    }
+
+    const GAME_COLUMNS: [&str; 12] = [
+        "name",
+        "normalized",
+        "platform",
+        "release_date",
+        "developer",
+        "publisher",
+        "genre",
+        "overview",
+        "series",
+        "esrb",
+        "max_players",
+        "cooperative",
+    ];
+
+    fn load_game(db_path: &Path, database_id: i64) -> HashMap<&'static str, String> {
+        let conn = open_db(db_path).unwrap();
+        conn.query_row(
+            "SELECT name, normalized, platform, release_date, developer, publisher, genre, \
+             overview, series, esrb, max_players, cooperative FROM games WHERE database_id = ?1",
+            [database_id],
+            |row| {
+                let mut out = HashMap::new();
+                for (i, key) in GAME_COLUMNS.iter().enumerate() {
+                    out.insert(*key, row.get::<_, Option<String>>(i)?.unwrap_or_default());
+                }
+                Ok(out)
+            },
+        )
+        .unwrap()
+    }
+
+    fn load_image_filenames(db_path: &Path, database_id: i64) -> Vec<String> {
+        let conn = open_db(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT filename FROM images WHERE database_id = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map([database_id], |r| r.get::<_, String>(0))
+            .unwrap();
+        rows.flatten().collect()
+    }
+
+    #[test]
+    fn resolve_general_ref_decodes_named_and_numeric_references() {
+        assert_eq!(resolve_general_ref("amp"), "&");
+        assert_eq!(resolve_general_ref("apos"), "'");
+        assert_eq!(resolve_general_ref("quot"), "\"");
+        assert_eq!(resolve_general_ref("lt"), "<");
+        assert_eq!(resolve_general_ref("gt"), ">");
+        assert_eq!(resolve_general_ref("#39"), "'");
+        assert_eq!(resolve_general_ref("#x26"), "&");
+        assert_eq!(resolve_general_ref("#x2014"), "\u{2014}");
+        // Unknown entities and malformed character references stay literal.
+        assert_eq!(resolve_general_ref("bogus"), "&bogus;");
+        assert_eq!(resolve_general_ref("#0"), "&#0;");
+    }
+
+    #[test]
+    fn build_database_decodes_named_entity_references() {
+        let dir = tempdir().unwrap();
+        let xml = r#"
+            <Game>
+                <DatabaseID>1</DatabaseID>
+                <Name>Luigi&apos;s Mansion &amp; Friends</Name>
+                <Platform>Nintendo GameCube</Platform>
+                <Developer>Next Level &amp; Co.</Developer>
+                <Publisher>Nintendo &quot;of America&quot;</Publisher>
+                <Genres>Action &amp; Adventure</Genres>
+                <Overview>A &lt;haunted&gt; mansion &amp; its ghosts &gt; all.</Overview>
+                <Series>Luigi&apos;s Mansion</Series>
+            </Game>
+        "#;
+        let db_path = make_test_db(dir.path(), xml);
+        let row = load_game(&db_path, 1);
+        assert_eq!(row["name"], "Luigi's Mansion & Friends");
+        // A dropped `&` used to normalize "luigis mansion friends"; keeping it yields 4 tokens.
+        assert_eq!(row["normalized"], "luigi s mansion friends");
+        assert_eq!(row["platform"], "Nintendo GameCube");
+        assert_eq!(row["developer"], "Next Level & Co.");
+        assert_eq!(row["publisher"], "Nintendo \"of America\"");
+        assert_eq!(row["genre"], "Action & Adventure");
+        assert_eq!(row["overview"], "A <haunted> mansion & its ghosts > all.");
+        assert_eq!(row["series"], "Luigi's Mansion");
+    }
+
+    #[test]
+    fn build_database_decodes_numeric_character_references() {
+        let dir = tempdir().unwrap();
+        let xml = r#"
+            <Game>
+                <DatabaseID>2</DatabaseID>
+                <Name>Tom&#39;s &#x26; Jerry&#x2014;Deluxe</Name>
+                <Platform>Nintendo Entertainment System</Platform>
+                <Overview>Costs &#36;5 &amp; up&#33;</Overview>
+            </Game>
+        "#;
+        let db_path = make_test_db(dir.path(), xml);
+        let row = load_game(&db_path, 2);
+        assert_eq!(row["name"], "Tom's & Jerry\u{2014}Deluxe");
+        assert_eq!(row["normalized"], "tom s jerry deluxe");
+        assert_eq!(row["overview"], "Costs $5 & up!");
+    }
+
+    #[test]
+    fn build_database_keeps_unknown_references_and_mixed_text_in_order() {
+        let dir = tempdir().unwrap();
+        let xml = r#"
+            <Game>
+                <DatabaseID>3</DatabaseID>
+                <Name>Pac&#45;Man &bogus; &amp;amp;</Name>
+                <Platform>Arcade</Platform>
+                <Overview>Left &amp; right &lt;middle&gt; &#x26; end</Overview>
+            </Game>
+            <GameImage>
+                <DatabaseID>3</DatabaseID>
+                <FileName>Box &amp; Cart&#45;Front.png</FileName>
+                <Type>Box - Front</Type>
+            </GameImage>
+        "#;
+        let db_path = make_test_db(dir.path(), xml);
+        let row = load_game(&db_path, 3);
+        // Unknown entity survives verbatim; `&amp;amp;` double-escapes to a literal "&amp;".
+        assert_eq!(row["name"], "Pac-Man &bogus; &amp;");
+        assert_eq!(row["overview"], "Left & right <middle> & end");
+        assert_eq!(
+            load_image_filenames(&db_path, 3),
+            vec!["Box & Cart-Front.png".to_owned()]
+        );
     }
 
     #[test]

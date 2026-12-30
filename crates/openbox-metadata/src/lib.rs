@@ -209,6 +209,13 @@ mod tests {
             !err.is_empty(),
             "SSRF guard must block loopback in http_get_raw"
         );
+        let Err(err) = http::http_probe_raw("http://127.0.0.1:1/secret", &[], opts) else {
+            panic!("SSRF guard must block loopback in http_probe_raw");
+        };
+        assert!(
+            !err.is_empty(),
+            "SSRF guard must block loopback in http_probe_raw"
+        );
     }
 
     #[test]
