@@ -106,7 +106,10 @@
         // nothing; that is what makes the typo visible instead of misleading.
         const names = fields[key];
         if (!names) return false;
-        const values = names.flatMap(name => Array.isArray(game[name]) ? game[name] : [game[name]]).filter(item => item !== undefined && item !== null && item !== '');
+        const values = names.flatMap(name => Array.isArray(game[name]) ? game[name] : [game[name]])
+          .filter(item => item !== undefined && item !== null && item !== '')
+          // Notes are [{ts, text}] objects; search their values, not String(object).
+          .flatMap(item => (item && typeof item === 'object') ? Object.values(item) : [item]);
         if (key === 'installed') values.push(gameInstalled(game) ? 'yes' : 'no');
         if (key === 'favorite' || key === 'fav') values.push(game.favorite ? 'yes' : 'no');
         if (key === 'hide' || key === 'hidden') values.push(game.hidden ? 'yes' : 'no');

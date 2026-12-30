@@ -184,7 +184,22 @@ window.addEventListener('DOMContentLoaded', () => {
       game.launch_confirm = event.currentTarget.elements.launch_confirm.checked;
       game.hidden = event.currentTarget.elements.hidden.checked;
       game.hide_in_bigbox = event.currentTarget.elements.hide_in_bigbox.checked;
+      game.broken = event.currentTarget.elements.broken.checked;
+      game.portable = event.currentTarget.elements.portable.checked;
       game.alternate_names = String(game.alternate_names || '').split(';').map(value => value.trim()).filter(Boolean);
+      // `notes` is a dated [{ts, text}] list in the API and every list card.
+      // Never send "[object Object]" back, and keep timestamps for entries
+      // whose text did not change (FE-03).
+      const notesField = event.currentTarget.elements.notes;
+      let originalNotes = [];
+      try { originalNotes = JSON.parse(notesField?.dataset.originalNotes || '[]'); } catch {}
+      const noteText = String(game.notes || '').trim();
+      game.notes = noteText
+        ? noteText.split(/\n{2,}/).map(text => text.trim()).filter(Boolean).map((text, index) => ({
+          ts: originalNotes[index]?.text === text ? (originalNotes[index].ts || '') : '',
+          text,
+        }))
+        : [];
       game.applications = String(game.applications || '').split('\n').filter(Boolean).map(line => { const [name,path,command=''] = line.split('|').map(value => value.trim()); return {name,path,command}; });
       game.versions = String(game.versions || '').split('\n').filter(Boolean).map(line => { const [name,path,command=''] = line.split('|').map(value => value.trim()); return {name,path,command}; });
       game.documents = String(game.documents || '').split('\n').filter(Boolean).map(line => { const [name,path] = line.split('|').map(value => value.trim()); return {name,path}; });
