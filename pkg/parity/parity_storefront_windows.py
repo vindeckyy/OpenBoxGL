@@ -53,8 +53,10 @@ def _dir(value):
 
 def _inside(base: Path, target: Path) -> bool:
     try:
-        root = os.path.normcase(os.path.abspath(str(base)))
-        candidate = os.path.normcase(os.path.abspath(str(target)))
+        # realpath resolves symlinks/junctions in the *existing* part of both
+        # paths, so a linked target cannot masquerade as a contained child.
+        root = os.path.normcase(os.path.realpath(str(base)))
+        candidate = os.path.normcase(os.path.realpath(str(target)))
         return os.path.commonpath([root, candidate]) == root
     except ValueError:  # pragma: no cover - different drives on Windows
         return False

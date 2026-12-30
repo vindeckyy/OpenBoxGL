@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Platform rename/delete behavior, including bounded media migration."""
+import os
 import sys
 import tempfile
 import unittest
@@ -252,6 +253,33 @@ class DeleteTests(unittest.TestCase):
             self.assertEqual(result["media_deleted"], 1)
             self.assertFalse(target.exists())
             self.assertTrue(sibling.is_file())
+
+    def test_move_file_same_inode_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            source = base / "a.bin"
+            source.write_bytes(b"x")
+            dest = base / "b.bin"
+            os.link(source, dest)
+            admin._move_file(source, dest)
+            self.assertTrue(source.exists())
+            self.assertTrue(dest.exists())
+
+    def test_delete_platform_does_not_follow_nested_symlinks(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unsupported")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "NES"
+            (media / "sub").mkdir(parents=True)
+            (media / "cover.png").write_bytes(b"x")
+            outside = root / "outside.bin"
+            outside.write_bytes(b"secret")
+            (media / "sub" / "evil").symlink_to(outside)
+            result = admin.delete_platform(state(), "NES", delete_media=True, media_root=root)
+            self.assertGreaterEqual(result["media_deleted"], 1)
+            self.assertTrue(outside.is_file(), "external file must survive")
+            self.assertFalse((media / "cover.png").exists())
 
 
 if __name__ == "__main__":

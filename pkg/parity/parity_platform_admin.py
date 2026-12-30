@@ -77,6 +77,13 @@ def _file_hash(path: Path) -> str:
 def _move_file(source: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
+        # Case-only renames on case-insensitive filesystems (and hardlinked
+        # duplicates) make source and dest the same file: never unlink it.
+        try:
+            if os.path.samefile(source, dest):
+                return
+        except OSError:
+            pass
         if dest.is_file() and source.is_file() and _file_hash(source) == _file_hash(dest):
             source.unlink()
             return
@@ -267,15 +274,34 @@ def delete_platform(state: dict, name: str, *, delete_media: bool = False, media
                 raise ValueError("Platform media root is a symlink; refusing to delete outside the media root.")
             if root.resolve(strict=False).parent != media_base:
                 raise ValueError("Platform media root escapes the media root.")
-            if root.is_dir():
-                for item in root.rglob("*"):
-                    if item.is_file():
-                        item.unlink()
-                        media_deleted += 1
-                for item in sorted(root.rglob("*"), reverse=True):
-                    if item.is_dir():
-                        item.rmdir()
-                root.rmdir()
+            if root.is_dir() and not root.is_symlink():
+                # os.walk with followlinks=False never descends through a
+                # symlinked directory; links are removed as links, so a
+                # nested symlink cannot delete files outside the media root.
+                for current, dirs, files in os.walk(root, followlinks=False):
+                    for filename in files:
+                        try:
+                            (Path(current) / filename).unlink()
+                            media_deleted += 1
+                        except OSError:
+                            continue
+                    for dirname in list(dirs):
+                        candidate = Path(current) / dirname
+                        if candidate.is_symlink():
+                            try:
+                                candidate.unlink()
+                            except OSError:
+                                pass
+                            dirs.remove(dirname)
+                for current, _dirs, _files in os.walk(root, topdown=False, followlinks=False):
+                    try:
+                        Path(current).rmdir()
+                    except OSError:
+                        pass
+                try:
+                    root.rmdir()
+                except OSError:
+                    pass
         except OSError:
             pass
     return {"games": len(removed), "media_deleted": media_deleted}

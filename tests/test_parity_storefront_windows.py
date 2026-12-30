@@ -20,6 +20,7 @@ from pkg.parity.parity_storefront_windows import (  # noqa: E402
     _find_gog_info,
     _gog_install_dir,
     _gog_task,
+    _inside,
     _read_json,
     import_ea,
     import_gog,
@@ -343,6 +344,21 @@ class WindowsRegistryIntegrationTests(unittest.TestCase):
         games = [game for game in import_ubisoft() if game.get("ubisoft_id") == game_id]
         self.assertEqual(len(games), 1)
         self.assertEqual(games[0]["install_dir"], str(install))
+
+    def test_inside_rejects_symlink_escape(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unsupported")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            inside = base / "inside"
+            inside.mkdir()
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / "secret.bin"
+            secret.write_bytes(b"x")
+            (inside / "link").symlink_to(outside)
+            self.assertFalse(_inside(inside, inside / "link" / "secret.bin"))
+            self.assertTrue(_inside(inside, inside / "ok.bin"))
 
 
 if __name__ == "__main__":
