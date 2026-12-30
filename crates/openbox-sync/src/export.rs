@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 use jiff::Timestamp;
+use openbox_platform::resolve_non_strict;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -350,5 +351,60 @@ pub fn approved_export_file(data_dir: &Path, name: &str) -> Option<PathBuf> {
     if resolved_parent != resolved_dir || !path.is_file() {
         return None;
     }
-    Some(path)
+    // `is_file()` follows symlinks, so a link planted inside `exports/` could serve
+    // arbitrary files outside `data_dir`. Require a regular file whose fully resolved
+    // path still lives directly in the exports directory.
+    if fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let resolved = resolve_non_strict(&path);
+    if resolved.parent()? != resolved_dir {
+        return None;
+    }
+    Some(resolved)
+}
+
+#[cfg(test)]
+mod export_path_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_data_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-export-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(dir.join(EXPORT_DIR_NAME)).expect("exports dir");
+        dir
+    }
+
+    #[test]
+    fn approves_regular_export_file() {
+        let data = temp_data_dir();
+        let name = "openbox-library-20260101-120000.json";
+        fs::write(data.join(EXPORT_DIR_NAME).join(name), b"{}").expect("write export");
+        assert!(approved_export_file(&data, name).is_some());
+        fs::remove_dir_all(&data).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_export_file() {
+        let data = temp_data_dir();
+        let outside = temp_data_dir();
+        let name = "openbox-library-20260101-120000.json";
+        let secret = outside.join("secret.json");
+        fs::write(&secret, b"secret").expect("write secret");
+        std::os::unix::fs::symlink(&secret, data.join(EXPORT_DIR_NAME).join(name))
+            .expect("symlink");
+        assert!(approved_export_file(&data, name).is_none());
+        fs::remove_dir_all(&data).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
 }
