@@ -849,6 +849,40 @@ class CollectStateTests(unittest.TestCase):
         self.assertTrue((sdir / "sky.s00").is_file())
 
 
+    def test_unconfirmed_session_never_promotes_armed_state(self):
+        _write(self.sdir / "game.state.auto", b"GOOD")
+        m1 = parity_resume.collect_resume_state(
+            self.game, {}, profiles={}, data_parent=self.data_parent,
+        )
+        self.assertIsNotNone(m1)
+        parity_resume.arm_resume_launch(
+            self.game, ["/bin/retroarch", str(self.rom)],
+            profiles={}, settings={}, resume=False,
+            data_parent=self.data_parent, config_paths=[], launch_id="L-UNCONF",
+        )
+        _write(self.sdir / "game.state.auto", b"TRUNCATED")
+        self.assertIsNone(parity_resume.collect_resume_state(
+            self.game, {}, profiles={}, data_parent=self.data_parent,
+            launch_id="L-UNCONF", session_confirmed=False,
+        ))
+        self.assertEqual(
+            parity_resume.load_meta(self.game, self.data_parent)["capture_id"],
+            m1["capture_id"],
+        )
+        self.assertEqual((self.sdir / m1["file"]).read_bytes(), b"GOOD")
+
+    def test_cleanup_aborted_staging_removes_scratch_and_armed_entry(self):
+        _write(self.sdir / "game.state.auto", b"staged")
+        parity_resume._record_armed_launch("L-ABORT", {
+            "state_dir": str(self.sdir),
+            "staged_files": ["game.state.auto"],
+            "previous_file": "",
+        })
+        parity_resume.cleanup_aborted_staging("L-ABORT")
+        self.assertFalse((self.sdir / "game.state.auto").exists())
+        self.assertIsNone(parity_resume.pop_armed_launch("L-ABORT"))
+
+
 class StatusAndStaleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1100,6 +1134,7 @@ fi
                 ],
             )
             self.assertEqual(sram.read_bytes(), b"ORIG-SRAM")
+
 
 
 class EdgeCaseAndMomentIntegrityTests(unittest.TestCase):

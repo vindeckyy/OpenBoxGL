@@ -1569,6 +1569,24 @@ def collect_resume_capture(
     return {"captured": True, "reason": "ok", "meta": meta, "preserved_previous": False}
 
 
+def cleanup_aborted_staging(launch_id):
+    """Drop an armed launch and its staged scratch files after a failed start.
+
+    Mirrors Rust ``cleanup_aborted_staging``: a launch that never reached the
+    emulator must not leave ``<rom>.state.auto``/``<machine>/auto.sta`` behind,
+    and must not keep an armed entry that a later session could consume.
+    """
+    armed = pop_armed_launch(str(launch_id or ""))
+    if not armed:
+        return
+    state_dir = Path(str(armed.get("state_dir") or ""))
+    if not state_dir:
+        return
+    previous = str(armed.get("previous_file") or "") or None
+    for staged in armed.get("staged_files") or []:
+        _remove_unreferenced_scratch(state_dir, str(staged), previous)
+
+
 def collect_resume_state(
     game,
     settings=None,
@@ -1579,6 +1597,7 @@ def collect_resume_state(
     started_at=None,
     which=None,
     limits: CaptureLimits = CaptureLimits(),
+    session_confirmed: bool = True,
 ):
     """Adopt the newest state file after a session ends; returns meta dict or None."""
     settings = settings or {}
@@ -1586,7 +1605,14 @@ def collect_resume_state(
         return None
     armed = pop_armed_launch(str(launch_id or ""))
     if armed is not None:
-        return collect_resume_capture(armed, settings, game, data_parent=data_parent, session_confirmed=True, limits=limits)["meta"]
+        return collect_resume_capture(
+            armed,
+            settings,
+            game,
+            data_parent=data_parent,
+            session_confirmed=bool(session_confirmed),
+            limits=limits,
+        )["meta"]
 
     adapter, precedence = adapter_for_launch(game, profiles, which=which)
     if adapter is None or detect_unsafe_state_template(adapter) is not None or is_hardcore_restricted(game, adapter, settings):
