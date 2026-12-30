@@ -44,6 +44,20 @@ fn resolve_shortcuts_path(supplied: &str) -> Result<PathBuf, ApiError> {
                 "Steam Bridge path must be absolute.",
             ));
         }
+        // Only Steam's own shortcuts file inside a real account's userdata may be
+        // written: an arbitrary path would let the route create files anywhere (PC-03).
+        let wanted = openbox_platform::resolve_non_strict(&p);
+        let allowed = candidate_shortcuts_paths()
+            .into_iter()
+            .map(|candidate| openbox_platform::resolve_non_strict(&candidate))
+            .any(|candidate| candidate == wanted);
+        if !allowed {
+            return Err(ApiError::new(
+                400,
+                "STEAMBRIDGE_PATH_INVALID",
+                "Steam Bridge path must be a Steam userdata shortcuts.vdf file.",
+            ));
+        }
         return Ok(p);
     }
     let existing: Vec<PathBuf> = candidate_shortcuts_paths()
@@ -133,7 +147,12 @@ fn map_bridge_error(err: SteamBridgeError) -> ApiError {
     }
 }
 
-fn apply_grid_art(path: &Path, state: &Value, payload: &Map<String, Value>) -> Value {
+fn apply_grid_art(
+    app: &openbox_runtime::AppState,
+    path: &Path,
+    state: &Value,
+    payload: &Map<String, Value>,
+) -> Value {
     let Ok(games) = select_games(state, payload) else {
         return json!({"applied": 0, "skipped": 0});
     };
@@ -168,7 +187,37 @@ fn apply_grid_art(path: &Path, state: &Value, payload: &Map<String, Value>) -> V
             skipped += 1;
             continue;
         };
-        if copy_grid_art(&grid_dir, appid, game) > 0 {
+        // Cached art may only be copied out of an approved media root: a
+        // library entry cannot point the copy at an arbitrary file (PC-03).
+        let mut safe_game = game.clone();
+        for field in ["cover", "background", "clear_logo"] {
+            let Some(raw) = safe_game
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            match app.media_probe.approved_media_path(&raw, true) {
+                Ok(approved) => {
+                    safe_game.insert(
+                        field.to_owned(),
+                        Value::String(approved.to_string_lossy().into_owned()),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Steam grid art: {} source for {:?} ({}) is not an approved media file ({}); skipping",
+                        field,
+                        game.get("name"),
+                        raw,
+                        err
+                    );
+                    safe_game.remove(field);
+                }
+            }
+        }
+        if copy_grid_art(&grid_dir, appid, &safe_game) > 0 {
             applied += 1;
         } else {
             skipped += 1;
@@ -305,7 +354,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             };
             let grid_art = match ctx.app.load_state_view() {
-                Ok(st) => apply_grid_art(&path, &st, payload),
+                Ok(st) => apply_grid_art(ctx.app.as_ref(), &path, &st, payload),
                 Err(_) => json!({"applied": 0, "skipped": 0}),
             };
             if let Some(obj) = result.as_object_mut() {

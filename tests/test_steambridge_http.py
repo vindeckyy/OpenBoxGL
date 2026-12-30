@@ -139,6 +139,15 @@ class SteamBridgeRouteTests(unittest.TestCase):
         self.assertIn("handlers/steambridge.py", (ROOT / "runtime_modules.txt").read_text(encoding="utf-8"))
 
 
+def _approve_temp_media(value, *, must_exist=False):
+    """Stand-in for approved_media_path: the fixture media dir is a tempdir."""
+
+    path = Path(str(value))
+    if must_exist and not path.is_file():
+        raise FileNotFoundError(str(path))
+    return path
+
+
 class SteamBridgeGridArtTests(unittest.TestCase):
     """F5d: after apply, cached artwork lands in the Steam grid dir."""
 
@@ -169,7 +178,7 @@ class SteamBridgeGridArtTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def _apply(self, path, shortcut_side_effect=None):
+    def _apply(self, path, shortcut_side_effect=None, approve_grid_art=True):
         from pkg.parity.parity_steam_bridge import shortcut_from_game  # noqa: E402
 
         preview_handler = Handler()
@@ -182,9 +191,14 @@ class SteamBridgeGridArtTests(unittest.TestCase):
         plan = preview_handler.responses[-1][1]
         self.assertEqual(plan["added"], 1)
         apply_handler = Handler()
+        approval = (
+            mock.patch.object(steambridge, "approved_media_path", side_effect=_approve_temp_media)
+            if approve_grid_art
+            else mock.patch.object(steambridge, "approved_media_path", side_effect=ValueError("outside media"))
+        )
         with mock.patch.object(steambridge, "_steam_roots", return_value=roots), mock.patch.object(
             steambridge, "load_state_view", return_value=self.state
-        ):
+        ), approval:
             if shortcut_side_effect is not None:
                 with mock.patch.object(steambridge, "shortcut_from_game", side_effect=shortcut_side_effect):
                     steambridge.steambridge_apply(apply_handler, {**body, "plan": plan})
@@ -218,9 +232,16 @@ class SteamBridgeGridArtTests(unittest.TestCase):
         outside = Path(self.tempdir.name) / "elsewhere" / "config" / "shortcuts.vdf"
         outside.parent.mkdir(parents=True)
         outside.write_bytes(encode_shortcuts({"shortcuts": {}}))
-        result, _ = self._apply(outside)
-        self.assertEqual(result["grid_art"], {"applied": 0, "skipped": 1})
+        with self.assertRaises(BadRequest) as raised:
+            self._apply(outside)
+        self.assertEqual(raised.exception.code, "STEAMBRIDGE_PATH_INVALID")
         self.assertFalse((outside.parent / "grid").exists())
+
+    def test_unapproved_grid_art_source_is_skipped(self):
+        result, _ = self._apply(self.shortcuts, approve_grid_art=False)
+        self.assertEqual(result["grid_art"], {"applied": 0, "skipped": 1})
+        grid = self.config / "grid"
+        self.assertEqual(list(grid.iterdir()) if grid.is_dir() else [], [])
 
     def test_uncreatable_grid_dir_skips_honestly(self):
         (self.config / "grid").write_text("not a dir")

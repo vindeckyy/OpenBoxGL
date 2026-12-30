@@ -17,6 +17,7 @@ from pkg.parity.parity_steam_bridge import (
     preview_shortcuts,
     shortcut_from_game,
 )
+from pkg.state.media_probe import approved_media_path
 from routes.registry import route
 from webapp_state import LOGGER, load_state_view
 
@@ -67,6 +68,19 @@ def _path(payload):
         path = Path(supplied).expanduser()
         if not path.is_absolute():
             raise BadRequest("Steam Bridge path must be absolute.", code="STEAMBRIDGE_PATH_INVALID")
+        wanted = path.resolve(strict=False)
+        allowed = {
+            candidate.expanduser().resolve(strict=False)
+            for candidate in _candidate_paths()
+        }
+        # Canonical equality rejects a symlinked shortcuts.vdf that escapes the
+        # account's config dir; write_shortcuts_bytes() then refuses a symlink
+        # destination and replaces atomically, so the check cannot be raced.
+        if wanted not in allowed:
+            raise BadRequest(
+                "Steam Bridge path must be a Steam userdata shortcuts.vdf file.",
+                code="STEAMBRIDGE_PATH_INVALID",
+            )
         return path
     existing = [path for path in _candidate_paths() if path.is_file()]
     if existing:
@@ -141,9 +155,16 @@ def _copy_grid_art(grid_dir, appid, game):
         source = game.get(field)
         if not source:
             continue
-        source_path = Path(str(source))
-        if not source_path.is_file():
-            LOGGER.warning("Steam grid art: %s file missing for %r (%s); skipping", field, game.get("name"), source_path)
+        try:
+            source_path = approved_media_path(str(source), must_exist=True)
+        except (OSError, ValueError) as error:
+            LOGGER.warning(
+                "Steam grid art: %s source for %r (%s) is not an approved media file (%s); skipping",
+                field,
+                game.get("name"),
+                source,
+                error,
+            )
             continue
         destination = grid_dir / f"{appid}{suffix}.png"
         try:
@@ -231,6 +252,8 @@ def steambridge_apply(handler, payload):
     if not isinstance(plan, dict):
         raise BadRequest("A reviewed Steam Bridge plan is required.", code="STEAMBRIDGE_PLAN_REQUIRED")
     path = _path({"path": body.get("path") or plan.get("path")})
+    # The plan's records are only ever written into the confined shortcuts.vdf
+    # resolved above: _path() refuses anything outside Steam userdata (PC-03).
     try:
         result = apply_shortcuts(path, plan=plan)
     except (OSError, ValueError, SteamBridgeError) as error:
