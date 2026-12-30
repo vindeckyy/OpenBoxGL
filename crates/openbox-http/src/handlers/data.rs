@@ -26,6 +26,7 @@ use openbox_sync::saves::{
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::handlers::projection::{find_game_index_in_state, find_game_index_in_state_strict};
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
@@ -184,6 +185,100 @@ fn clean_document_extras(
         }));
     }
     Ok(out)
+}
+
+const GAMEYFIN_PASSWORD_REQUIRED: &str =
+    "Re-enter the Gameyfin password to test a different server or account.";
+
+/// Origin triple of a test target, tolerating a missing scheme and unusable input.
+fn gameyfin_test_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed)
+        .or_else(|_| Url::parse(&format!("https://{trimmed}")))
+        .ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some((
+        scheme,
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default()?,
+    ))
+}
+
+/// Merge a Gameyfin test payload over the saved settings.
+///
+/// The saved password is only reused while the test targets the saved origin
+/// and account. Testing another server requires its own password, so the
+/// stored one is never forwarded to a caller-supplied URL.
+fn gameyfin_test_settings(
+    stored: &Map<String, Value>,
+    payload: &Map<String, Value>,
+) -> Result<Map<String, Value>, ApiError> {
+    let text = |map: &Map<String, Value>, key: &str| -> String {
+        map.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let mut settings = stored.clone();
+    let supplied_password = payload
+        .get("gameyfin_password")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let stored_password = stored
+        .get("gameyfin_password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !stored_password.is_empty() && !supplied_password {
+        let stored_url = text(stored, "gameyfin_url");
+        let stored_user = text(stored, "gameyfin_username");
+        let target_url = {
+            let raw = text(payload, "gameyfin_url");
+            if raw.is_empty() {
+                stored_url.clone()
+            } else {
+                raw
+            }
+        };
+        let target_user = {
+            let raw = text(payload, "gameyfin_username");
+            if raw.is_empty() {
+                stored_user.clone()
+            } else {
+                raw
+            }
+        };
+        let same_origin = match (
+            gameyfin_test_origin(&stored_url),
+            gameyfin_test_origin(&target_url),
+        ) {
+            (Some(stored), Some(target)) => stored == target,
+            _ => false,
+        };
+        if !same_origin || target_user != stored_user {
+            return Err(ApiError::new(
+                400,
+                "GAMEYFIN_PASSWORD_REQUIRED",
+                GAMEYFIN_PASSWORD_REQUIRED,
+            ));
+        }
+    }
+    for (k, v) in payload {
+        if k == "gameyfin_password" && v.as_str().is_none_or(|s| s.trim().is_empty()) {
+            continue;
+        }
+        settings.insert(k.clone(), v.clone());
+    }
+    Ok(settings)
 }
 
 fn is_video_file(p: &Path) -> bool {
@@ -1368,17 +1463,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let mut settings = state
+            let settings = state
                 .get("settings")
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            for (k, v) in payload {
-                if k == "gameyfin_password" && v.as_str().is_none_or(|s| s.trim().is_empty()) {
-                    continue;
-                }
-                settings.insert(k.clone(), v.clone());
-            }
+            let settings = match gameyfin_test_settings(&settings, payload) {
+                Ok(merged) => merged,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
             match test_gameyfin_connection(&settings) {
                 Ok(res) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
                 Err(e) => Some(api_error_response(
@@ -1643,5 +1736,155 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::{Map, Value, json};
+    use tower::ServiceExt;
+
+    use crate::{HttpState, build_router};
+
+    const STORED_PASSWORD: &str = "stored-secret";
+
+    fn stored_settings() -> Map<String, Value> {
+        json!({
+            "gameyfin_url": "https://gameyfin.local",
+            "gameyfin_username": "testuser",
+            "gameyfin_password": STORED_PASSWORD,
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    #[test]
+    fn gameyfin_test_keeps_stored_password_for_saved_target() {
+        let payload = json!({
+            "gameyfin_url": "https://gameyfin.local/",
+            "gameyfin_username": "testuser",
+            "gameyfin_password": "",
+        });
+        let merged =
+            super::gameyfin_test_settings(&stored_settings(), payload.as_object().unwrap())
+                .expect("saved target may reuse the stored password");
+        assert_eq!(merged["gameyfin_password"], json!(STORED_PASSWORD));
+        assert_eq!(merged["gameyfin_url"], json!("https://gameyfin.local/"));
+    }
+
+    #[test]
+    fn gameyfin_test_refuses_to_forward_stored_password_to_another_origin() {
+        let payload = json!({"gameyfin_url": "https://attacker.example"});
+        let err = super::gameyfin_test_settings(&stored_settings(), payload.as_object().unwrap())
+            .expect_err("a new origin requires its own password");
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "GAMEYFIN_PASSWORD_REQUIRED");
+        assert!(!err.message.contains(STORED_PASSWORD));
+        assert!(err.message.contains("Re-enter the Gameyfin password"));
+    }
+
+    #[test]
+    fn gameyfin_test_origin_match_stays_on_the_saved_server() {
+        let stored = stored_settings();
+        for allowed in [
+            "https://gameyfin.local",
+            "https://gameyfin.local/",
+            "https://GAMEYFIN.local:443",
+            "gameyfin.local",
+        ] {
+            let payload = json!({ "gameyfin_url": allowed });
+            assert!(
+                super::gameyfin_test_settings(&stored, payload.as_object().unwrap()).is_ok(),
+                "{allowed} is the saved server"
+            );
+        }
+        for blocked in [
+            "https://gameyfin.local:8443",
+            "http://gameyfin.local",
+            "https://attacker.example",
+            "https://gameyfin.local@attacker.example",
+        ] {
+            let payload = json!({ "gameyfin_url": blocked });
+            let err = super::gameyfin_test_settings(&stored, payload.as_object().unwrap())
+                .expect_err(blocked);
+            assert_eq!(err.code, "GAMEYFIN_PASSWORD_REQUIRED", "{blocked}");
+        }
+    }
+
+    #[test]
+    fn gameyfin_test_refuses_to_forward_stored_password_to_another_account() {
+        let payload = json!({
+            "gameyfin_url": "https://gameyfin.local",
+            "gameyfin_username": "someone-else",
+        });
+        let err = super::gameyfin_test_settings(&stored_settings(), payload.as_object().unwrap())
+            .expect_err("a new account requires its own password");
+        assert_eq!(err.code, "GAMEYFIN_PASSWORD_REQUIRED");
+    }
+
+    #[test]
+    fn gameyfin_test_accepts_a_supplied_password_for_another_origin() {
+        let payload = json!({
+            "gameyfin_url": "https://other.example",
+            "gameyfin_password": "typed-now",
+        });
+        let merged =
+            super::gameyfin_test_settings(&stored_settings(), payload.as_object().unwrap())
+                .expect("a supplied password needs no stored credentials");
+        assert_eq!(merged["gameyfin_password"], json!("typed-now"));
+        assert_eq!(merged["gameyfin_url"], json!("https://other.example"));
+    }
+
+    #[test]
+    fn gameyfin_test_allows_any_target_without_a_stored_password() {
+        let stored = json!({"gameyfin_url": "https://gameyfin.local"});
+        let payload = json!({"gameyfin_url": "https://other.example"});
+        let merged = super::gameyfin_test_settings(
+            stored.as_object().unwrap(),
+            payload.as_object().unwrap(),
+        )
+        .expect("nothing stored to protect");
+        assert!(merged.get("gameyfin_password").is_none());
+    }
+
+    #[tokio::test]
+    async fn gameyfin_test_route_rejects_a_new_origin_without_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("gameyfin-token".to_owned()),
+        );
+        let mut state = default_state();
+        state["settings"]["gameyfin_url"] = json!("https://gameyfin.local");
+        state["settings"]["gameyfin_username"] = json!("testuser");
+        state["settings"]["gameyfin_password"] = json!(STORED_PASSWORD);
+        app.store.save(&state).unwrap();
+        let router = build_router(HttpState::new(Arc::clone(&app), None));
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/gameyfin/test")
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", "gameyfin-token")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"gameyfin_url": "https://attacker.example"})).unwrap(),
+            ))
+            .unwrap();
+        let resp = router.oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], json!("GAMEYFIN_PASSWORD_REQUIRED"));
+        assert!(!body.to_string().contains(STORED_PASSWORD));
     }
 }

@@ -10,7 +10,7 @@ from api_errors import BadRequest, DocumentNotFound, GameNotFound, PlatformDocum
 from handlers._shared import clean_extras
 from openbox import DATA, load_state, local_only_mutation
 from routes.registry import route
-from pkg.parity.parity_gameyfin import GameyfinError, catalog_gameyfin, gameyfin_settings, install_gameyfin_game, test_gameyfin_connection, uninstall_gameyfin_game, validate_gameyfin_id
+from pkg.parity.parity_gameyfin import GameyfinError, GameyfinPasswordRequired, catalog_gameyfin, gameyfin_settings, gameyfin_test_settings, install_gameyfin_game, test_gameyfin_connection, uninstall_gameyfin_game, validate_gameyfin_id
 from pkg.parity.parity_integrations import export_highscores, import_highscores, read_local_highscores
 from pkg.parity.parity_save_tools import run_hoard, run_ludusavi, save_tool_status
 from pkg.parity.parity_saves import enforce_backup_limit, extra_save_candidates, scan_all_saves
@@ -546,11 +546,10 @@ class DataHandlers:
         self.send_json(200, {"saved": platform, "count": len(documents)})
 
     def test_gameyfin(self, payload):
-        settings = dict(load_state().get("settings", {}))
-        for key, value in (payload or {}).items():
-            if key == "gameyfin_password" and not str(value or "").strip():
-                continue
-            settings[key] = value
+        try:
+            settings = gameyfin_test_settings(load_state().get("settings", {}), payload or {})
+        except GameyfinPasswordRequired as error:
+            raise BadRequest(str(error), code="GAMEYFIN_PASSWORD_REQUIRED") from None
         result = test_gameyfin_connection(settings)
         self.send_json(200, result)
 

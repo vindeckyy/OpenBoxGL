@@ -13,15 +13,20 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
+from api_errors import BadRequest
+from handlers import data as data_handlers
 from pkg.parity.parity_gameyfin import (
     DEFAULT_PROVIDER,
     GameyfinClient,
     GameyfinError,
+    GameyfinPasswordRequired,
     catalog_gameyfin,
     game_from_gameyfin,
     gameyfin_settings,
+    gameyfin_test_settings,
     install_gameyfin_game,
     normalize_base_url,
+    test_gameyfin_connection,
     uninstall_gameyfin_game,
     validate_gameyfin_id,
 )
@@ -206,6 +211,99 @@ class GameyfinTests(unittest.TestCase):
         self.assertFalse(gameyfin_settings({"storefront_auto_import": {"gameyfin": False}})["auto_import"])
         self.assertTrue(gameyfin_settings({"storefront_auto_import": {"gameyfin": {"enabled": True}}})["auto_import"])
         self.assertFalse(gameyfin_settings({"storefront_auto_import": {"gameyfin": {"enabled": False, "platform": "PC"}}})["auto_import"])
+
+
+class GameyfinTestRequestTests(unittest.TestCase):
+    """A `/test` request must never forward the saved password to a new server."""
+
+    def stored(self):
+        return {
+            "gameyfin_url": "https://gameyfin.local",
+            "gameyfin_username": "testuser",
+            "gameyfin_password": "stored-secret",
+        }
+
+    def test_new_url_without_a_password_is_rejected(self):
+        with self.assertRaises(GameyfinPasswordRequired) as raised:
+            gameyfin_test_settings(self.stored(), {"gameyfin_url": "https://attacker.example"})
+        self.assertNotIn("stored-secret", str(raised.exception))
+        self.assertIn("Re-enter the Gameyfin password", str(raised.exception))
+
+    def test_new_account_without_a_password_is_rejected(self):
+        with self.assertRaises(GameyfinPasswordRequired):
+            gameyfin_test_settings(self.stored(), {
+                "gameyfin_url": "https://gameyfin.local",
+                "gameyfin_username": "someone-else",
+            })
+
+    def test_saved_url_still_reuses_the_stored_password(self):
+        merged = gameyfin_test_settings(self.stored(), {
+            "gameyfin_url": "https://gameyfin.local/",
+            "gameyfin_username": "testuser",
+            "gameyfin_password": "",
+        })
+        self.assertEqual(merged["gameyfin_password"], "stored-secret")
+
+        class Client:
+            def list_games(self):
+                return [1, 2, 3]
+
+            def list_providers(self):
+                return [{"key": "provider"}]
+
+        self.assertEqual(
+            test_gameyfin_connection(merged, client=Client()),
+            {"ok": True, "games": 3, "providers": [{"key": "provider"}]},
+        )
+
+    def test_a_typed_password_unlocks_a_new_url(self):
+        merged = gameyfin_test_settings(self.stored(), {
+            "gameyfin_url": "https://other.example",
+            "gameyfin_password": "typed-now",
+        })
+        self.assertEqual(merged["gameyfin_password"], "typed-now")
+        self.assertEqual(merged["gameyfin_url"], "https://other.example")
+
+    def test_route_rejects_a_new_url_without_sending_the_stored_password(self):
+        class Handler:
+            def __init__(self):
+                self.responses = []
+
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        handler = Handler()
+        contacted = []
+        with mock.patch.object(data_handlers, "load_state", return_value={"settings": self.stored()}), \
+                mock.patch.object(data_handlers, "test_gameyfin_connection", side_effect=contacted.append):
+            with self.assertRaises(BadRequest) as raised:
+                data_handlers.DataHandlers.test_gameyfin(handler, {"gameyfin_url": "https://attacker.example"})
+        self.assertEqual(contacted, [], "no login may be attempted for a foreign URL")
+        self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(raised.exception.code, "GAMEYFIN_PASSWORD_REQUIRED")
+        self.assertNotIn("stored-secret", raised.exception.message)
+        self.assertEqual(handler.responses, [])
+
+    def test_route_tests_the_saved_url_with_the_stored_password(self):
+        class Handler:
+            def __init__(self):
+                self.responses = []
+
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        handler = Handler()
+        contacted = []
+        result = {"ok": True, "games": 2, "providers": []}
+        with mock.patch.object(data_handlers, "load_state", return_value={"settings": self.stored()}), \
+                mock.patch.object(data_handlers, "test_gameyfin_connection", side_effect=lambda settings: contacted.append(settings) or result):
+            data_handlers.DataHandlers.test_gameyfin(handler, {
+                "gameyfin_url": "https://gameyfin.local",
+                "gameyfin_username": "testuser",
+                "gameyfin_password": "",
+            })
+        self.assertEqual(contacted[0]["gameyfin_password"], "stored-secret")
+        self.assertEqual(handler.responses, [(200, result)])
 
 
 class SaveToolTests(unittest.TestCase):

@@ -30,6 +30,10 @@ class GameyfinError(ValueError):
     pass
 
 
+class GameyfinPasswordRequired(GameyfinError):
+    """A test request changed the Gameyfin target without its own password."""
+
+
 def _slug(value):
     text = re.sub(r"[^a-z0-9]+", "-", str(value or "game").casefold()).strip("-")
     return text or "game"
@@ -162,6 +166,48 @@ def gameyfin_settings(settings):
         "provider": str(settings.get("gameyfin_provider", "")).strip() or DEFAULT_PROVIDER,
         "auto_import": _storefront_enabled(settings.get("storefront_auto_import", {}).get("gameyfin")),
     }
+
+
+def _test_origin(url):
+    """Origin of a test target, tolerating a missing scheme and unusable input."""
+    value = str(url or "").strip()
+    if value and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+        value = "https://" + value
+    try:
+        return _origin(value)
+    except GameyfinError:
+        return None
+
+
+GAMEYFIN_PASSWORD_REQUIRED_MESSAGE = (
+    "Re-enter the Gameyfin password to test a different server or account."
+)
+
+
+def gameyfin_test_settings(settings, payload):
+    """Merge a Gameyfin test payload over the saved settings.
+
+    The saved password is only reused while the test targets the saved origin
+    and account. Testing another server requires its own password, so the
+    stored one is never forwarded to a caller-supplied URL.
+    """
+    merged = dict(settings or {})
+    supplied = dict(payload or {})
+    stored_password = str(merged.get("gameyfin_password") or "")
+    if stored_password and not str(supplied.get("gameyfin_password") or "").strip():
+        stored_url = str(merged.get("gameyfin_url") or "").strip()
+        stored_user = str(merged.get("gameyfin_username") or "").strip()
+        target_url = str(supplied.get("gameyfin_url") or stored_url).strip()
+        target_user = str(supplied.get("gameyfin_username") or stored_user).strip()
+        stored_origin = _test_origin(stored_url)
+        same_origin = stored_origin is not None and stored_origin == _test_origin(target_url)
+        if not same_origin or target_user != stored_user:
+            raise GameyfinPasswordRequired(GAMEYFIN_PASSWORD_REQUIRED_MESSAGE)
+    for key, value in supplied.items():
+        if key == "gameyfin_password" and not str(value or "").strip():
+            continue
+        merged[key] = value
+    return merged
 
 
 class GameyfinClient:
