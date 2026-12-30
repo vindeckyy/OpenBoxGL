@@ -47,6 +47,22 @@ def run_ludusavi(action, game_name="", path="", force=True, which=shutil.which, 
     return {"ok": result.returncode == 0, "action": action, "result": payload, "stderr": (result.stderr or "").strip()}
 
 
+def _checked_game_name(game_name):
+    """Reject a game name the Hoard CLI would read as an option.
+
+    ``--`` ends option parsing for the Hoard subcommands that honour it, but a
+    request-supplied name must never be able to become an option at all, so a
+    leading ``-`` and control characters (including NUL) are refused before the
+    command line is built. Mirrors ``crates/openbox-sync/src/save_tools.rs``.
+    """
+    name = str(game_name)
+    if name.startswith("-"):
+        raise ValueError("Hoard game name must not start with '-'.")
+    if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in name):
+        raise ValueError("Hoard game name must not contain control characters.")
+    return name
+
+
 def run_hoard(action, game_name="", which=shutil.which, run=subprocess.run):
     binary = which_tool("hoard", which)
     if not binary:
@@ -56,7 +72,10 @@ def run_hoard(action, game_name="", which=shutil.which, run=subprocess.run):
     if action == "list":
         command = [binary, "list"]
     elif game_name:
-        command = [binary, action, str(game_name)]
+        # "--" ends option parsing so a game title such as
+        # "--config-file=/tmp/evil.toml" or "--hoards-root=/tmp/pwn" is passed
+        # as the positional name, never read as a flag (matches run_ludusavi).
+        command = [binary, action, "--", _checked_game_name(game_name)]
     else:
         command = [binary, action]
     result = run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)

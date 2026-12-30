@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
 
 import pkg.parity  # noqa: E402,F401
-from pkg.parity.parity_save_tools import run_ludusavi  # noqa: E402
+from pkg.parity.parity_save_tools import run_hoard, run_ludusavi  # noqa: E402
 
 
 class LudusaviCommandTests(unittest.TestCase):
@@ -31,6 +31,79 @@ class LudusaviCommandTests(unittest.TestCase):
     def test_no_separator_without_game_name(self):
         command = self._capture(action="backups")
         self.assertNotIn("--", command)
+
+
+class HoardCommandTests(unittest.TestCase):
+    def _run_hoard(self, **kwargs):
+        seen = {}
+
+        def run(command, **_kw):
+            seen["command"] = command
+            return mock.Mock(returncode=0, stdout="Hoard finished", stderr="")
+
+        run_hoard(which=lambda name: "/usr/bin/hoard", run=run, **kwargs)
+        return seen["command"]
+
+    def test_separator_precedes_the_game_name(self):
+        command = self._run_hoard(action="restore", game_name="Chrono Trigger")
+        self.assertEqual(command, ["/usr/bin/hoard", "restore", "--", "Chrono Trigger"])
+
+    def test_dash_prefixed_game_name_is_rejected(self):
+        calls = []
+
+        def run(command, **_kw):
+            calls.append(command)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        for name in ("--config-file=/tmp/attacker.toml", "--hoards-root=/tmp/pwn", "--help", "-h", "-"):
+            with self.assertRaises(ValueError, msg=name) as raised:
+                run_hoard(which=lambda _name: "/usr/bin/hoard", run=run, action="backup", game_name=name)
+            self.assertIn("must not start with '-'", str(raised.exception))
+        self.assertEqual(calls, [])
+
+    def test_control_characters_are_rejected(self):
+        for name in ("Chrono\x00Trigger", "Chrono\nTrigger", "Chrono\x85Trigger"):
+            with self.assertRaises(ValueError, msg=repr(name)) as raised:
+                run_hoard(
+                    which=lambda _name: "/usr/bin/hoard",
+                    run=mock.Mock(return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                    action="backup",
+                    game_name=name,
+                )
+            self.assertIn("must not contain control characters", str(raised.exception))
+
+    def test_list_and_nameless_actions_keep_their_arguments(self):
+        self.assertEqual(self._run_hoard(action="list", game_name="--help"), ["/usr/bin/hoard", "list"])
+        self.assertEqual(self._run_hoard(action="backup"), ["/usr/bin/hoard", "backup"])
+
+
+class HoardRouteTests(unittest.TestCase):
+    """POST /api/save-tools/hoard must never forward an option-like name."""
+
+    def setUp(self):
+        from handlers.data import DataHandlers
+
+        self.handler = object.__new__(DataHandlers)
+        self.handler.send_json = mock.Mock()
+        patcher = mock.patch("pkg.parity.parity_save_tools.which_tool", return_value="/usr/bin/hoard")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_request_supplied_name_is_rejected(self):
+        with mock.patch("subprocess.Popen") as popen:
+            with self.assertRaises(ValueError):
+                self.handler.run_hoard_tool({"action": "backup", "name": "--config-file=/tmp/attacker.toml"})
+        popen.assert_not_called()
+        self.handler.send_json.assert_not_called()
+
+    def test_imported_game_title_is_rejected(self):
+        with mock.patch("handlers.data.load_state", return_value={"games": []}), \
+             mock.patch("handlers.data.game_from_payload", return_value={"name": "--hoards-root=/tmp/pwn"}), \
+             mock.patch("subprocess.Popen") as popen:
+            with self.assertRaises(ValueError):
+                self.handler.run_hoard_tool({"action": "backup", "id": 0})
+        popen.assert_not_called()
+        self.handler.send_json.assert_not_called()
 
 
 if __name__ == "__main__":
