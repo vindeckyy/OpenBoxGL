@@ -65,6 +65,7 @@ try {
         || (view === 'installed' && installed && !game.hidden)
         || (view === 'owned' && ownedUninstalled && !game.hidden)
         || (view === 'saves' && game.has_saves && !game.hidden)
+        || (view === 'missing' && !game.path_exists && !game.manual_entry && !game.hidden)
         || (view === 'shelf' && game.manual_entry && !game.hidden);
       const fields = ['platform', 'platform_category', 'esrb', 'progress', 'installed',
         'favorite', 'hidden', 'has_saves', 'has_achievements', 'has_missing_media',
@@ -824,7 +825,7 @@ try {
         const installed = gameInstalled(game);
         const ownedUninstalled = Boolean(game.owned || game.store_catalog || game.gameyfin_id) && !installed;
         const effectiveView = presetRules.view || view;
-        const viewMatch = (effectiveView === 'all' && !game.hidden) || (effectiveView === 'favorites' && game.favorite && !game.hidden) || (effectiveView === 'recent' && game.last_played && !game.hidden) || (effectiveView === 'never' && !game.play_count && !game.hidden) || (effectiveView === 'playing' && ['Playing','Paused'].includes(game.progress) && !game.hidden) || (effectiveView === 'completed' && completed && !game.hidden) || (effectiveView === 'unplayed' && !game.progress && !game.hidden) || (effectiveView === 'installed' && installed && !game.hidden) || (effectiveView === 'owned' && ownedUninstalled && !game.hidden) || (effectiveView === 'saves' && game.has_saves && !game.hidden) || (effectiveView === 'shelf' && game.manual_entry && !game.hidden) || (effectiveView === 'hidden' && game.hidden);
+        const viewMatch = (effectiveView === 'all' && !game.hidden) || (effectiveView === 'favorites' && game.favorite && !game.hidden) || (effectiveView === 'recent' && game.last_played && !game.hidden) || (effectiveView === 'never' && !game.play_count && !game.hidden) || (effectiveView === 'playing' && ['Playing','Paused'].includes(game.progress) && !game.hidden) || (effectiveView === 'completed' && completed && !game.hidden) || (effectiveView === 'unplayed' && !game.progress && !game.hidden) || (effectiveView === 'installed' && installed && !game.hidden) || (effectiveView === 'owned' && ownedUninstalled && !game.hidden) || (effectiveView === 'saves' && game.has_saves && !game.hidden) || (effectiveView === 'shelf' && game.manual_entry && !game.hidden) || (effectiveView === 'missing' && !game.path_exists && !game.manual_entry && !game.hidden) || (effectiveView === 'hidden' && game.hidden);
         const effectivePlatform = presetRules.platform || AppState.platform;
         const platformMatch = effectivePlatform === 'all' || game.platform === effectivePlatform;
         const category = presetRules.platform_category || AppState.platformCategory;
