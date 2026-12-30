@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from pkg.platform_compat import user_symlink_component
 
@@ -207,12 +207,28 @@ def _read_7z_listing(extractor, archive):
     return bytes(output).decode("utf-8", errors="replace")
 
 
+MEMBER_SEPARATOR_7Z = "----------"
+
+
 def _parse_7z_records(text):
-    """Split 7z -slt output into one dict per blank-line-separated record."""
+    """Split 7z -slt output into one dict per member record.
+
+    ``7z l -slt`` prints an archive-level record (``Physical Size`` and no
+    member ``Size``) before a ``----------`` separator and one record per
+    member after it.  Only records past the separator describe members, so
+    nothing before it may reach the member checks or the extraction limits.
+    """
     records = []
     record = {}
+    members = False
     for line in text.splitlines():
-        if not line.strip():
+        stripped = line.strip()
+        if not members:
+            if stripped == MEMBER_SEPARATOR_7Z:
+                members = True
+                record = {}
+            continue
+        if not stripped:
             if record:
                 records.append(record)
                 record = {}
@@ -226,15 +242,21 @@ def _parse_7z_records(text):
 
 
 def _validate_7z_member_record(record):
-    """Validate one member record; return its size or None to skip it."""
-    # The listing starts with an archive-level record that has
-    # ``Physical Size`` but no member ``Size``.  Only member records are
-    # subject to path, link, and expansion checks.
+    """Validate one member record; return its size, or 0 for a directory."""
+    # Every record past the separator is a member: its path, its kind and its
+    # declared size are checked whether or not ``Size`` is present, so a
+    # member that omits the field cannot slip past the checks.
     current_path = record.get("Path", "")
-    if "Size" not in record or not current_path:
-        return None
+    if not current_path:
+        raise ValueError("Archive member has no path.")
+    if "\x00" in current_path:
+        raise ValueError(f"Unsafe archive path: {current_path}")
     candidate = Path(current_path.replace("\\", "/"))
-    if candidate.is_absolute() or ".." in candidate.parts:
+    if (
+        candidate.is_absolute()
+        or PureWindowsPath(current_path).drive
+        or ".." in candidate.parts
+    ):
         raise ValueError(f"Unsafe archive path: {current_path}")
     attributes = record.get("Attributes", "").casefold()
     attribute_tokens = attributes.split()
@@ -243,8 +265,15 @@ def _validate_7z_member_record(record):
         token.startswith("l") for token in attribute_tokens
     ):
         raise ValueError(f"Archive links are not supported: {current_path}")
+    current_size = record.get("Size", "").strip()
+    if not current_size:
+        # A directory owns no member size of its own; every other entry has
+        # to declare one so the expansion limits can see it.
+        if any(token.startswith("d") for token in attribute_tokens):
+            return 0
+        raise ValueError("Archive member size is missing.")
     try:
-        current_size = int(record.get("Size", "0").strip())
+        current_size = int(current_size)
     except ValueError:
         raise ValueError("Archive member size is invalid.") from None
     if current_size < 0 or current_size > MAX_ARCHIVE_MEMBER_BYTES:
@@ -257,11 +286,8 @@ def validate_7z_paths(extractor, archive):
     members = 0
     total_bytes = 0
     for record in records:
-        current_size = _validate_7z_member_record(record)
-        if current_size is None:
-            continue
+        total_bytes += _validate_7z_member_record(record)
         members += 1
-        total_bytes += current_size
         if members > MAX_ARCHIVE_MEMBERS or total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
             raise ValueError("Archive expands beyond the allowed size.")
 

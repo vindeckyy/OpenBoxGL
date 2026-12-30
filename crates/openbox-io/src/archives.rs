@@ -179,11 +179,29 @@ pub fn safe_zip_extract<R: Read + Seek>(
     Ok(())
 }
 
+/// Separator `7z l -slt` prints between its archive-level record and the members.
+const MEMBER_SEPARATOR_7Z: &str = "----------";
+
+/// Split a `7z l -slt` listing into one record per member.
+///
+/// The listing starts with an archive-level record (`Physical Size`, no member
+/// `Size`) before a `----------` separator and one record per member after it.
+/// Only records past the separator describe members, so nothing before it may
+/// reach the member checks or the extraction limits.
 pub fn parse_7z_records(text: &str) -> Vec<BTreeMap<String, String>> {
     let mut records = Vec::new();
     let mut current = BTreeMap::new();
+    let mut members = false;
     for line in text.lines() {
-        if line.trim().is_empty() {
+        let stripped = line.trim();
+        if !members {
+            if stripped == MEMBER_SEPARATOR_7Z {
+                members = true;
+                current.clear();
+            }
+            continue;
+        }
+        if stripped.is_empty() {
             if !current.is_empty() {
                 records.push(std::mem::take(&mut current));
             }
@@ -199,16 +217,21 @@ pub fn parse_7z_records(text: &str) -> Vec<BTreeMap<String, String>> {
     records
 }
 
+/// Validate one member record; return its size, or 0 for a directory.
 pub fn validate_7z_member_record(record: &BTreeMap<String, String>) -> Result<Option<u64>, String> {
+    // Every record past the separator is a member: its path, its kind and its
+    // declared size are checked whether or not `Size` is present, so a member
+    // that omits the field cannot slip past the checks.
     let Some(path) = record.get("Path").filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Err("Archive member has no path.".to_owned());
     };
-    if !record.contains_key("Size") {
-        return Ok(None);
+    if path.contains('\0') {
+        return Err(format!("Unsafe archive path: {path}"));
     }
     let normalized = path.replace('\\', "/");
     let p = Path::new(&normalized);
     if p.is_absolute()
+        || has_windows_drive(path)
         || p.components().any(|c| {
             matches!(
                 c,
@@ -228,16 +251,44 @@ pub fn validate_7z_member_record(record: &BTreeMap<String, String>) -> Result<Op
     {
         return Err(format!("Archive links are not supported: {path}"));
     }
-    let size = record
-        .get("Size")
-        .map(|s| s.trim())
-        .unwrap_or("0")
+    let size_field = record.get("Size").map(|s| s.trim()).unwrap_or_default();
+    if size_field.is_empty() {
+        // A directory owns no member size of its own; every other entry has to
+        // declare one so the expansion limits can see it.
+        if attrs.split_whitespace().any(|tok| tok.starts_with('d')) {
+            return Ok(Some(0));
+        }
+        return Err("Archive member size is missing.".to_owned());
+    }
+    let size = size_field
         .parse::<u64>()
         .map_err(|_| "Archive member size is invalid.".to_owned())?;
     if size > MAX_ARCHIVE_MEMBER_BYTES {
         return Err("Archive member is too large.".to_owned());
     }
     Ok(Some(size))
+}
+
+/// True when a member name starts with a Windows drive prefix such as `C:`.
+fn has_windows_drive(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic()) && chars.next() == Some(':')
+}
+
+/// Validate a whole `7z l -slt` listing against the archive member limits.
+fn validate_7z_listing(text: &str) -> Result<(), String> {
+    let mut members = 0usize;
+    let mut total = 0u64;
+    for record in &parse_7z_records(text) {
+        if let Some(size) = validate_7z_member_record(record)? {
+            members += 1;
+            total = total.saturating_add(size);
+            if members > MAX_ARCHIVE_MEMBERS || total > MAX_ARCHIVE_TOTAL_BYTES {
+                return Err("Archive expands beyond the allowed size.".to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_extracted_tree(destination: &Path) -> Result<(), String> {
@@ -428,19 +479,7 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
             if !l_out.status.success() {
                 return Err("7z could not inspect the archive.".to_owned());
             }
-            let out_bytes = l_out.stdout;
-            let records = parse_7z_records(&String::from_utf8_lossy(&out_bytes));
-            let mut members = 0usize;
-            let mut total = 0u64;
-            for rec in &records {
-                if let Some(sz) = validate_7z_member_record(rec)? {
-                    members += 1;
-                    total = total.saturating_add(sz);
-                    if members > MAX_ARCHIVE_MEMBERS || total > MAX_ARCHIVE_TOTAL_BYTES {
-                        return Err("Archive expands beyond the allowed size.".to_owned());
-                    }
-                }
-            }
+            validate_7z_listing(&String::from_utf8_lossy(&l_out.stdout))?;
             let mut x_cmd = Command::new(&extractor);
             x_cmd
                 .args(["x", "-y", "-snl-", "-snh-"])
@@ -471,4 +510,126 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
         }
     }
     choose_game_file(&destination, member)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `7z l -slt` listing: archive-level record, separator, then members.
+    fn listing(members: &[&str]) -> String {
+        let mut text = String::from(
+            "7-Zip 24.09 (x64) : Copyright (c) 1999-2024 Igor Pavlov : 2024-11-29\n\
+             \n\
+             Scanning the drive for archives:\n\
+             1 file, 1234 bytes (2 KiB)\n\
+             \n\
+             Listing archive: /tmp/listing.7z\n\
+             \n\
+             --\n\
+             Path = /tmp/listing.7z\n\
+             Type = 7z\n\
+             Physical Size = 1234\n\
+             Headers Size = 138\n\
+             \n\
+             ----------\n",
+        );
+        text.push_str(&members.join("\n\n"));
+        text
+    }
+
+    #[test]
+    fn parse_7z_records_starts_after_the_archive_separator() {
+        let text = listing(&[
+            "Path = roms\nAttributes = D drwxr-xr-x\nSize = 0",
+            "Path = roms/game.sfc\nSize = 12\nAttributes = A -rw-r--r--",
+        ]);
+        let records = parse_7z_records(&text);
+        assert_eq!(records.len(), 2, "records={records:?}");
+        // The archive-level record has an absolute path and no member `Size`;
+        // it must never be treated as an entry.
+        assert_eq!(records[0].get("Path").map(String::as_str), Some("roms"));
+        assert_eq!(
+            records[1].get("Path").map(String::as_str),
+            Some("roms/game.sfc")
+        );
+        assert!(records.iter().all(|r| !r.contains_key("Physical Size")));
+        assert!(parse_7z_records("Path = /tmp/listing.7z\nPhysical Size = 12").is_empty());
+    }
+
+    #[test]
+    fn validate_7z_listing_rejects_unsized_traversal_members() {
+        for crafted in [
+            "Path = ../escape.rom",
+            "Path = ..\\escape.rom",
+            "Path = roms/../../../escape.rom",
+            "Path = /etc/passwd",
+            "Path = C:\\Windows\\evil.dll",
+            "Path = c:escape.rom",
+            "Path = a\0b.rom\nSize = 4",
+        ] {
+            let err = validate_7z_listing(&listing(&[crafted])).unwrap_err();
+            assert!(err.contains("Unsafe archive path"), "{crafted}: {err}");
+        }
+
+        let err = validate_7z_listing(&listing(&["Path = game.rom"])).unwrap_err();
+        assert!(err.contains("size is missing"), "err={err}");
+
+        let err = validate_7z_listing(&listing(&["Path = game.rom\nSize = "])).unwrap_err();
+        assert!(err.contains("size is missing"), "err={err}");
+
+        let err = validate_7z_listing(&listing(&["Path = game.rom\nSize = huge"])).unwrap_err();
+        assert!(err.contains("size is invalid"), "err={err}");
+    }
+
+    #[test]
+    fn validate_7z_listing_rejects_links_without_a_size() {
+        for crafted in [
+            "Path = link.rom\nSize = 7\nAttributes = A lrwxrwxrwx\nSymbolic Link = game.rom",
+            "Path = hard.rom\nAttributes = A\nHard Link = game.rom",
+            "Path = link.rom\nAttributes = A lrwxrwxrwx",
+            "Path = junction\nAttributes = D reparse point\nReparse Point = x",
+        ] {
+            let err = validate_7z_listing(&listing(&[crafted])).unwrap_err();
+            assert!(err.contains("links are not supported"), "{crafted}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_7z_listing_keeps_directories_and_plain_members() {
+        validate_7z_listing(&listing(&[
+            "Path = roms\nAttributes = D drwxr-xr-x",
+            "Path = roms/game.sfc\nSize = 12\nAttributes = A -rw-r--r--",
+        ]))
+        .unwrap();
+
+        let directory = BTreeMap::from([
+            ("Path".to_owned(), "roms".to_owned()),
+            ("Attributes".to_owned(), "D drwxr-xr-x".to_owned()),
+        ]);
+        assert_eq!(validate_7z_member_record(&directory), Ok(Some(0)));
+        let member = BTreeMap::from([
+            ("Path".to_owned(), "roms/game.sfc".to_owned()),
+            ("Size".to_owned(), "12".to_owned()),
+        ]);
+        assert_eq!(validate_7z_member_record(&member), Ok(Some(12)));
+    }
+
+    #[test]
+    fn validate_7z_listing_enforces_limits_on_the_last_record() {
+        // Each member fits the per-member cap; together they do not.
+        let oversized: Vec<String> = (0..5)
+            .map(|i| format!("Path = big{i}.bin\nSize = {MAX_ARCHIVE_MEMBER_BYTES}"))
+            .collect();
+        let borrowed: Vec<&str> = oversized.iter().map(String::as_str).collect();
+        let err = validate_7z_listing(&listing(&borrowed)).unwrap_err();
+        assert!(err.contains("beyond the allowed size"), "err={err}");
+
+        let members: Vec<String> = (0..=MAX_ARCHIVE_MEMBERS)
+            .map(|i| format!("Path = rom{i}.bin\nSize = 1"))
+            .collect();
+        let borrowed: Vec<&str> = members.iter().map(String::as_str).collect();
+        let err = validate_7z_listing(&listing(&borrowed)).unwrap_err();
+        assert!(err.contains("beyond the allowed size"), "err={err}");
+    }
 }
