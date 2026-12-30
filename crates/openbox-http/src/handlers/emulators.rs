@@ -14,8 +14,8 @@ use openbox_emulators::{
 };
 use openbox_imports::detect_dependencies;
 use openbox_plugins::host::{
-    plugin_effective_values, plugin_emulator_sections, plugin_section_key, read_manifest,
-    validate_plugin_settings,
+    installed_enabled_plugin, plugin_effective_values, plugin_emulator_sections,
+    plugin_section_key, validate_plugin_settings,
 };
 use serde_json::{Map, Value, json};
 
@@ -207,8 +207,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
                 let plugins_dir = ctx.app.data_dir.join("plugins");
-                let manifest = match read_manifest(&plugins_dir.join(plugin_id)) {
-                    Ok(m) => m,
+                let manifest = match installed_enabled_plugin(&plugins_dir, plugin_id) {
+                    Ok((_, m)) => m,
                     Err(e) => {
                         return Some(api_error_response(
                             &ApiError::bad_request(e.to_string()),

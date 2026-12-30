@@ -20,8 +20,8 @@ use openbox_plugins::catalog::{download_plugin_package, fetch_plugin_catalog};
 use openbox_plugins::host::{
     MAX_LIBRARY_ENTRIES, PLUGIN_API_VERSION_SUPPORTED, get_plugin_settings,
     get_plugin_settings_public, install_plugin, list_plugins, load_plugin_state, plugin_commands,
-    plugin_credentials_summary, plugin_data_values, plugin_trust_status, read_manifest,
-    remove_plugin, run_plugin_hook, sandbox_status, save_plugin_state, set_plugin_credentials,
+    plugin_credentials_summary, plugin_data_values, plugin_trust_status, remove_plugin,
+    resolve_plugin_dir, run_plugin_hook, sandbox_status, save_plugin_state, set_plugin_credentials,
     set_plugin_data, set_plugin_enabled, set_plugin_permissions, set_plugin_settings,
     set_plugin_trust,
 };
@@ -364,7 +364,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
         }
         "/api/v2/plugins/trust" => {
             let plugin_id = ctx.query_first("id").unwrap_or_default().trim().to_owned();
-            if let Err(err) = read_manifest(&plugins_dir.join(&plugin_id)) {
+            if let Err(err) = resolve_plugin_dir(&plugins_dir, &plugin_id) {
                 return Some(api_error_response(
                     &err.into_api_error(),
                     ctx.request_id,
@@ -568,7 +568,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            if let Err(err) = read_manifest(&plugins_dir.join(plugin_id)) {
+            if let Err(err) = resolve_plugin_dir(&plugins_dir, plugin_id) {
                 return Some(api_error_response(
                     &err.into_api_error(),
                     ctx.request_id,
@@ -867,8 +867,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let manifest = match read_manifest(&plugins_dir.join(plugin_id)) {
-                Ok(m) => m,
+            let manifest = match resolve_plugin_dir(&plugins_dir, plugin_id) {
+                Ok((_, m)) => m,
                 Err(err) => {
                     return Some(api_error_response(
                         &err.into_api_error(),

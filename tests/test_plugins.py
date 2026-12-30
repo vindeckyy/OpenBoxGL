@@ -595,7 +595,7 @@ def test_plugin_routes():
             run._api_post_api_v2_plugins_command({"plugin_id": "command.plugin", "command": "do-it"})
             assert run.responses[-1][1]["notification"]["message"] == "did do-it for 1"
 
-            with mock.patch("handlers.extensions.read_manifest", side_effect=ValueError), pytest_raises(ValueError):
+            with mock.patch("handlers.extensions._plugin_dir", side_effect=ValueError), pytest_raises(ValueError):
                 run._api_post_api_v2_plugins_command({"plugin_id": "command.plugin", "command": "do-it"})
             try:
                 run._api_post_api_v2_plugins_command({"plugin_id": "command.plugin", "command": "unknown"})
@@ -632,6 +632,7 @@ def main():
     test_plugin_api_v1()
     test_plugin_routes()
     test_plugin_trust_flow()
+    test_plugin_dir_rejects_traversal_and_spoofing()
     test_plugin_checksum_frames_file_boundaries()
     test_plugin_trust_gates_unsandboxed_execution()
     test_a_grant_from_before_the_framing_change_asks_again()
@@ -719,6 +720,33 @@ def test_plugin_checksum_frames_file_boundaries():
         (second / "q.txt").write_text("data", encoding="utf-8")
         assert _plugins.plugin_checksum(Path(directory, "a"), "p") != _plugins.plugin_checksum(Path(directory, "b"), "p")
     print("  plugin checksum boundary framing: ok")
+
+
+def test_plugin_dir_rejects_traversal_and_spoofing():
+    """PC-01: by-id APIs must reject traversal ids and manifest id spoofing."""
+    import plugins as _plugins
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        _make_plugin(root, "real.plugin", "def before_launch(p):\n    return p\n")
+        for bad in ("../escape", "/tmp/escape", "", ".hidden", "real.plugin/../x", ".."):
+            try:
+                _plugins._plugin_dir(root, bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"{bad!r} must be rejected")
+        spoof = root / "spoof"
+        spoof.mkdir()
+        (spoof / "plugin.json").write_text(
+            json.dumps({"id": "real.plugin", "name": "Spoof", "version": "1", "api_version": 2, "hooks": []}),
+            encoding="utf-8",
+        )
+        try:
+            _plugins._plugin_dir(root, "spoof")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("manifest id spoof must be rejected")
+    print("  plugin dir validation (traversal/spoof): ok")
 
 
 def test_plugin_trust_gates_unsandboxed_execution():

@@ -246,6 +246,61 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     PLUGIN_ID_RE.is_match(id)
 }
 
+/// Resolve a plugin directory by ID: validates the identifier, rejects reserved ids,
+/// symlinks, paths outside `directory`, and a manifest whose id differs from the folder.
+pub fn resolve_plugin_dir(
+    directory: &Path,
+    plugin_id: &str,
+) -> Result<(PathBuf, Map<String, Value>), PluginError> {
+    if !is_valid_plugin_id(plugin_id) || RESERVED_PLUGIN_IDS.contains(&plugin_id) {
+        return Err(PluginError::Validation("Invalid plugin id.".to_owned()));
+    }
+    let candidate = directory.join(plugin_id);
+    if fs::symlink_metadata(&candidate)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Err(PluginError::Validation(
+            "Plugin directory is missing or a symlink.".to_owned(),
+        ));
+    }
+    let base = openbox_platform::resolve_non_strict(directory);
+    let resolved = openbox_platform::resolve_non_strict(&candidate);
+    if resolved.parent() != Some(base.as_path()) {
+        return Err(PluginError::Validation(
+            "Plugin directory escapes the plugins root.".to_owned(),
+        ));
+    }
+    let manifest = read_manifest(&resolved)?;
+    if manifest.get("id").and_then(Value::as_str) != Some(plugin_id) {
+        return Err(PluginError::Validation(
+            "Plugin manifest id does not match its directory.".to_owned(),
+        ));
+    }
+    Ok((resolved, manifest))
+}
+
+/// Resolve an installed plugin that is currently enabled (HTTP-facing validation).
+pub fn installed_enabled_plugin(
+    directory: &Path,
+    plugin_id: &str,
+) -> Result<(PathBuf, Map<String, Value>), PluginError> {
+    let (dir, manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let state = load_plugin_state(directory);
+    let disabled = state
+        .get("disabled")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .any(|id| id == plugin_id)
+        });
+    if disabled {
+        return Err(PluginError::Validation("Plugin is disabled.".to_owned()));
+    }
+    Ok((dir, manifest))
+}
+
 pub fn capability_media_kinds() -> HashSet<&'static str> {
     let mut set: HashSet<&'static str> = HashSet::new();
     for k in MEDIA_PATH_FIELDS {
@@ -1597,6 +1652,15 @@ pub fn plugin_checksum(directory: &Path, plugin_id: &str) -> Result<String, std:
 }
 
 pub fn plugin_trust_status(directory: &Path, plugin_id: &str) -> Value {
+    if resolve_plugin_dir(directory, plugin_id).is_err() {
+        return json!({
+            "trusted": false,
+            "checksum": "",
+            "checksum_matches": false,
+            "granted_at": "",
+            "retrust": false,
+        });
+    }
     let Ok(checksum) = plugin_checksum(directory, plugin_id) else {
         return json!({
             "trusted": false,
@@ -1646,8 +1710,8 @@ pub fn set_plugin_trust(
     plugin_id: &str,
     trusted: bool,
 ) -> Result<bool, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
-    let id = manifest["id"].as_str().unwrap_or(plugin_id).to_owned();
+    let (_, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let id = plugin_id.to_owned();
     let mut state = load_plugin_state(directory);
     let trust = state
         .entry("trust")
@@ -1704,8 +1768,8 @@ pub fn set_plugin_permissions(
     plugin_id: &str,
     permissions: &[String],
 ) -> Result<Vec<String>, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
-    let id = manifest["id"].as_str().unwrap_or(plugin_id).to_owned();
+    let (_, manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let id = plugin_id.to_owned();
     let declared: HashSet<&str> = manifest
         .get("permissions")
         .and_then(Value::as_array)
@@ -1803,7 +1867,7 @@ pub fn plugin_settings_values_public(
 }
 
 pub fn get_plugin_settings(directory: &Path, plugin_id: &str) -> Result<Value, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
+    let (_, manifest) = resolve_plugin_dir(directory, plugin_id)?;
     let schema = manifest
         .get("settings")
         .filter(|v| v.is_object())
@@ -1817,7 +1881,7 @@ pub fn get_plugin_settings(directory: &Path, plugin_id: &str) -> Result<Value, P
 }
 
 pub fn get_plugin_settings_public(directory: &Path, plugin_id: &str) -> Result<Value, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
+    let (_, manifest) = resolve_plugin_dir(directory, plugin_id)?;
     let schema = manifest
         .get("settings")
         .filter(|v| v.is_object())
@@ -1854,8 +1918,8 @@ pub fn set_plugin_settings(
     plugin_id: &str,
     values: &Value,
 ) -> Result<Map<String, Value>, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
-    let id = manifest["id"].as_str().unwrap_or(plugin_id).to_owned();
+    let (_, manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let id = plugin_id.to_owned();
     let schema = manifest.get("settings").filter(|v| !v.is_null());
     let cleaned = validate_plugin_settings(schema, values)?;
     let mut state = load_plugin_state(directory);
@@ -2326,8 +2390,8 @@ pub fn set_plugin_enabled(
     plugin_id: &str,
     enabled: bool,
 ) -> Result<bool, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
-    let id = manifest["id"].as_str().unwrap_or(plugin_id).to_owned();
+    let (_, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let id = plugin_id.to_owned();
     let mut state = load_plugin_state(directory);
     let mut disabled: BTreeSet<String> = state
         .get("disabled")
@@ -2353,14 +2417,14 @@ pub fn set_plugin_enabled(
 }
 
 pub fn remove_plugin(directory: &Path, plugin_id: &str) -> Result<String, PluginError> {
-    let manifest = read_manifest(&directory.join(plugin_id))?;
-    let id = manifest["id"].as_str().unwrap_or(plugin_id).to_owned();
+    let (resolved, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    let id = plugin_id.to_owned();
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S-%6f").to_string();
     let trash = directory.join(".removed").join(format!("{id}-{stamp}"));
     if let Some(tp) = trash.parent() {
         fs::create_dir_all(tp).map_err(|e| PluginError::Io(e.to_string()))?;
     }
-    fs::rename(directory.join(&id), &trash).map_err(|e| PluginError::Io(e.to_string()))?;
+    fs::rename(&resolved, &trash).map_err(|e| PluginError::Io(e.to_string()))?;
 
     let mut state = load_plugin_state(directory);
     let mut disabled: BTreeSet<String> = state
@@ -2764,8 +2828,8 @@ pub fn run_plugin_hook(
     metadata_db: Option<&Path>,
     app_root: Option<&Path>,
 ) -> (Option<Map<String, Value>>, String) {
-    let manifest = match read_manifest(&directory.join(plugin_id)) {
-        Ok(m) => m,
+    let manifest = match resolve_plugin_dir(directory, plugin_id) {
+        Ok((_, m)) => m,
         Err(e) => return (None, e.to_string()),
     };
     let has_hook = manifest

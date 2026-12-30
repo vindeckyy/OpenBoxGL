@@ -628,6 +628,30 @@ def _legacy_plugin_checksum(directory, plugin_id):
     return digest.hexdigest()
 
 
+def _plugin_dir(directory, plugin_id):
+    """Validated plugin package directory + manifest.
+
+    Enforces a safe non-reserved id, rejects symlinked or missing packages, proves the
+    directory stays inside the plugins root, and requires ``plugin.json["id"]`` to match
+    the directory name, so no by-id API can act on an attacker-chosen path (PC-01/RH-06).
+    """
+    text = str(plugin_id or "").strip()
+    if not PLUGIN_ID.fullmatch(text) or text in RESERVED_PLUGIN_IDS:
+        raise ValueError("Plugin id is invalid.")
+    root = Path(directory)
+    candidate = root / text
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise ValueError("Plugin is not installed.")
+    resolved_root = root.resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != resolved_root:
+        raise ValueError("Plugin directory escapes the plugins root.")
+    manifest = read_manifest(resolved)
+    if str(manifest.get("id") or "") != text:
+        raise ValueError("Plugin manifest id does not match its directory.")
+    return resolved, manifest
+
+
 def plugin_checksum(directory, plugin_id):
     """sha256 over the installed package (relative paths + contents).
 
@@ -654,8 +678,9 @@ def plugin_trust_status(directory, plugin_id):
     """Trust record for one plugin; trusted only when the checksum matches."""
     root = Path(directory)
     try:
+        _resolved, _manifest = _plugin_dir(root, plugin_id)
         checksum = plugin_checksum(root, plugin_id)
-    except OSError:
+    except (OSError, ValueError):
         return {"trusted": False, "checksum": "", "checksum_matches": False, "granted_at": "", "retrust": False}
     record = load_plugin_state(root).get("trust", {}).get(str(plugin_id))
     record = record if isinstance(record, dict) else {}
@@ -684,7 +709,7 @@ def set_plugin_trust(directory, plugin_id, trusted):
     trust-everything switch (ADR 0056).
     """
     root = Path(directory)
-    manifest = read_manifest(root / str(plugin_id))
+    resolved, manifest = _plugin_dir(root, plugin_id)
     state = load_plugin_state(root)
     trust = state.setdefault("trust", {})
     if trusted:
@@ -709,7 +734,7 @@ def plugin_permission_grants(directory, plugin_id):
 def set_plugin_permissions(directory, plugin_id, permissions):
     """Record a user grant; requested permissions must be declared."""
     root = Path(directory)
-    manifest = read_manifest(root / str(plugin_id))
+    _resolved, manifest = _plugin_dir(root, plugin_id)
     wanted = {str(item) for item in (permissions or [])}
     unknown = wanted - PERMISSIONS
     if unknown:
@@ -741,7 +766,7 @@ def plugin_settings_values(directory, manifest):
 
 def get_plugin_settings(directory, plugin_id):
     """Return ``{"schema", "values"}`` for the Plugins dialog form."""
-    manifest = read_manifest(Path(directory) / str(plugin_id))
+    _resolved, manifest = _plugin_dir(directory, plugin_id)
     return {
         "schema": manifest.get("settings") or {"type": "object", "properties": {}},
         "values": plugin_settings_values(directory, manifest),
@@ -751,7 +776,7 @@ def get_plugin_settings(directory, plugin_id):
 def set_plugin_settings(directory, plugin_id, values):
     """Validate and store per-plugin settings."""
     root = Path(directory)
-    manifest = read_manifest(root / str(plugin_id))
+    _resolved, manifest = _plugin_dir(root, plugin_id)
     cleaned = validate_plugin_settings(manifest.get("settings") or {}, values)
     state = load_plugin_state(root)
     settings = state.setdefault("settings", {})
@@ -785,7 +810,7 @@ def get_plugin_settings_public(directory, plugin_id):
     a value already exists without disclosing it.
     """
     root = Path(directory)
-    manifest = read_manifest(root / str(plugin_id))
+    _resolved, manifest = _plugin_dir(root, plugin_id)
     secrets = _secret_setting_names(manifest)
     values = plugin_settings_values(directory, manifest)
     return {
@@ -1429,7 +1454,7 @@ def run_plugin_hook(directory, plugin_id, hook, payload, *, timeout=None):
     """
     root = Path(directory)
     try:
-        manifest = read_manifest(root / str(plugin_id))
+        _resolved, manifest = _plugin_dir(root, plugin_id)
     except ValueError as error:
         return None, str(error)
     if hook not in manifest["hooks"]:
@@ -1621,7 +1646,7 @@ def install_plugin(source, directory):
 
 def set_plugin_enabled(directory, plugin_id, enabled):
     root = Path(directory)
-    manifest = read_manifest(root / plugin_id)
+    _resolved, manifest = _plugin_dir(root, plugin_id)
     state = load_plugin_state(root)
     disabled = set(state.get("disabled", []))
     disabled.discard(manifest["id"]) if enabled else disabled.add(manifest["id"])
@@ -1632,10 +1657,10 @@ def set_plugin_enabled(directory, plugin_id, enabled):
 
 def remove_plugin(directory, plugin_id):
     root = Path(directory)
-    manifest = read_manifest(root / plugin_id)
+    resolved, manifest = _plugin_dir(root, plugin_id)
     trash = root / ".removed" / f"{manifest['id']}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
     trash.parent.mkdir(parents=True, exist_ok=True)
-    (root / manifest["id"]).replace(trash)
+    resolved.replace(trash)
     # Clear any disabled state so a reinstall comes back enabled, and drop
     # the plugin's trust, permission, and settings records: a reinstall must
     # re-prompt rather than inherit the previous install's approvals.

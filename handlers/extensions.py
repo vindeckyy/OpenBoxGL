@@ -29,7 +29,7 @@ from plugins import (
     plugin_data_values,
     plugin_trust_status,
     PLUGIN_API_VERSION_SUPPORTED,
-    read_manifest,
+    _plugin_dir,
     remove_plugin,
     run_plugin_hook,
     sandbox_status,
@@ -265,7 +265,7 @@ class ExtensionsHandlers:
         if not plugin_id or not command:
             raise ValueError("plugin_id and command are required.")
         try:
-            manifest = read_manifest(DATA.parent / "plugins" / plugin_id)
+            _resolved, manifest = _plugin_dir(DATA.parent / "plugins", plugin_id)
         except ValueError as error:
             raise ValueError(str(error)) from error
         declared = {entry.get("id") for entry in manifest.get("commands") or []}
@@ -310,7 +310,7 @@ class ExtensionsHandlers:
     def _api_get_api_v2_plugins_trust(self, parsed):
         """Trust status for one plugin (F1a): granted, checksum, match."""
         plugin_id = parse_qs(parsed.query).get("id", [""])[0].strip()
-        read_manifest(DATA.parent / "plugins" / plugin_id)  # validates
+        _plugin_dir(DATA.parent / "plugins", plugin_id)  # validates
         self.send_json(200, {"id": plugin_id, **plugin_trust_status(DATA.parent / "plugins", plugin_id)})
         return
 
@@ -418,7 +418,7 @@ class ExtensionsHandlers:
         if not plugin_id:
             raise ValueError("Plugin id is required.")
         root = DATA.parent / "plugins"
-        read_manifest(root / plugin_id)  # validates the installed package
+        _plugin_dir(root, plugin_id)  # validates the installed package
         try:
             catalog = fetch_plugin_catalog()
         except (OSError, ValueError):

@@ -192,6 +192,53 @@ mod tests {
     }
 
     #[test]
+    fn resolve_plugin_dir_rejects_traversal_and_spoofed_manifest_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let package = plugins.join("real.plugin");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id": "real.plugin",
+                "name": "Real",
+                "version": "1.0",
+                "api_version": 2,
+                "entry": "plugin.py",
+                "hooks": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("plugin.py"),
+            "def before_launch(p):\n    return p\n",
+        )
+        .unwrap();
+        assert!(host::resolve_plugin_dir(plugins, "../escape").is_err());
+        assert!(host::resolve_plugin_dir(plugins, "/tmp/escape").is_err());
+        assert!(host::resolve_plugin_dir(plugins, "").is_err());
+        let spoof = plugins.join("spoof");
+        std::fs::create_dir_all(&spoof).unwrap();
+        std::fs::write(
+            spoof.join("plugin.json"),
+            json!({
+                "id": "real.plugin",
+                "name": "Spoof",
+                "version": "1.0",
+                "api_version": 2,
+                "entry": "plugin.py",
+                "hooks": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(spoof.join("plugin.py"), "x = 1\n").unwrap();
+        assert!(host::resolve_plugin_dir(plugins, "spoof").is_err());
+        assert!(host::resolve_plugin_dir(plugins, "real.plugin").is_ok());
+    }
+
+    #[test]
     fn native_v2_executable_hook_runs_without_python() {
         let tmp = TempDir::new().unwrap();
         let pkg = tmp.path().join("demo.native");
