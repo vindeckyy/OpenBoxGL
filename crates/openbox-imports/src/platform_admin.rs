@@ -468,9 +468,18 @@ pub fn delete_platform(
                 if let Ok(rd) = fs::read_dir(&d) {
                     for entry in rd.filter_map(Result::ok) {
                         let p = entry.path();
-                        if p.is_dir() {
+                        let Ok(file_type) = entry.file_type() else {
+                            continue;
+                        };
+                        if file_type.is_symlink() {
+                            // Never follow links during recursive deletion: unlink the
+                            // link itself so a nested symlink cannot delete external files.
+                            if fs::remove_file(&p).is_ok() {
+                                media_deleted += 1;
+                            }
+                        } else if file_type.is_dir() {
                             stack.push(p);
-                        } else if p.is_file() && fs::remove_file(&p).is_ok() {
+                        } else if file_type.is_file() && fs::remove_file(&p).is_ok() {
                             media_deleted += 1;
                         }
                     }
@@ -552,4 +561,50 @@ pub fn bulk_update_with_media(
         }
     }
     Ok((changed, moved, errors))
+}
+
+#[cfg(test)]
+mod delete_platform_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-platform-admin-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_platform_does_not_follow_nested_symlinks() {
+        let data = temp_dir("data");
+        let outside = temp_dir("outside");
+        let secret = outside.join("secret.bin");
+        fs::write(&secret, b"keep me").expect("write secret");
+        let media = data.join("media").join("PC");
+        fs::create_dir_all(media.join("sub")).expect("media dirs");
+        fs::write(media.join("cover.png"), b"png").expect("write media");
+        std::os::unix::fs::symlink(&secret, media.join("sub").join("evil"))
+            .expect("nested symlink");
+
+        let mut state = json!({
+            "games": [{"name": "Game", "platform": "PC"}],
+            "trash": [],
+        });
+        let result = delete_platform(&mut state, "PC", true, &data);
+        assert!(result.is_ok(), "delete failed: {result:?}");
+        assert!(secret.exists(), "external file must survive");
+        assert!(!media.join("cover.png").exists(), "media removed");
+        assert!(!media.join("sub").join("evil").exists(), "link removed");
+
+        fs::remove_dir_all(&data).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
 }
