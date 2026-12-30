@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import secrets
 import socket
 import struct
@@ -30,6 +31,11 @@ MAX_TIMEOUT = 30.0
 MAX_HANDSHAKE_BYTES = 64 * 1024
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 RPC_VERSION = 1
+# OBS is a local integration: anything but the loopback interface would turn a
+# saved setting into an SSRF primitive (metadata IPs, internal services, or a
+# remote peer that harvests the SHA-256 challenge response).
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+ALLOW_REMOTE_ENV = "OPENBOX_ALLOW_REMOTE_OBS"
 
 
 class OBSBridgeError(RuntimeError):
@@ -80,11 +86,41 @@ def _port(value) -> int:
     return port
 
 
+def _remote_obs_allowed() -> bool:
+    """Return true only for an explicit ``OPENBOX_ALLOW_REMOTE_OBS`` opt-in."""
+
+    return os.environ.get(ALLOW_REMOTE_ENV, "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
 def _host(value) -> str:
     host = str(value or "").strip()
-    if not host or any(ord(character) < 32 or ord(character) == 127 for character in host):
+    # Whitespace (including the ASCII space) and non-ASCII characters cannot be
+    # rendered into a ``Host`` header or a socket address safely.
+    if not host or any(ord(character) <= 32 or ord(character) >= 127 for character in host):
         raise ValueError("OBS host is invalid.")
     return host
+
+
+def _loopback(host) -> str:
+    """Reject any host that is not the local machine unless the user opted in."""
+
+    normalized = host.casefold()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized not in LOOPBACK_HOSTS and not _remote_obs_allowed():
+        raise ValueError("OBS WebSocket endpoint must target the local machine.")
+    return host
+
+
+def _request_target(value) -> str:
+    """Return a request target that cannot inject tokens into the GET line."""
+
+    target = str(value or "/")
+    if not target.startswith("/"):
+        raise ValueError("OBS WebSocket endpoint path must be absolute.")
+    if any(ord(character) <= 32 or ord(character) >= 127 for character in target):
+        raise ValueError("OBS WebSocket endpoint path is invalid.")
+    return target
 
 
 def parse_endpoint(endpoint, default_host=DEFAULT_HOST, default_port=DEFAULT_PORT):
@@ -92,14 +128,23 @@ def parse_endpoint(endpoint, default_host=DEFAULT_HOST, default_port=DEFAULT_POR
 
     A bare ``host:port`` is accepted as a convenience.  TLS is intentionally
     not guessed or silently downgraded: the default OBS endpoint is local and
-    an unsupported ``wss://`` setting fails closed.
+    an unsupported ``wss://`` setting fails closed.  Only ``127.0.0.1``,
+    ``::1``, and ``localhost`` are accepted unless ``OPENBOX_ALLOW_REMOTE_OBS``
+    opts a deployment into a remote OBS, so a stored setting can never make the
+    bridge reach an arbitrary host.  Credentials, query strings, and fragments
+    are rejected, and the request target is limited to a path without spaces or
+    control characters.
     """
 
-    host = _host(default_host)
+    host = _loopback(_host(default_host))
     port = _port(default_port)
     if endpoint in (None, ""):
-        return host, port, "/"
+        return host, port, _request_target("/")
     text = str(endpoint).strip()
+    # ``urlsplit`` silently drops ASCII tab/CR/LF, so reject raw whitespace and
+    # control characters before parsing instead of validating a rewritten URL.
+    if any(ord(character) <= 32 or ord(character) >= 127 for character in text):
+        raise ValueError("OBS WebSocket endpoint is invalid.")
     if "://" not in text:
         text = f"ws://{text}"
     parsed = urlsplit(text)
@@ -114,17 +159,14 @@ def parse_endpoint(endpoint, default_host=DEFAULT_HOST, default_port=DEFAULT_POR
         raise ValueError("OBS WebSocket endpoint has an invalid port.") from error
     if not parsed_host:
         raise ValueError("OBS WebSocket endpoint has no host.")
-    host = _host(parsed_host)
+    host = _loopback(_host(parsed_host))
     if parsed_port is not None:
         port = _port(parsed_port)
-    target = parsed.path or "/"
-    if parsed.query:
-        target += f"?{parsed.query}"
     if parsed.fragment:
         raise ValueError("OBS WebSocket endpoint must not contain a fragment.")
-    if any(ord(character) < 32 or ord(character) == 127 for character in target):
-        raise ValueError("OBS WebSocket endpoint path is invalid.")
-    return host, port, target
+    if parsed.query:
+        raise ValueError("OBS WebSocket endpoint must not contain a query string.")
+    return host, port, _request_target(parsed.path or "/")
 
 
 def build_authentication(password, salt, challenge) -> str:
@@ -322,6 +364,11 @@ class OBSBridge:
     def _deadline(self):
         return self._clock() + self.timeout
 
+    def _endpoint(self):
+        """Re-validate the endpoint before any byte leaves the process."""
+
+        return _loopback(_host(self.host)), _port(self.port), _request_target(self.request_target)
+
     def _set_timeout(self, deadline):
         remaining = deadline - self._clock()
         if remaining <= 0:
@@ -438,9 +485,10 @@ class OBSBridge:
 
     def _handshake(self, deadline):
         key = str(self._key_factory())
+        host, port, target = self._endpoint()
         request = (
-            f"GET {self.request_target} HTTP/1.1\r\n"
-            f"Host: {_host_header(self.host, self.port)}\r\n"
+            f"GET {target} HTTP/1.1\r\n"
+            f"Host: {_host_header(host, port)}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -480,9 +528,10 @@ class OBSBridge:
         if self._connected:
             return self
         deadline = self._deadline()
+        host, port, _target = self._endpoint()
         if self._socket is None:
             try:
-                self._socket = self._socket_factory((self.host, self.port), self.timeout)
+                self._socket = self._socket_factory((host, port), self.timeout)
             except (socket.timeout, TimeoutError) as error:
                 raise OBSTimeoutError("OBS WebSocket connection timed out.") from error
             except (OSError, ValueError) as error:

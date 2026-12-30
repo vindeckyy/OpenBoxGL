@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import socket
 import struct
 import sys
@@ -80,8 +81,8 @@ class OBSBridgeTests(unittest.TestCase):
         self.assertEqual(obs.parse_endpoint(None), ("127.0.0.1", 4455, "/"))
         self.assertEqual(obs.parse_endpoint("localhost:4456"), ("localhost", 4456, "/"))
         self.assertEqual(
-            obs.parse_endpoint("ws://[::1]:4456/obs?rpc=1"),
-            ("::1", 4456, "/obs?rpc=1"),
+            obs.parse_endpoint("ws://[::1]:4456/obs"),
+            ("::1", 4456, "/obs"),
         )
         self.assertEqual(obs.parse_endpoint("ws://localhost"), ("localhost", 4455, "/"))
         with self.assertRaises(ValueError):
@@ -111,6 +112,86 @@ class OBSBridgeTests(unittest.TestCase):
             obs.OBSBridge(transport=ScriptedSocket(), rpc_version="bad")
         with self.assertRaises(ValueError):
             obs.OBSBridge(transport=ScriptedSocket(), rpc_version=0)
+
+    def test_remote_and_injectable_endpoints_are_rejected(self):
+        # A stored obs_websocket_url must never reach a non-loopback host, and
+        # the request target must not be able to add tokens to the GET line.
+        for endpoint in (
+            "ws://169.254.169.254:80/latest/meta-data/",
+            "ws://attacker.example:4455/",
+            "ws://10.0.0.1:6379/",
+            "ws://127.0.0.1:99999/",
+            "ws://127.0.0.1:4455/a HTTP/1.0",
+            "ws://127.0.0.1:4455/a\r\nX-Injected: 1",
+            "ws://127.0.0.1:4455/\x01bad",
+            "ws://127.0.0.1:4455/path?rpc=1",
+        ):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaises(ValueError):
+                    obs.parse_endpoint(endpoint)
+        # A percent-encoded space is part of the path and stays inert.
+        self.assertEqual(
+            obs.parse_endpoint("ws://127.0.0.1:4455/a%20b"),
+            ("127.0.0.1", 4455, "/a%20b"),
+        )
+        # The loopback default host is validated too.
+        with self.assertRaises(ValueError):
+            obs.parse_endpoint(None, "169.254.169.254")
+        # Remote hosts stay available behind an explicit opt-in.
+        with mock.patch.dict(os.environ, {obs.ALLOW_REMOTE_ENV: "1"}):
+            self.assertEqual(
+                obs.parse_endpoint("ws://192.168.1.5:4455/"),
+                ("192.168.1.5", 4455, "/"),
+            )
+            # An opted-in host still cannot inject into the request line.
+            with self.assertRaises(ValueError):
+                obs.parse_endpoint("ws://192.168.1.5:4455/a HTTP/1.0")
+        with mock.patch.dict(os.environ, {obs.ALLOW_REMOTE_ENV: "0"}):
+            with self.assertRaises(ValueError):
+                obs.parse_endpoint("ws://192.168.1.5:4455/")
+
+    def test_rejected_endpoint_never_opens_a_socket(self):
+        factory = mock.Mock(side_effect=AssertionError("socket opened for a remote endpoint"))
+        for url in ("ws://169.254.169.254:80/", "ws://attacker.example:4455/", "ws://127.0.0.1:4455/a HTTP/1.0"):
+            with self.subTest(url=url):
+                settings = {"obs_replay_enabled": True, "obs_websocket_url": url}
+                self.assertIsNone(obs.save_replay_buffer(settings, socket_factory=factory))
+                self.assertFalse(obs.obs_available(settings, socket_factory=factory))
+        factory.assert_not_called()
+
+    def test_tampered_bridge_endpoint_fails_before_dialing_or_sending(self):
+        factory = mock.Mock(side_effect=AssertionError("socket opened for an invalid endpoint"))
+        bridge = obs.OBSBridge(socket_factory=factory)
+        bridge.host = "169.254.169.254"
+        with self.assertRaises(ValueError):
+            bridge.connect()
+        factory.assert_not_called()
+
+        transport = ScriptedSocket()
+        bridge = obs.OBSBridge(transport=transport)
+        bridge.request_target = "/a HTTP/1.0"
+        with self.assertRaises(ValueError):
+            bridge.connect()
+        self.assertEqual(transport.sent, [])
+        self.assertFalse(bridge.connected)
+
+    def test_loopback_endpoint_connects_with_a_clean_request_line(self):
+        transport = _scripted_transport({"op": 2, "d": {}})
+        factory = mock.Mock(return_value=transport)
+        bridge = obs.OBSBridge(
+            endpoint="ws://127.0.0.1:4455/",
+            socket_factory=factory,
+            key_factory=lambda: "dGhlIHNhbXBsZSBub25jZQ==",
+        )
+
+        bridge.connect()
+
+        factory.assert_called_once_with(("127.0.0.1", 4455), obs.DEFAULT_TIMEOUT)
+        self.assertTrue(bridge.connected)
+        head, remaining = transport.sent[0].split(b"\r\n", 1)
+        self.assertEqual(head, b"GET / HTTP/1.1")
+        self.assertTrue(remaining.startswith(b"Host: 127.0.0.1:4455\r\n"))
+        bridge.close()
 
     def test_frame_helpers_reject_malformed_input(self):
         self.assertIsNone(obs._parse_frame(b""))

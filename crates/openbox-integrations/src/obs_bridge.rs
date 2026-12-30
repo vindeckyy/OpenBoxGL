@@ -18,6 +18,13 @@ pub const DEFAULT_PORT: u16 = 4455;
 pub const DEFAULT_TIMEOUT_SECS: f64 = 5.0;
 pub const MAX_TIMEOUT_SECS: f64 = 30.0;
 pub const RPC_VERSION: u32 = 1;
+/// Explicit opt-in for a deployment that really talks to a remote OBS host.
+pub const ALLOW_REMOTE_ENV: &str = "OPENBOX_ALLOW_REMOTE_OBS";
+
+/// OBS is a local integration: any other host would turn a saved setting into
+/// an SSRF primitive (metadata IPs, internal services) or ship the SHA-256
+/// challenge response to a remote peer.
+const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ObsError {
@@ -35,50 +42,116 @@ pub enum ObsError {
     Request(String),
 }
 
+fn invalid_config(message: &str) -> ObsError {
+    ObsError::InvalidConfig(message.to_owned())
+}
+
+/// True for characters that cannot be rendered into a `Host` header or an HTTP
+/// request line: whitespace (including the ASCII space), controls, and
+/// non-ASCII.
+fn has_unsafe_chars(value: &str) -> bool {
+    value.chars().any(|c| c <= ' ' || c >= '\u{7f}')
+}
+
+fn remote_obs_flag(value: Option<&str>) -> bool {
+    matches!(
+        value.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn remote_obs_allowed() -> bool {
+    remote_obs_flag(std::env::var(ALLOW_REMOTE_ENV).ok().as_deref())
+}
+
+fn validate_host(host: &str, allow_remote: bool) -> Result<(), ObsError> {
+    if host.is_empty() || has_unsafe_chars(host) {
+        return Err(invalid_config("OBS host is invalid."));
+    }
+    let normalized = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if allow_remote || LOOPBACK_HOSTS.contains(&normalized.as_str()) {
+        return Ok(());
+    }
+    Err(invalid_config(
+        "OBS WebSocket endpoint must target the local machine.",
+    ))
+}
+
+fn validate_request_target(target: &str) -> Result<(), ObsError> {
+    if !target.starts_with('/') || has_unsafe_chars(target) {
+        return Err(invalid_config("OBS WebSocket endpoint path is invalid."));
+    }
+    Ok(())
+}
+
+fn validate_port(port: u16) -> Result<(), ObsError> {
+    if port == 0 {
+        return Err(invalid_config("OBS port must be between 1 and 65535."));
+    }
+    Ok(())
+}
+
 pub fn parse_endpoint(
     endpoint: Option<&str>,
     default_host: &str,
     default_port: u16,
 ) -> Result<(String, u16, String), ObsError> {
+    let allow_remote = remote_obs_allowed();
+    let fallback_host = default_host.trim();
+    validate_host(fallback_host, allow_remote)?;
+    validate_port(default_port)?;
     let raw = endpoint.unwrap_or("").trim();
     if raw.is_empty() {
-        return Ok((default_host.to_owned(), default_port, "/".to_owned()));
+        return Ok((fallback_host.to_owned(), default_port, "/".to_owned()));
+    }
+    // `Url::parse` percent-encodes or drops raw whitespace, so reject it before
+    // parsing instead of validating a rewritten URL.
+    if has_unsafe_chars(raw) {
+        return Err(invalid_config("OBS WebSocket endpoint is invalid."));
     }
     let normalized = if raw.contains("://") {
         raw.to_owned()
     } else {
         format!("ws://{raw}")
     };
-    let parsed = Url::parse(&normalized)
-        .map_err(|_| ObsError::InvalidConfig("OBS WebSocket endpoint is invalid.".to_owned()))?;
+    let parsed = Url::parse(&normalized).map_err(|error| match error {
+        url::ParseError::InvalidPort => {
+            invalid_config("OBS WebSocket endpoint has an invalid port.")
+        }
+        _ => invalid_config("OBS WebSocket endpoint is invalid."),
+    })?;
     if !parsed.scheme().eq_ignore_ascii_case("ws") {
-        return Err(ObsError::InvalidConfig(
-            "OBS WebSocket endpoint must use ws://.".to_owned(),
-        ));
+        return Err(invalid_config("OBS WebSocket endpoint must use ws://."));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ObsError::InvalidConfig(
-            "OBS WebSocket credentials belong in settings, not the URL.".to_owned(),
+        return Err(invalid_config(
+            "OBS WebSocket credentials belong in settings, not the URL.",
         ));
     }
     if parsed.fragment().is_some() {
-        return Err(ObsError::InvalidConfig(
-            "OBS WebSocket endpoint must not contain a fragment.".to_owned(),
+        return Err(invalid_config(
+            "OBS WebSocket endpoint must not contain a fragment.",
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(invalid_config(
+            "OBS WebSocket endpoint must not contain a query string.",
         ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| ObsError::InvalidConfig("OBS WebSocket endpoint has no host.".to_owned()))?
+        .ok_or_else(|| invalid_config("OBS WebSocket endpoint has no host."))?
         .to_owned();
+    validate_host(&host, allow_remote)?;
     let port = parsed.port().unwrap_or(default_port);
+    validate_port(port)?;
     let mut target = parsed.path().to_owned();
     if target.is_empty() {
         target = "/".to_owned();
     }
-    if let Some(q) = parsed.query() {
-        target.push('?');
-        target.push_str(q);
-    }
+    validate_request_target(&target)?;
     Ok((host, port, target))
 }
 
@@ -183,6 +256,18 @@ impl ObsConfig {
         };
         format!("ws://{}:{}{}", host_part, self.port, self.target)
     }
+
+    /// Re-validate the resolved endpoint before a socket is dialed, so a
+    /// hand-built config cannot bypass `parse_endpoint`.
+    pub fn validate(&self) -> Result<(), ObsError> {
+        validate_host(&self.host, remote_obs_allowed())?;
+        validate_port(self.port)?;
+        validate_request_target(&self.target)?;
+        if !(self.timeout_secs.is_finite() && self.timeout_secs > 0.0) {
+            return Err(invalid_config("OBS timeout must be a positive number."));
+        }
+        Ok(())
+    }
 }
 
 fn saved_replay_path(val: &Value) -> String {
@@ -269,6 +354,7 @@ async fn obs_request_async(
     wait_for_replay_event: bool,
 ) -> Result<Value, ObsError> {
     let dur = Duration::from_secs_f64(cfg.timeout_secs);
+    cfg.validate()?;
     let url = cfg.ws_url();
     let (mut ws, _) = timeout(dur, tokio_tungstenite::connect_async(&url))
         .await
@@ -451,4 +537,167 @@ pub fn disarm_replay_buffer(settings: Option<&Map<String, Value>>) -> Option<Val
     }
     let cfg = ObsConfig::from_settings(map).ok()?;
     block_on_io(async { obs_request_async(&cfg, "StopReplayBuffer", None, false).await }).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_accepts_loopback_hosts() {
+        assert_eq!(
+            parse_endpoint(Some("ws://127.0.0.1:4455/"), DEFAULT_HOST, DEFAULT_PORT).unwrap(),
+            ("127.0.0.1".to_owned(), 4455, "/".to_owned())
+        );
+        assert_eq!(
+            parse_endpoint(Some("ws://[::1]:4455/obs"), DEFAULT_HOST, DEFAULT_PORT).unwrap(),
+            ("[::1]".to_owned(), 4455, "/obs".to_owned())
+        );
+        assert_eq!(
+            parse_endpoint(Some("localhost:4455"), DEFAULT_HOST, DEFAULT_PORT).unwrap(),
+            ("localhost".to_owned(), 4455, "/".to_owned())
+        );
+        assert_eq!(
+            parse_endpoint(None, DEFAULT_HOST, DEFAULT_PORT).unwrap(),
+            (DEFAULT_HOST.to_owned(), DEFAULT_PORT, "/".to_owned())
+        );
+        // A percent-encoded space is inert path data, not a request-line token.
+        assert_eq!(
+            parse_endpoint(
+                Some("ws://127.0.0.1:4455/a%20b"),
+                DEFAULT_HOST,
+                DEFAULT_PORT
+            )
+            .unwrap()
+            .2,
+            "/a%20b".to_owned()
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_remote_hosts() {
+        for endpoint in [
+            "ws://169.254.169.254:80/latest/meta-data/",
+            "ws://attacker.example:4455/",
+            "ws://10.0.0.1:6379/",
+        ] {
+            let err = parse_endpoint(Some(endpoint), DEFAULT_HOST, DEFAULT_PORT).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "OBS WebSocket endpoint must target the local machine.",
+                "{endpoint}"
+            );
+        }
+        for host in ["169.254.169.254", "attacker.example"] {
+            assert!(parse_endpoint(None, host, DEFAULT_PORT).is_err(), "{host}");
+        }
+        // Only the explicit opt-in admits a remote host.
+        assert!(remote_obs_flag(Some("1")));
+        assert!(remote_obs_flag(Some(" TRUE ")));
+        assert!(!remote_obs_flag(None));
+        assert!(!remote_obs_flag(Some("0")));
+        assert!(validate_host("192.168.1.5", true).is_ok());
+        assert!(validate_host("192.168.1.5", false).is_err());
+    }
+
+    #[test]
+    fn endpoint_rejects_invalid_ports() {
+        let err =
+            parse_endpoint(Some("ws://127.0.0.1:99999/"), DEFAULT_HOST, DEFAULT_PORT).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "OBS WebSocket endpoint has an invalid port."
+        );
+        assert!(parse_endpoint(Some("ws://127.0.0.1:0/"), DEFAULT_HOST, DEFAULT_PORT).is_err());
+        assert!(parse_endpoint(None, DEFAULT_HOST, 0).is_err());
+    }
+
+    #[test]
+    fn endpoint_rejects_request_line_injection() {
+        for endpoint in [
+            "ws://127.0.0.1:4455/a HTTP/1.0",
+            "ws://127.0.0.1:4455/a\r\nX-Injected: 1",
+            "ws://127.0.0.1:4455/\u{1}bad",
+            "ws://127.0.0.1:4455/path?rpc=1",
+            "ws://127.0.0.1:4455/path#fragment",
+        ] {
+            assert!(
+                parse_endpoint(Some(endpoint), DEFAULT_HOST, DEFAULT_PORT).is_err(),
+                "{endpoint}"
+            );
+        }
+        assert!(validate_request_target("/a HTTP/1.0").is_err());
+        assert!(validate_request_target("/\u{7f}").is_err());
+        assert!(validate_request_target("HTTP/1.0").is_err());
+        assert!(validate_request_target("/").is_ok());
+        assert!(validate_host("127.0.0.1\r\nX: 1", true).is_err());
+    }
+
+    #[test]
+    fn config_validate_blocks_hand_built_endpoints() {
+        let base = ObsConfig {
+            host: DEFAULT_HOST.to_owned(),
+            port: DEFAULT_PORT,
+            target: "/".to_owned(),
+            password: None,
+            timeout_secs: 1.0,
+        };
+        assert!(base.validate().is_ok());
+        assert_eq!(base.ws_url(), "ws://127.0.0.1:4455/");
+
+        let injected = ObsConfig {
+            target: "/a HTTP/1.0".to_owned(),
+            ..base.clone()
+        };
+        assert_eq!(
+            injected.validate().unwrap_err().to_string(),
+            "OBS WebSocket endpoint path is invalid."
+        );
+
+        let remote = ObsConfig {
+            host: "169.254.169.254".to_owned(),
+            port: 80,
+            ..base.clone()
+        };
+        assert_eq!(
+            remote.validate().unwrap_err().to_string(),
+            "OBS WebSocket endpoint must target the local machine."
+        );
+
+        assert!(
+            ObsConfig {
+                port: 0,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ObsConfig {
+                timeout_secs: f64::NAN,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn from_settings_rejects_remote_endpoint() {
+        let mut settings = Map::new();
+        settings.insert(
+            "obs_websocket_url".to_owned(),
+            json!("ws://169.254.169.254:80/latest/meta-data/"),
+        );
+        assert!(ObsConfig::from_settings(&settings).is_err());
+        settings.insert(
+            "obs_websocket_url".to_owned(),
+            json!("ws://127.0.0.1:4455/"),
+        );
+        let cfg = ObsConfig::from_settings(&settings).unwrap();
+        assert_eq!(
+            (cfg.host.as_str(), cfg.port, cfg.target.as_str()),
+            ("127.0.0.1", 4455, "/")
+        );
+    }
 }
