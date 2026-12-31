@@ -657,7 +657,10 @@ mod tests {
     #[test]
     fn steam_manifest_without_installdir_is_not_installed() {
         let home = tempdir().unwrap();
-        let root = home.path().join(".local/share/Steam");
+        let root = openbox_platform::steam_candidate_roots(home.path())
+            .into_iter()
+            .next()
+            .expect("steam candidate root");
         let steamapps = root.join("steamapps");
         fs::create_dir_all(root.join("steamapps/common")).unwrap();
         write_manifest(
@@ -683,7 +686,10 @@ mod tests {
     #[test]
     fn steam_manifest_installdir_is_joined_and_checked() {
         let home = tempdir().unwrap();
-        let root = home.path().join(".local/share/Steam");
+        let root = openbox_platform::steam_candidate_roots(home.path())
+            .into_iter()
+            .next()
+            .expect("steam candidate root");
         let steamapps = root.join("steamapps");
         fs::create_dir_all(root.join("steamapps/common/RealGame")).unwrap();
         write_manifest(
@@ -706,7 +712,11 @@ mod tests {
     #[test]
     fn steam_manifest_rejects_non_numeric_app_ids() {
         let home = tempdir().unwrap();
-        let steamapps = home.path().join(".local/share/Steam/steamapps");
+        let steamapps = openbox_platform::steam_candidate_roots(home.path())
+            .into_iter()
+            .next()
+            .expect("steam candidate root")
+            .join("steamapps");
         fs::create_dir_all(&steamapps).unwrap();
         for (file, appid) in [
             ("appmanifest_a.acf", "-applaunch 99"),
@@ -728,7 +738,11 @@ mod tests {
     #[test]
     fn steam_manifest_rejects_traversing_installdir() {
         let home = tempdir().unwrap();
-        let steamapps = home.path().join(".local/share/Steam/steamapps");
+        let steamapps = openbox_platform::steam_candidate_roots(home.path())
+            .into_iter()
+            .next()
+            .expect("steam candidate root")
+            .join("steamapps");
         fs::create_dir_all(&steamapps).unwrap();
         for (file, appid, dir) in [
             ("appmanifest_e.acf", "51", "../escape"),

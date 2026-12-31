@@ -2529,6 +2529,7 @@ mod transport_safety_tests {
 
     // PP-34: a link to /dev/zero reports length 0, so a stat-based size check
     // passes and a plain read runs until the process dies.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_event_file_is_refused_not_read() {
         let dir = temp_dir("symlink-event");
@@ -2550,6 +2551,7 @@ mod transport_safety_tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_event_directory_is_refused() {
         let dir = temp_dir("symlink-dir");
@@ -2568,6 +2570,7 @@ mod transport_safety_tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_event_target_is_never_published_through() {
         let dir = temp_dir("symlink-target");

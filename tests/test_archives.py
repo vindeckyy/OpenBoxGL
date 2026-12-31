@@ -62,7 +62,7 @@ def _fake_7z_script(root, *members):
             encoding="utf-8",
         )
         launcher = root / "fake-7z.cmd"
-        launcher.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0fake-7z.py"\r\n', encoding="utf-8")
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0fake-7z.py" %*\r\n', encoding="utf-8")
         return str(launcher)
     script = root / "fake-7z"
     script.write_text(

@@ -845,10 +845,7 @@ def _health_rescan_tick():
         from pkg.parity.parity_library_health import rescan_due
         if RUNNING:
             return  # never contend with an active game session
-        state = load_state()
-        if not (state.get("games") or []):
-            return  # nothing to scan on a fresh empty library
-        settings = state.get("settings", {})
+        settings = load_state().get("settings", {})
         if not rescan_due(settings):
             return
         _queue_scheduled_scans()
@@ -1048,7 +1045,8 @@ def main():
     # Every tick is best-effort and does its own "is it due" check.
     _auto_backup_tick()
     _save_vault_auto_tick()
-    _health_rescan_tick()
+    if load_state().get("games"):
+        _health_rescan_tick()
     JOB_MANAGER.submit("auto-import", auto_import_worker)
     start_media_queue_worker()
     threading.Thread(target=_auto_backup_worker, name="auto-backup", daemon=True).start()

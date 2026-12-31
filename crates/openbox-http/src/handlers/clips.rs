@@ -626,6 +626,7 @@ mod tests {
 
     /// RH-103: a symlinked media directory is refused instead of being followed, and
     /// the destination always resolves inside `data_dir/media`.
+    #[cfg(unix)]
     #[test]
     fn clip_destination_refuses_symlinked_media_root() {
         let dir = tempfile::tempdir().unwrap();

@@ -726,7 +726,11 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
         });
     }
 
-    if app.registry.lock().running.is_empty() {
+    let has_games = state
+        .get("games")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|games| !games.is_empty());
+    if has_games && app.registry.lock().running.is_empty() {
         let rescan_mode = normalize_rescan_setting(
             settings
                 .get("health_rescan")

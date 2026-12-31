@@ -1693,6 +1693,7 @@ mod restore_credentials_tests {
 
     // PP-30: `resolve_non_strict` dereferences symlinks, so the resolved-path
     // check could never see a link that redirected the write.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_inside_the_item_folder_does_not_redirect_a_restore() {
         let data = temp_dir("symlink-target");
@@ -1723,6 +1724,7 @@ mod restore_credentials_tests {
         fs::remove_dir_all(&data).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_directory_symlink_inside_the_item_folder_is_refused() {
         let data = temp_dir("symlink-dir");

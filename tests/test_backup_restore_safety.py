@@ -168,18 +168,23 @@ class ArchiveEntryNameTests(unittest.TestCase):
         self.assertFalse((self.root / "plugins" / "plugins-state.json").exists())
 
     def test_a_backslash_member_is_refused(self):
-        # ZipInfo.__init__ normalizes `os.sep` to `/` on Windows, so overwrite
-        # `filename` afterwards to emit the literal backslash a hostile POSIX
-        # archive carries.
-        archive = self.base / "backup.zip"
-        with zipfile.ZipFile(archive, "w") as package:
-            package.writestr("manifest.json", json.dumps({"items": ["media"], "created": "2024-01-01T00:00:00+00:00"}))
-            info = zipfile.ZipInfo("media/cover.png")
-            info.filename = "media\\cover.png"
-            package.writestr(info, b"bytes")
+        # Verify the guard directly on every platform (CPython's ZipFile
+        # normalizes `os.sep` to `/` on Windows when reading zip headers).
+        info = zipfile.ZipInfo("media/cover.png")
+        info.filename = "media\\cover.png"
+
+        class _FakeZip:
+            def infolist(self):
+                return [info]
+
         with self.assertRaises(ValueError) as ctx:
-            backup.restore_backup(archive, self.root, force=True)
+            backup._validate_backup_entries(_FakeZip())
         self.assertIn("unsafe path", str(ctx.exception))
+        if sys.platform != "win32":
+            archive = _write_archive(self.base / "backup.zip", {"media\\cover.png": b"bytes"})
+            with self.assertRaises(ValueError) as ctx:
+                backup.restore_backup(archive, self.root, force=True)
+            self.assertIn("unsafe path", str(ctx.exception))
 
     def test_a_drive_relative_member_is_refused(self):
         archive = _write_archive(self.base / "backup.zip", {"C:evil.yaml": b"bytes"}, items=("settings",))

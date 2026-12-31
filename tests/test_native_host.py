@@ -789,7 +789,7 @@ int main(void)
 '''
         if not shutil.which("gcc"):
             self.skipTest("gcc is not available")
-        with tempfile.TemporaryDirectory() as build:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as build:
             src = Path(build) / 'win_file_uri_harness.c'
             src.write_text(harness, encoding='utf-8')
             binary = Path(build) / 'win_file_uri_harness'
@@ -920,7 +920,7 @@ int main(void)
 {driver}  return 0;
 }}
 '''
-        with tempfile.TemporaryDirectory() as build:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as build:
             src = Path(build) / 'win_directory_harness.c'
             src.write_text(harness, encoding='utf-8')
             binary = Path(build) / 'win_directory_harness'

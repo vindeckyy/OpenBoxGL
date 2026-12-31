@@ -151,7 +151,7 @@ class SqliteReadModel:
         self._pending_since: float | None = None
         self._timer: threading.Timer | None = None
         self._rebuild_thread: threading.Thread | None = None
-        self._closed = False
+        self._closing = False
         self._state_provider = None
         # The thread the last background rebuild ran on, so a caller can tell
         # the rebuild happened off its own thread.
@@ -384,7 +384,7 @@ class SqliteReadModel:
             return False
         now = time.monotonic()
         with self._lock:
-            if self._closed:
+            if self._closing:
                 return False
             self._pending_state = state
             self._pending_signature = signature
@@ -407,7 +407,7 @@ class SqliteReadModel:
     def _run_pending_rebuild(self) -> None:
         self._rebuild_thread_name = threading.current_thread().name
         with self._lock:
-            if self._closed:
+            if self._closing:
                 return
             self._rebuild_thread = threading.current_thread()
             state = self._pending_state
@@ -436,7 +436,7 @@ class SqliteReadModel:
         if not isinstance(state, dict):
             return
         with self._lock:
-            if self._closed:
+            if self._closing:
                 return
         try:
             self.ensure_fresh(state, signature)
@@ -444,7 +444,7 @@ class SqliteReadModel:
             LOGGER.exception("The background read-model rebuild failed")
             return
         with self._lock:
-            if self._closed:
+            if self._closing:
                 return
             sig_matches = signature is not None and self._signature == signature
         if not sig_matches:
@@ -579,7 +579,7 @@ class SqliteReadModel:
     def close(self) -> None:
         """Close the database connection after joining any in-flight rebuild."""
         with self._lock:
-            self._closed = True
+            self._closing = True
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -589,9 +589,13 @@ class SqliteReadModel:
         if rebuild_thread is not None and rebuild_thread is not threading.current_thread():
             rebuild_thread.join(timeout=5.0)
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            try:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+            finally:
+                # Callers such as SearchHttpTests reuse the singleton after close().
+                self._closing = False
 
     def query_parity_check(self, json_games: list[dict[str, Any]]) -> bool:
         """Verify that the SQLite read model returns the same games as the JSON path."""

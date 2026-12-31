@@ -2468,7 +2468,10 @@ const failures = [];
     document.getElementById('dealsButton')?.click();
     await new Promise(r => setTimeout(r, 250));
     const dealsBody = document.getElementById('dealsDialogBody')?.innerText || '';
-    out.dealsOptIn = dealsBody.includes('store.steampowered.com') && Boolean(document.getElementById('dealsEnableBtn'));
+    const hasSteamHost = dealsBody
+      .split(/\s+/)
+      .some(word => word.replace(/^[(["']+|[.,;:)"']+$/g, '') === 'store.steampowered.com');
+    out.dealsOptIn = hasSteamHost && Boolean(document.getElementById('dealsEnableBtn'));
     document.querySelector('dialog[open] [data-close]')?.click();
     await new Promise(r => setTimeout(r, 150));
 

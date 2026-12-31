@@ -1168,7 +1168,7 @@ async function runFinishPipeline() {
   try {
     AppState.appSettings = await api('/api/settings', {
       method: 'POST',
-      body: JSON.stringify({...AppState.appSettings, welcome_completed: true}),
+      body: JSON.stringify({ welcome_completed: true }),
     });
   } catch (error) {
     notify('warning', t('notify.setup.welcome_save_failed', {message: error.message}));

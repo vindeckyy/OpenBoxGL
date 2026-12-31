@@ -37,7 +37,7 @@ function formatAgeLabel(ageHours) {
 async function enableDealsOptIn() {
   AppState.appSettings = await api('/api/settings', {
     method: 'POST',
-    body: JSON.stringify({ ...AppState.appSettings, deals_enabled: true }),
+    body: JSON.stringify({ deals_enabled: true }),
   });
 }
 

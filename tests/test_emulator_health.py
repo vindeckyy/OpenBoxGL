@@ -284,7 +284,9 @@ def test_a_core_in_another_platform_directory_is_not_missing():
     authoritative when it exists, and the platform core directories are the
     fallback when it does not.
     """
+    import contextlib
     import tempfile
+    from unittest import mock
 
     from pkg.parity.parity_emulator_defs import (
         _core_ok_for_adapter,
@@ -301,10 +303,13 @@ def test_a_core_in_another_platform_directory_is_not_missing():
 
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
+        env_patch = contextlib.nullcontext()
         if sys.platform == "darwin":
             cores = home / "Library" / "Application Support" / "RetroArch" / "cores"
         elif sys.platform == "win32":
-            cores = home / "AppData" / "Roaming" / "RetroArch" / "cores"
+            appdata = home / "AppData" / "Roaming"
+            cores = appdata / "RetroArch" / "cores"
+            env_patch = mock.patch.dict(os.environ, {"APPDATA": str(appdata)})
         else:
             cores = home / ".config" / "retroarch" / "cores"
         cores.mkdir(parents=True)
@@ -312,17 +317,18 @@ def test_a_core_in_another_platform_directory_is_not_missing():
         (cores / core_name).write_bytes(b"core")
         adapter = dict(adapters["retroarch-snes"])
         adapter["core_path"] = "/nonexistent/" + core_name
-        assert retroarch_core_file(adapter, home=home) == cores / core_name
-        assert _core_ok_for_adapter(adapter, home=home) is True
-        # The declared path still wins when it exists.
-        (home / core_name).write_bytes(b"core")
-        adapter["core_path"] = str(home / core_name)
-        assert retroarch_core_file(adapter, home=home) == home / core_name
-        # And a core that exists nowhere is still reported missing.
-        (cores / core_name).unlink()
-        adapter["core_path"] = "/nonexistent/" + core_name
-        assert retroarch_core_file(adapter, home=home) is not None
-        assert _core_ok_for_adapter(adapter, home=home) is False
+        with env_patch:
+            assert retroarch_core_file(adapter, home=home) == cores / core_name
+            assert _core_ok_for_adapter(adapter, home=home) is True
+            # The declared path still wins when it exists.
+            (home / core_name).write_bytes(b"core")
+            adapter["core_path"] = str(home / core_name)
+            assert retroarch_core_file(adapter, home=home) == home / core_name
+            # And a core that exists nowhere is still reported missing.
+            (cores / core_name).unlink()
+            adapter["core_path"] = "/nonexistent/" + core_name
+            assert retroarch_core_file(adapter, home=home) is not None
+            assert _core_ok_for_adapter(adapter, home=home) is False
 
 
 def run_all_tests():

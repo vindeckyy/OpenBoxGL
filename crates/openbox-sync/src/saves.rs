@@ -1862,17 +1862,15 @@ pub fn games_with_saves(games: &mut [Value], home: Option<&Path>) -> Vec<usize> 
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod nofollow_tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn nofollow_flag_matches_platform_constant() {
         assert_eq!(libc_o_nofollow(), libc::O_NOFOLLOW);
     }
 
-    #[cfg(unix)]
     #[test]
     fn open_regular_nofollow_rejects_symlink() {
         let dir = std::env::temp_dir().join(format!("openbox-nofollow-{}", std::process::id()));
