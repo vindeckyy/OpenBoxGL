@@ -2042,7 +2042,7 @@ async fn a2_explicit_folder_mode_non_opener_wrapper_tracks_child_in_install_dir(
         &gids[0],
         LaunchOptions {
             extra_args: Vec::new(),
-            tracking_policy: Some(fast_tracking_policy(2000, 60, None)),
+            tracking_policy: Some(fast_tracking_policy(10000, 60, None)),
         },
     )
     .unwrap();
