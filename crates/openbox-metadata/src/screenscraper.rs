@@ -438,9 +438,15 @@ fn ss_rating(node: Option<&Value>) -> Value {
     if s.is_empty() {
         return Value::Null;
     }
+    // ScreenScraper grades are already out of 20, and OpenBox stores 0..5: a `/20`
+    // divisor (the IGDB `/100` conversion) produced a 0.0-1.0 number and the UI
+    // showed `1 / 5` for a perfect score.
     match s.parse::<f64>() {
-        Ok(v) => json!(py_round(v / 20.0, 2)),
-        Err(_) => Value::Null,
+        Ok(v) if v.is_finite() && v >= 0.0 => {
+            let rating = (v / 4.0).min(5.0);
+            json!(py_round(rating, 2))
+        }
+        _ => Value::Null,
     }
 }
 

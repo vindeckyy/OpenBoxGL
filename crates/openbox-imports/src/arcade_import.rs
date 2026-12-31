@@ -23,6 +23,26 @@ pub struct ArcadeRecord {
     pub merged_roms: HashSet<String>,
 }
 
+/// Input devices MAME may name in a `<control type="..."/>` element that the importer's
+/// `skip_inputs` filter understands.
+const CONTROL_DEVICES: &[&str] = &[
+    "trackball",
+    "lightgun",
+    "paddle",
+    "spinner",
+    "keyboard",
+    "mouse",
+];
+
+fn record_control(attrs: &HashMap<String, String>, rec: &mut ArcadeRecord) {
+    let Some(kind) = attrs.get("type").map(|s| s.trim().to_lowercase()) else {
+        return;
+    };
+    if CONTROL_DEVICES.contains(&kind.as_str()) {
+        rec.controls.entry(kind).or_insert_with(|| "1".to_owned());
+    }
+}
+
 fn local_tag(raw: &str) -> &str {
     raw.rsplit(['}', ':']).next().unwrap_or(raw)
 }
@@ -93,7 +113,9 @@ pub fn parse_catalog_bytes(data: &[u8]) -> Result<HashMap<String, ArcadeRecord>,
                                 .get("orientation")
                                 .map(|s| s.trim().to_lowercase())
                                 .unwrap_or_default();
-                            if (!rot.is_empty() && rot != "0") || orient == "vertical" {
+                            // Only 90/270 are a vertical display. `rotate="180"` is an
+                            // inverted horizontal screen (a cocktail table, say).
+                            if matches!(rot, "90" | "270") || orient == "vertical" {
                                 rec.vertical = true;
                             }
                         }
@@ -117,6 +139,10 @@ pub fn parse_catalog_bytes(data: &[u8]) -> Result<HashMap<String, ArcadeRecord>,
                                 }
                             }
                         }
+                        // MAME declares input *devices* as `<control type="trackball"/>`
+                        // children of `<input>` (since 0.107), not as attributes, so the
+                        // attribute-only reader never saw them.
+                        "control" => record_control(&attr_map(&e), rec),
                         "disk" => rec.requires_chd = true,
                         "rom" => {
                             let attrs = attr_map(&e);
@@ -142,7 +168,9 @@ pub fn parse_catalog_bytes(data: &[u8]) -> Result<HashMap<String, ArcadeRecord>,
                                 .get("orientation")
                                 .map(|s| s.trim().to_lowercase())
                                 .unwrap_or_default();
-                            if (!rot.is_empty() && rot != "0") || orient == "vertical" {
+                            // Only 90/270 are a vertical display. `rotate="180"` is an
+                            // inverted horizontal screen (a cocktail table, say).
+                            if matches!(rot, "90" | "270") || orient == "vertical" {
                                 rec.vertical = true;
                             }
                         }
@@ -166,6 +194,10 @@ pub fn parse_catalog_bytes(data: &[u8]) -> Result<HashMap<String, ArcadeRecord>,
                                 }
                             }
                         }
+                        // MAME declares input *devices* as `<control type="trackball"/>`
+                        // children of `<input>` (since 0.107), not as attributes, so the
+                        // attribute-only reader never saw them.
+                        "control" => record_control(&attr_map(&e), rec),
                         "disk" => rec.requires_chd = true,
                         "rom" => {
                             let attrs = attr_map(&e);
@@ -258,25 +290,27 @@ pub fn load_catalog(
     parse_catalog_bytes(&out.stdout)
 }
 
-fn zip_members(path: &Path) -> HashSet<String> {
+/// The member file names of a `.zip` archive, or `None` when they cannot be listed.
+///
+/// `None` means "unknown", not "empty": a `.7z` archive used to come back as an empty set,
+/// which made every non-merged `.7z` clone look like a `"split"` set.
+fn zip_members(path: &Path) -> Option<HashSet<String>> {
     if !path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
     {
-        return HashSet::new();
+        return None;
     }
-    let Ok(f) = File::open(path) else {
-        return HashSet::new();
-    };
-    let Ok(archive) = zip::ZipArchive::new(f) else {
-        return HashSet::new();
-    };
-    archive
-        .file_names()
-        .filter_map(|res| res.ok())
-        .filter_map(|name| name.rsplit('/').next().map(ToOwned::to_owned))
-        .collect()
+    let f = File::open(path).ok()?;
+    let archive = zip::ZipArchive::new(f).ok()?;
+    Some(
+        archive
+            .file_names()
+            .filter_map(|res| res.ok())
+            .filter_map(|name| name.rsplit('/').next().map(ToOwned::to_owned))
+            .collect(),
+    )
 }
 
 pub fn import_arcade(
@@ -397,12 +431,14 @@ pub fn import_arcade(
         }
         let set_type = if !rec.cloneof.is_empty() && own.is_none() {
             "merged"
-        } else if !rec.cloneof.is_empty()
-            && own.is_some_and(|p| !rec.merged_roms.is_subset(&zip_members(p)))
-        {
-            "split"
         } else if !rec.cloneof.is_empty() {
-            "non-merged"
+            match own.and_then(|p| zip_members(p)) {
+                Some(members) if !rec.merged_roms.is_subset(&members) => "split",
+                Some(_) => "non-merged",
+                // A `.7z` (or unreadable) archive cannot be inspected, so neither answer
+                // can be checked: report the neutral value instead of claiming "split".
+                None => "",
+            }
         } else {
             "parent"
         };
@@ -422,4 +458,62 @@ pub fn import_arcade(
         }));
     }
     Ok(games)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAT: &str = r#"<?xml version="1.0"?>
+<mame>
+  <machine name="mk2">
+    <description>Mortal Kombat II</description>
+    <display rotate="90" orientation="horizontal"/>
+    <input players="2">
+      <control type="trackball" player="1"/>
+      <control type="joy" player="1"/>
+    </input>
+  </machine>
+  <machine name="cocktail">
+    <description>Cocktail</description>
+    <display rotate="180" orientation="horizontal"/>
+    <input players="2"/>
+  </machine>
+  <machine name="upright">
+    <description>Upright</description>
+    <display rotate="0" orientation="vertical"/>
+  </machine>
+</mame>"#;
+
+    #[test]
+    fn control_children_and_rotate_are_read_like_mame_writes_them() {
+        // RH-153: `<control type="..."/>` children were ignored (so `skip_inputs` filtered
+        // nothing), and `rotate="180"` was treated as a vertical display.
+        let catalog = parse_catalog_bytes(DAT.as_bytes()).expect("parse");
+        let mk2 = catalog.get("mk2").expect("mk2");
+        assert!(mk2.vertical, "rotate 90 is vertical");
+        assert_eq!(mk2.controls.get("trackball").map(String::as_str), Some("1"));
+        assert!(
+            !mk2.controls.contains_key("joy"),
+            "only filterable devices are recorded: {:?}",
+            mk2.controls
+        );
+
+        let cocktail = catalog.get("cocktail").expect("cocktail");
+        assert!(
+            !cocktail.vertical,
+            "rotate 180 is an inverted horizontal screen"
+        );
+
+        let upright = catalog.get("upright").expect("upright");
+        assert!(upright.vertical, "orientation=vertical still wins");
+    }
+
+    #[test]
+    fn an_uninspectable_archive_is_not_called_split() {
+        // RH-153: `zip_members` returned an empty set for a `.7z`, so every non-merged
+        // `.7z` clone was classified `"split"`.
+        let members = zip_members(Path::new("/tmp/does-not-exist.7z"));
+        assert!(members.is_none(), "a .7z cannot be inspected");
+    }
 }

@@ -371,7 +371,7 @@ pub fn import_folder_path(
     {
         import_with_emulator_choice(folder, &adapters, chosen, &app.data_dir)?
     } else {
-        let cands = import_multi_platform(folder, &adapters, true, None, &app.data_dir)?;
+        let cands = import_multi_platform(folder, &adapters, true, None, &app.data_dir, true)?;
         let mut recs = BTreeMap::new();
         for item in &cands {
             let plat = item
@@ -555,6 +555,37 @@ fn storefront_present(source: &str, settings: &Value) -> bool {
     }
 }
 
+/// Match key for one catalog game / library game of `source`.
+///
+/// `None` means "this row has no usable id" and must not be matched at all: the Heroic
+/// key used to be `format!("{}:{}", source, heroic_app_id)`, which is `":"` -- never
+/// empty -- for a record without an app id, so such a row matched every library game with
+/// the same `source` and overwrote its `path`/`launch`/`install_dir`. Heroic also stores
+/// its platform store in `heroic_source`; a consolidated game whose primary `source` is
+/// `"Steam"` was therefore never matched.
+fn storefront_match_key(source: &str, game: &Value) -> Option<String> {
+    let text = |field: &str| game.get(field).and_then(Value::as_str).unwrap_or("").trim();
+    let key = match source {
+        "steam" => text("steam_app_id").to_owned(),
+        "heroic" => {
+            let id = text("heroic_app_id");
+            let store = {
+                let hs = text("heroic_source");
+                if hs.is_empty() { text("source") } else { hs }
+            };
+            // Both halves are required: `format!("{store}:{id}")` with an empty half is
+            // `":abc"` / `"Epic:"`, which matched unrelated games.
+            if id.is_empty() || store.is_empty() {
+                return None;
+            }
+            format!("{store}:{id}")
+        }
+        "lutris" => text("lutris_id").to_owned(),
+        _ => text("gameyfin_id").to_owned(),
+    };
+    if key.is_empty() { None } else { Some(key) }
+}
+
 pub fn storefront_scan_worker(
     app: &AppState,
     sources: &[String],
@@ -601,57 +632,16 @@ pub fn storefront_scan_worker(
                 let candidates = catalog_entries_to_games(&entries, false, !include_uninstalled);
                 let mut map: HashMap<String, Value> = HashMap::new();
                 for g in candidates {
-                    let k = match source.as_str() {
-                        "steam" => g
-                            .get("steam_app_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        "heroic" => format!(
-                            "{}:{}",
-                            g.get("source").and_then(Value::as_str).unwrap_or(""),
-                            g.get("heroic_app_id").and_then(Value::as_str).unwrap_or("")
-                        ),
-                        "lutris" => g
-                            .get("lutris_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        _ => g
-                            .get("gameyfin_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                    };
-                    if !k.is_empty() {
+                    if let Some(k) = storefront_match_key(source, &g) {
                         map.insert(k, g);
                     }
                 }
                 let mut changed = 0usize;
-                let _ = app.transact_state(|cur| {
+                let persisted = app.transact_state(|cur| {
                     if let Some(Value::Array(games)) = cur.get_mut("games") {
                         for g in games.iter_mut() {
-                            let k = match source.as_str() {
-                                "steam" => g
-                                    .get("steam_app_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                "heroic" => format!(
-                                    "{}:{}",
-                                    g.get("source").and_then(Value::as_str).unwrap_or(""),
-                                    g.get("heroic_app_id").and_then(Value::as_str).unwrap_or("")
-                                ),
-                                "lutris" => g
-                                    .get("lutris_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                _ => g
-                                    .get("gameyfin_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
+                            let Some(k) = storefront_match_key(source, g) else {
+                                continue;
                             };
                             if let Some(fresh) = map.get(&k)
                                 && let Some(obj) = g.as_object_mut()
@@ -674,8 +664,19 @@ pub fn storefront_scan_worker(
                     }
                     Ok(())
                 });
-                status["status"] = json!(if changed > 0 { "ok" } else { "skipped" });
-                status["games"] = json!(changed);
+                match persisted {
+                    // Reporting `"ok"` while the write failed told the UI the library was
+                    // refreshed when nothing had been persisted.
+                    Err(err) => {
+                        status["status"] = json!("error");
+                        status["error"] = json!(err.to_string());
+                        status["games"] = json!(0);
+                    }
+                    Ok(_) => {
+                        status["status"] = json!(if changed > 0 { "ok" } else { "skipped" });
+                        status["games"] = json!(changed);
+                    }
+                }
                 summary.push(status);
             }
         }
@@ -910,4 +911,69 @@ pub fn launcher_menu_items(games: &[Value]) -> Vec<Value> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod storefront_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_heroic_row_without_an_app_id_never_matches() {
+        // RH-156: `format!("{}:{}", source, "")` is `":"`, which matched every library
+        // game with the same `source` and overwrote its path/launch/install_dir.
+        assert_eq!(
+            storefront_match_key("heroic", &json!({"source": "Epic"})),
+            None
+        );
+        assert_eq!(
+            storefront_match_key("heroic", &json!({"source": "Epic", "heroic_app_id": ""})),
+            None
+        );
+        assert_eq!(
+            storefront_match_key("heroic", &json!({"heroic_app_id": "abc"})),
+            None,
+            "no store label at all is not a key"
+        );
+    }
+
+    #[test]
+    fn a_heroic_row_prefers_heroic_source_over_source() {
+        // RH-156: a consolidated Steam game with a Heroic secondary store was keyed
+        // `Steam:<id>` and never matched `Epic:<id>` from the catalog.
+        let game = json!({
+            "source": "Steam",
+            "heroic_source": "Epic",
+            "heroic_app_id": "abc",
+        });
+        assert_eq!(
+            storefront_match_key("heroic", &game),
+            Some("Epic:abc".to_owned())
+        );
+        let legacy = json!({"source": "Gog", "heroic_app_id": "def"});
+        assert_eq!(
+            storefront_match_key("heroic", &legacy),
+            Some("Gog:def".to_owned())
+        );
+    }
+
+    #[test]
+    fn steam_lutris_and_gameyfin_keys_are_trimmed_and_required() {
+        assert_eq!(
+            storefront_match_key("steam", &json!({"steam_app_id": " 440 "})),
+            Some("440".to_owned())
+        );
+        assert_eq!(storefront_match_key("steam", &json!({})), None);
+        assert_eq!(
+            storefront_match_key("lutris", &json!({"lutris_id": "x"})),
+            Some("x".to_owned())
+        );
+        assert_eq!(
+            storefront_match_key("gameyfin", &json!({"gameyfin_id": "g"})),
+            Some("g".to_owned())
+        );
+        assert_eq!(
+            storefront_match_key("gameyfin", &json!({"gameyfin_id": ""})),
+            None
+        );
+    }
 }

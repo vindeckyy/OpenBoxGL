@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
+use jiff::fmt::temporal::DateTimeParser;
 use serde_json::{Map, Value, json};
 
 pub const STATE_KEY: &str = "trophies";
@@ -97,12 +98,27 @@ fn int_nonneg(v: Option<&Value>) -> i64 {
     }
 }
 
+fn temporal_parser() -> &'static DateTimeParser {
+    static PARSER: DateTimeParser = DateTimeParser::new();
+    &PARSER
+}
+
 fn parse_started(value: Option<&Value>) -> Option<DateTime> {
     let text = value.and_then(Value::as_str)?.trim();
     if text.is_empty() || (!text.contains('T') && !text.contains(' ')) {
         return None;
     }
     let norm = text.replacen(' ', "T", 1);
+    // An offset-aware stamp such as `2026-01-01T22:30:00-05:00` is 10:30 PM
+    // *local*. Converting it to UTC first would make it `2026-01-02T03:30Z`, so
+    // a normal evening session would win the `night_owl` trophy and
+    // `parse_day` would push it into the next day, corrupting streaks. Keep the
+    // wall clock the stamp declares, the way Python's `datetime.fromisoformat`
+    // does (RH-160). `parse_datetime` deliberately rejects a `Z` offset, so
+    // that case falls through to the `Timestamp` branch (which is already UTC).
+    if let Ok(dt) = temporal_parser().parse_datetime(&norm) {
+        return Some(dt);
+    }
     if let Ok(ts) = norm.parse::<Timestamp>() {
         return Some(jiff::tz::TimeZone::UTC.to_datetime(ts));
     }
@@ -438,4 +454,40 @@ pub fn record_new_awards(state: &mut Value, now: Option<&str>) -> Vec<Value> {
         }
     }
     newly
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RH-160: an offset-aware stamp keeps its own wall clock, so a normal
+    // evening session is not re-labelled as a 3 AM night-owl session.
+    #[test]
+    fn offset_stamps_keep_their_local_hour_and_date() {
+        let dt = parse_started(Some(&json!("2026-01-01T22:30:00-05:00"))).expect("parsed");
+        assert_eq!(dt.hour(), 22);
+        assert_eq!(dt.minute(), 30);
+        assert_eq!(dt.date(), Date::constant(2026, 1, 1));
+
+        let day = parse_day(Some(&json!("2026-01-01T22:30:00-05:00"))).expect("day");
+        assert_eq!(day, Date::constant(2026, 1, 1));
+
+        // A `Z` stamp is already UTC.
+        let utc = parse_started(Some(&json!("2026-01-01T03:30:00Z"))).expect("parsed");
+        assert_eq!(utc.hour(), 3);
+        assert_eq!(utc.date(), Date::constant(2026, 1, 1));
+
+        // Naive stamps keep working.
+        let naive = parse_started(Some(&json!("2026-01-01 22:30:00"))).expect("parsed");
+        assert_eq!(naive.hour(), 22);
+    }
+
+    #[test]
+    fn evening_local_sessions_are_not_night_owl() {
+        let started = parse_started(Some(&json!("2026-01-01T22:30:00-05:00"))).expect("parsed");
+        assert!(
+            started.hour() > NIGHT_OWL_LAST_HOUR,
+            "10:30 PM local must not count as night owl"
+        );
+    }
 }

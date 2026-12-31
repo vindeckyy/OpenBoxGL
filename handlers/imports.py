@@ -13,7 +13,7 @@ from routes.registry import route
 from importers import import_epic, import_heroic, import_lutris, import_steam
 from openbox import DATA, load_state
 from pkg.parity.parity_import import import_rpcs3_hdd, import_scummvm, import_vita3k
-from pkg.parity.parity_import_policy import add_exclusion, list_exclusions, remove_exclusion
+from pkg.parity.parity_import_policy import add_exclusion, filter_imported, list_exclusions, remove_exclusion
 from pkg.parity.parity_legacy_import import import_msu1, import_pico8, import_whdload
 from pkg.parity.parity_plugin_storefront import list_storefront_plugins, plugin_storefront_catalog, plugin_storefront_import
 from pkg.parity.parity_premium import import_loose_arcade, import_xbox360_folder
@@ -56,6 +56,21 @@ def _required_folder_path(payload):
     if not folder.strip():
         raise BadRequest("Folder path is required.")
     return folder
+def _existing_source_path(raw, label):
+    """Expand ``~`` and require an existing import source file.
+
+    LaunchBox and ES-DE importers rejected ``~/LaunchBox/Metadata.xml`` outright:
+    the tilde was never expanded, so the file "did not exist".
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise BadRequest("xml_path is required.")
+    path = Path(text).expanduser()
+    if not path.is_file():
+        raise BadRequest(f"{label} not found: {text}")
+    return str(path)
+
+
 def _extract_import_options(payload, supplied_plan=None, *, invalid_code=None):
     if "options" in payload and payload["options"] is not None:
         if not isinstance(payload["options"], dict):
@@ -281,11 +296,7 @@ class ImportsHandlers:
     def _api_post_api_v2_import_launchbox_preview(self, payload):
         from pkg.parity.parity_launchbox_import import LaunchBoxImportError, preview_import
 
-        xml_path = str(payload.get("xml_path", "")).strip()
-        if not xml_path:
-            raise BadRequest("xml_path is required.")
-        if not Path(xml_path).is_file():
-            raise BadRequest(f"LaunchBox XML not found: {xml_path}")
+        xml_path = _existing_source_path(payload.get("xml_path"), "LaunchBox XML")
         options = _extract_import_options(payload)
         state = load_state_view()
         try:
@@ -305,11 +316,7 @@ class ImportsHandlers:
             parse_launchbox_xml,
         )
 
-        xml_path = str(payload.get("xml_path", "")).strip()
-        if not xml_path:
-            raise BadRequest("xml_path is required.")
-        if not Path(xml_path).is_file():
-            raise BadRequest(f"LaunchBox XML not found: {xml_path}")
+        xml_path = _existing_source_path(payload.get("xml_path"), "LaunchBox XML")
         has_plan_key = "plan" in payload
         has_review_keys = any(k in payload for k in ("preview_token", "source_digest", "state_revision"))
         supplied_plan = None
@@ -422,11 +429,7 @@ class ImportsHandlers:
     def _api_post_api_v2_import_esde_preview(self, payload):
         from pkg.parity.parity_esde_import import ESDEImportError, build_import_plan, parse_gamelist
 
-        xml_path = str(payload.get("xml_path", payload.get("gamelist", ""))).strip()
-        if not xml_path:
-            raise BadRequest("xml_path is required.")
-        if not Path(xml_path).is_file():
-            raise BadRequest(f"ES-DE gamelist not found: {xml_path}")
+        xml_path = _existing_source_path(payload.get("xml_path", payload.get("gamelist", "")), "ES-DE gamelist")
         options = _extract_import_options(payload, invalid_code="ESDE_INVALID_PLAN")
         try:
             parsed = parse_gamelist(xml_path)
@@ -446,11 +449,7 @@ class ImportsHandlers:
             parse_gamelist,
         )
 
-        xml_path = str(payload.get("xml_path", payload.get("gamelist", ""))).strip()
-        if not xml_path:
-            raise BadRequest("xml_path is required.")
-        if not Path(xml_path).is_file():
-            raise BadRequest(f"ES-DE gamelist not found: {xml_path}")
+        xml_path = _existing_source_path(payload.get("xml_path", payload.get("gamelist", "")), "ES-DE gamelist")
         has_plan_key = "plan" in payload
         has_review_keys = any(k in payload for k in ("preview_token", "source_digest", "state_revision"))
         submitted = None
@@ -573,7 +572,7 @@ class ImportsHandlers:
                 if canonical:
                     managed.add(canonical)
                 installs.append(str(app_id))
-            except (OSError, ValueError, RuntimeError) as e:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
                 LOGGER.warning("install_emulator %s: %s", app_id, e)
         if profiles or managed:
             def mutate(state):
@@ -606,6 +605,8 @@ class ImportsHandlers:
                 found += folder_found
             except (OSError, ValueError) as error:
                 errors.append(str(error))
+        if added:
+            clear_file_probe_cache()
         self.send_json(200, {"added": added, "found": found, "errors": errors})
 
     def import_steam_games(self):
@@ -669,11 +670,14 @@ class ImportsHandlers:
         )
         make_playlists = bool(payload.get("make_playlists"))
         def mutate(state):
+            # Every other importer applies the exclusion list inside
+            # merge_imported_games; this path wrote the rows itself and ignored it.
+            imported_games = filter_imported(imported, state)
             existing = {
                 (game.get("source"), str(game.get("rom_name")))
                 for game in state["games"] if game.get("rom_name")
             }
-            new_games = [game for game in imported if (game.get("source"), game.get("rom_name")) not in existing]
+            new_games = [game for game in imported_games if (game.get("source"), game.get("rom_name")) not in existing]
             timestamp = datetime.now().isoformat(timespec="seconds")
             for game in new_games:
                 game["added_at"] = timestamp
@@ -746,6 +750,8 @@ class ImportsHandlers:
             imported,
             lambda game: (label.casefold(), str(game.get("path", ""))),
         )
+        if added:
+            clear_file_probe_cache()
         self.send_json(200, {"added": added, "found": found, "errors": errors[:100]})
         return
 

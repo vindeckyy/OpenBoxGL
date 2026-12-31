@@ -65,7 +65,8 @@ class VersionProbeTests(unittest.TestCase):
         self.assertFalse(result["flatpak"])
         self.assertEqual(run.calls[0][0], ["/usr/bin/mame", "--version"])
         self.assertEqual(run.calls[0][1]["timeout"], 5.0)
-        self.assertEqual(run.calls[1][0], ["/usr/bin/flatpak", "remote-info", "--user", "flathub", "org.mamedev.MAME"])
+        # The scope flag is omitted first so Flatpak checks *both* installs (RH-141).
+        self.assertEqual(run.calls[1][0], ["/usr/bin/flatpak", "remote-info", "flathub", "org.mamedev.MAME"])
         self.assertEqual(run.calls[1][1]["timeout"], 10.0)
 
     def test_flatpak_only_probe(self):
@@ -86,13 +87,16 @@ class VersionProbeTests(unittest.TestCase):
         self.assertEqual(result["version"], "1.16.0")
         self.assertEqual(result["latest_version"], "1.16.0")
         self.assertFalse(result["update_available"])
+        # RH-141: `--user` only sees per-user installs, so a system-wide Flatpak emulator
+        # reported as missing. The scope-less form checks both.
         self.assertEqual(run.calls[0][0], [
-            "/usr/bin/flatpak", "info", "--user", "--show-version", "org.libretro.RetroArch",
+            "/usr/bin/flatpak", "info", "--show-version", "org.libretro.RetroArch",
         ])
 
     def test_timeout_is_bounded_and_reported(self):
         timeout = subprocess.TimeoutExpired(cmd=["mame", "--version"], timeout=5)
-        run = FakeRun([timeout, timeout])
+        # One native probe plus one remote-info probe per Flatpak scope.
+        run = FakeRun([timeout] + [timeout] * len(settings.FLATPAK_PROBE_SCOPES))
         result = settings.emulator_version_status(
             "mame",
             {"native": "mame", "flatpak_app_id": "org.mamedev.MAME"},
@@ -107,10 +111,13 @@ class VersionProbeTests(unittest.TestCase):
         self.assertTrue(all(call[1]["timeout"] for call in run.calls))
 
     def test_remote_failure_is_best_effort(self):
-        run = FakeRun([
-            Completed(stdout="1.0\n"),
-            Completed(returncode=1, stderr="network unavailable\n"),
-        ])
+        run = FakeRun(
+            [Completed(stdout="1.0\n")]
+            + [
+                Completed(returncode=1, stderr="network unavailable\n")
+                for _ in settings.FLATPAK_PROBE_SCOPES
+            ]
+        )
         result = settings.emulator_version_status(
             "retroarch-flatpak",
             {"flatpak_app_id": "org.libretro.RetroArch"},

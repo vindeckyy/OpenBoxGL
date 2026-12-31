@@ -87,9 +87,16 @@ class SyncVerificationTests(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertEqual(list(Path(folder).glob("*.zip")), [])
 
-    def test_trust_on_first_use_records_digest_then_enforces_it(self):
+    def test_recorded_digest_is_informational_and_tracks_the_feed(self):
+        """RH-163: the recorded digest records the last sync, it does not pin it.
+
+        ``DATABASE_URL`` is a rolling archive rebuilt upstream daily, so
+        enforcing a trust-on-first-use digest failed every later sync forever.
+        Only an explicit ``DATABASE_SHA256`` pin may gate a build.
+        """
         payload = _package_bytes()
         digest = hashlib.sha256(payload).hexdigest()
+        rebuilt = _package_bytes("Rebuilt Game")
 
         def good_opener(request, timeout=0):
             return Response(payload)
@@ -101,13 +108,21 @@ class SyncVerificationTests(unittest.TestCase):
             metadata.sync_database(destination, opener=good_opener, checksum_path=checksum)
             self.assertEqual(checksum.read_text(encoding="utf-8").strip(), digest)
 
-            def bad_opener(request, timeout=0):
-                return Response(_package_bytes("Other Game"))
+            def rebuilt_opener(request, timeout=0):
+                return Response(rebuilt)
 
-            with self.assertRaises(ValueError):
-                metadata.sync_database(
-                    destination, opener=bad_opener, sleep=lambda _seconds: None, checksum_path=checksum,
-                )
+            # A rebuilt upstream archive must sync, not fail on the old digest.
+            metadata.sync_database(
+                destination, opener=rebuilt_opener, sleep=lambda _seconds: None, checksum_path=checksum,
+            )
+            self.assertTrue(destination.is_file())
+            self.assertEqual(
+                checksum.read_text(encoding="utf-8").strip(),
+                hashlib.sha256(rebuilt).hexdigest(),
+            )
+            self.assertEqual(
+                metadata.search_games(destination, "Rebuilt Game", "NES")[0]["database_id"], 7,
+            )
 
     def test_offline_error_is_clean(self):
         from urllib.error import URLError
@@ -173,18 +188,17 @@ class SyncGuardAndResetTests(unittest.TestCase):
             destination = Path(folder) / "metadata.db"
             checksum = Path(folder) / metadata.METADATA_SHA_FILE
             checksum.write_text(recorded + "\n", encoding="utf-8")
-            # The recorded digest no longer matches the published database.
-            with self.assertRaises(ValueError) as caught:
-                metadata.sync_database(destination, opener=opener, sleep=lambda _seconds: None, checksum_path=checksum)
-            self.assertIn("checksum reset", str(caught.exception))
-            self.assertFalse(destination.exists())
-            # The opt-in reset forgets it and the next download re-records.
-            metadata.sync_database(destination, opener=opener, checksum_path=checksum, reset_checksum=True)
+            # A stale recorded digest no longer blocks the sync (RH-163); it is
+            # simply replaced with the digest of what was actually downloaded.
+            metadata.sync_database(destination, opener=opener, sleep=lambda _seconds: None, checksum_path=checksum)
             self.assertTrue(destination.is_file())
             self.assertEqual(
                 checksum.read_text(encoding="utf-8").strip(),
                 hashlib.sha256(rebuilt).hexdigest(),
             )
+            # The explicit reset still clears the bookkeeping.
+            self.assertTrue(metadata.reset_metadata_checksum(destination, checksum_path=checksum))
+            self.assertFalse(checksum.exists())
 
     def test_a_pinned_digest_is_never_forgotten(self):
         with _temp_dir() as folder, mock.patch.object(metadata, "DATABASE_SHA256", "1" * 64):

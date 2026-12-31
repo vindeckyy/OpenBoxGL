@@ -94,6 +94,21 @@ class NotificationTests(unittest.TestCase):
         clear(state)
         self.assertEqual(state["notifications"], [])
 
+    def test_null_feed_is_tolerated(self):
+        # A persisted ``"notifications": null`` used to raise TypeError from
+        # iterating None in all three helpers.
+        state = {"notifications": None}
+        self.assertEqual(unread_count(state), 0)
+        mark_read(state)
+        self.assertIsInstance(state["notifications"], list)
+        state = {"notifications": None}
+        clear(state, ["nt-1"])
+        self.assertEqual(state["notifications"], [])
+        # A missing key is fine too.
+        self.assertEqual(unread_count({}), 0)
+        mark_read({})
+        clear({}, ["nt-1"])
+
 
 class WebhookTests(unittest.TestCase):
     def test_delivery_uses_injected_clock_for_retry_timing(self):

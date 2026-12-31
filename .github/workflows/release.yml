@@ -167,13 +167,18 @@ jobs:
       - name: Generate SBOM
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          # A workflow_dispatch run on a branch such as release/3.2.1 puts a
+          # slash in the file name: gen_sbom.py then creates an OpenBox-release/
+          # subdirectory and the OpenBox-*-sbom.json upload glob cannot match
+          # across it, so the job fails with if-no-files-found: error.
+          SAFE_VERSION="${VERSION//\//-}"
           # x86_64 keeps the legacy unprefixed SBOM name (OpenBox-<ver>-sbom.json)
           # matching all prior releases; aarch64 gets an arch-suffixed name so the
           # two SBOMs in a multi-arch release are distinct (ADR 0024).
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            sbom_name="OpenBox-$VERSION-sbom.json"
+            sbom_name="OpenBox-$SAFE_VERSION-sbom.json"
           else
-            sbom_name="OpenBox-$VERSION-${{ matrix.arch }}-sbom.json"
+            sbom_name="OpenBox-$SAFE_VERSION-${{ matrix.arch }}-sbom.json"
           fi
           python3 scripts/gen_sbom.py \
             --no-stdlib \
@@ -470,7 +475,10 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          python -B scripts/gen_sbom.py --no-stdlib --version $version --out "OpenBox-$version-arm64-windows-sbom.json"
+          # A branch name such as release/3.2.1 would put a directory separator
+          # in the file name, and the upload glob cannot match across it.
+          $safeVersion = $version -replace '[\\/]', '-'
+          python -B scripts/gen_sbom.py --no-stdlib --version $version --out "OpenBox-$safeVersion-arm64-windows-sbom.json"
 
       - name: Upload unsigned build outputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
@@ -787,7 +795,10 @@ jobs:
           # standalone host, and the SBOM travel together.
           windows_arm64_asset="OpenBox-arm64-windows.zip"
           windows_arm64_host="OpenBox-arm64-windows-native-host.exe"
-          windows_arm64_sbom="OpenBox-${GITHUB_REF_NAME#v}-arm64-windows-sbom.json"
+          # Same sanitization the build job applies: a branch name with a
+          # slash never reaches a file name.
+          ref_version="${GITHUB_REF_NAME#v}"
+          windows_arm64_sbom="OpenBox-${ref_version//\//-}-arm64-windows-sbom.json"
           [ -f "$windows_arm64_asset" ] || {
             echo "missing build artifact: $windows_arm64_asset" >&2
             exit 1

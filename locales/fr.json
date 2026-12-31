@@ -222,6 +222,7 @@
     "limit": "Limite",
     "relayout": "Re-disposer",
     "empty": "Aucune connexion pour l'instant — exécutez d'abord une synchronisation de métadonnées.",
+    "no_kinds": "Choisissez au moins un type de connexion.",
     "kind_series": "Série",
     "kind_developer": "Développeur",
     "kind_publisher": "Éditeur",
@@ -1060,6 +1061,8 @@
     "memories_import_disabled": "Activez d'abord l'import de captures et enregistrez les paramètres",
     "memories_import_running": "Import de captures en cours…",
     "memories_import_done": "{added} captures importées",
+    "memories_import_failed": "L'importation des captures a échoué",
+    "memories_import_cancelled": "Importation des captures annulée",
     "quick_resume_enabled": "Reprise rapide — capture un état à la fin de la session",
     "moments_autocapture": "Capturer automatiquement les moments (premier lancement, succès, jalons)",
     "state_retention": "États de reprise conservés par jeu (1–20)",
@@ -1869,6 +1872,7 @@
     },
     "media": {
       "bulk_finished": "Téléchargement groupé des médias terminé",
+      "bulk_failed": "Le téléchargement groupé des médias a échoué",
       "screenshot_saved": "Capture enregistrée dans {path}",
       "select_platform_game": "Sélectionnez d’abord un jeu avec une plateforme",
       "bezels_downloaded": "Cadres téléchargés dans {path}"

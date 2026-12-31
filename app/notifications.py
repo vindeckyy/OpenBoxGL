@@ -58,14 +58,40 @@ def _parse(value: str) -> float:
         return 0.0
 
 
+def dedupe_window_key(prefix, *, seconds=_DEDUPE_SECONDS, now=None):
+    """Return ``prefix`` plus a time bucket, so a static event stops deduping.
+
+    ``add_notification`` suppresses an item whose ``dedupe_key`` matches any
+    entry still in the capped feed, which is forever for a constant key. A
+    repeating event (a plugin hook that notifies on every session start, say)
+    would then only ever reach the feed once. Bucketing by the dedupe window
+    keeps repeats inside the window collapsed while a later occurrence still
+    gets through.
+    """
+    span = seconds if isinstance(seconds, (int, float)) and seconds > 0 else _DEDUPE_SECONDS
+    return f"{prefix}:{int(_parse(now or _now()) // span)}"
+
+
+def _items(state):
+    """The notification list, tolerating absent and non-list values."""
+    items = state.get("notifications")
+    return items if isinstance(items, list) else []
+
+
+def _mutable_items(state):
+    """The notification list, resetting an absent or non-list value."""
+    items = state.get("notifications")
+    if not isinstance(items, list):
+        items = []
+        state["notifications"] = items
+    return items
+
+
 def add_notification(
     state, *, kind, level, title, body, source="", correlation_id="", dedupe_key="",
     title_key="", body_key="", params=None, now=None,
 ):
-    items = state.setdefault("notifications", [])
-    if not isinstance(items, list):
-        items = []
-        state["notifications"] = items
+    items = _mutable_items(state)
     created_at = now or _now()
     for item in items:
         if not isinstance(item, dict):
@@ -94,12 +120,12 @@ def add_notification(
 
 
 def unread_count(state):
-    return sum(1 for item in state.get("notifications", []) if isinstance(item, dict) and not item.get("read"))
+    return sum(1 for item in _items(state) if isinstance(item, dict) and not item.get("read"))
 
 
 def mark_read(state, ids=None):
     wanted = set(ids or [])
-    for item in state.setdefault("notifications", []):
+    for item in _mutable_items(state):
         if isinstance(item, dict) and (not wanted or item.get("id") in wanted):
             item["read"] = True
 
@@ -110,7 +136,7 @@ def clear(state, ids=None):
         state["notifications"] = []
     else:
         state["notifications"] = [
-            item for item in state.get("notifications", [])
+            item for item in _items(state)
             if isinstance(item, dict) and item.get("id") not in wanted
         ]
 

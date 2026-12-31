@@ -79,6 +79,49 @@ class VerifyReleaseTests(unittest.TestCase):
             self.assertNotEqual(tamper.returncode, 0)
             self.assertIn("digest mismatch", tamper.stderr)
 
+    def test_small_order_points_are_rejected_like_the_updater(self):
+        """IN-27: the standalone verifier must reject what app/updates.py rejects.
+
+        The order-8 pair used to be accepted here while the in-app updater
+        refused it, so a crafted key could pass the release verifier.
+        """
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import verify_release
+
+        for encoding in (
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        ):
+            point = bytes.fromhex(encoding)
+            with self.assertRaises(ValueError, msg="order-8 point must be rejected"):
+                verify_release._point_decompress(point)
+            # Verification reports failure instead of raising a traceback.
+            self.assertFalse(verify_release.verify_ed25519(point, bytes(64), b"payload"))
+
+        # Malformed input is a failure, never an exception.
+        self.assertFalse(verify_release.verify_ed25519(b"\xff" * 32, bytes(64), b"payload"))
+        self.assertFalse(verify_release.verify_ed25519(b"\x01" * 7, bytes(64), b"payload"))
+
+    def test_the_two_verifiers_share_the_same_small_order_blocklist(self):
+        """IN-27: verifier and updater must not drift apart again."""
+        import re
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import verify_release
+
+        updater = (ROOT / "app" / "updates.py").read_text(encoding="utf-8")
+        start = updater.index("_SMALL_ORDER_Y = frozenset(")
+        block = updater[start:].split("\n)", 1)[0]
+        expected = set(re.findall(r'"([0-9a-f]{64})"', block))
+        self.assertEqual(len(expected), 5, expected)
+        self.assertEqual(
+            verify_release._SMALL_ORDER_Y,
+            {
+                int.from_bytes(bytes.fromhex(encoding), "little") & ((1 << 255) - 1)
+                for encoding in expected
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

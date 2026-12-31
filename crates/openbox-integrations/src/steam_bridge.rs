@@ -405,9 +405,19 @@ pub fn encode_shortcuts(
     };
     let mut out = Vec::new();
     let mut count = 0usize;
-    encode_record(&root, &mut out, max_bytes, 0, &mut count)?;
-    // Close the implicit root document object that wraps `shortcuts`, otherwise
-    // Steam reads EOF mid-document and resets the user's shortcuts.
+    // The `shortcuts` node is the document wrapper, not one of the records: the parser
+    // does not count it and starts its children at depth 0. Encoding the wrapper through
+    // `encode_record` counted it as record #1 and gave the children depth 1, so a valid
+    // file at `MAX_RECORDS`/`MAX_DEPTH` parsed fine and then failed to re-encode.
+    push_checked(&mut out, &[root.tag()], max_bytes)?;
+    push_checked(&mut out, &root.raw_key, max_bytes)?;
+    push_checked(&mut out, &[0], max_bytes)?;
+    for child in &doc.records {
+        encode_record(child, &mut out, max_bytes, 0, &mut count)?;
+    }
+    // Close the `shortcuts` record, then the implicit root document object that wraps
+    // it; otherwise Steam reads EOF mid-document and resets the user's shortcuts.
+    push_checked(&mut out, &[TYPE_END], max_bytes)?;
     push_checked(&mut out, &[TYPE_END], max_bytes)?;
     Ok(out)
 }
@@ -778,15 +788,28 @@ fn merge_record(current: &VdfRecord, proposed: &VdfRecord) -> VdfRecord {
 }
 
 fn next_record_key(records: &[VdfRecord]) -> String {
+    // Steam shortcut indices are non-negative integers; `i64::MAX` (a key a plugin or a
+    // foreign tool can write) used to overflow `max() + 1` -- a debug panic and a wrapped
+    // negative key in release.
+    const MAX_KEY: i128 = i64::MAX as i128;
+
     let used: HashSet<&str> = records.iter().map(|r| r.key.as_str()).collect();
-    let mut cand = records
+    let highest = records
         .iter()
-        .filter_map(|r| r.key.parse::<i64>().ok())
+        .filter_map(|r| r.key.trim().parse::<i128>().ok())
+        .filter(|n| *n >= 0 && *n <= MAX_KEY)
         .max()
-        .unwrap_or(-1)
-        + 1;
-    while used.contains(cand.to_string().as_str()) {
+        .unwrap_or(-1);
+    let mut cand = highest + 1;
+    while cand <= MAX_KEY && used.contains(cand.to_string().as_str()) {
         cand += 1;
+    }
+    if cand > MAX_KEY {
+        // Every key up to `i64::MAX` is taken: fall back to the first free index instead of
+        // wrapping to a negative key Steam never displays.
+        cand = (0..=MAX_KEY)
+            .find(|n| !used.contains(n.to_string().as_str()))
+            .unwrap_or(MAX_KEY);
     }
     cand.to_string()
 }
@@ -1360,6 +1383,67 @@ mod tests {
         raw.push(TYPE_END); // closes the "shortcuts" record
         raw.push(TYPE_END); // closes the implicit root document object
         raw
+    }
+
+    #[test]
+    fn a_file_at_the_depth_and_record_limits_still_re_encodes() {
+        // RH-154: the encoder counted the `shortcuts` wrapper as record #1 and gave its
+        // children depth 1, so a file the parser accepted at the limit failed to encode.
+        fn nested(depth: usize, leaf: VdfValue) -> VdfValue {
+            if depth == 0 {
+                return leaf;
+            }
+            VdfValue::Record(vec![VdfRecord {
+                key: format!("l{depth}"),
+                raw_key: format!("l{depth}").into_bytes(),
+                value: nested(depth - 1, leaf),
+            }])
+        }
+        let record = VdfRecord {
+            key: "0".to_owned(),
+            raw_key: b"0".to_vec(),
+            value: nested(
+                MAX_DEPTH,
+                VdfValue::String {
+                    text: "leaf".to_owned(),
+                    raw: b"leaf".to_vec(),
+                },
+            ),
+        };
+        let doc = ShortcutsVdf {
+            root_key: ROOT_KEY.to_owned(),
+            raw_root_key: ROOT_KEY.as_bytes().to_vec(),
+            records: vec![record],
+            ..ShortcutsVdf::default()
+        };
+        let encoded = encode_shortcuts(&doc, MAX_SHORTCUTS_BYTES, false).expect("encode at limit");
+        let reparsed =
+            parse_shortcuts_bytes(&encoded, MAX_SHORTCUTS_BYTES).expect("parse at limit");
+        assert_eq!(reparsed.records.len(), 1);
+        // The wrapper is still closed by its own TYPE_END plus the root document's.
+        assert!(encoded.ends_with(&[TYPE_END, TYPE_END]));
+    }
+
+    #[test]
+    fn a_record_keyed_at_i64_max_does_not_overflow() {
+        // RH-154: `max() + 1` panicked in debug and wrapped negative in release.
+        let records = vec![VdfRecord {
+            key: i64::MAX.to_string(),
+            raw_key: i64::MAX.to_string().into_bytes(),
+            value: VdfValue::Record(Vec::new()),
+        }];
+        let next = next_record_key(&records);
+        assert!(
+            next.parse::<i64>().is_ok_and(|n| n >= 0),
+            "next key must stay a non-negative i64, got {next}"
+        );
+
+        let records = vec![VdfRecord {
+            key: "0".to_owned(),
+            raw_key: b"0".to_vec(),
+            value: VdfValue::Record(Vec::new()),
+        }];
+        assert_eq!(next_record_key(&records), "1");
     }
 
     #[test]

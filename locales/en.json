@@ -222,6 +222,7 @@
     "limit": "Limit",
     "relayout": "Re-layout",
     "empty": "No connections yet — run a metadata sync first.",
+    "no_kinds": "Pick at least one connection type to draw.",
     "kind_series": "Series",
     "kind_developer": "Developer",
     "kind_publisher": "Publisher",
@@ -1060,6 +1061,8 @@
     "memories_import_disabled": "Enable screenshot import and save settings first",
     "memories_import_running": "Screenshot import running…",
     "memories_import_done": "{added} screenshots imported",
+    "memories_import_failed": "Screenshot import failed",
+    "memories_import_cancelled": "Screenshot import cancelled",
     "quick_resume_enabled": "Quick Resume — capture a resume state when a session ends",
     "moments_autocapture": "Auto-capture moments (first boot, achievements, milestones)",
     "state_retention": "Resume states kept per game (1–20)",
@@ -1869,6 +1872,7 @@
     },
     "media": {
       "bulk_finished": "Bulk media download finished",
+      "bulk_failed": "Bulk media download failed",
       "screenshot_saved": "Screenshot saved to {path}",
       "select_platform_game": "Select a game with a platform first",
       "bezels_downloaded": "Bezels downloaded to {path}"

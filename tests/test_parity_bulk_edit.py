@@ -110,6 +110,12 @@ class BulkEditTests(unittest.TestCase):
             find_replace(value, [0], "name", "a", "b" * 500)
         self.assertEqual(value[0]["name"], "a" * 400)
 
+    def test_string_selection_is_rejected_not_iterated(self):
+        # "12" must never be read as games 1 and 2.
+        for bad in ("12", b"12", 12):
+            with self.assertRaisesRegex(ValueError, "list of ids"):
+                find_replace(games(), bad, "name", "Mario", "Luigi", dry_run=False)
+
     def test_empty_selection_and_find_are_rejected(self):
         with self.assertRaises(ValueError):
             find_replace(games(), [], "name", "Mario", "x")

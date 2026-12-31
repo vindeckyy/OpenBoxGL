@@ -340,6 +340,54 @@ class RefreshRouteTests(LaunchAuditTestCase):
         self.assertEqual(errors, [])
         self.assertEqual(events, ["refresh", "store", "refresh", "store"])
 
+    def test_a_report_replaced_under_the_lock_is_re_validated(self):
+        """A full scan landing between the check and the write must win.
+
+        The pre-lock validation used the report it read first; the reload under
+        the lock was never re-checked, so a scan that finished in between was
+        merged into a report that no longer described the library.
+        """
+        from api_errors import BadRequest
+
+        key = self.report["groups"][0]["key"]
+        stale = dict(self.report)
+        stale["game_count"] = self.report["game_count"] + 5
+        original = audit.load_audit
+
+        calls = {"count": 0}
+
+        def load_twice(data_dir):
+            calls["count"] += 1
+            # The first read (pre-lock) sees the good report; the second (inside
+            # the lock) sees the freshly scanned report for a different library.
+            return original(data_dir) if calls["count"] == 1 else stale
+
+        with mock.patch("pkg.parity.parity_launch_audit.load_audit", side_effect=load_twice), \
+             mock.patch("pkg.parity.parity_launch_audit.refresh_report") as refresh:
+            with self.assertRaises(BadRequest):
+                self.Handler()._api_post_api_v2_launch_audit_refresh({"group": key})
+        refresh.assert_not_called()
+
+    def test_a_group_that_vanished_under_the_lock_is_refused(self):
+        from api_errors import BadRequest
+
+        key = self.report["groups"][0]["key"]
+        shrunk = dict(self.report)
+        shrunk["groups"] = [group for group in self.report["groups"] if group["key"] != key]
+        original = audit.load_audit
+
+        calls = {"count": 0}
+
+        def load_twice(data_dir):
+            calls["count"] += 1
+            return original(data_dir) if calls["count"] == 1 else shrunk
+
+        with mock.patch("pkg.parity.parity_launch_audit.load_audit", side_effect=load_twice), \
+             mock.patch("pkg.parity.parity_launch_audit.refresh_report") as refresh:
+            with self.assertRaises(BadRequest):
+                self.Handler()._api_post_api_v2_launch_audit_refresh({"group": key})
+        refresh.assert_not_called()
+
     def test_a_missing_group_key_is_a_bad_request(self):
         from api_errors import BadRequest
 

@@ -2,8 +2,8 @@
 //! downloader (`pkg/parity/parity_metadata_providers.py`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, OnceLock};
 
 use openbox_platform::contained_path;
 use openbox_runtime::media_probe::MEDIA_PATH_FIELDS;
@@ -108,10 +108,18 @@ pub fn platform_equivalent(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
-    if normalize_platform(left) == normalize_platform(right) {
+    let l = normalize_platform(left);
+    let r = normalize_platform(right);
+    if l == r {
         return true;
     }
-    normalize_platform(platform_alias(left)) == normalize_platform(right)
+    // Apply the alias table to *both* sides. Running it on `left` only made the
+    // relation asymmetric: `("SNES", "Super Nintendo Entertainment System")` was
+    // true while the reversed call was false, so candidate scores were penalised
+    // depending on which order the two platforms arrived in (RH-168).
+    let l_alias = normalize_platform(platform_alias(left));
+    let r_alias = normalize_platform(platform_alias(right));
+    l_alias == r || l == r_alias || l_alias == r_alias
 }
 
 pub fn title_similarity(left: &str, right: &str) -> f64 {
@@ -266,6 +274,14 @@ pub fn provider_priority(state: &Value) -> Vec<String> {
             priority.push((*key).to_owned());
         }
     }
+    // Enabled metadata plugins are providers too. They used to appear only when
+    // the user had hand-written a `plugin:<id>` entry into
+    // `metadata_provider_priority` (RH-168).
+    for key in enabled_plugin_provider_ids() {
+        if !priority.iter().any(|p| p == &key) {
+            priority.push(key);
+        }
+    }
     if settings
         .and_then(|s| s.get("plugin_metadata_priority"))
         .and_then(Value::as_bool)
@@ -373,6 +389,54 @@ fn search_launchbox(database_path: &Path, game: &Value, limit: usize) -> Vec<Val
     out
 }
 
+/// Hook that lets `plugin:<id>` providers participate in provider search.
+///
+/// `openbox-plugins` depends on this crate, so this crate cannot call it
+/// directly. The app installs a bridge once at boot
+/// (`openbox_plugins::providers::install_metadata_provider_bridge`) and every
+/// `plugin:<id>` key is then dispatched through it (RH-168).
+pub struct PluginProviderBridge {
+    /// `plugin:<id>` keys for every enabled plugin with the metadata capability.
+    pub enabled_ids: fn() -> Vec<String>,
+    /// Run one plugin provider's metadata search.
+    pub search: fn(state: &Value, plugin_id: &str, game: &Value, limit: usize) -> Vec<Value>,
+}
+
+static PLUGIN_PROVIDER_BRIDGE: OnceLock<PluginProviderBridge> = OnceLock::new();
+
+/// Install the plugin provider bridge. Only the first call takes effect.
+pub fn install_plugin_provider_bridge(bridge: PluginProviderBridge) {
+    let _ = PLUGIN_PROVIDER_BRIDGE.set(bridge);
+}
+
+fn plugin_provider_bridge() -> Option<&'static PluginProviderBridge> {
+    PLUGIN_PROVIDER_BRIDGE.get()
+}
+
+/// Enabled metadata plugins, or empty when no bridge is installed.
+fn enabled_plugin_provider_ids() -> Vec<String> {
+    plugin_provider_bridge()
+        .map(|bridge| (bridge.enabled_ids)())
+        .unwrap_or_default()
+}
+
+/// `<data_dir>/cache`, derived from the metadata database path.
+///
+/// Provider searches take an optional cache directory; passing `None` disabled
+/// caching entirely, so every metadata lookup re-hit the network (RH-168).
+fn provider_cache_dir(database_path: &Path) -> Option<PathBuf> {
+    // Only the real layout is used: `<data_dir>/metadata/launchbox.db`.
+    let metadata_dir = database_path.parent()?;
+    if metadata_dir.file_name()? != "metadata" {
+        return None;
+    }
+    let data_dir = metadata_dir.parent()?;
+    if !data_dir.is_dir() {
+        return None;
+    }
+    Some(data_dir.join("cache"))
+}
+
 pub fn search_all(
     state: &Value,
     database_path: &Path,
@@ -470,8 +534,14 @@ pub fn search_all(
                 }
             }
             "steamgriddb" => {
-                if steamgrid::is_configured()
-                    && let Ok(rows) = steamgrid::search_games(name, cap, None)
+                // `is_configured()` only checks for an API key. It ignored the
+                // user's `steamgrid_enabled` toggle and the 401/403 circuit
+                // breaker, and passed no cache dir, so every provider search hit
+                // the network (RH-168).
+                let sgdb_settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
+                let sgdb_cache = provider_cache_dir(database_path);
+                if steamgrid::provider_available(&sgdb_settings)
+                    && let Ok(rows) = steamgrid::search_games(name, cap, sgdb_cache.as_deref())
                 {
                     for row in rows {
                         let id = row
@@ -499,7 +569,16 @@ pub fn search_all(
                     }
                 }
             }
-            _ => {}
+            other => {
+                // `plugin:<id>` providers used to fall into `_ => {}` and were
+                // silently skipped even when they were configured first in the
+                // priority list (RH-168).
+                if let Some(plugin_id) = other.strip_prefix("plugin:")
+                    && let Some(bridge) = plugin_provider_bridge()
+                {
+                    collected.extend((bridge.search)(state, plugin_id, game, cap));
+                }
+            }
         }
     }
     rank_candidates(collected, name, platform, cap)
@@ -637,4 +716,57 @@ pub fn download_candidate_media(
     let (max_bytes, expected) = download_limits(kind);
     download_file_sync(&safe, &dest, expected, max_bytes, 30, &[])?;
     Ok(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RH-168: the alias table used to be applied to `left` only, so the relation
+    // was asymmetric and candidate scores depended on argument order.
+    #[test]
+    fn platform_equivalence_is_symmetric() {
+        for (left, right) in [
+            ("SNES", "Super Nintendo Entertainment System"),
+            ("Genesis", "Sega Genesis"),
+            ("N64", "Nintendo 64"),
+            ("PSX", "PlayStation"),
+        ] {
+            assert_eq!(
+                platform_equivalent(left, right),
+                platform_equivalent(right, left),
+                "platform_equivalent({left:?}, {right:?}) must be symmetric"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_equivalence_still_rejects_unrelated_platforms() {
+        assert!(!platform_equivalent("SNES", "Sega Genesis"));
+        assert!(!platform_equivalent("", "SNES"));
+        assert!(!platform_equivalent("SNES", ""));
+        assert!(platform_equivalent("SNES", "snes"));
+    }
+
+    // RH-168: without a registered bridge `plugin:<id>` keys must simply produce
+    // no candidates instead of panicking or aborting provider search.
+    #[test]
+    fn plugin_providers_are_skipped_without_a_bridge() {
+        let state = json!({"settings": {}});
+        let game = json!({"name": "Anything", "platform": "PC"});
+        let out = search_all(
+            &state,
+            Path::new("/nonexistent-launchbox.db"),
+            &game,
+            Some(&["plugin:missing".to_owned()]),
+            5,
+        );
+        assert!(out.is_empty());
+        // The priority list never invents plugin keys on its own.
+        assert!(
+            provider_priority(&state)
+                .iter()
+                .all(|k| !k.starts_with("plugin:"))
+        );
+    }
 }

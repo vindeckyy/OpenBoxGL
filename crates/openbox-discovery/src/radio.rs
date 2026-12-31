@@ -7,6 +7,7 @@ use jiff::civil::{Date, DateTime};
 use serde_json::{Map, Value, json};
 
 use crate::constellation::{kind_weight, platform_family};
+use crate::party::path_usable;
 use crate::picker::estimated_minutes_for_genre;
 
 pub const RADIO_PLAYLIST_NAME: &str = "Backlog Radio";
@@ -71,10 +72,19 @@ fn day_ordinal(ts: Timestamp) -> i64 {
 }
 
 fn nonneg(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0).max(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0).max(0.0),
+    // `"NaN"`/`"inf"`/`"-inf"` all parse as `f64`. A single `inf` in a play
+    // history makes `seconds / max_genre_seconds` become `inf / inf = NaN`,
+    // which poisons every candidate score and can panic `sort_by` (RH-161).
+    // Non-finite input is treated as "no data".
+    let parsed = match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,
+    };
+    if parsed.is_finite() {
+        parsed.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -146,9 +156,7 @@ pub fn eligible(game: &Value) -> bool {
     {
         return false;
     }
-    if game.get("path_exists") == Some(&Value::Bool(false))
-        && game.get("store_installed") == Some(&Value::Bool(false))
-    {
+    if !path_usable(game) {
         return false;
     }
     !is_completed(game)
@@ -263,11 +271,7 @@ fn recently_loved(
             .map(|(_, k)| k)
             .collect();
     }
-    pool.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    pool.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     pool.into_iter()
         .take(LOVED_FALLBACK_LIMIT)
         .map(|(_, k)| k)
@@ -571,10 +575,9 @@ fn score_candidates<'a>(
         });
     }
     out.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.key.cmp(&b.key))
+        // `total_cmp` keeps the score ordering total even if a non-finite
+        // value reaches a candidate score (RH-161).
+        b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key))
     });
     out
 }
@@ -706,8 +709,7 @@ fn fallback_picks(
         let pb = (nonneg(b.get("play_count")) as i64) > 0;
         let da = days_since_added(a, now).unwrap_or(-1);
         let db = days_since_added(b, now).unwrap_or(-1);
-        rb.partial_cmp(&ra)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        rb.total_cmp(&ra)
             .then_with(|| pa.cmp(&pb))
             .then_with(|| db.cmp(&da))
             .then_with(|| game_key(a).cmp(&game_key(b)))

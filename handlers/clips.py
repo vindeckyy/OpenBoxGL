@@ -172,6 +172,30 @@ def _capture_screenshot_clip(stable_id):
         return None
 
 
+def _discard_unrecorded_clip(path):
+    """Delete a clip this request copied but could not record in state.
+
+    The copy happens before the transaction, so a failed write used to leave an
+    orphan in media/clips/ that nothing ever referenced or pruned. A path that
+    some game already references is left alone: the transaction may have
+    committed and failed afterwards.
+    """
+    try:
+        state = load_state_view()
+        for game in state.get("games") or []:
+            if not isinstance(game, dict):
+                continue
+            for item in game.get("clips") or []:
+                if isinstance(item, dict) and str(item.get("path") or "") == path:
+                    return
+    except Exception:  # noqa: BLE001 - never mask the original failure
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _public_clip(value):
     if not isinstance(value, dict):
         return None
@@ -268,7 +292,11 @@ def capture_clip(handler, payload):
     try:
         committed = transact_state(mutate)[1]
     except (IndexError, ValueError, TypeError) as error:
+        _discard_unrecorded_clip(clip_path)
         raise BadRequest("Game disappeared while saving the clip.", code="GAME_NOT_FOUND") from error
+    except Exception:
+        _discard_unrecorded_clip(clip_path)
+        raise
     bump_media_epoch()
     handler.send_json(200, {
         "game_id": stable_id,

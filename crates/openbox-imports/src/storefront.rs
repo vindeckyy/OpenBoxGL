@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use openbox_core::ApiError;
-use openbox_platform::{join_command, which};
+use openbox_platform::{flatpak_app_installed, join_command, which};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -243,12 +243,21 @@ pub fn catalog_heroic(home: Option<&Path>) -> Result<Vec<Value>, ApiError> {
         for g in installed_list {
             let app_id = g.get("heroic_app_id").and_then(Value::as_str).unwrap_or("");
             let launch = g.get("launch").and_then(Value::as_str).unwrap_or("");
+            let source = g.get("source").and_then(Value::as_str).unwrap_or("");
+            let runner = match source {
+                "GOG" => "gog",
+                "Amazon" => "nile",
+                "Xbox" => "xbox",
+                _ => "legendary",
+            };
             catalog.push(json!({
                 "id": app_id,
                 "name": g.get("name").and_then(Value::as_str).unwrap_or(""),
-                "source": g.get("source").and_then(Value::as_str).unwrap_or(""),
+                "source": source,
                 "installed": true,
-                "install_uri": launch.replace("{heroic_app_id}", app_id),
+                // A URI, not the launcher's shell command: `install_uri` is opened
+                // with the URL handler, and the old value was `xdg-open ...`.
+                "install_uri": format!("heroic://launch/{runner}/{app_id}"),
                 "path": g.get("path").and_then(Value::as_str).unwrap_or(""),
                 "launch": launch,
                 "heroic_app_id": app_id,
@@ -263,6 +272,14 @@ pub fn catalog_lutris(home: Option<&Path>) -> Result<Vec<Value>, ApiError> {
     let command = if let Some(bin) = which("lutris") {
         vec![bin.to_string_lossy().into_owned()]
     } else if let Some(fp) = which("flatpak") {
+        // `flatpak` being on PATH says nothing about Lutris being installed: the
+        // fallback used to run on every host that has Flatpak (Steam Deck
+        // included) and failed with a CalledProcessError when the app was absent.
+        if !flatpak_app_installed("net.lutris.Lutris") {
+            return Err(ApiError::not_found(
+                "Lutris is not installed, and the Lutris Flatpak is not installed either.",
+            ));
+        }
         vec![
             fp.to_string_lossy().into_owned(),
             "run".into(),
@@ -324,7 +341,11 @@ pub fn catalog_lutris(home: Option<&Path>) -> Result<Vec<Value>, ApiError> {
         let launch = inst
             .and_then(|g| g.get("launch").and_then(Value::as_str))
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("{} lutris:rungameid/{game_id}", command.join(" ")));
+            .unwrap_or_else(|| {
+                let mut argv = command.clone();
+                argv.push(format!("lutris:rungameid/{game_id}"));
+                join_command(&argv)
+            });
         let install_dir = inst
             .and_then(|g| g.get("install_dir").and_then(Value::as_str))
             .unwrap_or("");

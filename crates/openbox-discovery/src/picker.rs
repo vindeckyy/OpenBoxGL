@@ -7,6 +7,8 @@ use jiff::civil::{Date, DateTime};
 use rand::Rng;
 use serde_json::{Map, Value, json};
 
+use crate::party::path_usable_fields;
+
 pub const VALID_MOODS: &[&str] = &["any", "action", "chill", "story", "retro", "party"];
 pub const VALID_FAMILIARITIES: &[&str] = &["any", "new", "favorite"];
 pub const VALID_SCOPES: &[&str] = &["all", "platform", "playlist"];
@@ -233,6 +235,29 @@ fn int_val(v: Option<&Value>, default: i64) -> i64 {
     }
 }
 
+/// Extract the four-digit release year the way `query::game_year` does.
+///
+/// Plain `int_val` is wrong here: it parses the ISO release date
+/// `"2024-05-01"` as `0`, so `year < 2001` treated brand-new games (and
+/// undated ones) as retro (RH-172).
+fn game_year(v: Option<&Value>) -> Option<i64> {
+    let raw = match v {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => return None,
+    };
+    let start = raw.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = raw[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(4)
+        .collect();
+    if digits.len() != 4 {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
 #[inline]
 fn float_val(v: Option<&Value>, default: f64) -> f64 {
     match v {
@@ -377,9 +402,7 @@ where
         {
             continue;
         }
-        if g.get("path_exists") == Some(&Value::Bool(false))
-            && g.get("store_installed") == Some(&Value::Bool(false))
-        {
+        if !path_usable_fields(g.get("path_exists"), g.get("store_installed")) {
             continue;
         }
         let max_players = if players > 1 || mood == "party" {
@@ -397,9 +420,11 @@ where
         let genre = g.get("genre").and_then(Value::as_str).unwrap_or("");
         let is_mood_match = mood_matches(genre, mood);
         if mood == "retro" {
-            let year = int_val(g.get("year"), 0);
-            if year >= 2001 {
-                continue;
+            // Undated games (`year: None`) must not qualify: an unknown year
+            // is not evidence of a retro release (RH-172).
+            match game_year(g.get("year")) {
+                Some(year) if (1..=2000).contains(&year) => {}
+                _ => continue,
             }
         } else if mood != "any" && mood != "party" && !is_mood_match {
             continue;

@@ -49,21 +49,40 @@ fn parse_bool(value: &str) -> bool {
     )
 }
 
+/// Resolve one gamelist path against the gamelist's own folder.
+///
+/// ES-DE writes absolute paths, `./`-relative ones, and bare relative ones
+/// (`../downloaded_media/cover.png`, `SubDir/game.sfc`). Only the `./` form used to
+/// be resolved, so everything else stayed relative to the server's working
+/// directory: the media never matched and a ROM row pointed at nothing. A
+/// drive-letter or UNC prefix is absolute on its own and is left alone.
 fn source_path(value: &str, parent: Option<&Path>) -> String {
     let raw = value.trim().replace('\\', "/");
     if raw.is_empty() {
         return String::new();
     }
-    if let Some(rest) = raw.strip_prefix("./")
-        && let Some(p) = parent
-    {
-        let joined = p.join(rest);
-        return fs::canonicalize(&joined)
-            .unwrap_or_else(|_| resolve_non_strict(&joined))
-            .to_string_lossy()
-            .into_owned();
+    let absolute = Path::new(&raw).is_absolute() || windows_prefix(&raw);
+    if absolute || raw.starts_with('~') {
+        return expand_user(Path::new(&raw)).to_string_lossy().into_owned();
     }
-    expand_user(Path::new(&raw)).to_string_lossy().into_owned()
+    let Some(p) = parent else {
+        return expand_user(Path::new(&raw)).to_string_lossy().into_owned();
+    };
+    let joined = p.join(&raw);
+    fs::canonicalize(&joined)
+        .unwrap_or_else(|_| resolve_non_strict(&joined))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Read at most `MAX_XML_BYTES + 1` bytes, so an unbounded special file cannot
+/// exhaust memory before the size check runs.
+fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    file.take(MAX_XML_BYTES as u64 + 1).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 fn canonical_json_digest(val: &Value) -> String {
@@ -96,16 +115,28 @@ fn windows_prefix(text: &str) -> bool {
         || text.starts_with("//")
 }
 
-fn path_key(raw: &str) -> String {
+/// Normalize a path for comparison without changing its case.
+fn path_text(raw: &str) -> String {
     let text = raw.trim().replace('\\', "/");
     if text.is_empty() {
         return String::new();
     }
-    let norm = resolve_non_strict(Path::new(&text))
+    resolve_non_strict(Path::new(&text))
         .to_string_lossy()
-        .replace('\\', "/");
-    let windows = windows_prefix(&norm);
-    if windows { norm.to_lowercase() } else { norm }
+        .replace('\\', "/")
+}
+
+/// Comparison key for a path. Windows paths are case-insensitive, so they fold to ASCII
+/// lower case; `to_ascii_lowercase` (not `to_lowercase`) keeps the byte length identical
+/// to [`path_text`], which lets callers slice an original-case suffix by an offset taken
+/// from the key.
+fn path_key(raw: &str) -> String {
+    let norm = path_text(raw);
+    if windows_prefix(&norm) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
 }
 
 pub fn parse_gamelist_bytes(
@@ -252,11 +283,13 @@ pub fn parse_gamelist_bytes(
                         "max_players",
                         fields.get("players").cloned().unwrap_or_default(),
                     );
-                    if parse_bool(fields.get("favorite").map(String::as_str).unwrap_or("")) {
-                        entry.insert("favorite".into(), Value::Bool(true));
-                    }
-                    if parse_bool(fields.get("hidden").map(String::as_str).unwrap_or("")) {
-                        entry.insert("hidden".into(), Value::Bool(true));
+                    // A stated `false` is information: `overwrite_fields` lists both
+                    // flags as overridable, and dropping the false here meant a flag
+                    // could be set from ES-DE but never cleared.
+                    for flag in ["favorite", "hidden"] {
+                        if let Some(raw) = fields.get(flag) {
+                            entry.insert(flag.to_owned(), Value::Bool(parse_bool(raw)));
+                        }
                     }
                     let source_id = fields.get("id").cloned().unwrap_or_default();
                     put(&mut entry, "esde_source_id", source_id.clone());
@@ -281,8 +314,15 @@ pub fn parse_gamelist_bytes(
                     if let Some(r_str) = fields.get("rating")
                         && let Ok(r) = r_str.parse::<f64>()
                         && r != 0.0
+                        && r.is_finite()
                     {
-                        entry.insert("rating".into(), json!(if r <= 1.0 { r * 5.0 } else { r }));
+                        // ES-DE's scale is 0..1 (rescaled to OpenBox's 0..5) or already
+                        // 0..5; anything else -- a negative score, NaN, inf -- is dropped
+                        // rather than written into the library as a non-JSON number.
+                        let scaled = if r <= 1.0 { r * 5.0 } else { r };
+                        if scaled > 0.0 && scaled <= 5.0 {
+                            entry.insert("rating".into(), json!((scaled * 100.0).round() / 100.0));
+                        }
                     }
                     let ident = if !source_id.is_empty() {
                         format!("esde:{source_id}")
@@ -337,18 +377,27 @@ pub fn parse_gamelist(path: &Path) -> Result<Value, ApiError> {
         ))
         .with_code("ESDE_INVALID_SOURCE"));
     }
-    let data = fs::read(&expanded).map_err(|e| {
+    // `st_size` is a hint, not a bound: a FIFO or a file that grows between the
+    // stat and the read reports a small size and then reads forever.
+    let data = read_bounded(&expanded).map_err(|e| {
         ApiError::bad_request(format!(
             "Could not read ES-DE XML {}: {e}",
             expanded.display()
         ))
         .with_code("ESDE_INVALID_SOURCE")
     })?;
+    if data.len() > MAX_XML_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "ES-DE XML is too large (limit is {MAX_XML_BYTES} bytes)."
+        ))
+        .with_code("ESDE_INVALID_SOURCE"));
+    }
     parse_gamelist_bytes(&data, &expanded.to_string_lossy(), expanded.parent())
 }
 
 fn map_path(value: &str, options: &Value) -> String {
     let candidate = value.trim();
+    let cand_text = path_text(candidate);
     let cand_key = path_key(candidate);
     let mut mappings: Vec<(String, String)> = Vec::new();
     match options.get("path_mappings") {
@@ -388,7 +437,14 @@ fn map_path(value: &str, options: &Value) -> String {
             return dst_norm;
         }
         if cand_key.starts_with(&format!("{src_key}/")) {
-            let suffix = cand_key[src_key.len()..].trim_start_matches('/');
+            // Slice the suffix from the original-case text, not the fold-case key:
+            // `C:/Roms/SNES/Chrono Trigger.sfc` used to become
+            // `/games/snes/chrono trigger.sfc`, which no case-sensitive filesystem has.
+            // `path_key` folds ASCII only, so the offset is valid in `cand_text` too.
+            let suffix = cand_text
+                .get(src_key.len()..)
+                .unwrap_or("")
+                .trim_start_matches('/');
             return format!("{dst_norm}/{suffix}");
         }
     }
@@ -435,6 +491,44 @@ fn is_empty_val(v: Option<&Value>) -> bool {
         Some(Value::Array(a)) => a.is_empty(),
         _ => false,
     }
+}
+
+fn imported_id(game: &Map<String, Value>) -> Option<&str> {
+    game.get("esde_source_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Union of the stored identities on both sides, sorted and deduplicated.
+///
+/// The merge loop skips the identity fields entirely, so a game that matched by
+/// path never learned it came from ES-DE. The next import after a path move then
+/// had nothing to match and added a duplicate row.
+fn merged_identities(
+    target: Option<&Map<String, Value>>,
+    imported: &Map<String, Value>,
+) -> Vec<String> {
+    let mut values: BTreeSet<String> = BTreeSet::new();
+    for side in [target, Some(imported)].into_iter().flatten() {
+        if let Some(list) = side.get("source_identities").and_then(Value::as_array) {
+            for item in list {
+                if let Some(text) = item.as_str() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        values.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(primary) = side.get("source_identity").and_then(Value::as_str) {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                values.insert(trimmed.to_owned());
+            }
+        }
+    }
+    values.into_iter().collect()
 }
 
 pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Value {
@@ -603,11 +697,18 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         let mut changes = Map::new();
         let mut review: BTreeSet<String> = BTreeSet::new();
         for (field, value) in &game {
+            let explicit_flag =
+                matches!(field.as_str(), "favorite" | "hidden") && value.is_boolean();
             if matches!(
                 field.as_str(),
                 "source" | "source_identity" | "source_identities" | "esde_source_id"
-            ) || is_empty_val(Some(value))
+            ) || (!explicit_flag && is_empty_val(Some(value)))
             {
+                continue;
+            }
+            // A flag the XML states as `false` has nothing to clear when the game
+            // does not carry it.
+            if explicit_flag && value == &Value::Bool(false) && is_empty_val(target.get(field)) {
                 continue;
             }
             if target.get(field) == Some(value) {
@@ -618,6 +719,34 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
                 continue;
             }
             changes.insert(field.clone(), value.clone());
+        }
+        let union = merged_identities(target.as_object(), &game);
+        let mut stored: Vec<String> = target
+            .get("source_identities")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|text| text.trim().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        stored.sort();
+        if !union.is_empty() && union != stored {
+            changes.insert("source_identities".into(), json!(union));
+        }
+        if let Some(esde_id) = imported_id(&game)
+            && target.get("esde_source_id").and_then(Value::as_str) != Some(esde_id)
+        {
+            changes.insert("esde_source_id".into(), Value::String(esde_id.to_owned()));
+        }
+        // Keep a game's primary identity (steam:, heroic:, ...): only fill it in
+        // when the merge target has none.
+        if is_empty_val(target.get("source_identity"))
+            && let Some(primary) = game.get("source_identity").cloned()
+            && !is_empty_val(Some(&primary))
+        {
+            changes.insert("source_identity".into(), primary);
         }
         merged += 1;
         let target_id = target
@@ -779,6 +908,33 @@ pub fn apply_import_plan(
                 .with_code("ESDE_STALE_PLAN"),
         );
     }
+    if source.is_none()
+        && let Some(expected_excl) = canonical.get("exclusions_digest").and_then(Value::as_str)
+    {
+        // Without a source the plan cannot be rebuilt, so the one input that can
+        // still have moved -- the library's import exclusions -- is checked here.
+        // Otherwise a game the user excluded after the preview was imported anyway.
+        let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
+        let plan_options = canonical
+            .get("options")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let current_exclusions = plan_options
+            .get("import_exclusions")
+            .and_then(Value::as_array)
+            .or_else(|| plan_options.get("exclusions").and_then(Value::as_array))
+            .or_else(|| options.get("import_exclusions").and_then(Value::as_array))
+            .or_else(|| options.get("exclusions").and_then(Value::as_array))
+            .or_else(|| settings.get("import_exclusions").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        if canonical_json_digest(&Value::Array(current_exclusions)) != expected_excl {
+            return Err(ApiError::conflict(
+                "OpenBox import exclusions changed since the ES-DE preview; review it again.",
+            )
+            .with_code("ESDE_STALE_PLAN"));
+        }
+    }
     let current_games = state
         .get("games")
         .and_then(Value::as_array)
@@ -815,29 +971,28 @@ pub fn apply_import_plan(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let source_id = op.get("source_id").and_then(Value::as_str).unwrap_or("");
-                let pos = result_games
-                    .iter()
-                    .position(|g| {
-                        (!target_id.is_empty()
-                            && (g.get("game_id").and_then(Value::as_str) == Some(target_id)
-                                || g.get("id")
-                                    .map(|v| v.to_string().trim_matches('"').to_owned())
-                                    .as_deref()
-                                    == Some(target_id)))
-                            || (!source_id.is_empty()
-                                && g.get("source_identity").and_then(Value::as_str)
-                                    == Some(source_id))
+                // One pass per identity: checking both in the same loop let an
+                // earlier game that merely matched ``source_id`` win over the
+                // explicitly targeted ``target_game_id``. A targeted game that is
+                // gone is a stale plan, never a licence to merge elsewhere.
+                let pos = if !target_id.is_empty() {
+                    result_games.iter().position(|g| {
+                        g.get("game_id").and_then(Value::as_str) == Some(target_id)
+                            || g.get("id")
+                                .map(|v| v.to_string().trim_matches('"').to_owned())
+                                .as_deref()
+                                == Some(target_id)
                     })
-                    .or_else(|| {
-                        if target_id.is_empty() {
-                            op.get("target_index")
-                                .and_then(Value::as_u64)
-                                .map(|i| i as usize)
-                                .filter(|&i| i < result_games.len())
-                        } else {
-                            None
-                        }
-                    });
+                } else if !source_id.is_empty() {
+                    result_games.iter().position(|g| {
+                        g.get("source_identity").and_then(Value::as_str) == Some(source_id)
+                    })
+                } else {
+                    op.get("target_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| i as usize)
+                        .filter(|&i| i < result_games.len())
+                };
                 let Some(idx) = pos else {
                     return Err(ApiError::conflict(
                         "An ES-DE merge target changed since the preview.",
@@ -883,6 +1038,71 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A minimal gamelist row, for the planner tests below.
+    fn parsed_row(id: &str, path: &str) -> Value {
+        json!({
+            "games": [{
+                "name": "Quake",
+                "path": path,
+                "esde_source_id": id,
+                "source": "ES-DE",
+                "source_identity": format!("esde:{id}"),
+                "source_identities": [format!("esde:{id}")],
+            }],
+            "skipped": 0,
+            "errors": [],
+        })
+    }
+
+    #[test]
+    fn merge_carries_the_esde_identity_without_dropping_existing_ones() {
+        // PP-154: the merge loop skipped the identity fields, so a game matched by
+        // path never learned its `esde:` identity and the next import duplicated it.
+        let state = json!({"games": [{
+            "game_id": "g1",
+            "name": "Quake",
+            "path": "/roms/quake.zip",
+            "source_identity": "steam:2200",
+            "source_identities": ["steam:2200"],
+        }], "settings": {}});
+        let plan = build_import_plan(&parsed_row("q1", "/roms/quake.zip"), &state, &json!({}));
+        let op = plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["action"] == "merge")
+            .expect("a merge operation");
+        assert_eq!(op["changes"]["esde_source_id"], json!("q1"));
+        assert_eq!(
+            op["changes"]["source_identities"],
+            json!(["esde:q1", "steam:2200"])
+        );
+        // The primary identity belongs to the store the game came from.
+        assert!(op["changes"].get("source_identity").is_none());
+    }
+
+    #[test]
+    fn explicit_false_flag_clears_when_overwritable() {
+        // PP-156: `<favorite>false</favorite>` was dropped by the empty-value
+        // filter, so `overwrite_fields=["favorite"]` could never clear a flag.
+        let mut parsed = parsed_row("q1", "/roms/quake.zip");
+        parsed["games"][0]["favorite"] = json!(false);
+        let state = json!({"games": [{
+            "game_id": "g1",
+            "name": "Quake",
+            "path": "/roms/quake.zip",
+            "favorite": true,
+        }], "settings": {}});
+        let plan = build_import_plan(&parsed, &state, &json!({"overwrite_fields": ["favorite"]}));
+        let op = plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["action"] == "merge")
+            .expect("a merge operation");
+        assert_eq!(op["changes"]["favorite"], json!(false));
+    }
+
     #[test]
     fn windows_prefix_never_slices_inside_a_multibyte_character() {
         // Each of these used to panic with `byte index 3 is not a char boundary`.
@@ -906,6 +1126,33 @@ mod tests {
                 .to_lowercase()
                 .ends_with("c:/roms/pokémon/日本.sfc")
         );
+    }
+
+    #[test]
+    fn map_path_keeps_the_original_case_of_a_windows_path_suffix() {
+        // RH-145: the suffix was sliced from the lower-cased comparison key, so
+        // `D:/Roms/SNES/Chrono Trigger.sfc` became `/games/snes/chrono trigger.sfc` and
+        // no case-sensitive filesystem had it.
+        let opts = json!({"path_mappings": {"D:/Roms": "/games"}});
+        assert_eq!(
+            map_path("D:/Roms/SNES/Chrono Trigger.sfc", &opts),
+            "/games/SNES/Chrono Trigger.sfc"
+        );
+        // Case-insensitive *matching* only applies while the path still looks like a
+        // Windows path after normalization; on a POSIX host `resolve_non_strict` anchors
+        // `d:/roms` under the working directory, so the drive prefix is gone before the
+        // mapping is applied. That behaviour is Windows-only by construction.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                map_path("d:/roms/SNES/Chrono Trigger.sfc", &opts),
+                "/games/SNES/Chrono Trigger.sfc"
+            );
+            assert_eq!(
+                map_path("D:/ROMS/SNES/Chrono Trigger.sfc", &opts),
+                "/games/SNES/Chrono Trigger.sfc"
+            );
+        }
     }
 
     #[test]

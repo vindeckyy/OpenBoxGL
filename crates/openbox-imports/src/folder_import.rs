@@ -204,6 +204,66 @@ fn write_m3u_playlist(
     None
 }
 
+/// Resolve one M3U/CUE reference against the sheet's folder.
+///
+/// Relative *and* absolute references are canonicalized. An absolute one used to
+/// be returned verbatim while the scan compares resolved paths, so on macOS
+/// (`/var` -> `/private/var`) or a symlinked ROM folder the sheet's target never
+/// matched and every disc it named imported a second time.
+///
+/// A sheet authored on Windows names its targets with `\`, which POSIX keeps as
+/// a literal character rather than a separator. The translated spelling is used
+/// when the literal one names nothing, so a file that really contains a
+/// backslash still wins.
+fn sheet_reference(parent: &Path, raw: &str) -> PathBuf {
+    let literal = parent.join(raw);
+    if !cfg!(windows) && raw.contains('\\') && !literal.exists() {
+        return canonical_or_resolve(&parent.join(raw.replace('\\', "/")));
+    }
+    canonical_or_resolve(&literal)
+}
+
+fn canonical_or_resolve(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| resolve_non_strict(path))
+}
+
+/// Write `<base>.m3u` into `directory` under a name no other file uses.
+///
+/// The Setup Center commits multi-disc playlists straight into the generated
+/// directory, so a playlist the user already has -- or a second game in the same
+/// commit with the same base name -- must not be overwritten: `Game (2).m3u` is
+/// used instead. Returns the written path.
+pub fn write_unique_m3u(discs: &[PathBuf], base: &str, directory: &Path) -> Option<PathBuf> {
+    if fs::create_dir_all(directory).is_err() {
+        return None;
+    }
+    let stem = {
+        let cleaned: String = base
+            .chars()
+            .map(|c| if "/\\:*?\"<>|".contains(c) { ' ' } else { c })
+            .collect();
+        let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+        if trimmed.is_empty() {
+            "playlist".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    for index in 1..1000 {
+        let name = if index == 1 {
+            format!("{stem}.m3u")
+        } else {
+            format!("{stem} ({index}).m3u")
+        };
+        let candidate = directory.join(name);
+        if candidate.exists() {
+            continue;
+        }
+        return generate_m3u(discs, &candidate).ok();
+    }
+    None
+}
+
 pub fn parse_m3u(m3u_path: &Path) -> Vec<PathBuf> {
     let Ok(content) = fs::read_to_string(m3u_path) else {
         return Vec::new();
@@ -215,14 +275,7 @@ pub fn parse_m3u(m3u_path: &Path) -> Vec<PathBuf> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let lp = PathBuf::from(trimmed);
-        let target = if lp.is_absolute() {
-            lp
-        } else {
-            fs::canonicalize(parent.join(&lp))
-                .unwrap_or_else(|_| resolve_non_strict(&parent.join(&lp)))
-        };
-        entries.push(target);
+        entries.push(sheet_reference(parent, trimmed));
     }
     entries
 }
@@ -239,14 +292,7 @@ pub fn parse_cue(cue_path: &Path) -> Vec<PathBuf> {
             if filename.is_empty() {
                 continue;
             }
-            let fp = PathBuf::from(filename);
-            let target = if fp.is_absolute() {
-                fp
-            } else {
-                fs::canonicalize(parent.join(&fp))
-                    .unwrap_or_else(|_| resolve_non_strict(&parent.join(&fp)))
-            };
-            entries.push(target);
+            entries.push(sheet_reference(parent, filename));
         }
     }
     entries
@@ -271,7 +317,7 @@ fn disc_match_start(stem: &str) -> Option<usize> {
     None
 }
 
-fn disc_base(path: &Path) -> String {
+pub fn disc_base(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let cleaned = match disc_match_start(stem) {
         Some(idx) => stem[..idx].trim_matches(|c: char| " ._-\t".contains(c)),
@@ -333,7 +379,11 @@ pub fn group_multi_disc(paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
     result
 }
 
-fn scan_directory(folder: &Path, extensions: &HashSet<String>) -> Result<Vec<PathBuf>, ApiError> {
+fn scan_directory(
+    folder: &Path,
+    extensions: &HashSet<String>,
+    recursive: bool,
+) -> Result<Vec<PathBuf>, ApiError> {
     if !folder.is_dir() {
         return Err(ApiError::bad_request(format!(
             "Folder does not exist: {}",
@@ -377,6 +427,11 @@ fn scan_directory(folder: &Path, extensions: &HashSet<String>) -> Result<Vec<Pat
                 continue;
             };
             if ft.is_dir() {
+                // `recursive == false` is "Top level only": the Setup Center asks
+                // and sends the answer, so a subfolder must not be queued at all.
+                if !recursive {
+                    continue;
+                }
                 let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if seen_dirs.insert(real) {
                     queue.push_back(path);
@@ -531,11 +586,12 @@ pub fn import_multi_platform(
     write_m3u: bool,
     m3u_dir: Option<&Path>,
     data_dir: &Path,
+    recursive: bool,
 ) -> Result<Vec<Value>, ApiError> {
     let root = expand_user(Path::new(folder));
     let exts = extensions_set(adapters);
     let plat_map = platform_by_extension(adapters);
-    let found = scan_directory(&root, &exts)?;
+    let found = scan_directory(&root, &exts, recursive)?;
 
     let mut referenced: HashSet<String> = HashSet::new();
     let mut sheet_targets: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
@@ -656,7 +712,7 @@ pub fn import_with_emulator_choice(
     chosen: &serde_json::Map<String, Value>,
     data_dir: &Path,
 ) -> Result<(Vec<Value>, RecommendationsMap), ApiError> {
-    let candidates = import_multi_platform(folder, adapters, true, None, data_dir)?;
+    let candidates = import_multi_platform(folder, adapters, true, None, data_dir, true)?;
     let now = jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
@@ -696,15 +752,31 @@ pub fn import_with_emulator_choice(
     Ok((additions, recommendations))
 }
 
-pub fn import_scummvm(home: Option<&Path>) -> Vec<Value> {
+/// Import ScummVM's configured games.
+///
+/// `custom` is the folder (or `scummvm.ini`) the Setup Center prompts for; it is
+/// tried first, because a portable install keeps its ini wherever the user likes.
+pub fn import_scummvm(home: Option<&Path>, custom: Option<&Path>) -> Vec<Value> {
     let home = home
         .map(Path::to_path_buf)
         .or_else(home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let ini_paths = [
-        home.join(".config/scummvm/scummvm.ini"),
-        home.join(".var/app/org.scummvm.ScummVM/config/scummvm/scummvm.ini"),
-    ];
+    let mut ini_paths: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = custom {
+        let expanded = expand_user(raw);
+        if expanded
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+        {
+            ini_paths.push(expanded);
+        } else {
+            ini_paths.push(expanded.join("scummvm.ini"));
+            ini_paths.push(expanded.join(".config/scummvm/scummvm.ini"));
+        }
+    }
+    ini_paths.push(home.join(".config/scummvm/scummvm.ini"));
+    ini_paths.push(home.join(".var/app/org.scummvm.ScummVM/config/scummvm/scummvm.ini"));
     let now = jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
@@ -747,7 +819,13 @@ pub fn import_scummvm(home: Option<&Path>) -> Vec<Value> {
                 "platform": "ScummVM",
                 "genre": "Adventure",
                 "path": path,
-                "launch": format!("scummvm {section}"),
+                // `join_command` quotes the target: a section name with a space or a
+                // quote used to split into several arguments (or inject `scummvm` flags).
+                "launch": join_command(&[
+                    "scummvm".to_owned(),
+                    "--".to_owned(),
+                    section.clone()
+                ]),
                 "source": "scummvm",
                 "scummvm_id": section,
                 "added_at": now,
@@ -775,6 +853,9 @@ fn read_sfo_title(param_sfo: &Path, fallback: &str) -> String {
     if data.len() < 20 || &data[0..4] != b"\x00PSF" {
         return fallback;
     }
+    // `STITLE` is the short/localised title Vita and PS3 SFOs fall back to; a manifest
+    // that only carries `STITLE` used to yield no name at all.
+    let mut short_title: Option<String> = None;
     let key_table = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
     let data_table = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
     let entry_count = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
@@ -801,7 +882,7 @@ fn read_sfo_title(param_sfo: &Path, fallback: &str) -> String {
         let kslice = &data[kstart..];
         let kend = kslice.iter().position(|&b| b == 0).unwrap_or(kslice.len());
         let key = String::from_utf8_lossy(&kslice[..kend]);
-        if key == "TITLE" && matches!(data_fmt, 0x0204 | 0x0402) {
+        if matches!(key.as_ref(), "TITLE" | "STITLE") && matches!(data_fmt, 0x0204 | 0x0402) {
             let dstart = data_table.saturating_add(data_offset);
             let dend = dstart.saturating_add(data_len).min(data.len());
             if dstart < dend {
@@ -810,14 +891,17 @@ fn read_sfo_title(param_sfo: &Path, fallback: &str) -> String {
                 let raw = String::from_utf8_lossy(&dslice[..dzero]);
                 // PS3/Vita SFOs embed newlines to wrap a long title; a game name
                 // is one line, and the line breaks reached the library verbatim.
-                let title = raw.replace(['\r', '\n'], " ").trim().to_owned();
-                if !title.is_empty() {
-                    return title;
+                let value = raw.replace(['\r', '\n'], " ").trim().to_owned();
+                if !value.is_empty() {
+                    if key == "TITLE" {
+                        return value;
+                    }
+                    short_title = Some(value);
                 }
             }
         }
     }
-    fallback
+    short_title.unwrap_or(fallback)
 }
 
 fn rpcs3_looks_like_path(text: &str) -> bool {
@@ -841,15 +925,68 @@ fn rpcs3_path_value(val: &Value) -> Option<String> {
     }
 }
 
-pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Value> {
+/// The `PARAM.SFO` of one RPCS3 game folder, or `None`.
+///
+/// An installed game (`dev_hdd0/game/<ID>`) keeps its manifest at the top of the
+/// folder, but an external *Blu-ray folder* dump -- the JB layout RPCS3 also
+/// registers in `games.yml` -- keeps it one level down in `PS3_GAME/`:
+/// `<dump>/PS3_GAME/PARAM.SFO`. Only probing `<dump>/PARAM.SFO` rejected every
+/// one of those dumps with "no PARAM.SFO found".
+fn rpcs3_sfo_path(folder: &Path) -> Option<PathBuf> {
+    [folder.join("PARAM.SFO"), folder.join("PS3_GAME/PARAM.SFO")]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Append every game folder directly under `root` (a `dev_hdd0/game` or a dump dir).
+fn rpcs3_scan_root(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(rd) = fs::read_dir(root) else {
+        errors.push(format!("{}: {}: not readable", root.display(), "directory"));
+        return found;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+    entries.sort();
+    for folder in entries {
+        if folder.is_dir() && rpcs3_sfo_path(&folder).is_some() {
+            found.push(folder);
+        }
+    }
+    found
+}
+
+pub fn import_rpcs3_hdd(
+    home: Option<&Path>,
+    errors: &mut Vec<String>,
+    custom: Option<&Path>,
+) -> Vec<Value> {
     let home = home
         .map(Path::to_path_buf)
         .or_else(home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = custom {
+        // The custom folder the Setup Center prompts for: a dump root, a
+        // `dev_hdd0/game` stand-in, or one game folder.
+        let expanded = expand_user(raw);
+        if expanded.is_dir() && rpcs3_sfo_path(&expanded).is_some() {
+            candidates.push(expanded);
+        } else if expanded.is_dir() {
+            candidates.extend(rpcs3_scan_root(&expanded, errors));
+        } else {
+            errors.push(format!(
+                "{}: not a PlayStation 3 game folder",
+                expanded.display()
+            ));
+        }
+    }
     for root in [
         home.join(".config/rpcs3/dev_hdd0/game"),
         home.join(".var/app/net.rpcs3.RPCS3/config/rpcs3/dev_hdd0/game"),
+        // rpcs3.net/faq: the macOS build keeps its data (games.yml, dev_hdd0) in
+        // ~/Library/Application Support/rpcs3 -- the same folder `detect_dependencies`
+        // already knows about for the firmware.
+        home.join("Library/Application Support/rpcs3/dev_hdd0/game"),
     ] {
         if !root.is_dir() {
             continue;
@@ -858,7 +995,7 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
             let mut entries: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
             entries.sort();
             for folder in entries {
-                if folder.is_dir() && folder.join("PARAM.SFO").is_file() {
+                if folder.is_dir() && rpcs3_sfo_path(&folder).is_some() {
                     candidates.push(folder);
                 }
             }
@@ -867,6 +1004,7 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
     for cfg in [
         home.join(".config/rpcs3"),
         home.join(".var/app/net.rpcs3.RPCS3/config/rpcs3"),
+        home.join("Library/Application Support/rpcs3"),
     ] {
         for fname in ["games.yml", "config.yml"] {
             let path = cfg.join(fname);
@@ -924,13 +1062,13 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
             continue;
         }
         let name = if expanded.is_dir() {
-            let sfo = expanded.join("PARAM.SFO");
-            if !sfo.is_file() {
+            let Some(sfo) = rpcs3_sfo_path(&expanded) else {
                 errors.push(format!("{}: no PARAM.SFO found", expanded.display()));
                 continue;
-            }
-            // RPCS3 keeps `PARAM.SFO` inside the game folder, so its parent *is*
-            // the game folder.
+            };
+            // The fallback is the game folder, never the manifest's own parent:
+            // an installed game keeps `PARAM.SFO` at the top of its folder, but a
+            // JB Blu-ray dump keeps it in `PS3_GAME/`.
             read_sfo_title(
                 &sfo,
                 expanded.file_name().and_then(|n| n.to_str()).unwrap_or(""),
@@ -963,7 +1101,9 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
             "platform": "PlayStation 3",
             "genre": "",
             "path": pstr,
-            "launch": format!("rpcs3 {pstr}"),
+            // A PS3 folder under `~/PS3 Games/` has a space in it; the unquoted form
+            // split the path into several arguments and never launched.
+            "launch": join_command(&["rpcs3".to_owned(), pstr.clone()]),
             "source": "rpcs3",
             "added_at": now,
         }));
@@ -971,16 +1111,20 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
     games
 }
 
-pub fn import_vita3k(home: Option<&Path>) -> Vec<Value> {
+pub fn import_vita3k(home: Option<&Path>, custom: Option<&Path>) -> Vec<Value> {
     let home = home
         .map(Path::to_path_buf)
         .or_else(home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let roots = [
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = custom {
+        roots.push(expand_user(raw));
+    }
+    roots.extend([
         home.join(".local/share/Vita3K/Vita3K/ux0/app"),
         home.join(".config/Vita3K/ux0/app"),
         home.join(".var/app/org.vita3k.Vita3K/data/Vita3K/Vita3K/ux0/app"),
-    ];
+    ]);
     let now = jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
@@ -1136,6 +1280,171 @@ pub fn discover_profiles(root_dir: &Path, data_dir: &Path) -> BTreeMap<String, S
 mod tests {
     use super::*;
 
+    /// A minimal `PARAM.SFO` (format `\x00PSF`, UTF-8 keys and values).
+    fn sfo_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut keys = Vec::new();
+        let mut key_offsets = Vec::new();
+        for (k, _) in entries {
+            key_offsets.push(keys.len() as u16);
+            keys.extend_from_slice(k.as_bytes());
+            keys.push(0);
+        }
+        let mut data = Vec::new();
+        let mut data_offsets = Vec::new();
+        let mut data_lens = Vec::new();
+        for (_, v) in entries {
+            data_offsets.push(data.len() as u32);
+            let raw = v.as_bytes();
+            data_lens.push(raw.len() as u32);
+            data.extend_from_slice(raw);
+            data.push(0);
+        }
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let index_len = 20 + entries.len() * 16;
+        let key_table_start = index_len as u32;
+        let data_table_start = key_table_start + keys.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x00PSF");
+        out.extend_from_slice(&0x0000_0101_u32.to_le_bytes());
+        out.extend_from_slice(&key_table_start.to_le_bytes());
+        out.extend_from_slice(&data_table_start.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for i in 0..entries.len() {
+            out.extend_from_slice(&key_offsets[i].to_le_bytes());
+            // 0x0204 is what real PS3/Vita SFOs use for UTF-8 string values.
+            out.extend_from_slice(&0x0204_u16.to_le_bytes());
+            out.extend_from_slice(&data_lens[i].to_le_bytes());
+            out.extend_from_slice(&(data_lens[i] + 1).to_le_bytes());
+            out.extend_from_slice(&data_offsets[i].to_le_bytes());
+        }
+        out.extend_from_slice(&keys);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn an_external_jb_dump_is_found_through_its_ps3_game_folder() {
+        // PP-151: a Blu-ray folder dump keeps `PARAM.SFO` one level down, in
+        // `PS3_GAME/`. Only probing `<dump>/PARAM.SFO` rejected every dump.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dump = dir.path().join("My Blu-ray Game");
+        let ps3_game = dump.join("PS3_GAME");
+        fs::create_dir_all(&ps3_game).expect("dirs");
+        fs::write(
+            ps3_game.join("PARAM.SFO"),
+            sfo_bytes(&[("TITLE", "Blu-ray Title")]),
+        )
+        .expect("sfo");
+        fs::write(dump.join("PS3_DISC.SFB"), b"x").expect("disc id");
+        let config = dir.path().join(".config/rpcs3");
+        fs::create_dir_all(&config).expect("config dir");
+        fs::write(
+            config.join("games.yml"),
+            format!("{}:\n  title: Blu-ray\n", dump.display()),
+        )
+        .expect("games.yml");
+
+        let mut errors = Vec::new();
+        let games = import_rpcs3_hdd(Some(dir.path()), &mut errors, None);
+        assert_eq!(games.len(), 1, "errors: {errors:?}");
+        assert_eq!(games[0]["name"], "Blu-ray Title");
+        assert_eq!(Path::new(games[0]["path"].as_str().unwrap()), dump);
+    }
+
+    #[test]
+    fn a_config_yml_list_item_is_read_as_a_mapping() {
+        // PP-151: without PyYAML the fallback parser turned `- path: X` into the
+        // string "path: X" and every consumer dropped the entry.
+        let parsed = parse_yaml_def("games:\n  - path: /games/ps3\n").expect("yaml");
+        assert_eq!(parsed["games"], json!([{"path": "/games/ps3"}]));
+    }
+
+    #[test]
+    fn a_vita_manifest_without_title_falls_back_to_the_game_folder() {
+        // RH-147: the fallback used to be `param_sfo.parent()`, which is literally
+        // "sce_sys" for `<game>/sce_sys/param.sfo`, so games were named "sce_sys".
+        let dir = tempfile::tempdir().expect("temp dir");
+        let game = dir.path().join("PCSE00001");
+        let sce_sys = game.join("sce_sys");
+        fs::create_dir_all(&sce_sys).expect("dirs");
+        let sfo = sce_sys.join("param.sfo");
+        fs::write(&sfo, sfo_bytes(&[("APP_VER", "01.00")])).expect("sfo");
+
+        assert_eq!(read_sfo_title(&sfo, "PCSE00001"), "PCSE00001");
+        assert_eq!(
+            read_sfo_title(&sce_sys.join("missing.sfo"), "PCSE00001"),
+            "PCSE00001"
+        );
+
+        // `STITLE` alone is enough (Vita manifests often carry only the short title).
+        fs::write(&sfo, sfo_bytes(&[("STITLE", "Uncharted")])).expect("sfo");
+        assert_eq!(read_sfo_title(&sfo, "PCSE00001"), "Uncharted");
+
+        // `TITLE` still wins when both are present.
+        fs::write(
+            &sfo,
+            sfo_bytes(&[("STITLE", "Short"), ("TITLE", "Uncharted: Golden Abyss")]),
+        )
+        .expect("sfo");
+        assert_eq!(read_sfo_title(&sfo, "PCSE00001"), "Uncharted: Golden Abyss");
+    }
+
+    #[test]
+    fn imported_launch_commands_are_quoted() {
+        // RH-146: `format!("rpcs3 {path}")` split a path with spaces into several args.
+        let home = tempfile::tempdir().expect("home");
+        let hdd = home.path().join(".config/rpcs3/dev_hdd0/game");
+        // A real install directory can contain a space; that is what used to break.
+        let game = hdd.join("Demon's Souls BLES00001");
+        std::fs::create_dir_all(&game).expect("game dir");
+        std::fs::write(
+            game.join("PARAM.SFO"),
+            sfo_bytes(&[("TITLE", "Demon's Souls")]),
+        )
+        .expect("sfo");
+        let mut errors = Vec::new();
+        let games = import_rpcs3_hdd(Some(home.path()), &mut errors, None);
+        let entry = games.first().expect("one imported game");
+        assert_eq!(entry["name"], json!("Demon's Souls"));
+        let launch = entry["launch"].as_str().unwrap_or("");
+        assert!(launch.starts_with("rpcs3 "), "{launch}");
+        assert!(launch.contains('\''), "the path must be quoted: {launch}");
+        assert_eq!(
+            openbox_platform::split_command(launch)
+                .expect("round trip")
+                .len(),
+            2,
+            "a quoted path is one argument: {launch}"
+        );
+    }
+
+    #[test]
+    fn a_scummvm_section_with_spaces_stays_one_argument() {
+        // RH-146: `scummvm <section>` split on the space in an INI section name.
+        let home = tempfile::tempdir().expect("home");
+        let cfg = home.path().join(".config/scummvm");
+        std::fs::create_dir_all(&cfg).expect("dirs");
+        std::fs::write(
+            cfg.join("scummvm.ini"),
+            "[scummvm]\nversion=2\n[monkey island]\ndescription=The Secret of Monkey Island\npath=/games/mi\n",
+        )
+        .expect("ini");
+
+        let games = import_scummvm(Some(home.path()), None);
+        let entry = games.first().expect("one imported game");
+        assert_eq!(entry["scummvm_id"], json!("monkey island"));
+        let launch = entry["launch"].as_str().unwrap_or("");
+        let argv = openbox_platform::split_command(launch).expect("round trip");
+        assert_eq!(argv[0], "scummvm");
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("monkey island"),
+            "{launch}"
+        );
+    }
+
     fn bundled_adapters() -> Vec<Adapter> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         load_adapters(&root, None)
@@ -1154,7 +1463,7 @@ mod tests {
         fs::create_dir_all(root.join("media")).expect("dir");
         fs::write(root.join("media/screenshot.png"), b"png").expect("shot");
 
-        let found = scan_directory(root, &extensions_set(&adapters)).expect("scan");
+        let found = scan_directory(root, &extensions_set(&adapters), true).expect("scan");
         let mut names: Vec<String> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -1163,7 +1472,7 @@ mod tests {
         assert_eq!(names, vec!["celeste.p8", "game.p8.png"]);
 
         let additions =
-            import_multi_platform(&root.to_string_lossy(), &adapters, false, None, root)
+            import_multi_platform(&root.to_string_lossy(), &adapters, false, None, root, true)
                 .expect("import");
         let mut imported: Vec<(String, String)> = additions
             .iter()

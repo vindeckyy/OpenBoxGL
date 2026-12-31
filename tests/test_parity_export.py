@@ -49,6 +49,25 @@ class BuildExportGamesTest(unittest.TestCase):
         games = build_export_games(sample_state(), scope="playlist", scope_name="Couch")
         self.assertEqual([game["name"] for game in games], ["Alpha", "Gamma"])
 
+    def test_scope_playlist_resolves_filter_playlists(self):
+        # A filter playlist keeps no members: its games come from the rules, and
+        # reading members only exported an empty file for every one of them.
+        state = sample_state()
+        state["playlists"].append({
+            "name": "SNES Only",
+            "type": "filter",
+            "rules": {"platform": "SNES"},
+            "members": [],
+        })
+        games = build_export_games(state, scope="playlist", scope_name="SNES Only")
+        self.assertEqual([game["name"] for game in games], ["Alpha", "Gamma"])
+
+    def test_scope_playlist_matches_legacy_numeric_members(self):
+        state = sample_state()
+        state["playlists"].append({"name": "Legacy", "members": [1, 3]})
+        games = build_export_games(state, scope="playlist", scope_name="Legacy")
+        self.assertEqual([game["name"] for game in games], ["Alpha", "Gamma"])
+
     def test_scope_validation(self):
         with self.assertRaises(ValueError):
             build_export_games(sample_state(), scope="galaxy")

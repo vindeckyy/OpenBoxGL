@@ -222,6 +222,7 @@
     "limit": "Limite",
     "relayout": "Reorganizar",
     "empty": "Sem conexões ainda — execute uma sincronização de metadados primeiro.",
+    "no_kinds": "Escolha pelo menos um tipo de conexão.",
     "kind_series": "Série",
     "kind_developer": "Desenvolvedor",
     "kind_publisher": "Publicadora",
@@ -1060,6 +1061,8 @@
     "memories_import_disabled": "Ative a importação de capturas e salve as configurações primeiro",
     "memories_import_running": "Importação de capturas em andamento…",
     "memories_import_done": "{added} capturas importadas",
+    "memories_import_failed": "A importação de capturas falhou",
+    "memories_import_cancelled": "Importação de capturas cancelada",
     "quick_resume_enabled": "Retomada rápida — captura um estado ao terminar a sessão",
     "moments_autocapture": "Capturar momentos automaticamente (primeiro arranque, conquistas, marcos)",
     "state_retention": "Estados de retomada guardados por jogo (1–20)",
@@ -1869,6 +1872,7 @@
     },
     "media": {
       "bulk_finished": "Download em massa de mídia concluído",
+      "bulk_failed": "A transferência em massa de mídia falhou",
       "screenshot_saved": "Captura salva em {path}",
       "select_platform_game": "Selecione primeiro um jogo com plataforma",
       "bezels_downloaded": "Molduras baixadas em {path}"

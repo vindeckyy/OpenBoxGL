@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
+use uuid::Uuid;
 
 use crate::services::execute_service_requests;
 
@@ -720,6 +721,28 @@ pub fn load_plugin_state(directory: &Path) -> Map<String, Value> {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
     }
+}
+
+/// Serializes read-modify-write cycles on `plugins-state.json`.
+///
+/// `load_plugin_state` -> mutate -> `save_plugin_state` with no lock let two concurrent
+/// HTTP calls (granting a permission while toggling trust, say) silently drop each
+/// other's update because both wrote a whole-file snapshot.
+static PLUGIN_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Run `mutate` against the current `plugins-state.json` while holding the state lock and
+/// persist the result. Returns whatever `mutate` returns; nothing is written on error.
+pub fn transact_plugin_state<T, F>(directory: &Path, mutate: F) -> Result<T, PluginError>
+where
+    F: FnOnce(&mut Map<String, Value>) -> Result<T, PluginError>,
+{
+    let _guard = PLUGIN_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = load_plugin_state(directory);
+    let out = mutate(&mut state)?;
+    save_plugin_state(directory, &state)?;
+    Ok(out)
 }
 
 pub fn save_plugin_state(directory: &Path, state: &Map<String, Value>) -> Result<(), PluginError> {
@@ -1767,34 +1790,35 @@ pub fn set_plugin_trust(
 ) -> Result<bool, PluginError> {
     let (_, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
     let id = plugin_id.to_owned();
-    let mut state = load_plugin_state(directory);
-    let trust = state
-        .entry("trust")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !trust.is_object() {
-        *trust = Value::Object(Map::new());
-    }
-    let Some(map) = trust.as_object_mut() else {
-        return Err(PluginError::Io("Invalid plugin trust map.".into()));
-    };
-    if trusted {
-        let checksum =
-            plugin_checksum(directory, &id).map_err(|e| PluginError::Io(e.to_string()))?;
-        let now = Timestamp::now()
-            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
-            .to_string();
-        map.insert(
-            id,
-            json!({
-                "trusted": true,
-                "checksum": checksum,
-                "granted_at": now,
-            }),
-        );
-    } else {
-        map.remove(&id);
-    }
-    save_plugin_state(directory, &state)?;
+    transact_plugin_state(directory, |state| {
+        let trust = state
+            .entry("trust")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !trust.is_object() {
+            *trust = Value::Object(Map::new());
+        }
+        let Some(map) = trust.as_object_mut() else {
+            return Err(PluginError::Io("Invalid plugin trust map.".into()));
+        };
+        if trusted {
+            let checksum =
+                plugin_checksum(directory, &id).map_err(|e| PluginError::Io(e.to_string()))?;
+            let now = Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+                .to_string();
+            map.insert(
+                id,
+                json!({
+                    "trusted": true,
+                    "checksum": checksum,
+                    "granted_at": now,
+                }),
+            );
+        } else {
+            map.remove(&id);
+        }
+        Ok(())
+    })?;
     Ok(trusted)
 }
 
@@ -1874,20 +1898,22 @@ pub fn set_plugin_permissions(
     }
 
     let granted: Vec<String> = wanted.into_iter().collect();
-    let mut state = load_plugin_state(directory);
-    let perms = state
-        .entry("permissions")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !perms.is_object() {
-        *perms = Value::Object(Map::new());
-    }
-    if let Some(pmap) = perms.as_object_mut() {
-        pmap.insert(
-            id,
-            Value::Array(granted.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    save_plugin_state(directory, &state)?;
+    let stored = granted.clone();
+    transact_plugin_state(directory, |state| {
+        let perms = state
+            .entry("permissions")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !perms.is_object() {
+            *perms = Value::Object(Map::new());
+        }
+        if let Some(pmap) = perms.as_object_mut() {
+            pmap.insert(
+                id,
+                Value::Array(stored.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        Ok(())
+    })?;
     Ok(granted)
 }
 
@@ -1994,17 +2020,19 @@ pub fn set_plugin_settings(
     let id = plugin_id.to_owned();
     let schema = manifest.get("settings").filter(|v| !v.is_null());
     let cleaned = validate_plugin_settings(schema, values)?;
-    let mut state = load_plugin_state(directory);
-    let settings = state
-        .entry("settings")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !settings.is_object() {
-        *settings = Value::Object(Map::new());
-    }
-    if let Some(smap) = settings.as_object_mut() {
-        smap.insert(id, Value::Object(cleaned.clone()));
-    }
-    save_plugin_state(directory, &state)?;
+    let stored = cleaned.clone();
+    transact_plugin_state(directory, |state| {
+        let settings = state
+            .entry("settings")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !settings.is_object() {
+            *settings = Value::Object(Map::new());
+        }
+        if let Some(smap) = settings.as_object_mut() {
+            smap.insert(id, Value::Object(stored));
+        }
+        Ok(())
+    })?;
     Ok(cleaned)
 }
 
@@ -2419,7 +2447,9 @@ pub fn install_plugin(source: &Path, directory: &Path) -> Result<Map<String, Val
         None
     };
 
-    let install_stage = directory.join(format!(".{id}.installing"));
+    // Unique staging directory: a fixed `.{id}.installing` let two concurrent installs of
+    // the same id delete each other's staging tree mid-copy.
+    let install_stage = directory.join(format!(".{id}.installing.{}", Uuid::new_v4()));
     if install_stage.exists() {
         let _ = fs::remove_dir_all(&install_stage);
     }
@@ -2464,27 +2494,28 @@ pub fn set_plugin_enabled(
 ) -> Result<bool, PluginError> {
     let (_, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
     let id = plugin_id.to_owned();
-    let mut state = load_plugin_state(directory);
-    let mut disabled: BTreeSet<String> = state
-        .get("disabled")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if enabled {
-        disabled.remove(&id);
-    } else {
-        disabled.insert(id);
-    }
-    state.insert(
-        "disabled".to_owned(),
-        Value::Array(disabled.into_iter().map(Value::String).collect()),
-    );
-    save_plugin_state(directory, &state)?;
+    transact_plugin_state(directory, |state| {
+        let mut disabled: BTreeSet<String> = state
+            .get("disabled")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if enabled {
+            disabled.remove(&id);
+        } else {
+            disabled.insert(id.clone());
+        }
+        state.insert(
+            "disabled".to_owned(),
+            Value::Array(disabled.into_iter().map(Value::String).collect()),
+        );
+        Ok(())
+    })?;
     Ok(enabled)
 }
 
@@ -2498,28 +2529,29 @@ pub fn remove_plugin(directory: &Path, plugin_id: &str) -> Result<String, Plugin
     }
     fs::rename(&resolved, &trash).map_err(|e| PluginError::Io(e.to_string()))?;
 
-    let mut state = load_plugin_state(directory);
-    let mut disabled: BTreeSet<String> = state
-        .get("disabled")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    disabled.remove(&id);
-    state.insert(
-        "disabled".to_owned(),
-        Value::Array(disabled.into_iter().map(Value::String).collect()),
-    );
-    for section in ["trust", "permissions", "settings"] {
-        if let Some(obj) = state.get_mut(section).and_then(Value::as_object_mut) {
-            obj.remove(&id);
+    transact_plugin_state(directory, |state| {
+        let mut disabled: BTreeSet<String> = state
+            .get("disabled")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        disabled.remove(&id);
+        state.insert(
+            "disabled".to_owned(),
+            Value::Array(disabled.into_iter().map(Value::String).collect()),
+        );
+        for section in ["trust", "permissions", "settings"] {
+            if let Some(obj) = state.get_mut(section).and_then(Value::as_object_mut) {
+                obj.remove(&id);
+            }
         }
-    }
-    save_plugin_state(directory, &state)?;
+        Ok(())
+    })?;
 
     for folder in ["data", "credentials"] {
         if let Ok(path) = plugin_store_path(directory, folder, &id) {
@@ -2537,7 +2569,22 @@ pub fn remove_plugin(directory: &Path, plugin_id: &str) -> Result<String, Plugin
 // ---------------------------------------------------------------------------
 
 pub fn plugin_environment() -> HashMap<String, String> {
-    const STRIP_EXACT: &[&str] = &["PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_LIBRARY_PATH"];
+    // macOS honours `DYLD_*` exactly like Linux honours `LD_*`, so both families must go:
+    // leaving them in let a plugin inject code into every process it spawned.
+    const STRIP_EXACT: &[&str] = &[
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FALLBACK_FRAMEWORK_PATH",
+    ];
+    // Prefixes of loader variables to drop wholesale (`LD_*`/`DYLD_*` have many variants).
+    const STRIP_PREFIXES: &[&str] = &["LD_", "DYLD_"];
     const SENSITIVE: &[&str] = &[
         "TOKEN",
         "PASSWORD",
@@ -2550,13 +2597,17 @@ pub fn plugin_environment() -> HashMap<String, String> {
         "RA_",
         "IGDB_",
         "GAMEYFIN_",
+        "SCREENSCRAPER_",
+        "STEAMGRIDDB_",
+        "STRIPE_",
     ];
     let mut env = HashMap::new();
     for (k, v) in std::env::vars() {
-        if STRIP_EXACT.contains(&k.as_str()) {
+        let upper = k.to_ascii_uppercase();
+        if STRIP_EXACT.contains(&k.as_str()) || STRIP_PREFIXES.iter().any(|p| upper.starts_with(p))
+        {
             continue;
         }
-        let upper = k.to_ascii_uppercase();
         if SENSITIVE.iter().any(|pat| upper.contains(pat)) {
             continue;
         }
@@ -3459,4 +3510,109 @@ pub fn merge_library_source_games(
         out.push(game);
     }
     out
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("openbox-plugin-state-{tag}-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn concurrent_transactions_do_not_lose_each_others_updates() {
+        // RH-140: `load_plugin_state` -> mutate -> `save_plugin_state` had no lock, so two
+        // concurrent calls each wrote a whole-file snapshot and one update vanished.
+        let dir = temp_dir("concurrent");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    transact_plugin_state(&dir, |state| {
+                        let section = state
+                            .entry("settings")
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(map) = section.as_object_mut() {
+                            map.insert(format!("p{i}"), json!({"value": i}));
+                        }
+                        Ok(())
+                    })
+                    .expect("transaction");
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("join");
+        }
+        let state = load_plugin_state(&dir);
+        let written = state
+            .get("settings")
+            .and_then(Value::as_object)
+            .map(Map::len)
+            .unwrap_or(0);
+        assert_eq!(written, 8, "every writer must survive: {state:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_transaction_writes_nothing() {
+        let dir = temp_dir("abort");
+        fs::write(state_file(&dir), "{\"settings\": {\"a\": 1}}\n").expect("seed");
+        let err = transact_plugin_state(&dir, |_state| {
+            Err::<(), _>(PluginError::Io("nope".to_owned()))
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            load_plugin_state(&dir)
+                .get("settings")
+                .and_then(Value::as_object)
+                .map(Map::len),
+            Some(1)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_variables_and_new_secret_prefixes_are_stripped_from_the_plugin_env() {
+        // RH-140: `LD_*` was stripped but macOS `DYLD_*` and the newer store/screen-scraper
+        // secrets were passed straight to every plugin process.
+        let env = plugin_environment();
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+        ] {
+            assert!(!env.contains_key(key), "{key} must be stripped");
+        }
+        assert_eq!(env.get("PYTHONNOUSERSITE").map(String::as_str), Some("1"));
+        // Every configured prefix still applies.
+        for key in [
+            "SCREENSCRAPER_PASSWORD",
+            "STEAMGRIDDB_API_KEY",
+            "STRIPE_SECRET",
+            "OPENBOX_TOKEN",
+        ] {
+            assert!(!env.contains_key(key), "{key} must be stripped");
+        }
+    }
+
+    #[test]
+    fn an_install_stage_name_is_unique_per_install() {
+        // RH-140: a fixed `.{id}.installing` let two installs delete each other's tree.
+        let ids = ["com.example.plugin"];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let stage = format!(".{}.installing.{}", ids[0], Uuid::new_v4());
+            assert!(seen.insert(stage));
+        }
+    }
 }

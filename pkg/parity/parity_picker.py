@@ -7,6 +7,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -81,6 +82,32 @@ def _days_since_last_play(game: dict, history: list[dict], now: datetime) -> int
     if recent is None:
         return None
     return max(0, (now - recent).days)
+
+
+def _path_usable(game: dict[str, Any]) -> bool:
+    """A game is launchable when its local path exists or a store still has it.
+
+    An omitted ``store_installed`` flag is **not** an opt-in: a standard local
+    ROM entry (``path_exists: false`` with no ``store_installed`` key) is
+    unlaunchable and must be excluded.
+    """
+    return not (game.get("path_exists") is False and not game.get("store_installed"))
+
+
+def _game_year(game: dict[str, Any]) -> "int | None":
+    """Four-digit release year, or ``None`` when absent/unparseable.
+
+    ``int(game.get("year"))`` raised on ISO release dates like
+    ``"2024-05-01"`` and fell back to ``0``, which made brand-new games (and
+    undated ones) look retro.
+    """
+    raw = game.get("year")
+    if raw is None or isinstance(raw, bool):
+        return None
+    digits = re.search(r"\d{4}", str(raw))
+    if digits is None:
+        return None
+    return int(digits.group(0))
 
 
 def _genre_matches_mood(genre: str, mood: str) -> bool:
@@ -240,7 +267,7 @@ def _eligibility(game: dict, history: list[dict], criteria: dict, now: datetime)
 
     if game.get("hidden") or game.get("hide_in_bigbox"):
         return False, None, {}
-    if game.get("path_exists") is False and game.get("store_installed") is False:
+    if not _path_usable(game):
         return False, None, {}
 
     # Scope is applied at the games list level before calling _eligibility.
@@ -253,11 +280,9 @@ def _eligibility(game: dict, history: list[dict], criteria: dict, now: datetime)
     if mood == "party" and max_players <= 1:
         return False, None, {}
     if mood == "retro":
-        try:
-            year = int(game.get("year") or 0)
-        except (TypeError, ValueError):
-            year = 0
-        if year >= 2001:
+        # An unknown year is not evidence of a retro release.
+        year = _game_year(game)
+        if year is None or not 1 <= year <= 2000:
             return False, None, {}
     elif mood not in ("any", "party") and not _genre_matches_mood(genre, mood):
         return False, None, {}
@@ -391,7 +416,7 @@ def pick_games(
     for game in games:
         if game.get("hidden") or game.get("hide_in_bigbox"):
             continue
-        if game.get("path_exists") is False and game.get("store_installed") is False:
+        if not _path_usable(game):
             continue
         max_players = int(game.get("max_players") or 1)
         if players > 1 and max_players < players:
@@ -409,11 +434,8 @@ def pick_games(
         if mood == "party" and max_players <= 1:
             continue
         if mood == "retro":
-            try:
-                year = int(game.get("year") or 0)
-            except (TypeError, ValueError):
-                year = 0
-            if year >= 2001:
+            year = _game_year(game)
+            if year is None or not 1 <= year <= 2000:
                 continue
         elif mood not in ("any", "party") and not mood_match:
             continue

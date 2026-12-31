@@ -234,11 +234,50 @@ pub fn effective_values(state: &Value, emulator_id: &str, platform: &str) -> Map
     values
 }
 
+/// The Flatpak application ID a `flatpak run <app-id> ...` wrapper launches, if `argv`
+/// is such a wrapper. `flatpak run` accepts its own options (`--arch`, `--command`, ...)
+/// before the app ID, so the first non-flag argument after `run` is the app ID.
+pub fn flatpak_app_id_from_argv(argv: &[String]) -> Option<&str> {
+    let exe = argv
+        .first()?
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    if exe != "flatpak" {
+        return None;
+    }
+    let rest = argv.get(1..)?;
+    let run_pos = rest.iter().position(|a| a == "run")?;
+    rest.get(run_pos + 1..)?
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+}
+
+/// Index into `argv` at which the *emulator's own* arguments begin.
+///
+/// For a native launch that is `0`; for a Flatpak-wrapped launch it is the position
+/// just after the app ID, so wrapper-owned arguments are never split by emulator flags.
+pub fn emulator_arg_start(argv: &[String]) -> usize {
+    let Some(app_id) = flatpak_app_id_from_argv(argv) else {
+        return 0;
+    };
+    argv.iter()
+        .position(|a| a == app_id)
+        .map_or(0, |pos| pos + 1)
+}
+
 fn insert_before_rom(argv: &[String], flags: &[String]) -> Vec<String> {
     if flags.is_empty() {
         return argv.to_vec();
     }
-    let idx = if argv.len() < 2 || argv.last().is_some_and(|s| s.starts_with('-')) {
+    // Only consider the emulator's own arguments: `flatpak run <app-id>` owns everything
+    // before the app ID, and flags must land after it.
+    let base = emulator_arg_start(argv);
+    let own = argv.len().saturating_sub(base);
+    let idx = if own < 2 || argv.last().is_some_and(|s| s.starts_with('-')) {
         argv.len()
     } else {
         argv.len() - 1
@@ -489,6 +528,41 @@ fn run_probe_capture(cmd: Command, timeout: Duration) -> (bool, String, String) 
     }
 }
 
+/// Flatpak installation scopes for a probe, in order. The first entry omits the scope
+/// flag so Flatpak inspects *both* installs: many distributions (SteamOS, Bazzite, Fedora,
+/// Ubuntu software centres) install emulators system-wide, and a hardcoded `--user` then
+/// reports them as missing.
+const FLATPAK_PROBE_SCOPES: [&[&str]; 3] = [&[], &["--user"], &["--system"]];
+
+/// Run `flatpak <sub>:<tail...>` once per installation scope until one succeeds.
+fn probe_flatpak(
+    flatpak: &str,
+    head: &[&str],
+    app_id: &str,
+    timeout: Duration,
+) -> (bool, String, String) {
+    let mut last_err = String::new();
+    for scope in FLATPAK_PROBE_SCOPES {
+        let mut cmd = Command::new(flatpak);
+        if let Some((sub, tail)) = head.split_first() {
+            cmd.arg(sub);
+            cmd.args(scope);
+            cmd.args(tail);
+        } else {
+            cmd.args(scope);
+        }
+        cmd.arg(app_id);
+        let (ok, text, err) = run_probe_capture(cmd, timeout);
+        if ok {
+            return (ok, text, err);
+        }
+        if !err.is_empty() {
+            last_err = err;
+        }
+    }
+    (false, String::new(), last_err)
+}
+
 pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
     let key = format!("{app_id}:{native_exe}");
     {
@@ -528,9 +602,12 @@ pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
     {
         let aid = app_id.trim();
         if native_binary.is_none() {
-            let mut cmd = Command::new(fp);
-            cmd.args(["info", "--user", "--show-version", aid]);
-            let (ok, text, err) = run_probe_capture(cmd, timeout);
+            let (ok, text, err) = probe_flatpak(
+                &fp.to_string_lossy(),
+                &["info", "--show-version"],
+                aid,
+                timeout,
+            );
             flatpak_installed = ok;
             if ok {
                 version = first_non_empty_line(&text);
@@ -538,9 +615,12 @@ pub fn version_probe(app_id: &str, native_exe: &str) -> Value {
                 errors.push(err);
             }
         }
-        let mut remote_cmd = Command::new(fp);
-        remote_cmd.args(["remote-info", "--user", "flathub", aid]);
-        let (ok, text, err) = run_probe_capture(remote_cmd, timeout * 2);
+        let (ok, text, err) = probe_flatpak(
+            &fp.to_string_lossy(),
+            &["remote-info", "flathub"],
+            aid,
+            timeout * 2,
+        );
         if ok {
             latest_version = parse_remote_version(&text);
         } else if !err.is_empty() {
@@ -625,6 +705,52 @@ mod tests {
                 "/roms/game.sfc",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_system_wide_flatpak_install_is_reported_as_installed() {
+        // RH-141: `flatpak info --user` only sees per-user installs, so distributions that
+        // ship emulators system-wide reported them as missing.
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake = dir.path().join("flatpak");
+        // Only the scope-less probe succeeds; `--user` fails like a system-only install.
+        let script = concat!(
+            "#!/bin/sh\n",
+            "case \"$*\" in *--user*) echo 'error: not installed' >&2; exit 1;; esac\n",
+            "case \"$*\" in *--show-version*) echo 1.19.0; exit 0;; esac\n",
+            "echo version: 1.20.0\n",
+        );
+        std::fs::write(&fake, script).expect("write");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let (ok, text, _) = probe_flatpak(
+            &fake.to_string_lossy(),
+            &["info", "--show-version"],
+            "org.libretro.RetroArch",
+            Duration::from_secs(10),
+        );
+        assert!(ok, "scope-less probe must be tried first and succeed");
+        assert_eq!(text.trim(), "1.19.0");
+
+        let (ok, text, _) = probe_flatpak(
+            &fake.to_string_lossy(),
+            &["remote-info", "flathub"],
+            "org.libretro.RetroArch",
+            Duration::from_secs(10),
+        );
+        assert!(ok);
+        assert_eq!(parse_remote_version(&text), "1.20.0");
+    }
+
+    #[test]
+    fn every_flatpak_probe_scope_is_tried() {
+        assert_eq!(FLATPAK_PROBE_SCOPES.len(), 3);
+        assert!(FLATPAK_PROBE_SCOPES[0].is_empty(), "both scopes first");
+        assert_eq!(FLATPAK_PROBE_SCOPES[1], ["--user"]);
+        assert_eq!(FLATPAK_PROBE_SCOPES[2], ["--system"]);
     }
 
     #[test]

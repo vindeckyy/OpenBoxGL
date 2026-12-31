@@ -819,6 +819,22 @@ class ImportTests(unittest.TestCase):
             summary = self._run(state, data_root, home)
             self.assertEqual(summary["unassigned"], 0)
             self.assertEqual(len(state["memories_unassigned"]), memories.MAX_UNASSIGNED)
+            # RH-169: the cap must be checked *before* the copy, or the skipped
+            # screenshot is left behind as an orphan in the unassigned bucket.
+            bucket = data_root / "media" / "memories" / memories.UNASSIGNED_DIR
+            self.assertEqual(
+                sorted(p.name for p in bucket.glob("*")) if bucket.is_dir() else [],
+                [],
+                "a skipped unassigned memory must not be copied to disk",
+            )
+
+    def test_safe_component_rejects_dot_only_ids(self):
+        # RH-169: "." and ".." resolved the per-game media dir to its parent.
+        self.assertEqual(memories._safe_component(".."), "unknown")
+        self.assertEqual(memories._safe_component("."), "unknown")
+        self.assertEqual(memories._safe_component(""), "unknown")
+        self.assertEqual(memories._safe_component("game-1"), "game-1")
+        self.assertEqual(memories._safe_component("../../etc"), ".._.._etc")
 
     def test_non_numeric_limit_values_fall_back_to_defaults(self):
         limits = memories._default_limits({"max_files": "junk", "max_bytes": 5})
@@ -1107,6 +1123,39 @@ class MemoriesRouteTests(unittest.TestCase):
         from urllib.parse import urlsplit
 
         return urlsplit(f"/api/v2/memories?{query}")
+
+    def test_media_route_indexes_the_same_projected_list_as_the_list_route(self):
+        from urllib.parse import urlsplit
+
+        from handlers import media as media_mod
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            present = root / "present.png"
+            present.write_bytes(PNG_A)
+
+            def approve(path, must_exist=False):
+                candidate = Path(str(path))
+                if must_exist and not candidate.is_file():
+                    raise FileNotFoundError(str(candidate))
+                return candidate
+
+            state = _state(games=[{
+                "game_id": "g1",
+                "name": "Game",
+                "memories": [
+                    {"path": str(root / "gone.png"), "sha256": "gone", "bytes": 1},
+                    {"path": str(present), "sha256": _sha256(PNG_A), "bytes": len(PNG_A)},
+                ],
+            }])
+            handler = self._handler()
+            with mock.patch.object(media_mod, "load_state_view", return_value=state), mock.patch.object(
+                media_mod, "approved_media_path", side_effect=approve
+            ), mock.patch.object(media_mod.MediaHandlers, "_serve_media") as serve:
+                # /api/v2/memories drops the deleted file, so index 0 is the
+                # surviving picture; indexing the raw list served nothing.
+                handler._api_get_api_v2_memories_media(urlsplit("/api/v2/memories/media?id=0&index=0"))
+        self.assertEqual(serve.call_args.args[0], present)
 
     def test_import_disabled_returns_noop_without_job(self):
         from handlers import media as media_mod

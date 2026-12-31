@@ -619,6 +619,13 @@ fn overwrite_fields(options: &Value) -> HashSet<String> {
             "cover",
             "screenshots",
             "year",
+            // The mapped emulator fields are user fields, so leaving them out of
+            // the "overwrite everything" set sent them to review instead of
+            // applying them: `overwrite_fields=True` promised the user the
+            // imported emulator would win and then quietly did not.
+            "emulator_id",
+            "emulator_adapter_id",
+            "emulator_profile_id",
         ]
         .iter()
         .map(|s| (*s).to_owned())
@@ -631,6 +638,37 @@ fn overwrite_fields(options: &Value) -> HashSet<String> {
             .collect(),
         _ => HashSet::new(),
     }
+}
+
+/// Union of the stored identities on both sides, sorted and deduplicated.
+///
+/// Writing `[f"launchbox:{source_id}"]` over `source_identities` destroyed the
+/// `steam:`/`heroic:`/`esde:`/`path:` identities a merged game already carried,
+/// so the next import from those sources could no longer match it.
+fn merged_identities(
+    target: Option<&Map<String, Value>>,
+    imported: &Map<String, Value>,
+) -> Vec<String> {
+    let mut values: BTreeSet<String> = BTreeSet::new();
+    for side in [target, Some(imported)].into_iter().flatten() {
+        if let Some(list) = side.get("source_identities").and_then(Value::as_array) {
+            for item in list {
+                if let Some(text) = item.as_str() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        values.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(primary) = side.get("source_identity").and_then(Value::as_str) {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                values.insert(trimmed.to_owned());
+            }
+        }
+    }
+    values.into_iter().collect()
 }
 
 fn is_empty_val(v: Option<&Value>) -> bool {
@@ -810,7 +848,17 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
         let mut review: BTreeSet<String> = BTreeSet::new();
         if let Some(imp_map) = imported.as_object() {
             for (field, val) in imp_map {
-                if field == "launchbox_emulator_id" || is_empty_val(Some(val)) {
+                // The identity fields are handled below: a plain field overwrite
+                // replaced the game's primary identity (`steam:...`) with this
+                // source's, which the union of `source_identities` prevents.
+                if matches!(
+                    field.as_str(),
+                    "launchbox_emulator_id"
+                        | "launchbox_source_id"
+                        | "source_identity"
+                        | "source_identities"
+                ) || is_empty_val(Some(val))
+                {
                     continue;
                 }
                 let old = target.get(field);
@@ -826,17 +874,34 @@ pub fn build_import_plan(parsed: &Value, state: &Value, options: &Value) -> Valu
                 }
                 changes.insert(field.clone(), val.clone());
             }
-            for f in [
-                "launchbox_source_id",
-                "source_identity",
-                "source_identities",
-            ] {
-                if let Some(v) = imp_map.get(f)
-                    && !is_empty_val(Some(v))
-                    && target.get(f) != Some(v)
-                {
-                    changes.insert(f.to_owned(), v.clone());
-                }
+            if let Some(v) = imp_map.get("launchbox_source_id")
+                && !is_empty_val(Some(v))
+                && target.get("launchbox_source_id") != Some(v)
+            {
+                changes.insert("launchbox_source_id".to_owned(), v.clone());
+            }
+            // Keep a game's primary identity (steam:, heroic:, ...): only fill it
+            // in when the merge target has none.
+            if is_empty_val(target.get("source_identity"))
+                && let Some(v) = imp_map.get("source_identity")
+                && !is_empty_val(Some(v))
+            {
+                changes.insert("source_identity".to_owned(), v.clone());
+            }
+            let union = merged_identities(target.as_object(), imp_map);
+            let mut stored: Vec<String> = target
+                .get("source_identities")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(|text| text.trim().to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            stored.sort();
+            if !union.is_empty() && union != stored {
+                changes.insert("source_identities".to_owned(), json!(union));
             }
         }
         merged_c += 1;
@@ -1035,6 +1100,35 @@ pub fn apply_import_plan(
         )
         .with_code("LAUNCHBOX_STALE_PLAN"));
     }
+    if source.is_none()
+        && let Some(expected_excl) = effective_plan
+            .get("exclusions_digest")
+            .and_then(Value::as_str)
+    {
+        // With no source the plan cannot be rebuilt, so the one input that can
+        // still have moved -- the library's import exclusions -- is checked here.
+        // Otherwise a game the user excluded after the preview was imported anyway.
+        let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
+        let plan_options = effective_plan
+            .get("options")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let current_exclusions = plan_options
+            .get("import_exclusions")
+            .and_then(Value::as_array)
+            .or_else(|| plan_options.get("exclusions").and_then(Value::as_array))
+            .or_else(|| options.get("import_exclusions").and_then(Value::as_array))
+            .or_else(|| options.get("exclusions").and_then(Value::as_array))
+            .or_else(|| settings.get("import_exclusions").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        if canonical_json_digest(&Value::Array(current_exclusions)) != expected_excl {
+            return Err(ApiError::conflict(
+                "OpenBox import exclusions changed since the LaunchBox preview; review it again.",
+            )
+            .with_code("LAUNCHBOX_STALE_PLAN"));
+        }
+    }
     let current_games = state
         .get("games")
         .and_then(Value::as_array)
@@ -1071,25 +1165,24 @@ pub fn apply_import_plan(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let source_id = op.get("source_id").and_then(Value::as_str).unwrap_or("");
-                let pos = result_games
-                    .iter()
-                    .position(|g| {
-                        (!target_id.is_empty()
-                            && g.get("game_id").and_then(Value::as_str) == Some(target_id))
-                            || (!source_id.is_empty()
-                                && g.get("launchbox_source_id").and_then(Value::as_str)
-                                    == Some(source_id))
+                // One pass per identity: checking both in the same loop let an
+                // earlier game that merely matched ``source_id`` win over the
+                // explicitly targeted ``target_game_id``. A targeted game that is
+                // gone is a stale plan, never a licence to merge elsewhere.
+                let pos = if !target_id.is_empty() {
+                    result_games
+                        .iter()
+                        .position(|g| g.get("game_id").and_then(Value::as_str) == Some(target_id))
+                } else if !source_id.is_empty() {
+                    result_games.iter().position(|g| {
+                        g.get("launchbox_source_id").and_then(Value::as_str) == Some(source_id)
                     })
-                    .or_else(|| {
-                        if target_id.is_empty() && source_id.is_empty() {
-                            op.get("target_index")
-                                .and_then(Value::as_u64)
-                                .map(|i| i as usize)
-                                .filter(|&i| i < result_games.len())
-                        } else {
-                            None
-                        }
-                    });
+                } else {
+                    op.get("target_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| i as usize)
+                        .filter(|&i| i < result_games.len())
+                };
                 let Some(idx) = pos else {
                     return Err(ApiError::conflict(
                         "A LaunchBox merge target changed since the preview.",

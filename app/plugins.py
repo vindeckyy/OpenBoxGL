@@ -1138,7 +1138,7 @@ def _active_locale():
 
 def _persist_plugin_notification(plugin_id, event, resolved):
     """Store one plugin notification through the shared notification store."""
-    from notifications import add_notification
+    from notifications import add_notification, dedupe_window_key
     from openbox import update_state
 
     def mutate(state):
@@ -1149,7 +1149,10 @@ def _persist_plugin_notification(plugin_id, event, resolved):
             title=resolved["message"][:200],
             body=resolved["message"],
             source=plugin_id,
-            dedupe_key=f"plugin:{plugin_id}:{event}",
+            # Bucketed, not static: a plain "plugin:<id>:<event>" key matched
+            # every future occurrence for the life of the feed, so a plugin that
+            # notifies once per session only ever produced one notification.
+            dedupe_key=dedupe_window_key(f"plugin:{plugin_id}:{event}"),
         )
 
     update_state(mutate)
@@ -1770,14 +1773,29 @@ def _invoke_hook_v2(root, manifest, hook, payload, *, timeout=None):
 
 def _plugin_environment():
     plugin_env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_LIBRARY_PATH"):
-        plugin_env.pop(key, None)
+    # macOS honours ``DYLD_*`` exactly like Linux honours ``LD_*``, so both
+    # families must go: leaving them in let a plugin inject code into every
+    # process it spawned.
+    strip_exact = {
+        "PYTHONPATH", "PYTHONHOME",
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
+    }
+    # Prefixes of loader variables to drop wholesale (``LD_*``/``DYLD_*`` have
+    # many variants).
+    strip_prefixes = ("LD_", "DYLD_")
+    for key in list(plugin_env):
+        upper = key.upper()
+        if key in strip_exact or upper.startswith(strip_prefixes):
+            plugin_env.pop(key, None)
     # Strip credentials and OpenBox-internal configuration so plugins
     # cannot read tokens, secrets, or host state out of the environment.
     sensitive = (
         "TOKEN", "PASSWORD", "SECRET", "API_KEY",
         "OPENBOX_", "RETROACHIEVEMENTS_", "EMUMOVIES_", "GITHUB_",
-        "RA_", "IGDB_", "GAMEYFIN_",
+        "RA_", "IGDB_", "GAMEYFIN_", "SCREENSCRAPER_", "STEAMGRIDDB_",
+        "STRIPE_",
     )
     upper_env = {key.upper(): key for key in plugin_env}
     for pattern in sensitive:

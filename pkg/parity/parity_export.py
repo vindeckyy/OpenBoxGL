@@ -63,8 +63,20 @@ def build_export_games(state: dict, scope: str = "all", scope_name: str = "") ->
     playlist = next((item for item in state.get("playlists", []) or [] if isinstance(item, dict) and item.get("name") == key), None)
     if playlist is None:
         raise ValueError(f"Playlist not found: {key}")
-    members = set(playlist.get("members", []) or [])
-    return [game for game in games if isinstance(game, dict) and (game.get("game_id") in members or game.get("id") in members)]
+    games = [game for game in games if isinstance(game, dict)]
+    members = {str(item) for item in (playlist.get("members") or []) if str(item)}
+    rules = playlist.get("rules") if isinstance(playlist.get("rules"), dict) else {}
+    playlist_type = str(playlist.get("type") or "").strip().casefold()
+    # A filter playlist keeps its games in ``rules`` and stores no members, so a
+    # members-only read exported an empty file for every one of them.
+    if playlist_type == "filter" or (rules and not members):
+        from pkg.parity.parity_filter_presets import filter_games
+
+        return filter_games(games, rules)
+    return [
+        game for game in games
+        if str(game.get("game_id") or "") in members or str(game.get("id") or "") in members
+    ]
 
 
 def export_row(game: dict, include_media_paths: bool = False) -> dict:

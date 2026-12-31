@@ -191,7 +191,7 @@ class DiscoveryHttpTests(unittest.TestCase):
         self.assertEqual(payload["state"], "ready")
         self.assertEqual(payload["indexed"], 3)
 
-    def test_status_reports_stale_before_reconcile(self):
+    def test_status_reports_the_index_it_just_saved(self):
         # Build the index, then mutate a game behind the index's back.
         self.request("/api/v2/library/dna/search", {"query": "cozy"})
         games = [dict(game) for game in GAMES]
@@ -199,10 +199,37 @@ class DiscoveryHttpTests(unittest.TestCase):
         self.save_state({"games": games})
         status, payload = self.request("/api/v2/library/dna/status")
         self.assertEqual(status, 200)
-        # Stale must be computed from the on-disk index before the freshness
-        # pass rewrites its signature — never optimistically "ready".
-        self.assertEqual(payload["state"], "stale")
-        # The freshness pass repaired it; a second read is ready again.
+        # The freshness pass repairs the index before answering, so the response
+        # must describe the repaired index it saved — it used to answer "stale"
+        # on the very request that fixed it.
+        self.assertEqual(payload["state"], "ready")
+        from pkg.parity import parity_dna
+
+        index_path = os.path.join(self.tempdir.name, "dna_index.json")
+        with open(index_path, encoding="utf-8") as handle:
+            stored = json.load(handle)
+        hashes = {entry.get("h") for entry in stored["games"].values() if isinstance(entry, dict)}
+        self.assertIn(parity_dna.corpus_hash(games[0]), hashes)
+        # A second read stays ready.
+        status, payload = self.request("/api/v2/library/dna/status")
+        self.assertEqual(payload["state"], "ready")
+
+    def test_status_persists_a_signature_only_repair(self):
+        # Bump only the stored signature: no document changed, so `changed == 0`
+        # used to skip the write and every later status call stayed "stale".
+        self.request("/api/v2/library/dna/search", {"query": "cozy"})
+        index_path = os.path.join(self.tempdir.name, "dna_index.json")
+        with open(index_path, encoding="utf-8") as handle:
+            stored = json.load(handle)
+        stored["state_signature"] = None
+        with open(index_path, "w", encoding="utf-8") as handle:
+            json.dump(stored, handle)
+        status, payload = self.request("/api/v2/library/dna/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "ready")
+        with open(index_path, encoding="utf-8") as handle:
+            repaired = json.load(handle)
+        self.assertIsNotNone(repaired["state_signature"])
         status, payload = self.request("/api/v2/library/dna/status")
         self.assertEqual(payload["state"], "ready")
 

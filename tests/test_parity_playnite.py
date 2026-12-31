@@ -664,6 +664,19 @@ class ImportExclusionTests(unittest.TestCase):
         self.assertEqual(exclusion_key({"gog_id": "123"}), ("gog", "123"))
         self.assertEqual(exclusion_key({"ea_id": "456"}), ("ea", "456"))
         self.assertEqual(exclusion_key({"ubisoft_id": "789"}), ("ubisoft", "789"))
+        # Arcade sets fall back to (source, rom name) so the exclusion list can
+        # skip a set; without a key they always slipped through.
+        self.assertEqual(exclusion_key({"source": "MAME", "rom_name": "sf2"}), ("MAME", "sf2"))
+        self.assertIsNone(exclusion_key({"source": "MAME"}))
+
+    def test_arcade_sets_can_be_excluded(self):
+        state = {"settings": {}}
+        add_exclusion(state, "mame", "sf2")
+        imported = [
+            {"name": "Street Fighter II", "source": "MAME", "rom_name": "sf2"},
+            {"name": "Final Fight", "source": "MAME", "rom_name": "ffight"},
+        ]
+        self.assertEqual([game["name"] for game in filter_imported(imported, state)], ["Final Fight"])
 
 
 class IgdbTests(unittest.TestCase):

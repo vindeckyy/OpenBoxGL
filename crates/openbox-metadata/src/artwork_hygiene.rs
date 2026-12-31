@@ -87,17 +87,37 @@ fn jpeg_size(blob: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let mut index = 2usize;
-    while index + 9 < blob.len() {
+    while index + 1 < blob.len() {
         if blob[index] != 0xFF {
+            return None;
+        }
+        // ISO/IEC 10918-1 lets any marker be preceded by `0xFF` fill bytes
+        // (`FF FF <marker>`). Reading the second `0xFF` as the marker treated
+        // the real marker byte as a segment length and jumped straight past the
+        // SOF header, so valid JPEGs reported `None` and were flagged as
+        // corrupted artwork (RH-170).
+        while index < blob.len() && blob[index] == 0xFF {
             index += 1;
-            continue;
         }
-        let marker = blob[index + 1];
+        let &marker = blob.get(index)?;
+        index += 1;
+        // `EOI`, `SOS` (entropy-coded scan data, where `FF` bytes are stuffed
+        // data rather than markers) and the `00` stuffed byte all end the
+        // header walk.
+        if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+            return None;
+        }
+        // Standalone markers carry no length field.
         if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            index += 2;
             continue;
         }
-        let length = u16::from_be_bytes([blob[index + 2], blob[index + 3]]) as usize;
+        if index + 2 > blob.len() {
+            return None;
+        }
+        let length = u16::from_be_bytes([blob[index], blob[index + 1]]) as usize;
+        if length < 2 {
+            return None;
+        }
         if matches!(
             marker,
             0xC0 | 0xC1
@@ -113,11 +133,15 @@ fn jpeg_size(blob: &[u8]) -> Option<(u32, u32)> {
                 | 0xCE
                 | 0xCF
         ) {
-            let h = u16::from_be_bytes([blob[index + 5], blob[index + 6]]) as u32;
-            let w = u16::from_be_bytes([blob[index + 7], blob[index + 8]]) as u32;
+            // SOF payload: length(2) precision(1) height(2) width(2).
+            if index + 7 > blob.len() {
+                return None;
+            }
+            let h = u16::from_be_bytes([blob[index + 3], blob[index + 4]]) as u32;
+            let w = u16::from_be_bytes([blob[index + 5], blob[index + 6]]) as u32;
             return Some((w, h));
         }
-        index += 2 + length.max(2);
+        index += length;
     }
     None
 }
@@ -839,5 +863,56 @@ mod tests {
         let restored = undo_batch(&cache, "b4", &media, &probe(root.path())).unwrap();
         assert_eq!(restored[0]["action"], "removed");
         assert!(!downloaded.exists());
+    }
+
+    // RH-170: `0xFF` fill bytes precede a marker legally; reading the second
+    // `0xFF` as the marker skipped the SOF header and reported a valid JPEG as
+    // unreadable.
+    fn jpeg_with(prefix: &[u8], sof_marker: u8, height: u16, width: u16) -> Vec<u8> {
+        let mut blob = vec![0xFF, 0xD8];
+        blob.extend_from_slice(prefix);
+        blob.extend_from_slice(&[0xFF, sof_marker]);
+        // Segment length covers the length field itself, precision, h, w, and
+        // one component count byte.
+        blob.extend_from_slice(&11u16.to_be_bytes());
+        blob.push(8); // precision
+        blob.extend_from_slice(&height.to_be_bytes());
+        blob.extend_from_slice(&width.to_be_bytes());
+        blob.push(3); // components
+        blob.extend_from_slice(&[0xFF, 0xD9]);
+        blob
+    }
+
+    #[test]
+    fn jpeg_size_skips_ff_fill_bytes() {
+        // No fill bytes.
+        let plain = jpeg_with(&[], 0xC0, 480, 640);
+        assert_eq!(jpeg_size(&plain), Some((640, 480)));
+
+        // A leading `FF FF` fill byte before the SOF marker.
+        let filled = jpeg_with(&[0xFF], 0xC0, 480, 640);
+        assert_eq!(jpeg_size(&filled), Some((640, 480)));
+    }
+
+    #[test]
+    fn jpeg_size_stops_at_eoi_and_sos() {
+        // EOI before any SOF: no dimensions.
+        let eoi_only = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        assert_eq!(jpeg_size(&eoi_only), None);
+
+        // SOS (entropy-coded data) before any SOF: stop, never scan the data.
+        let mut sos = vec![0xFF, 0xD8, 0xFF, 0xDA];
+        sos.extend_from_slice(&11u16.to_be_bytes());
+        sos.extend_from_slice(&[8, 1, 0xE0, 1, 0x00, 3, 1, 0x22, 0x00]);
+        sos.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0xE0, 0x02, 0x80, 3]);
+        assert_eq!(jpeg_size(&sos), None);
+    }
+
+    #[test]
+    fn jpeg_size_rejects_truncated_sof() {
+        let mut truncated = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8];
+        assert_eq!(jpeg_size(&truncated), None);
+        truncated.clear();
+        assert_eq!(jpeg_size(&truncated), None);
     }
 }

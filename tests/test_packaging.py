@@ -118,8 +118,13 @@ def test_appdir_structure():
             assert "X-AppImage-Version=" in content, "AppImage desktop entry must expose version"
         svg = appdir / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "io.openbox.GameLauncher.svg"
         assert svg.is_file(), "missing icon"
-        metainfo = appdir / "usr" / "share" / "metainfo" / "openbox.appdata.xml"
+        # AppStream requires the file name to match the component id, or
+        # strict validation and AppImageHub ingestion fail (IN-29).
+        metainfo = appdir / "usr" / "share" / "metainfo" / "io.openbox.GameLauncher.metainfo.xml"
         assert metainfo.is_file(), "missing metainfo"
+        assert metainfo.read_text(encoding="utf-8").count("<id>io.openbox.GameLauncher</id>") == 1
+        stale = appdir / "usr" / "share" / "metainfo" / "openbox.appdata.xml"
+        assert not stale.exists(), "the AppImage must not install a mismatched metainfo name"
     finally:
         import shutil
         if appdir.is_dir():
@@ -137,6 +142,151 @@ def test_makefile_install():
 
 @_posix_only
 @_linux_only
+@_posix_only
+def test_shell_launchers_route_headless_flags_past_the_native_host():
+    """IN-26: ``openbox --help``/``--backup`` must not open the native window.
+
+    The native host ignores every flag it does not parse and boots a plain
+    window, so routing a server-side command to it silently did the wrong
+    thing. Each launcher has to send these to openbox-server / web_app.py.
+    """
+    headless = [
+        "--help",
+        "--backup",
+        "--restore-backup",
+        "--launcher",
+        "--game-mode",
+        "--dump-contracts",
+        "--check-library",
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        share = root / "share"
+        share.mkdir()
+        # The launchers resolve their share dir beside themselves, so both are
+        # copied into the scratch share dir; otherwise openbox.sh would find
+        # the real web_app.py and the assertions below would prove nothing.
+        for launcher in ("openbox.sh", "openbox-native.sh"):
+            copy = share / launcher
+            copy.write_text((ROOT / launcher).read_text(encoding="utf-8"), encoding="utf-8")
+            copy.chmod(0o755)
+        # A stand-in web app records the arguments it was handed.
+        (share / "web_app.py").write_text(
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['OPENBOX_TEST_BACKEND']).write_text("
+            "' '.join(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        # A stand-in native host proves when the GUI path was taken instead.
+        fake_host = share / "native_host"
+        fake_host.write_text(
+            "#!/bin/sh\n: > \"$OPENBOX_TEST_HOST\"\n", encoding="utf-8"
+        )
+        fake_host.chmod(0o755)
+
+        for launcher in ("openbox.sh", "openbox-native.sh"):
+            for flag in headless:
+                backend = root / f"{launcher}-{flag.lstrip('-')}.backend"
+                host = root / f"{launcher}-{flag.lstrip('-')}.host"
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "OPENBOX_BACKEND": "python",
+                        "OPENBOX_NATIVE_HOST": str(fake_host),
+                        "OPENBOX_SHARE": str(share),
+                        "OPENBOX_TEST_BACKEND": str(backend),
+                        "OPENBOX_TEST_HOST": str(host),
+                    }
+                )
+                subprocess.run(
+                    [str(share / launcher), flag],
+                    env=env,
+                    check=True,
+                    timeout=60,
+                    cwd=share,
+                )
+                assert backend.is_file(), f"{launcher} {flag} did not reach the backend"
+                assert not host.exists(), f"{launcher} {flag} opened the native host"
+                assert flag in backend.read_text(encoding="utf-8"), launcher
+    print("  Launcher headless routing: ok")
+
+
+@_posix_only
+def test_openbox_sh_honours_openbox_python():
+    """IN-26: openbox.sh ignored OPENBOX_PYTHON while the other launchers honoured it."""
+    launcher = (ROOT / "openbox.sh").read_text(encoding="utf-8")
+    # Structural check first: no bare interpreter call may survive, or a user
+    # who pointed OpenBox at a specific Python gets a different one here.
+    assert 'PYTHON="${OPENBOX_PYTHON:-python3}"' in launcher
+    for line in launcher.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        assert not stripped.startswith("exec python3"), line
+        assert " python3 -B " not in line, line
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        share = root / "share"
+        share.mkdir()
+        launcher_copy = share / "openbox.sh"
+        launcher_copy.write_text(launcher, encoding="utf-8")
+        launcher_copy.chmod(0o755)
+        (share / "web_app.py").write_text("import sys\n", encoding="utf-8")
+        marker = root / "interpreter"
+        fake_python = root / "fake-python"
+        fake_python.write_text(
+            "#!/bin/sh\n"
+            ': > "$OPENBOX_TEST_PYTHON"\n'
+            'printf "%s\\n" "$*" > "$OPENBOX_TEST_PYTHON_ARGS"\n',
+            encoding="utf-8",
+        )
+        fake_python.chmod(0o755)
+        env = os.environ.copy()
+        env.update(
+            {
+                "OPENBOX_BACKEND": "python",
+                "OPENBOX_PYTHON": str(fake_python),
+                "OPENBOX_SHARE": str(share),
+                "OPENBOX_TEST_PYTHON": str(marker),
+                "OPENBOX_TEST_PYTHON_ARGS": str(root / "interpreter-args"),
+            }
+        )
+        subprocess.run(
+            [str(launcher_copy), "--help"],
+            env=env,
+            check=True,
+            timeout=60,
+            cwd=share,
+        )
+        assert marker.is_file(), "openbox.sh did not use OPENBOX_PYTHON"
+    print("  OPENBOX_PYTHON in openbox.sh: ok")
+
+
+@_posix_only
+def test_macos_path_is_prepended_before_anything_resolves_a_tool():
+    """IN-26: the Homebrew PATH prepend ran after the server/python lookups."""
+    for name in ("openbox.sh", "openbox-native.sh"):
+        launcher = (ROOT / name).read_text(encoding="utf-8")
+        path_block = launcher.index('if [ "$(uname -s)" = "Darwin" ]; then')
+        assert path_block < launcher.index("SERVER_BIN=") or name == "openbox.sh", name
+        assert path_block < launcher.index("is_headless_flag"), name
+        if name == "openbox.sh":
+            assert path_block < launcher.index("SERVER_BIN="), name
+            assert path_block < launcher.index('PYTHON="${OPENBOX_PYTHON:-python3}"'), name
+    print("  macOS PATH ordering: ok")
+
+
+def test_windows_launchers_reject_the_store_python_alias():
+    """IN-26: the Microsoft Store alias must never be chosen as the interpreter."""
+    for name in ("openbox.ps1", "openbox-native.ps1", "scripts/install.ps1"):
+        script = (ROOT / name).read_text(encoding="utf-8")
+        assert "Microsoft\\WindowsApps\\" in script, f"{name} must reject the Store alias"
+        assert "Test-PythonInterpreter" in script, f"{name} must verify the interpreter"
+        assert "sys.version_info >= (3, 11)" in script, f"{name} must check the version"
+    print("  Windows Store Python alias: ok")
+
+
 def test_staged_install_locale_endpoints():
     """A staged Makefile install must serve every public locale endpoint."""
     locales = sorted((ROOT / "locales").glob("*.json"))
@@ -1067,6 +1217,10 @@ def main():
     test_flatpak_manifest()
     test_flatpak_icon_is_square()
     test_makefile_install()
+    test_shell_launchers_route_headless_flags_past_the_native_host()
+    test_openbox_sh_honours_openbox_python()
+    test_macos_path_is_prepended_before_anything_resolves_a_tool()
+    test_windows_launchers_reject_the_store_python_alias()
     test_staged_install_locale_endpoints()
     test_runtime_manifest()
     test_runtime_import_closure()

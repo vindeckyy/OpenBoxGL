@@ -8,7 +8,9 @@ import shutil
 from pathlib import Path
 
 from importers import heroic_bases, import_heroic, import_lutris, import_steam, steam_roots
-from pkg.platform_compat import join_command, url_opener_command
+from pkg.platform_compat import flatpak_app_installed, join_command, url_opener_command
+
+LUTRIS_FLATPAK_APP_ID = "net.lutris.Lutris"
 
 
 def storefront_opener():
@@ -26,11 +28,19 @@ def steam_owned_app_ids(home=None):
         userdata = root / "userdata"
         if not userdata.is_dir():
             continue
-        for account in userdata.iterdir():
+        try:
+            accounts = list(userdata.iterdir())
+        except OSError:
+            continue
+        for account in accounts:
             localconfig = account / "config/localconfig.vdf"
-            if not localconfig.is_file():
+            try:
+                if not localconfig.is_file():
+                    continue
+                text = localconfig.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                # One unreadable account must not lose the rest of the library.
                 continue
-            text = localconfig.read_text(encoding="utf-8", errors="replace")
             for app_id in re.findall(r'"(\d{1,8})"\s*\{', text):
                 if app_id.isdigit() and int(app_id) > 0:
                     app_ids.add(app_id)
@@ -74,7 +84,7 @@ def catalog_steam(home=None):
     owned = steam_owned_app_ids(home) or set(discovered)
     opener = storefront_opener()
     catalog = []
-    for app_id in sorted(owned, key=lambda value: int(value)):
+    for app_id in sorted((value for value in owned if str(value).isdigit()), key=int):
         game = installed.get(app_id)
         record = discovered.get(app_id)
         catalog.append({
@@ -135,12 +145,18 @@ def catalog_heroic(home=None):
             })
     if not catalog:
         for game in import_heroic(home):
+            runner = {"Epic": "legendary", "GOG": "gog", "Amazon": "nile", "Xbox": "xbox"}.get(
+                str(game.get("source") or ""), "legendary"
+            )
             catalog.append({
                 "id": game["heroic_app_id"],
                 "name": game["name"],
                 "source": game["source"],
                 "installed": True,
-                "install_uri": game["launch"].replace("{heroic_app_id}", game["heroic_app_id"]),
+                # A URI, not the launcher's shell command: `install_uri` is opened
+                # with the URL handler, and the old value was `xdg-open ...` (or an
+                # empty string on Windows).
+                "install_uri": f"heroic://launch/{runner}/{game['heroic_app_id']}",
                 "path": game["path"],
                 "launch": game["launch"],
                 "heroic_app_id": game["heroic_app_id"],
@@ -149,22 +165,49 @@ def catalog_heroic(home=None):
     return catalog
 
 
+def _json_payload(output):
+    """Decode the first JSON array/object in *output*, skipping log noise.
+
+    ``output.find("[")`` matched a bracketed log prefix such as
+    ``[INFO] Starting Lutris`` before the payload, so the slice started mid-log
+    and failed to decode. Scanning for the first position that actually decodes
+    skips those prefixes without guessing at the log format.
+    """
+    decoder = json.JSONDecoder()
+    text = str(output or "")
+    for index, char in enumerate(text):
+        if char not in "[{":
+            continue
+        try:
+            value, _end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, (list, dict)):
+            return value
+    raise ValueError("Lutris returned an invalid game list.")
+
+
 def catalog_lutris(home=None, run=None, which=shutil.which):
     home = home or Path.home()
     run = run or __import__("subprocess").run
     if binary := which("lutris"):
         command = [binary]
     elif binary := which("flatpak"):
-        command = [binary, "run", "net.lutris.Lutris"]
+        # `flatpak` being on PATH says nothing about Lutris being installed: the
+        # fallback used to run on every host that has Flatpak (Steam Deck included)
+        # and failed with CalledProcessError when the app was not there.
+        if not flatpak_app_installed(LUTRIS_FLATPAK_APP_ID, run=run, flatpak=binary):
+            raise FileNotFoundError(
+                "Lutris is not installed, and the Lutris Flatpak is not installed either."
+            )
+        command = [binary, "run", LUTRIS_FLATPAK_APP_ID]
     else:
         raise FileNotFoundError("Lutris or Flatpak is required to browse the Lutris catalog.")
     result = run(
         command + ["--list-games", "--json"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=30,
     )
-    output = result.stdout.strip()
-    start, end = output.find("["), output.rfind("]")
-    records = json.loads(output[start:end + 1] if start >= 0 and end > start else output)
+    records = _json_payload(result.stdout or "")
     if isinstance(records, dict):
         records = records.get("games", [])
     if not isinstance(records, list):
@@ -196,7 +239,7 @@ def catalog_lutris(home=None, run=None, which=shutil.which):
             "installed": installed,
             "install_uri": f"lutris:rungameid/{game_id}",
             "path": installed_game["path"] if installed_game else command[0],
-            "launch": installed_game["launch"] if installed_game else " ".join(command + [f"lutris:rungameid/{game_id}"]),
+            "launch": installed_game["launch"] if installed_game else join_command(command + [f"lutris:rungameid/{game_id}"]),
             "lutris_id": game_id,
             "install_dir": installed_game.get("install_dir", "") if installed_game else "",
         })

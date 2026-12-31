@@ -630,7 +630,15 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
         .collect();
 
     let mut played_ids: HashSet<String> = HashSet::new();
-    let mut new_games = 0usize;
+    // Distinct games *added* this year. Counting per session reported
+    // `new_games: 15` for one game played 15 times (RH-171).
+    let mut new_game_ids: HashSet<String> = HashSet::new();
+    // Seconds/sessions logged *during* the wrapped year, per game. Ranking the
+    // `top.*` blocks off the raw `Game` objects used their all-time
+    // `playtime_seconds`, so a 500h legacy game played for a minute in the
+    // wrapped year became "#1 of the year" (RH-171).
+    let mut year_seconds: HashMap<String, i64> = HashMap::new();
+    let mut year_sessions: HashMap<String, i64> = HashMap::new();
     let mut playtime = 0i64;
     let mut sessions = 0usize;
     let mut month_seconds = [0i64; 12];
@@ -659,6 +667,8 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
         playtime += seconds;
         sessions += 1;
         played_ids.insert(gid.clone());
+        *year_seconds.entry(gid.clone()).or_insert(0) += seconds;
+        *year_sessions.entry(gid.clone()).or_insert(0) += 1;
         let m_idx = (d.month() as usize).saturating_sub(1).min(11);
         month_seconds[m_idx] += seconds;
         let wd_idx = d.weekday().to_monday_zero_offset() as usize;
@@ -680,7 +690,7 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
                 .and_then(parse_local_date)
                 && added_d.year() == year
             {
-                new_games += 1;
+                new_game_ids.insert(gid.clone());
             }
             let gy = int_nonneg(g.get("year"));
             if gy > 0 && oldest_year.is_none_or(|oy| gy < oy) {
@@ -723,9 +733,27 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
         }
     }
 
+    // Year-scoped copies of the played games: `compute_top_*` rank on
+    // `total_playtime_seconds` / `play_count`, so both are replaced with the
+    // values logged during `year` (RH-171).
     let year_games: Vec<Value> = played_ids
         .iter()
-        .filter_map(|gid| game_by_id.get(gid).map(|g| (*g).clone()))
+        .filter_map(|gid| {
+            let game = game_by_id.get(gid)?;
+            let mut scoped = (*game).clone();
+            if let Some(obj) = scoped.as_object_mut() {
+                obj.insert(
+                    "playtime_seconds".to_owned(),
+                    json!(year_seconds.get(gid).copied().unwrap_or(0).max(0)),
+                );
+                obj.insert("manual_playtime_seconds".to_owned(), json!(0));
+                obj.insert(
+                    "play_count".to_owned(),
+                    json!(year_sessions.get(gid).copied().unwrap_or(0)),
+                );
+            }
+            Some(scoped)
+        })
         .collect();
     let top_game = compute_top_games(&year_games, 1).into_iter().next();
     let top_platform = compute_top_platforms(&year_games, 1).into_iter().next();
@@ -749,7 +777,16 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
     }
 
     let busiest_month = if month_seconds.iter().any(|&s| s > 0) {
-        let m_idx = (0..12).max_by_key(|&i| month_seconds[i]).unwrap_or(0);
+        // `max_by_key` returns the *last* maximum, so a tie reported the later
+        // month while Python's `max()` reports the earliest. Prefer the
+        // earliest index to match (RH-171).
+        let m_idx = (0..12)
+            .max_by(|&a, &b| {
+                month_seconds[a]
+                    .cmp(&month_seconds[b])
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap_or(0);
         json!({"month": m_idx + 1, "seconds": month_seconds[m_idx]})
     } else {
         Value::Null
@@ -765,7 +802,14 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
         "Sunday",
     ];
     let busiest_weekday = if weekday_seconds.iter().any(|&s| s > 0) {
-        let wd = (0..7).max_by_key(|&i| weekday_seconds[i]).unwrap_or(0);
+        // Same earliest-index tie-break as `busiest_month` (RH-171).
+        let wd = (0..7)
+            .max_by(|&a, &b| {
+                weekday_seconds[a]
+                    .cmp(&weekday_seconds[b])
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap_or(0);
         json!({"weekday": wd_names[wd], "seconds": weekday_seconds[wd]})
     } else {
         Value::Null
@@ -777,7 +821,7 @@ pub fn wrapped_summary(state: &Value, year: i16) -> Value {
             "playtime_seconds": playtime,
             "sessions": sessions,
             "games_played": played_ids.len(),
-            "new_games": new_games,
+            "new_games": new_game_ids.len(),
         },
         "progress": {
             "beaten": progress_beaten,

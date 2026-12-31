@@ -72,11 +72,15 @@ export function bindCoverModel(root, { rotationLock = '' } = {}) {
   if (!model) return;
   rotationLock = rotationLock || model.dataset.rotationLock || 'free';
   let drag = null;
+  let dragged = false;
   const readAngle = () => Number.parseFloat(model.style.getPropertyValue('--model-angle')) || 0;
   const readTilt = () => Number.parseFloat(model.style.getPropertyValue('--model-angle-x')) || 0;
+  // FE-86: the drag handler clamped to the platform's rotation lock, but the
+  // Rotate/Flip buttons and the arrow keys wrote the raw angle — so a "no spin"
+  // or "no tilt" model still turned. Every write goes through the lock here.
   const apply = (angle = readAngle(), angleX = readTilt()) => {
-    model.style.setProperty('--model-angle', `${angle}deg`);
-    model.style.setProperty('--model-angle-x', `${angleX}deg`);
+    model.style.setProperty('--model-angle', `${clampAngle(angle, rotationLock, 'y')}deg`);
+    model.style.setProperty('--model-angle-x', `${clampAngle(angleX, rotationLock, 'x')}deg`);
   };
   root.querySelectorAll('[data-model-rotate]').forEach(button => {
     button.onclick = event => {
@@ -103,10 +107,12 @@ export function bindCoverModel(root, { rotationLock = '' } = {}) {
   model.addEventListener('pointerdown', event => {
     if (event.target.closest('button')) return;
     drag = { x: event.clientX, y: event.clientY, startAngle: readAngle(), startAngleX: readTilt() };
+    dragged = false;
     model.setPointerCapture?.(event.pointerId);
   });
   model.addEventListener('pointermove', event => {
     if (!drag) return;
+    if (Math.abs(event.clientX - drag.x) + Math.abs(event.clientY - drag.y) > 4) dragged = true;
     const angle = rotationLock !== 'vertical'
       ? clampAngle(drag.startAngle + (event.clientX - drag.x) * 0.4, 'free', 'y')
       : readAngle();
@@ -115,12 +121,25 @@ export function bindCoverModel(root, { rotationLock = '' } = {}) {
       : readTilt();
     apply(angle, angleX);
   });
+  // FE-86: a rotation drag ends with a `click` on the model. Big Box's CoverFlow
+  // card listens for that click and re-rendered the stage, resetting the cover
+  // to 0°. A drag is not a tap, so swallow just that click.
+  model.addEventListener('click', event => {
+    if (!dragged) return;
+    dragged = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
   const release = () => { drag = null; };
   model.addEventListener('pointerup', release);
   model.addEventListener('pointercancel', release);
   model.addEventListener('keydown', event => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    // FE-86: `#bigBox` binds the same arrows to moveBigBox(), and the model sits
+    // inside it — one press rotated the cover *and* switched games. The press is
+    // ours while the model has focus.
     event.preventDefault();
+    event.stopPropagation();
     apply(readAngle() + (event.key === 'ArrowRight' ? 15 : -15), readTilt());
   });
   model.tabIndex = 0;
@@ -145,8 +164,10 @@ function fullscreenModelElement() {
 function rotateFullscreenModel(delta) {
   const model = fullscreenModelElement();
   if (!model) return;
+  // FE-86: the gamepad path wrote the raw angle, ignoring the model's own lock.
+  const lock = model.dataset.rotationLock || 'free';
   const angle = Number.parseFloat(model.style.getPropertyValue('--model-angle')) || 0;
-  model.style.setProperty('--model-angle', `${angle + delta}deg`);
+  model.style.setProperty('--model-angle', `${clampAngle(angle + delta, lock, 'y')}deg`);
 }
 function pollFullscreenModelGamepad() {
   const model = fullscreenModelElement();

@@ -2,13 +2,15 @@
 
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::path::Path;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, OnceLock};
 
 use openbox_io::{DownloadOptions, download_file, is_public_ip};
 use openbox_metadata::http::block_on_io;
 use openbox_metadata::media::enqueue_media_job;
-use openbox_metadata::providers::{APPLY_FIELDS, apply_candidate};
+use openbox_metadata::providers::{
+    APPLY_FIELDS, PluginProviderBridge, apply_candidate, install_plugin_provider_bridge,
+};
 use openbox_platform::{contained_path, expand_user};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -161,11 +163,19 @@ pub fn safe_media_url(raw_url: &str, resolve_dns: bool) -> Result<String, String
         return Ok(value.to_owned());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(iter) = (host, port).to_socket_addrs() {
-        for sa in iter {
-            if !is_public_ip(sa.ip()) {
-                return Err("Media hosts must not resolve to private addresses.".to_owned());
-            }
+    // Fail closed: a transient resolver failure used to skip the check entirely, so a DNS
+    // answer that only arrived at request time could point anywhere.
+    let addrs: Vec<IpAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "Media host could not be resolved.".to_owned())?
+        .map(|sa| sa.ip())
+        .collect();
+    if addrs.is_empty() {
+        return Err("Media host could not be resolved.".to_owned());
+    }
+    for ip in addrs {
+        if !is_public_ip(ip) {
+            return Err("Media hosts must not resolve to private addresses.".to_owned());
         }
     }
     Ok(value.to_owned())
@@ -331,6 +341,104 @@ fn clean_candidate(
         "fields": fields,
         "media": media,
     }))
+}
+
+/// Paths the plugin provider bridge needs, captured at install time.
+struct BridgeDirs {
+    plugins_dir: PathBuf,
+    app_root: PathBuf,
+    metadata_db: PathBuf,
+}
+
+static BRIDGE_DIRS: OnceLock<BridgeDirs> = OnceLock::new();
+
+fn bridge_dirs() -> Option<&'static BridgeDirs> {
+    BRIDGE_DIRS.get()
+}
+
+/// `plugin:<id>` for every enabled plugin that declares the metadata capability.
+fn enabled_metadata_provider_ids() -> Vec<String> {
+    let Some(dirs) = bridge_dirs() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for manifest in crate::host::list_plugins(&dirs.plugins_dir) {
+        if !manifest
+            .get("valid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if !manifest
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let has_metadata = manifest
+            .get("capabilities")
+            .and_then(Value::as_object)
+            .is_some_and(|caps| caps.get("metadata").is_some());
+        if !has_metadata {
+            continue;
+        }
+        let id = manifest.get("id").and_then(Value::as_str).unwrap_or("");
+        if !id.trim().is_empty() {
+            ids.push(format!("plugin:{}", id.trim()));
+        }
+    }
+    ids
+}
+
+/// Run one plugin provider's metadata search through its `metadata` hook.
+fn search_plugin_provider(
+    state: &Value,
+    plugin_id: &str,
+    game: &Value,
+    limit: usize,
+) -> Vec<Value> {
+    let Some(dirs) = bridge_dirs() else {
+        return Vec::new();
+    };
+    match plugin_metadata_search(
+        &dirs.plugins_dir,
+        plugin_id,
+        game,
+        limit,
+        None,
+        Some(state),
+        Some(&dirs.metadata_db),
+        Some(&dirs.app_root),
+    ) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("Plugin provider {plugin_id} search failed: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// Wire `openbox_metadata::providers` to the plugin host.
+///
+/// Without this the `plugin:<id>` keys in `provider_priority` were inert and
+/// `search_all` skipped them entirely, so a plugin that advertises the metadata
+/// capability never contributed candidates (RH-168). Call once at boot.
+pub fn install_metadata_provider_bridge(
+    plugins_dir: PathBuf,
+    app_root: PathBuf,
+    metadata_db: PathBuf,
+) {
+    let _ = BRIDGE_DIRS.set(BridgeDirs {
+        plugins_dir,
+        app_root,
+        metadata_db,
+    });
+    install_plugin_provider_bridge(PluginProviderBridge {
+        enabled_ids: enabled_metadata_provider_ids,
+        search: search_plugin_provider,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -10,6 +10,52 @@ from xml.etree import ElementTree
 
 from pkg.platform_compat import join_command, split_command
 
+INPUT_TYPES = ("trackball", "lightgun", "paddle", "spinner", "keyboard", "mouse")
+
+
+def _tag(element):
+    return element.tag.rsplit("}", 1)[-1]
+
+
+def _display_is_vertical(display):
+    """True when MAME reports a portrait screen.
+
+    ``rotate`` is the clockwise rotation needed to display the screen: only 90
+    and 270 turn a landscape frame portrait, while ``rotate="180"`` is an
+    ordinary horizontal cabinet mounted upside down. ``orientation`` carries the
+    same fact in newer output.
+    """
+    if display is None:
+        return False
+    if str(display.get("orientation", "")).strip().casefold() == "vertical":
+        return True
+    rotate = str(display.get("rotate", "")).strip()
+    try:
+        return int(rotate) % 360 in (90, 270)
+    except (TypeError, ValueError):
+        return False
+
+
+def _input_controls(input_node):
+    """Input types a game uses, from ``<input>`` attributes and ``<control>``s.
+
+    Real ``mame -listxml`` reports the controls a game uses on child
+    ``<control type="..."/>`` elements, so an attributes-only read missed every
+    trackball, spinner, lightgun, and paddle game MAME describes that way.
+    """
+    controls = dict.fromkeys(INPUT_TYPES, "")
+    if input_node is None:
+        return controls
+    for name in INPUT_TYPES:
+        controls[name] = input_node.get(name, "")
+    for child in input_node:
+        if _tag(child) != "control":
+            continue
+        name = str(child.get("type", "")).strip().casefold()
+        if name in controls and not controls[name]:
+            controls[name] = str(child.get("ways", "")).strip() or "1"
+    return controls
+
 
 def parse_catalog(source):
     catalog = {}
@@ -30,10 +76,6 @@ def parse_catalog(source):
                 child for child in element
                 if child.tag.rsplit("}", 1)[-1] == "input"
             ), None)
-            controls = {
-                key: (input_node.get(key, "") if input_node is not None else "")
-                for key in ("trackball", "lightgun", "paddle", "spinner", "keyboard", "mouse")
-            }
             players = element.get("players", "")
             if not players and input_node is not None:
                 players = input_node.get("players", "")
@@ -42,16 +84,11 @@ def parse_catalog(source):
                 "description": description,
                 "cloneof": element.get("cloneof", "").strip(),
                 "players": str(players or "").strip(),
-                "vertical": bool(
-                    display is not None and (
-                        str(display.get("rotate", "0")).strip() not in {"", "0"}
-                        or str(display.get("orientation", "")).strip().casefold() == "vertical"
-                    )
-                ),
+                "vertical": _display_is_vertical(display),
                 "requires_chd": any(
                     child.tag.rsplit("}", 1)[-1] == "disk" for child in element
                 ),
-                "controls": controls,
+                "controls": _input_controls(input_node),
                 "merged_roms": {
                     child.get("name", "")
                     for child in element
@@ -87,14 +124,20 @@ def load_catalog(dat_path="", source="MAME"):
 
 
 def zip_members(path):
+    """The member file names of a ``.zip`` archive, or ``None`` when unknown.
+
+    ``None`` means "not inspectable", not "empty": a ``.7z`` archive used to come
+    back as an empty set, which made every non-merged ``.7z`` clone look like a
+    ``"split"`` set.
+    """
     p = path if isinstance(path, Path) else Path(path)
     if p.suffix.casefold() != ".zip":
-        return set()
+        return None
     try:
         with zipfile.ZipFile(p) as archive:
             return {PurePosixPath(name).name for name in archive.namelist()}
     except (zipfile.BadZipFile, OSError):
-        return set()
+        return None
 
 
 def import_arcade(
@@ -115,7 +158,7 @@ def import_arcade(
     if players not in {"any", "2", "4"}:
         raise ValueError("Player filter must be any, 2, or 4.")
     skip_inputs = {str(value).strip().lower() for value in (skip_inputs or []) if str(value).strip()}
-    allowed_inputs = {"trackball", "lightgun", "paddle", "spinner", "keyboard", "mouse"}
+    allowed_inputs = set(INPUT_TYPES)
     unknown_inputs = skip_inputs - allowed_inputs
     if unknown_inputs:
         raise ValueError(f"Unknown input filter: {sorted(unknown_inputs)[0]}")
@@ -163,10 +206,16 @@ def import_arcade(
             continue
         if record["cloneof"] and not own:
             set_type = "merged"
-        elif record["cloneof"] and record["merged_roms"] - zip_members(own):
-            set_type = "split"
         elif record["cloneof"]:
-            set_type = "non-merged"
+            members = zip_members(own)
+            if members is None:
+                # A ``.7z`` (or unreadable) archive cannot be inspected, so neither
+                # answer can be checked: report the neutral value instead of "split".
+                set_type = ""
+            elif record["merged_roms"] - members:
+                set_type = "split"
+            else:
+                set_type = "non-merged"
         else:
             set_type = "parent"
         games.append({

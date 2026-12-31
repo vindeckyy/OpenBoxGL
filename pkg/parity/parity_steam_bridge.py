@@ -578,8 +578,18 @@ def encode_shortcuts(
         return b""
     output = bytearray()
     root = VDFRecord(parsed.root_key, TYPE_RECORD, parsed.records, raw_key=parsed.raw_root_key)
-    _encode_record(root, output, max_bytes=limit, depth=0, count=[0])
-    # Close the implicit root document object that wraps ``shortcuts``.
+    # The ``shortcuts`` node is the document wrapper, not one of the records: the parser
+    # does not count it and starts its children at depth 0. Encoding the wrapper through
+    # ``_encode_record`` counted it as record #1 and gave its children depth 1, so a valid
+    # file at ``MAX_RECORDS``/``MAX_DEPTH`` parsed fine and then failed to re-encode.
+    _append_checked(output, bytes((root.tag,)), max_bytes=limit)
+    _append_checked(output, _encoded_key(root) + b"\x00", max_bytes=limit)
+    count = [0]
+    for child in parsed.records:
+        _encode_record(child, output, max_bytes=limit, depth=0, count=count)
+    # Close the ``shortcuts`` record, then the implicit root document object that wraps
+    # it; otherwise Steam reads EOF mid-document and resets the user's shortcuts.
+    _append_checked(output, bytes((TYPE_END,)), max_bytes=limit)
     _append_checked(output, bytes((TYPE_END,)), max_bytes=limit)
     return bytes(output)
 

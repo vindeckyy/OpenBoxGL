@@ -46,23 +46,41 @@ function Resolve-ServerBin {
     return $null
 }
 
+function Test-PythonInterpreter {
+    param([string] $Candidate)
+    # Windows 10/11 ship an App Execution Alias at
+    # %LOCALAPPDATA%\Microsoft\WindowsApps\python.exe that opens the Microsoft
+    # Store and exits 9009. Get-Command finds it before py.exe, so selecting it
+    # broke the Python fallback on every clean machine: reject the alias path
+    # and verify the version before accepting any candidate.
+    if (-not $Candidate) { return $false }
+    if ($Candidate -match '\\Microsoft\\WindowsApps\\') { return $false }
+    try {
+        & $Candidate -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Resolve-Python {
     if ($env:OPENBOX_PYTHON) { return $env:OPENBOX_PYTHON }
-    foreach ($name in @('python.exe', 'py.exe')) {
+    foreach ($name in @('python.exe', 'python3.exe', 'py.exe')) {
         $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
+        if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
     }
-    throw 'Neither openbox-server.exe nor Python 3 was found. Install Python 3.11+ or set OPENBOX_SERVER_BIN.'
+    throw 'Neither openbox-server.exe nor a Python 3.11+ interpreter was found. Install Python 3.11+ or set OPENBOX_SERVER_BIN.'
 }
 
 function Invoke-WebApp {
+    param([string[]] $Forwarded)
     $env:OPENBOX_ROOT = $script:ShareDir
     if ($script:ServerBin) {
-        & $script:ServerBin @Arguments
+        & $script:ServerBin @Forwarded
         exit $LASTEXITCODE
     }
     $python = Resolve-Python
-    & $python -B (Join-Path $script:ShareDir 'web_app.py') @Arguments
+    & $python -B (Join-Path $script:ShareDir 'web_app.py') @Forwarded
     exit $LASTEXITCODE
 }
 
@@ -86,14 +104,41 @@ function ConvertTo-ArgumentList {
     return ($quoted -join ' ')
 }
 
+# Flags the server or the web app handles and then exits must never reach the
+# native host: it ignores them and opens a plain window, so ``openbox --help``,
+# ``openbox --backup out.zip`` and library maintenance all launched the GUI
+# instead of doing what was asked. ``--version`` is deliberately absent: no
+# backend implements it yet.
+function Test-HeadlessFlag {
+    param([string] $Value)
+    return @(
+        '--help', '-h', '--dump-contracts', '--backup', '--restore-backup',
+        '--launcher', '--game-mode',
+        '--check-library', '--repair-library', '--migrate-library', '--rollback-library'
+    ) -contains $Value
+}
+
 $script:ShareDir = Resolve-ShareDirectory
 $script:ServerBin = Resolve-ServerBin
+
+# ``--web`` skips the native host entirely and forwards the remaining flags.
+if ($Arguments.Count -gt 0 -and $Arguments[0] -eq '--web') {
+    $forwarded = @()
+    if ($Arguments.Count -gt 1) { $forwarded = $Arguments[1..($Arguments.Count - 1)] }
+    Invoke-WebApp -Forwarded $forwarded
+}
+foreach ($argument in $Arguments) {
+    if (Test-HeadlessFlag $argument) {
+        Invoke-WebApp -Forwarded $Arguments
+    }
+}
+
 $script:HostBinary = Join-Path $script:ShareDir 'native_host.exe'
 if ($env:OPENBOX_NATIVE_HOST) { $script:HostBinary = $env:OPENBOX_NATIVE_HOST }
 
 if (-not (Test-Path -LiteralPath $script:HostBinary)) {
     Write-Warning "native_host is missing at $script:HostBinary; falling back to the system-browser app window."
-    Invoke-WebApp
+    Invoke-WebApp -Forwarded $Arguments
 }
 
 $env:OPENBOX_ROOT = $script:ShareDir
@@ -113,4 +158,4 @@ if ($code -eq 0) { exit 0 }
 
 Write-Warning "native_host failed (exit $code). Install the WebView2 runtime: https://developer.microsoft.com/microsoft-edge/webview2/"
 Write-Warning 'Falling back to the system-browser app window.'
-Invoke-WebApp
+Invoke-WebApp -Forwarded $Arguments

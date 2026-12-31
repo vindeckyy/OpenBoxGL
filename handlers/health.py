@@ -20,7 +20,7 @@ from pkg.parity.parity_backup import (
 )
 from pkg.parity.parity_redact import detach_state_view, redact_state_for_export
 from updates import check_update, install_desktop_entry, install_update
-from webapp_state import JOB_MANAGER, RUNNING, approved_backup_file, bump_media_epoch, load_state_view, sync_cloud, transact_state
+from webapp_state import JOB_MANAGER, PLUGIN_EPOCH, RUNNING, approved_backup_file, bump_media_epoch, clear_file_probe_cache, load_state_view, sync_cloud, transact_state
 
 # Sync recovery snapshots are a local safety copy, not a user backup: they get
 # their own folder/prefix so `keep` only ever prunes this family.
@@ -83,17 +83,28 @@ class HealthHandlers:
     @route("GET", "/api/backups")
     def _api_get_api_backups(self, parsed):
         folder = DATA.parent / "backups"
+        found = []
+        for path in folder.glob("OpenBoxBackup-*.zip"):
+            try:
+                found.append((path.stat(), path))
+            except OSError:
+                # Retention rotated this one away between glob() and stat();
+                # letting it raise turned the whole listing into a 500.
+                continue
         backups = []
-        for path in sorted(folder.glob("OpenBoxBackup-*.zip"), key=lambda item: item.stat().st_mtime, reverse=True):
+        for stat_result, path in sorted(found, key=lambda item: item[0].st_mtime, reverse=True):
             try:
                 with zipfile.ZipFile(path) as package:
                     manifest = json.loads(package.read("manifest.json")) if "manifest.json" in package.namelist() else {}
+            except FileNotFoundError:
+                # Rotated away while the manifest was being read.
+                continue
             except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError):
                 manifest = {"items": [], "invalid": True}
             backups.append({
                 "name": path.name,
                 "path": str(path),
-                "size": path.stat().st_size,
+                "size": stat_result.st_size,
                 "created": manifest.get("created", ""),
                 "items": manifest.get("items", []),
                 "invalid": bool(manifest.get("invalid")),
@@ -193,8 +204,12 @@ class HealthHandlers:
                 result = restore_backup(archive, DATA.parent, items=items, running_map=RUNNING, force=force)
             # library.json changed behind every cache's back; without this every
             # read keeps answering from the pre-restore state (Rust calls
-            # `app.invalidate_caches()` for the same reason).
+            # `app.invalidate_caches()` for the same reason). The restore also
+            # swaps the media tree, so the file probe cache and the plugin epoch
+            # have to move with it.
             invalidate_state_cache()
+            clear_file_probe_cache()
+            PLUGIN_EPOCH["value"] += 1
             SQLITE_READ_MODEL.invalidate()
             SQLITE_READ_MODEL.schedule_rebuild()
             restored = result["items"]

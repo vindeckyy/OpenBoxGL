@@ -20,7 +20,6 @@ startup_args_windows:
   - -L
   - '{EmulatorDir}\cores\fceumm_libretro.dll'
   - "{path}"
-core_path: /usr/lib/libretro/fceumm_libretro.so
 recommended: true
 priority: 10
 executable_patterns:

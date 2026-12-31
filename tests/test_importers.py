@@ -622,7 +622,10 @@ class ParallelScannerAndDiscTests(unittest.TestCase):
             root = Path(directory)
             bad_zip = root / "bad.zip"
             bad_zip.write_bytes(b"not a zip file")
-            self.assertEqual(zip_members(bad_zip), set())
+            # `None` means "not inspectable"; an empty set would claim the archive
+            # really has no members (and made every `.7z` clone look "split").
+            self.assertIsNone(zip_members(bad_zip))
+            self.assertIsNone(zip_members(root / "clone.7z"))
 
             with self.assertRaises(FileNotFoundError):
                 import_arcade(root / "nonexistent")

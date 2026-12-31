@@ -20,7 +20,7 @@ RELEASE_KEY_SHA256="39db9c52aa2e6e24b06ac845c29e0aeda60f3facf1ee30007913d7e93368
 # scripts/verify_release.py this installer shipped with. The release workflow
 # uploads both files from the same commit; scripts/check_macos_release.py
 # keeps this pin honest.
-VERIFIER_SHA256="c20b1c90a51696973bcf0ed27831d4044dfe4aca4d9dff09c3ba184be5a0e411"
+VERIFIER_SHA256="2912e5593ef7870af374baf79ccca2391df604f0e70107713024c3221f605bc7"
 
 umask 077
 TMP_DIR="$(mktemp -d)"

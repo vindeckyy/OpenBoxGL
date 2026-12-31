@@ -500,5 +500,37 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         self.assertEqual(len(limited), 1)
 
 
+from pkg.parity import parity_artwork_hygiene as hygiene  # noqa: E402
+
+
+class JpegMarkerTests(unittest.TestCase):
+    """RH-170: `0xFF` fill bytes, `EOI` and `SOS` handling."""
+
+    @staticmethod
+    def _jpeg(prefix, marker=0xC0, height=480, width=640):
+        blob = bytearray(b"\xff\xd8")
+        blob += prefix
+        blob += bytes([0xFF, marker])
+        blob += (11).to_bytes(2, "big")
+        blob += bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+        blob += bytes([3, 0xFF, 0xD9])
+        return bytes(blob)
+
+    def test_ff_fill_bytes_are_skipped(self):
+        self.assertEqual(hygiene._jpeg_size(self._jpeg(b"")), (640, 480))
+        self.assertEqual(hygiene._jpeg_size(self._jpeg(b"\xff")), (640, 480))
+
+    def test_eoi_and_sos_stop_the_walk(self):
+        self.assertIsNone(hygiene._jpeg_size(b"\xff\xd8\xff\xd9"))
+        sos = bytearray(b"\xff\xd8\xff\xda")
+        sos += (11).to_bytes(2, "big") + bytes([8, 1, 0xE0, 1, 0x00, 3, 1, 0x22, 0x00])
+        sos += bytes([0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0xE0, 0x02, 0x80, 3])
+        self.assertIsNone(hygiene._jpeg_size(bytes(sos)))
+
+    def test_truncated_sof_returns_none(self):
+        self.assertIsNone(hygiene._jpeg_size(b"\xff\xd8\xff\xc0\x00\x0b\x08"))
+        self.assertIsNone(hygiene._jpeg_size(b""))
+
+
 if __name__ == "__main__":
     unittest.main()

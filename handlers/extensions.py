@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from automation import DEFAULT_ATTEMPTS, DEFAULT_TIMEOUT, EVENT_TYPES, MAX_WEBHOOKS, test_ping, validate_webhook
+from automation import DEFAULT_ATTEMPTS, DEFAULT_TIMEOUT, EVENT_TYPES, MAX_ATTEMPTS, MAX_TIMEOUT, MAX_WEBHOOKS, test_ping, validate_webhook
 from backend_io import atomic_write_text
 from openbox import DATA, load_state
 from pkg.platform_compat import contained_path, open_path, user_symlink_component
@@ -56,6 +56,17 @@ _STOCK_THEMES = Path(__file__).resolve().parent.parent / "themes"
 _THEME_AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav"}
 _THEME_ASSET_LIMIT = 20 * 1024 * 1024
 _THEME_SOUND_KEYS = {"move", "select", "back"}
+
+
+def _clamped_int(value, default, low, high, field):
+    """A bounded integer for a webhook knob, or ``default`` when unset."""
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Webhook {field} must be a number.") from error
+    return max(low, min(number, high))
 
 
 def _remember_plugin_source(root: Path, plugin_id: str, source) -> None:
@@ -116,11 +127,86 @@ def _theme_folder(name: str) -> Path | None:
     return None
 
 
+_REMOTE_URL_PREFIXES = ("//", "http://", "https://", "ftp://", "data:")
+
+
+def _decode_css_escapes(text: str) -> str:
+    """Resolve CSS escapes so ``@\\69 mport`` is seen as ``@import``."""
+    out = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        index += 1
+        if char != "\\":
+            out.append(char)
+            continue
+        digits = ""
+        while index < length and len(digits) < 6 and text[index] in "0123456789abcdefABCDEF":
+            digits += text[index]
+            index += 1
+        if digits:
+            try:
+                out.append(chr(int(digits, 16)))
+            except ValueError:
+                pass
+            # A single trailing whitespace after a hex escape is part of the escape.
+            if index < length and text[index].isspace():
+                index += 1
+            continue
+        if index < length:
+            out.append(text[index])
+            index += 1
+    return "".join(out)
+
+
+def _theme_css_remote_reference(text: str):
+    """Reject a theme stylesheet that can reach another host.
+
+    The old check was ``contains("@import") and contains("http")``, which a
+    protocol-relative ``@import url("//evil.example/a.css")``, a CSS escape
+    (``@\\69 mport``), or a plain ``background: url(https://...)`` all walked
+    straight past. A local theme needs neither ``@import`` nor a remote asset.
+    """
+    lowered = _decode_css_escapes(str(text or "")).lower()
+    if "@import" in lowered:
+        return "Theme CSS may not use @import."
+    start = 0
+    while True:
+        found = lowered.find("url(", start)
+        if found < 0:
+            return ""
+        body = lowered[found + 4:].lstrip()
+        quote = body[:1] if body[:1] in {'"', "'"} else ""
+        if quote:
+            body = body[1:]
+            end = body.find(quote)
+            target = body if end < 0 else body[:end]
+        else:
+            end = min(
+                (position for position in (body.find(")"), body.find(";")) if position >= 0),
+                default=len(body),
+            )
+            target = body[:end]
+        if target.strip().startswith(_REMOTE_URL_PREFIXES):
+            return "Theme CSS may not reference remote or inline assets."
+        start = found + 4
+
+
 def _theme_relative_audio(value: object) -> str:
+    """A theme-relative audio path, or "" when it is not one.
+
+    The separators are normalized *before* the check: on POSIX ``..\\..\\secret.ogg``
+    is a single path component, so the ``..`` test passed and the value was rewritten
+    into ``../../secret.ogg``.
+    """
     text = str(value or "").strip()
     if not text or len(text) > 300:
         return ""
-    candidate = Path(text)
+    normalized = text.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
+        return ""
+    candidate = Path(normalized)
     if candidate.is_absolute() or ".." in candidate.parts:
         return ""
     if candidate.suffix.lower() not in _THEME_AUDIO_EXTENSIONS:
@@ -352,9 +438,14 @@ class ExtensionsHandlers:
         """Validate and store per-plugin settings (F1c); blank secrets are kept."""
         body = payload if isinstance(payload, dict) else {}
         plugin_id = str(body.get("id") or "").strip()
-        values = body.get("values") or {}
+        # `or {}` turned a falsy non-dict ([] / "" / 0 / false) into an empty
+        # object and wiped every stored value; only None means "no values".
+        values = body.get("values")
+        if values is None:
+            values = {}
         if not isinstance(values, dict):
             raise ValueError("values must be an object.")
+        values = dict(values)
         public = get_plugin_settings_public(DATA.parent / "plugins", plugin_id)
         current = get_plugin_settings(DATA.parent / "plugins", plugin_id)["values"]
         secret_names = {
@@ -563,10 +654,19 @@ class ExtensionsHandlers:
             config = dict(raw)
             config["id"] = str(config.get("id") or f"wh-{secrets.token_hex(8)}")
             config["url"] = str(config.get("url") or "").strip()
-            config["events"] = list(config.get("events") or [])
+            # list("library.changed") used to subscribe one webhook to every
+            # character of the event name.
+            events = config.get("events")
+            if isinstance(events, str):
+                events = [events]
+            if events is None:
+                events = []
+            if not isinstance(events, list):
+                raise ValueError("Webhook events must be a list.")
+            config["events"] = [str(event).strip() for event in events if str(event).strip()]
             config["enabled"] = bool(config.get("enabled", True))
-            config["attempts"] = int(config.get("attempts") or DEFAULT_ATTEMPTS)
-            config["timeout"] = int(config.get("timeout") or DEFAULT_TIMEOUT)
+            config["attempts"] = _clamped_int(config.get("attempts"), DEFAULT_ATTEMPTS, 1, MAX_ATTEMPTS, "attempts")
+            config["timeout"] = _clamped_int(config.get("timeout"), DEFAULT_TIMEOUT, 1, MAX_TIMEOUT, "timeout")
             if not config.get("secret") and raw.get("secret_set"):
                 existing = next((item for item in webhook_configs() if item.get("id") == config["id"]), {})
                 config["secret"] = str(existing.get("secret") or "")
@@ -575,13 +675,28 @@ class ExtensionsHandlers:
         def mutate(state):
             settings = state.setdefault("settings", {})
             settings["webhooks"] = clean
-            settings["webhook_attempts"] = int(payload.get("attempts") or DEFAULT_ATTEMPTS)
-            settings["webhook_timeout"] = int(payload.get("timeout") or DEFAULT_TIMEOUT)
+            settings["webhook_attempts"] = _clamped_int(payload.get("attempts"), DEFAULT_ATTEMPTS, 1, MAX_ATTEMPTS, "attempts")
+            settings["webhook_timeout"] = _clamped_int(payload.get("timeout"), DEFAULT_TIMEOUT, 1, MAX_TIMEOUT, "timeout")
         transact_state(mutate)
         self.send_json(200, {"webhooks": public_webhook_configs(), "events": list(EVENT_TYPES)})
 
     def test_webhook(self, payload):
-        config = dict(payload.get("webhook") or payload)
+        body = payload if isinstance(payload, dict) else {}
+        raw = body.get("webhook")
+        if raw is None:
+            raw = body
+        # dict("https://…") used to raise a bare TypeError/ValueError (a 500) for
+        # any non-object body.
+        if not isinstance(raw, dict):
+            raise ValueError("Webhook configuration must be an object.")
+        config = dict(raw)
+        # A saved webhook comes back with the secret redacted and
+        # `secret_set: true`; without this lookup the ping was unsigned and
+        # always failed for webhooks that have a secret.
+        if not config.get("secret") and config.get("secret_set"):
+            webhook_id = str(config.get("id") or "")
+            existing = next((item for item in webhook_configs() if item.get("id") == webhook_id), {})
+            config["secret"] = str(existing.get("secret") or "")
         result = test_ping(config, openbox_port=self.server.server_port)
         self.send_json(200, result)
 
@@ -682,12 +797,15 @@ class ExtensionsHandlers:
             text = source.read_text(encoding="utf-8", errors="strict")
         except (OSError, UnicodeDecodeError) as error:
             raise ValueError("Theme file is not valid UTF-8 CSS.") from error
-        lowered = text.lower()
-        if "@import" in lowered and "http" in lowered:
-            raise ValueError("Theme CSS may not contain remote @import.")
+        problem = _theme_css_remote_reference(text)
+        if problem:
+            raise ValueError(problem)
         if len(text.encode("utf-8")) > 256 * 1024:
             raise ValueError("Theme file is too large (max 256 KiB).")
-        destination = DATA.parent / "themes" / source.name
+        # Always land as "<stem>.css": "Theme.CSS" used to be copied verbatim and
+        # was then unselectable, because select_theme and GET /api/theme.css
+        # both look for "<stem>.css" and Linux filenames are case-sensitive.
+        destination = DATA.parent / "themes" / f"{source.stem}.css"
         if destination.is_symlink():
             raise ValueError("Theme destination may not be a symlink.")
         destination.parent.mkdir(parents=True, exist_ok=True)

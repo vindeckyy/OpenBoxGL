@@ -73,19 +73,38 @@ def _jpeg_size(blob):
     if len(blob) < 4 or blob[:2] != b"\xff\xd8":
         return None
     index = 2
-    while index + 9 < len(blob):
+    while index + 1 < len(blob):
         if blob[index] != 0xFF:
+            return None
+        # ISO/IEC 10918-1 lets any marker be preceded by 0xFF fill bytes
+        # (``FF FF <marker>``). Reading the second 0xFF as the marker treated the
+        # real marker byte as a segment length and jumped past the SOF header, so
+        # valid JPEGs reported None and were flagged as corrupted artwork.
+        while index < len(blob) and blob[index] == 0xFF:
             index += 1
-            continue
-        marker = blob[index + 1]
+        if index >= len(blob):
+            return None
+        marker = blob[index]
+        index += 1
+        # EOI, SOS (entropy-coded scan data, where 0xFF bytes are stuffed data
+        # rather than markers) and the 00 stuffed byte end the header walk.
+        if marker in (0xD9, 0xDA, 0x00):
+            return None
+        # Standalone markers carry no length field.
         if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-            index += 2
             continue
-        length = struct.unpack(">H", blob[index + 2:index + 4])[0]
+        if index + 2 > len(blob):
+            return None
+        length = struct.unpack(">H", blob[index:index + 2])[0]
+        if length < 2:
+            return None
         if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            height, width = struct.unpack(">HH", blob[index + 5:index + 9])
+            # SOF payload: length(2) precision(1) height(2) width(2).
+            if index + 7 > len(blob):
+                return None
+            height, width = struct.unpack(">HH", blob[index + 3:index + 7])
             return width, height
-        index += 2 + max(length, 2)
+        index += length
     return None
 
 

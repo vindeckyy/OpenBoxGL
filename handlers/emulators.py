@@ -25,6 +25,26 @@ from webapp_state import DATA, INSTALLS, JOB_MANAGER, PROCESS_LOCK, ROOT, clear_
 _EMULATOR_APP_IDS = {"mame": "org.mamedev.MAME", "retroarch": "org.libretro.RetroArch"}
 
 
+def _settle_install(key, job):
+    """Store the terminal state of one emulator job."""
+    with PROCESS_LOCK:
+        INSTALLS[key] = job
+
+
+def _install_worker(key, work):
+    """Run one emulator job and always leave a terminal INSTALLS entry.
+
+    A worker that raised anything outside its own ``except`` tuple used to leave
+    the key at ``installing``/``updating`` forever, and every later request then
+    short-circuited on that stale state.
+    """
+    try:
+        job = work()
+    except Exception as error:  # noqa: BLE001 - an INSTALLS entry must never stick
+        job = {"state": "error", "error": str(error) or "Emulator job failed"}
+    _settle_install(key, job)
+
+
 class EmulatorsHandlers:
     @route("GET", "/api/v2/emulators/settings")
     def _api_get_api_v2_emulators_settings(self, parsed):
@@ -205,12 +225,14 @@ class EmulatorsHandlers:
                     })
                 except (OSError, ValueError, subprocess.SubprocessError):
                     pass
-            with PROCESS_LOCK:
+        # One locked snapshot: install_all/update_all used to be read outside the
+        # lock, so a job settling between the reads produced a mixed answer.
+        with PROCESS_LOCK:
+            for emulator in emulators:
                 app_id = emulator.get("app_id", "")
-                job = INSTALLS.get(f"update:{app_id}") or INSTALLS.get(app_id, {})
-                emulator["job"] = job
-        install_all = INSTALLS.get("__all__", {})
-        update_all = INSTALLS.get("__update_all__", {})
+                emulator["job"] = dict(INSTALLS.get(f"update:{app_id}") or INSTALLS.get(app_id) or {})
+            install_all = dict(INSTALLS.get("__all__") or {})
+            update_all = dict(INSTALLS.get("__update_all__") or {})
         self.send_json(200, {"emulators": emulators, "install_all": install_all, "update_all": update_all})
         return
 
@@ -285,65 +307,87 @@ class EmulatorsHandlers:
     def _api_post_api_emulators_scan_configs(self, payload):
         self.save_emulator_scan_config(payload)
 
+    def _submit_install(self, *, key, name, running, work):
+        """Claim ``key``, run ``work`` in the background, and never strand it.
+
+        ``INSTALLS[key]`` was left at ``installing``/``updating`` when submit
+        raised or reused an already running job, so every later request for that
+        emulator answered with the stale state and nothing ever ran again.
+        """
+        with PROCESS_LOCK:
+            if INSTALLS.get(key, {}).get("state") == running:
+                self.send_json(200, {"state": running})
+                return False
+            previous = INSTALLS.get(key)
+            INSTALLS[key] = {"state": running}
+
+        def release():
+            # submit() reused a job already queued/running under this name, so
+            # this request's worker never starts: put back what was there before
+            # instead of leaving a claim no worker will settle.
+            with PROCESS_LOCK:
+                if previous is None:
+                    INSTALLS.pop(key, None)
+                else:
+                    INSTALLS[key] = previous
+
+        try:
+            JOB_MANAGER.submit(name, lambda: _install_worker(key, work), on_unscheduled=release)
+        except Exception:
+            release()
+            raise
+        return True
+
     def install_emulator(self, payload):
         app_id = str(payload.get("app_id", "")).strip()
         if not app_id:
             raise ValueError("app_id is required")
-        with PROCESS_LOCK:
-            if INSTALLS.get(app_id, {}).get("state") == "installing":
-                self.send_json(200, {"state": "installing"})
-                return
-            INSTALLS[app_id] = {"state": "installing"}
 
-        def worker():
-            try:
-                profiles = install_emulator(app_id)
-                def mutate(state):
-                    for platform, command in profiles.items():
-                        state["profiles"].setdefault(platform, command)
-                    canonical = next((key for key, value in _EMULATOR_APP_IDS.items() if value == app_id), "")
-                    if canonical:
-                        state.setdefault("emulator_settings", {}).setdefault(canonical, {})["managed"] = True
-                transact_state(mutate)
-                job = {"state": "done", "profiles": profiles}
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                job = {"state": "error", "error": str(error)}
-            with PROCESS_LOCK:
-                INSTALLS[app_id] = job
+        def work():
+            profiles = install_emulator(app_id)
+            def mutate(state):
+                for platform, command in profiles.items():
+                    state["profiles"].setdefault(platform, command)
+                canonical = next((key for key, value in _EMULATOR_APP_IDS.items() if value == app_id), "")
+                if canonical:
+                    state.setdefault("emulator_settings", {}).setdefault(canonical, {})["managed"] = True
+            transact_state(mutate)
+            return {"state": "done", "profiles": profiles}
 
-        JOB_MANAGER.submit(f"emulator-install:{app_id}", worker)
+        if not self._submit_install(
+            key=app_id,
+            name=f"emulator-install:{app_id}",
+            running="installing",
+            work=work,
+        ):
+            return
         self.send_json(202, {"state": "installing"})
 
     def install_all_emulators(self):
-        with PROCESS_LOCK:
-            if INSTALLS.get("__all__", {}).get("state") == "installing":
-                self.send_json(200, {"state": "installing"})
-                return
-            INSTALLS["__all__"] = {"state": "installing"}
+        def work():
+            result = install_all_emulators()
+            installed_names = set(result.get("installed") or [])
+            # `_EMULATOR_APP_IDS` maps canonical id -> flatpak app id; the
+            # unpacked names were swapped, so no emulator ever matched and
+            # MAME/RetroArch were never marked `managed: true`.
+            installed_ids = {
+                canonical for canonical, app_id in _EMULATOR_APP_IDS.items()
+                if EMULATORS.get(app_id, {}).get("name") in installed_names
+            }
+            if installed_ids:
+                def mutate(state):
+                    for canonical in installed_ids:
+                        state.setdefault("emulator_settings", {}).setdefault(canonical, {})["managed"] = True
+                transact_state(mutate)
+            return {"state": "done", **result}
 
-        def worker():
-            try:
-                result = install_all_emulators()
-                installed_names = set(result.get("installed") or [])
-                # `_EMULATOR_APP_IDS` maps canonical id -> flatpak app id; the
-                # unpacked names were swapped, so no emulator ever matched and
-                # MAME/RetroArch were never marked `managed: true`.
-                installed_ids = {
-                    canonical for canonical, app_id in _EMULATOR_APP_IDS.items()
-                    if EMULATORS.get(app_id, {}).get("name") in installed_names
-                }
-                if installed_ids:
-                    def mutate(state):
-                        for canonical in installed_ids:
-                            state.setdefault("emulator_settings", {}).setdefault(canonical, {})["managed"] = True
-                    transact_state(mutate)
-                job = {"state": "done", **result}
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                job = {"state": "error", "error": str(error)}
-            with PROCESS_LOCK:
-                INSTALLS["__all__"] = job
-
-        JOB_MANAGER.submit("emulator-install-all", worker)
+        if not self._submit_install(
+            key="__all__",
+            name="emulator-install-all",
+            running="installing",
+            work=work,
+        ):
+            return
         self.send_json(202, {"state": "installing"})
 
     def open_emulator(self, payload):
@@ -387,43 +431,31 @@ class EmulatorsHandlers:
         if app_id in {str(item) for item in skip}:
             self.send_json(200, {"state": "skipped", "reason": "Update checks are disabled for this emulator."})
             return
-        with PROCESS_LOCK:
-            key = f"update:{app_id}"
-            if INSTALLS.get(key, {}).get("state") == "updating":
-                self.send_json(200, {"state": "updating"})
-                return
-            INSTALLS[key] = {"state": "updating"}
 
-        def worker():
-            try:
-                result = update_emulator(app_id)
-                job = {"state": "done", **result}
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                job = {"state": "error", "error": str(error)}
-            with PROCESS_LOCK:
-                INSTALLS[f"update:{app_id}"] = job
+        def work():
+            return {"state": "done", **update_emulator(app_id)}
 
-        JOB_MANAGER.submit(key, worker)
+        if not self._submit_install(
+            key=f"update:{app_id}",
+            name=f"update:{app_id}",
+            running="updating",
+            work=work,
+        ):
+            return
         self.send_json(202, {"state": "updating"})
 
     def update_all_emulators_route(self):
-        with PROCESS_LOCK:
-            if INSTALLS.get("__update_all__", {}).get("state") == "updating":
-                self.send_json(200, {"state": "updating"})
-                return
-            INSTALLS["__update_all__"] = {"state": "updating"}
+        def work():
+            skip = load_state_view().get("settings", {}).get("emulator_update_checks", []) or []
+            return {"state": "done", **update_all_emulators(skip=skip)}
 
-        def worker():
-            try:
-                skip = load_state_view().get("settings", {}).get("emulator_update_checks", []) or []
-                result = update_all_emulators(skip=skip)
-                job = {"state": "done", **result}
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                job = {"state": "error", "error": str(error)}
-            with PROCESS_LOCK:
-                INSTALLS["__update_all__"] = job
-
-        JOB_MANAGER.submit("emulator-update-all", worker)
+        if not self._submit_install(
+            key="__update_all__",
+            name="emulator-update-all",
+            running="updating",
+            work=work,
+        ):
+            return
         self.send_json(202, {"state": "updating"})
 
 

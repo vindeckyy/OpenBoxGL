@@ -33,6 +33,19 @@ MAX_DISCOVERY_FILES = 500
 _EXECUTABLES = ("hi2txt", "hi2txt.exe")
 
 
+def _valid_rom_name(rom) -> bool:
+    """Whether *rom* is a bare ROM stem rather than an option.
+
+    ``hi2txt`` takes the ROM name positionally, so a name starting with ``-``
+    (``-h``, ``--xml=...``) would be read as a command-line option.
+    """
+    if not rom or len(rom) > 64:
+        return False
+    if not (rom[0].isascii() and (rom[0].isalnum() or rom[0] == "_")):
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch in "_." + "-") for ch in rom)
+
+
 def _resolve_tool(which) -> str:
     for name in _EXECUTABLES:
         try:
@@ -230,6 +243,15 @@ def parse(path, rom_name="", *, which=shutil.which, run=subprocess.run,
     rom = str(rom_name or file_path.stem).strip()
     if not file_path.is_file():
         return _result(file_path, rom, message="High score file not found.")
+    if not _valid_rom_name(rom):
+        return _result(
+            file_path,
+            rom,
+            message=(
+                "Invalid ROM name for hi2txt "
+                "(must start with a letter, digit, or underscore)."
+            ),
+        )
     tool = _resolve_tool(which)
     if not tool:
         return _result(file_path, rom, message="hi2txt is not installed.")

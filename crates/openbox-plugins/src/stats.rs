@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use openbox_io::atomic_write_text;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::host::{list_plugins, run_plugin_hook};
 use crate::storefront::{plugin_manifest, require_network_grant, require_plugin_capability};
@@ -125,13 +126,58 @@ fn clean_item(raw: &Value) -> Option<Value> {
     {
         item.insert("points".to_owned(), json!(n.clamp(0, 100_000)));
     }
-    if let Some(icon) = obj.get("icon_url").and_then(Value::as_str) {
-        let trimmed = icon.trim();
-        if trimmed.starts_with("https://") && trimmed.len() <= 2000 {
-            item.insert("icon_url".to_owned(), Value::String(trimmed.to_owned()));
-        }
+    if let Some(icon) = obj.get("icon_url").and_then(Value::as_str)
+        && let Some(clean) = clean_icon_url(icon)
+    {
+        item.insert("icon_url".to_owned(), Value::String(clean));
     }
     Some(Value::Object(item))
+}
+
+/// Accept only a plain public HTTPS image URL for `icon_url`.
+///
+/// The old `starts_with("https://")` check passed `https://user:pw@host/...`, `https://`
+/// with a private IP, and any junk after the scheme, all of which the UI then loaded.
+fn clean_icon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && !openbox_io::is_public_ip(ip)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Resolve `<plugin-stats>/<plugin_id>.json`, refusing symlinks and any file whose name does
+/// not match the id it claims: one plugin could otherwise plant a symlink or a foreign
+/// `plugin_id` and have its numbers attributed to another plugin.
+fn trusted_stats_path(path: &Path, plugin_id: &str) -> bool {
+    let stem_matches = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == plugin_id);
+    if !stem_matches {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(_) => false,
+    }
 }
 
 fn clean_source(raw: &Value, plugin_id: &str) -> Result<Option<(String, Value)>, String> {
@@ -522,10 +568,10 @@ pub fn load_plugin_stats(data_dir: &Path) -> Map<String, Value> {
     files.sort();
 
     for path in files {
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.len() as usize > MAX_CACHE_BYTES {
+        if !meta.file_type().is_file() || meta.len() as usize > MAX_CACHE_BYTES {
             continue;
         }
         let Ok(raw_text) = fs::read_to_string(&path) else {
@@ -537,7 +583,7 @@ pub fn load_plugin_stats(data_dir: &Path) -> Map<String, Value> {
         let Some(plugin_id) = raw.get("plugin_id").and_then(Value::as_str) else {
             continue;
         };
-        if !enabled.contains(plugin_id) {
+        if !enabled.contains(plugin_id) || !trusted_stats_path(&path, plugin_id) {
             continue;
         }
         let Some(games) = raw.get("games").and_then(Value::as_object) else {
@@ -622,10 +668,10 @@ pub fn plugin_stats_summaries(data_dir: &Path) -> Vec<Value> {
     files.sort();
 
     for path in files {
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.len() as usize > MAX_CACHE_BYTES {
+        if !meta.file_type().is_file() || meta.len() as usize > MAX_CACHE_BYTES {
             continue;
         }
         let Ok(raw_text) = fs::read_to_string(&path) else {
@@ -637,7 +683,7 @@ pub fn plugin_stats_summaries(data_dir: &Path) -> Vec<Value> {
         let Some(plugin_id) = raw.get("plugin_id").and_then(Value::as_str) else {
             continue;
         };
-        if !enabled.contains(plugin_id) {
+        if !enabled.contains(plugin_id) || !trusted_stats_path(&path, plugin_id) {
             continue;
         }
         let Some(sources) = raw.get("sources").and_then(Value::as_object) else {
@@ -671,4 +717,52 @@ pub fn plugin_stats_summaries(data_dir: &Path) -> Vec<Value> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_public_https_icon_url_survives() {
+        // RH-140: `starts_with("https://")` accepted credentials, private hosts and junk.
+        assert_eq!(
+            clean_icon_url("https://cdn.example.com/a.png").as_deref(),
+            Some("https://cdn.example.com/a.png")
+        );
+        for bad in [
+            "http://cdn.example.com/a.png",
+            "https://user:pw@cdn.example.com/a.png",
+            "https://localhost/a.png",
+            "https://box.localhost/a.png",
+            "https://127.0.0.1/a.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/a.png",
+            "javascript:alert(1)",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(clean_icon_url(bad), None, "{bad} must be rejected");
+        }
+        let long = format!("https://cdn.example.com/{}.png", "a".repeat(2000));
+        assert_eq!(clean_icon_url(&long), None, "over-long URLs are rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stats_file_must_be_a_real_file_named_after_its_plugin() {
+        // RH-140: `fs::metadata` followed symlinks and the JSON `plugin_id` was trusted, so
+        // one plugin could attribute its numbers to another (or read through a link).
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("a.json");
+        fs::write(&real, b"{}").expect("write");
+        assert!(trusted_stats_path(&real, "a"));
+        assert!(!trusted_stats_path(&real, "b"), "stem must match the id");
+
+        let link = dir.path().join("b.json");
+        symlink(&real, &link).expect("symlink");
+        assert!(!trusted_stats_path(&link, "b"), "symlinks are refused");
+    }
 }

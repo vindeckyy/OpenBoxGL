@@ -26,6 +26,10 @@ import { t } from './i18n.js';
         $('mediaAudit').innerHTML = `<h3>${AppState.platform === 'all' ? 'Entire library' : escapeHtml(AppState.platform)}</h3><div class="facts">${fact('Games',audit.games)}${fact('Database matched',audit.matched)}${fact('Missing box front',audit.missing_cover)}${fact('Missing background',audit.missing_background)}${fact('Missing screenshots',audit.missing_screenshots)}${fact('Missing box back',audit.missing_box_back)}${fact('Missing box spine',audit.missing_box_spine)}${fact('Missing 3D box',audit.missing_box_3d)}${fact('Missing clear logo',audit.missing_clear_logo)}${fact('Missing fanart',audit.missing_fanart)}${fact('Missing banner',audit.missing_banner)}${fact('Missing icon',audit.missing_icon)}${fact('Missing title screen',audit.missing_title_screen)}${fact('Missing cart front',audit.missing_cart_front)}${fact('Missing cart back',audit.missing_cart_back)}${fact('Missing disc',audit.missing_disc)}${fact('Missing ads / flyers',audit.missing_advertisement)}${fact('Missing manual',audit.missing_manual)}</div>`;
         const status = await api('/api/media/bulk/status');
         renderBulkMediaStatus(status.job);
+        // FE-87: only the click that started a job ever scheduled the poller, so
+        // reopening the manager mid-job showed one frozen "3 of 40" and never
+        // moved again. Resume watching whatever the server is still running.
+        if (status?.job?.state === 'running') watchBulkMedia();
         await renderMediaQueue();
       } catch(error) { notify(error.message); }
     }
@@ -60,7 +64,16 @@ import { t } from './i18n.js';
       const completed = job?.completed_game_ids?.length || 0;
       const failed = job?.failed_game_ids?.length || 0;
       const checkpointText = completed || failed ? ` · ${completed} completed · ${failed} failed` : '';
-      $('bulkMediaStatus').textContent = state === 'running' ? `${job?.current || 0} of ${job?.total || 0} · ${job?.updated || 0} games updated${checkpointText}` : state === 'done' || state === 'partial' ? `${job?.updated || 0} games updated${checkpointText}${manualMissing ? ` · ${manualMissing} had no manual in their archive` : ''}${job?.errors?.length ? ` · ${job.errors.length} errors` : ''}` : '';
+      const summary = `${job?.updated || 0} games updated${checkpointText}${manualMissing ? ` · ${manualMissing} had no manual in their archive` : ''}${job?.errors?.length ? ` · ${job.errors.length} errors` : ''}`;
+      // FE-87: `error` was not a state this panel knew, so a failed job printed a
+      // blank line under a "finished" toast.
+      $('bulkMediaStatus').textContent = state === 'running'
+        ? `${job?.current || 0} of ${job?.total || 0} · ${job?.updated || 0} games updated${checkpointText}`
+        : state === 'error'
+          ? `${t('notify.media.bulk_failed')} · ${summary}${job?.errors?.length ? ` · ${job.errors[0]}` : ''}`
+          : state === 'done' || state === 'partial'
+            ? summary
+            : '';
       $('startBulkMedia').disabled = state === 'running';
       if ($('retryBulkMedia')) $('retryBulkMedia').disabled = state === 'running' || !failed;
     }
@@ -92,7 +105,8 @@ import { t } from './i18n.js';
         await refresh();
         if (token !== bulkMediaWatch) return;
         await openMediaManager();
-        notify(t('notify.media.bulk_finished'));
+        // FE-87: a job that ended in `error` is not a finished download.
+        notify(result?.job?.state === 'error' ? t('notify.media.bulk_failed') : t('notify.media.bulk_finished'));
       } catch(error) { notify(error.message); }
     }
     async function captureScreenshot(id) { try { const result = await api('/api/screenshot',{method:'POST',body:JSON.stringify({id,game_id:gameIdOf(id)})}); await refresh(); notify(t('notify.media.screenshot_saved', {path: result.path})); } catch(error) { notify(error.message); } }

@@ -123,6 +123,62 @@ class ItineraryHttpTests(unittest.TestCase):
             with self.assertRaises(ItineraryInvalidStrategy):
                 itin_handler.itinerary_replan(MockHandler(), {"strategy": "invalid"})
 
+            # null / "" / blank strategy means "keep the current one" instead of
+            # rejecting the request.
+            for empty in (None, "", "   "):
+                h_keep = MockHandler()
+                itin_handler.itinerary_replan(h_keep, {"strategy": empty})
+                self.assertEqual(h_keep.responses[0][1]["plan"]["strategy"], "quick-wins")
+
+    def test_cancelled_igdb_job_never_commits_a_partial_plan(self):
+        submitted = {}
+
+        class FakeManager:
+            def submit(self, name, worker, **_kwargs):
+                submitted["name"] = name
+                submitted["worker"] = worker
+                return {"job_id": "fake-job", "name": name, "state": "queued"}
+
+        class Ctx:
+            def __init__(self, cancelled_after=0):
+                self.checks = 0
+                self.cancelled_after = cancelled_after
+
+            def is_set(self):
+                return self.is_cancelled()
+
+            def is_cancelled(self):
+                self.checks += 1
+                return self.checks > self.cancelled_after
+
+            def progress(self, **_kwargs):
+                return {}
+
+        with mock.patch.object(itin_handler, "DATA", self.data_file), mock.patch.object(
+            itin_handler, "load_state_readonly", return_value=self.state
+        ), mock.patch.object(itin_handler, "transact_state", side_effect=self._transact), mock.patch.object(
+            itin_handler, "JOB_MANAGER", FakeManager()
+        ), mock.patch.object(
+            itin_handler, "fetch_missing_igdb_estimates"
+        ), mock.patch.object(
+            itin_handler, "missing_igdb_games", return_value=["g-1"]
+        ), mock.patch(
+            "pkg.parity.parity_igdb.credentials", return_value=("cid", "csec")
+        ):
+            self.state["itinerary"] = "untouched"
+            itin_handler.itinerary_plan(MockHandler(), {"fetch_igdb": True, "strategy": "quick-wins"})
+            self.assertEqual(submitted["name"], "itinerary-plan")
+            # Already cancelled when the estimates finish: no commit at all.
+            self.assertEqual(submitted["worker"](Ctx(cancelled_after=0)), {"cancelled": True})
+            self.assertEqual(self.state["itinerary"], "untouched")
+            # Cancel lands after the fast-path check but before the write: the
+            # re-check inside the transaction still refuses to store the plan.
+            self.assertEqual(submitted["worker"](Ctx(cancelled_after=1)), {"cancelled": True})
+            self.assertEqual(self.state["itinerary"], "untouched")
+            # Not cancelled at all: the plan is committed.
+            self.assertNotEqual(submitted["worker"](Ctx(cancelled_after=99)), {"cancelled": True})
+            self.assertNotEqual(self.state["itinerary"], "untouched")
+
 
 if __name__ == "__main__":
     unittest.main()

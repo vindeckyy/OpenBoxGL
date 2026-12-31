@@ -700,16 +700,28 @@ def _call_with_timeout(fn, args, timeout=STOREFRONT_SCAN_TIMEOUT):
 
 
 def _source_game_identity(source, game):
+    """Match key for one catalog game / library game of *source*.
+
+    ``None`` means "this row has no usable id" and must not be matched at all:
+    the Heroic key used to be ``(source, "", "")``-ish and could match unrelated
+    games. Heroic also stores its platform store in ``heroic_source``, so a
+    consolidated game whose primary ``source`` is ``"Steam"`` was never matched.
+    """
     plugin_id = plugin_storefront_id(source)
     if plugin_id:
         return ("plugin", plugin_id, str(game.get("game_id") or ""))
     if source == "steam":
-        return ("steam", str(game.get("steam_app_id") or ""))
+        app_id = str(game.get("steam_app_id") or "").strip()
+        return ("steam", app_id) if app_id else None
     if source == "heroic":
-        return ("heroic", str(game.get("source") or ""), str(game.get("heroic_app_id") or ""))
+        app_id = str(game.get("heroic_app_id") or "").strip()
+        store = str(game.get("heroic_source") or "").strip() or str(game.get("source") or "").strip()
+        return ("heroic", store, app_id) if app_id and store else None
     if source == "lutris":
-        return ("lutris", str(game.get("lutris_id") or ""))
-    return ("gameyfin", str(game.get("gameyfin_id") or ""))
+        lutris_id = str(game.get("lutris_id") or "").strip()
+        return ("lutris", lutris_id) if lutris_id else None
+    gameyfin_id = str(game.get("gameyfin_id") or "").strip()
+    return ("gameyfin", gameyfin_id) if gameyfin_id else None
 
 
 def _storefront_status_path():
@@ -823,11 +835,11 @@ def storefront_scan_worker(cancel_event=None, sources=None, include_uninstalled=
                 if not converted:
                     continue
                 candidates.append(converted[0])
-        update_map = {
-            _source_game_identity(source, game): game
-            for game in candidates
-            if _source_game_identity(source, game)[-1]
-        }
+        update_map = {}
+        for game in candidates:
+            key = _source_game_identity(source, game)
+            if key is not None:
+                update_map[key] = game
         changed = 0
 
         def mutate(current, source=source, update_map=update_map):
@@ -835,7 +847,8 @@ def storefront_scan_worker(cancel_event=None, sources=None, include_uninstalled=
             for game in current.get("games", []):
                 if not isinstance(game, dict):
                     continue
-                fresh = update_map.get(_source_game_identity(source, game))
+                key = _source_game_identity(source, game)
+                fresh = update_map.get(key) if key is not None else None
                 if not fresh:
                     continue
                 for field in ("store_installed", "install_dir", "path", "launch", "install_uri", "repair_uri"):
@@ -843,8 +856,14 @@ def storefront_scan_worker(cancel_event=None, sources=None, include_uninstalled=
                         game[field] = fresh[field]
                 changed += 1
 
-        update_state(mutate)
-        status.update({"status": "ok" if changed else "skipped", "games": changed})
+        try:
+            update_state(mutate)
+        except Exception as error:  # noqa: BLE001 - reported, never swallowed
+            # Reporting "ok" while the write failed told the UI the library was
+            # refreshed when nothing had been persisted.
+            status.update({"status": "error", "error": str(error), "games": 0})
+        else:
+            status.update({"status": "ok" if changed else "skipped", "games": changed})
         summary.append(status)
         persist()
     _write_storefront_status(summary)

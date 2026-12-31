@@ -24,6 +24,7 @@ guessing — an honest empty result beats a silently wrong filter.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 
@@ -339,9 +340,15 @@ def _user_rating_at_least(words, now=None):
 def _user_rating_rated(words, now=None):
     """F4b: typed myrating:4 -> personal star rating floor."""
     try:
-        return _clause(kind="user_rating_min", value=int(float(words[0].rstrip("+"))))
+        parsed = float(words[0].rstrip("+"))
     except (TypeError, ValueError):
         return None
+    # "nan"/"inf" are not ratings. ``int(nan)`` raises ValueError and
+    # ``int(inf)`` raised an uncaught OverflowError; both must degrade to "no
+    # clause" instead of a filter that matches everything.
+    if not math.isfinite(parsed):
+        return None
+    return _clause(kind="user_rating_min", value=int(parsed))
 
 
 def _decade(words, now=None):
@@ -494,9 +501,12 @@ def _typed(words, now=None):
         return _rule("esrb", canon)
     if key == "rating":
         try:
-            return _clause(kind="rating_min", value=float(value.rstrip("+")))
+            parsed = float(value.rstrip("+"))
         except ValueError:
             return None
+        if not math.isfinite(parsed):
+            return None
+        return _clause(kind="rating_min", value=parsed)
     if key == "year":
         digits = re.sub(r"\D", "", value)
         if len(digits) != 4:
@@ -1183,7 +1193,7 @@ def _ttb(game):
         hours = float(game.get("time_to_beat_hours") or 0)
     except (TypeError, ValueError):
         return None
-    return hours if hours > 0 else None
+    return hours if math.isfinite(hours) and hours > 0 else None
 
 
 def _dt(value):

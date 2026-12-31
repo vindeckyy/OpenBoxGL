@@ -11,6 +11,13 @@ use serde_json::{Value, json};
 
 const WHDLOAD_SYSTEM_DRAWERS: &[&str] = &["c", "libs", "devs"];
 
+/// Depth cap for the legacy importers' directory walks.
+///
+/// A directory symlink loop (`ln -s .. loop`) used to recurse forever: the walkers
+/// followed symlinks with no visited set, so a PICO-8 or WHDLoad folder could hang the
+/// request (or overflow the stack in `misc::find_latest_recording_in`).
+const MAX_WALK_DEPTH: usize = 64;
+
 fn required_root(folder: &str) -> Result<PathBuf, ApiError> {
     let root = expand_user(Path::new(folder));
     if !root.is_dir() {
@@ -30,8 +37,16 @@ fn imported_at() -> String {
 
 fn walk_files(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(real) = fs::canonicalize(root) {
+        visited_dirs.insert(real);
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            errors.push(format!("{}: directory nesting too deep", dir.display()));
+            continue;
+        }
         let rd = match fs::read_dir(&dir) {
             Ok(r) => r,
             Err(err) => {
@@ -56,7 +71,12 @@ fn walk_files(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
                 }
             };
             if meta.is_dir() {
-                subdirs.push(path);
+                // Follow the symlink once, but never re-enter a directory we already
+                // walked: that is exactly what a loop looks like.
+                let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if visited_dirs.insert(real) {
+                    subdirs.push(path);
+                }
             } else if meta.is_file() {
                 let real = fs::canonicalize(&path)
                     .unwrap_or_else(|_| path.clone())
@@ -81,15 +101,23 @@ fn walk_files(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
             }
         }
         subdirs.reverse();
-        stack.extend(subdirs);
+        stack.extend(subdirs.into_iter().map(|p| (p, depth + 1)));
     }
     seen.into_values().collect()
 }
 
 fn walk_msu_dirs(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(real) = fs::canonicalize(root) {
+        visited_dirs.insert(real);
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            errors.push(format!("{}: directory nesting too deep", dir.display()));
+            continue;
+        }
         let rd = match fs::read_dir(&dir) {
             Ok(r) => r,
             Err(err) => {
@@ -101,6 +129,11 @@ fn walk_msu_dirs(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.is_dir())
+            // A symlink loop would otherwise queue the same directory forever.
+            .filter(|p| {
+                let real = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                visited_dirs.insert(real)
+            })
             .collect();
         subdirs.sort_by_key(|p| {
             p.file_name()
@@ -118,7 +151,7 @@ fn walk_msu_dirs(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
             }
         }
         subdirs.reverse();
-        stack.extend(subdirs);
+        stack.extend(subdirs.into_iter().map(|p| (p, depth + 1)));
     }
     found
 }
@@ -276,4 +309,31 @@ pub fn import_whdload(folder: &str, errors: &mut Vec<String>) -> Result<Vec<Valu
         }));
     }
     Ok(games)
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_loop_does_not_walk_forever() {
+        // RH-142: `fs::metadata(..).is_dir()` follows symlinks and nothing tracked visited
+        // directories, so `ln -s .. loop` made the import run forever.
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("pico8");
+        fs::create_dir_all(root.join("games")).expect("dirs");
+        fs::write(root.join("games").join("celeste.p8"), b"P8").expect("cart");
+        symlink(&root, root.join("games").join("loop")).expect("loop");
+
+        let mut errors = Vec::new();
+        let files = walk_files(&root, &mut errors);
+        assert_eq!(files.len(), 1, "only the real cart is found: {files:?}");
+
+        let mut errors = Vec::new();
+        let msu = walk_msu_dirs(&root, &mut errors);
+        assert!(msu.is_empty(), "{msu:?}");
+    }
 }

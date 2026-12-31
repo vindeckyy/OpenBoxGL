@@ -106,7 +106,10 @@ if "X-AppImage-Version=" not in desktop:
 sys.stdout.write(desktop if desktop.endswith("\n") else desktop + "\n")
 PY
 cp "$source_root/openbox.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/io.openbox.GameLauncher.svg"
-cp "$source_root/packaging/openbox.metainfo.xml" "$appdir/usr/share/metainfo/openbox.appdata.xml"
+# AppStream requires the metainfo file name to match the component id, the
+# same way the Makefile and the Flatpak manifest install it; an
+# openbox.appdata.xml fails strict appstreamcli / AppImageHub ingestion.
+cp "$source_root/packaging/openbox.metainfo.xml" "$appdir/usr/share/metainfo/io.openbox.GameLauncher.metainfo.xml"
 cp "$source_root/LICENSE" "$appdir/usr/share/openbox/LICENSE"
 ln -s usr/share/applications/io.openbox.GameLauncher.desktop "$appdir/io.openbox.GameLauncher.desktop"
 ln -s usr/share/icons/hicolor/scalable/apps/io.openbox.GameLauncher.svg "$appdir/io.openbox.GameLauncher.svg"

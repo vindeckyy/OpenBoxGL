@@ -164,6 +164,30 @@ pub fn remove_exclusion(state: &mut Value, source: &str, external_id: &str) -> u
     removed
 }
 
+/// Whether `game` matches one of `blocked`, applying the same case normalization the
+/// exclusion set is stored with (source labels are lower case). Both `filter_imported`
+/// and the Setup Center's `"exclusions"` group use this, so a game can never be hidden by
+/// one and shown as an addition by the other.
+pub fn is_excluded(game: &Value, blocked: &HashSet<Vec<String>>) -> bool {
+    let Some(key) = exclusion_key(game) else {
+        return false;
+    };
+    let normalized: Vec<String> = key
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            if i == 0 || (key.len() == 3 && i == 1) {
+                part.to_lowercase()
+            } else {
+                part.clone()
+            }
+        })
+        .collect();
+    blocked.contains(&normalized)
+        || (normalized.len() >= 2
+            && blocked.contains(&vec![normalized[0].clone(), normalized[1].clone()]))
+}
+
 pub fn filter_imported(imported: Vec<Value>, state: &Value) -> Vec<Value> {
     let blocked = exclusion_set(state);
     if blocked.is_empty() {
@@ -171,27 +195,56 @@ pub fn filter_imported(imported: Vec<Value>, state: &Value) -> Vec<Value> {
     }
     let mut kept = Vec::new();
     for game in imported {
-        let Some(key) = exclusion_key(&game) else {
-            kept.push(game);
-            continue;
-        };
-        let normalized: Vec<String> = key
-            .iter()
-            .enumerate()
-            .map(|(i, part)| {
-                if i == 0 || (key.len() == 3 && i == 1) {
-                    part.to_lowercase()
-                } else {
-                    part.clone()
-                }
-            })
-            .collect();
-        let blocked_match = blocked.contains(&normalized)
-            || (normalized.len() >= 2
-                && blocked.contains(&vec![normalized[0].clone(), normalized[1].clone()]));
+        let blocked_match = is_excluded(&game, &blocked);
         if !blocked_match {
             kept.push(game);
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_excluded_game_is_detected_with_the_same_normalization() {
+        // RH-152: the Setup Center compared a raw key against the lower-cased exclusion
+        // set, so a Heroic exclusion with an upper-case store label never matched -- and
+        // `filter_imported` had already removed the game, making the group dead.
+        let state = json!({
+            "settings": {
+                "import_exclusions": [
+                    {"source": "heroic", "external_id": "abc", "heroic": ["heroic", "epic", "abc"]}
+                ]
+            }
+        });
+        let blocked = exclusion_set(&state);
+        let game = json!({
+            "source": "Epic",
+            "heroic_source": "Epic",
+            "heroic_app_id": "abc"
+        });
+        assert!(is_excluded(&game, &blocked));
+        // A different id is not excluded.
+        let other = json!({"source": "Epic", "heroic_app_id": "zzz"});
+        assert!(!is_excluded(&other, &blocked));
+        // A game without any identity is never excluded.
+        assert!(!is_excluded(&json!({"name": "Loose file"}), &blocked));
+    }
+
+    #[test]
+    fn filter_imported_drops_exactly_the_blocked_games() {
+        let state = json!({
+            "settings": {"import_exclusions": [{"source": "steam", "external_id": "440"}]}
+        });
+        let imported = vec![
+            json!({"steam_app_id": "440", "name": "TF2"}),
+            json!({"steam_app_id": "570", "name": "Dota"}),
+        ];
+        let kept = filter_imported(imported, &state);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["name"], json!("Dota"));
+    }
 }

@@ -223,6 +223,198 @@ mod tests {
         assert_eq!(tc["total"], json!(12));
     }
 
+    // ── RH-159: hyphenated CONCEPTS keys must be reachable ──────────────────
+    #[test]
+    fn dna_concept_expansion_reaches_hyphenated_keys() {
+        // `tokenize` splits on `-`, so "open-world" arrives as ["open", "world"].
+        let terms = dna::tokenize("open world", "en");
+        assert_eq!(terms, vec!["open".to_owned(), "world".to_owned()]);
+        let (extra, chips) = dna::expand_concepts(&terms, "en");
+        assert!(
+            chips.iter().any(|c| c.starts_with("open-world")),
+            "hyphenated concept key must be looked up as a bigram: {chips:?}"
+        );
+        // Expansion targets are hyphenated too; they must land on index tokens.
+        assert!(
+            extra.keys().all(|k| !k.contains('-')),
+            "expansion weights must be tokenised: {:?}",
+            extra.keys()
+        );
+        assert!(!extra.is_empty());
+    }
+
+    // ── RH-158: taste boost applies before truncation, ttb stays finite ─────
+    #[test]
+    fn dna_taste_boost_precedes_limit_and_ttb_rejects_non_finite() {
+        let mut games = Vec::new();
+        for i in 0..6 {
+            games.push(json!({
+                "game_id": format!("g{i}"),
+                "name": format!("Cozy Farm {i}"),
+                "description": "cozy farming valley",
+                "user_rating": 0,
+            }));
+        }
+        // The lowest-ranked document is the only one the user rated, so it must
+        // be boosted *before* `limit` drops it.
+        games.push(json!({
+            "game_id": "loved",
+            "name": "Cozy Farm Loved",
+            "description": "cozy farming valley",
+            "user_rating": 5,
+            "progress": "Unplayed",
+            "time_to_beat_hours": "NaN",
+        }));
+        let idx = dna::rebuild_index(&games, "en", None);
+        let res = dna::parse_dna_query("cozy farming", &games, &idx, "en", 1);
+        let results = res["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["game_id"], json!("loved"));
+        let why = results[0]["why"].as_array().unwrap();
+        assert!(
+            !why.iter().any(|c| c.as_str().unwrap_or("").contains("NaN")),
+            "NaN time-to-beat must not render a chip: {why:?}"
+        );
+
+        // Results must be returned in non-increasing score order.
+        let res = dna::parse_dna_query("cozy farming", &games, &idx, "en", 10);
+        let scores: Vec<f64> = res["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["score"].as_f64().unwrap())
+            .collect();
+        assert!(
+            scores.windows(2).all(|w| w[0] >= w[1]),
+            "results must be sorted by boosted score: {scores:?}"
+        );
+    }
+
+    // ── RH-161: non-finite floats must not poison ranking ───────────────────
+    #[test]
+    fn discovery_and_radio_ignore_non_finite_float_strings() {
+        let games = vec![
+            json!({"game_id": "g1", "name": "A", "rating": "NaN", "ra_progress_pct": "NaN",
+                   "has_achievements": true}),
+            json!({"game_id": "g2", "name": "B", "rating": "inf", "ra_progress_pct": "inf",
+                   "has_achievements": true}),
+            json!({"game_id": "g3", "name": "C", "rating": 4, "ra_progress_pct": 50,
+                   "has_achievements": true}),
+        ];
+        // A non-finite rating must read as 0, not as ">= 4.0 rated".
+        assert_eq!(discovery::item_rating(&games[0]), 0.0);
+        assert_eq!(discovery::item_rating(&games[1]), 0.0);
+
+        let lists = discovery::discovery_lists(&games, 8);
+        assert!(lists.is_object());
+
+        let mut radio_state = json!({
+            "games": games.clone(),
+            "history": [{"game_id": "g3", "started": "2026-02-01T20:00:00", "seconds": "inf"}],
+        });
+        let payload = radio::radio_payload(&mut radio_state, None, true);
+        assert!(
+            payload.is_object(),
+            "radio must survive a non-finite session"
+        );
+    }
+
+    // ── RH-162: rating filters reject nan/inf ───────────────────────────────
+    #[test]
+    fn query_grammar_rejects_non_finite_rating_filters() {
+        for q in ["rating:nan", "rating:inf", "myrating:nan", "myrating:inf"] {
+            let parsed = query::parse_query(q, None);
+            let clauses = parsed["clauses"].as_array().cloned().unwrap_or_default();
+            let leaked = clauses.iter().any(|c| {
+                matches!(
+                    c.get("kind").and_then(Value::as_str),
+                    Some("rating_min" | "user_rating_min")
+                )
+            });
+            assert!(!leaked, "{q} must not produce a rating clause: {parsed}");
+        }
+    }
+
+    // ── RH-171: wrapped summary ranks by in-year playtime, counts games ─────
+    #[test]
+    fn wrapped_summary_counts_new_games_once_and_ranks_by_year_playtime() {
+        let state = json!({
+            "games": [
+                {"game_id": "legacy", "name": "Legacy Epic", "playtime_seconds": 1_800_000,
+                 "added_at": "2020-01-01T00:00:00", "platform": "PC", "genre": "RPG"},
+                {"game_id": "fresh", "name": "Fresh Indie", "playtime_seconds": 600,
+                 "added_at": "2026-03-01T00:00:00", "platform": "Switch", "genre": "Puzzle"},
+            ],
+            "history": [
+                {"game_id": "legacy", "started": "2026-01-02T20:00:00", "seconds": 60},
+                {"game_id": "fresh", "started": "2026-03-02T20:00:00", "seconds": 3600},
+                {"game_id": "fresh", "started": "2026-03-03T20:00:00", "seconds": 3600},
+            ],
+        });
+        let summary = insights::wrapped_summary(&state, 2026);
+        // Two sessions, one newly added game.
+        assert_eq!(summary["totals"]["new_games"], json!(1));
+        assert_eq!(summary["totals"]["games_played"], json!(2));
+        // The legacy game has 500h all-time but only 60s in 2026.
+        assert_eq!(summary["top"]["game"]["game_id"], json!("fresh"));
+        assert_eq!(summary["top"]["game"]["playtime_seconds"], json!(7200));
+        assert_eq!(summary["top"]["platform"]["platform"], json!("Switch"));
+    }
+
+    #[test]
+    fn wrapped_summary_breaks_month_ties_to_the_earliest_month() {
+        let state = json!({
+            "games": [{"game_id": "g1", "name": "A", "playtime_seconds": 10,
+                       "added_at": "2026-01-01T00:00:00"}],
+            "history": [
+                {"game_id": "g1", "started": "2026-01-05T20:00:00", "seconds": 600},
+                {"game_id": "g1", "started": "2026-02-05T20:00:00", "seconds": 600},
+            ],
+        });
+        let summary = insights::wrapped_summary(&state, 2026);
+        assert_eq!(summary["busiest_month"]["month"], json!(1));
+    }
+
+    // ── RH-172: unlaunchable paths and undated "retro" games ────────────────
+    #[test]
+    fn picker_excludes_missing_roms_and_non_retro_years() {
+        let games = vec![
+            json!({"game_id": "missing", "name": "Missing ROM", "path_exists": false,
+                   "play_count": 0, "year": 1994, "genre": "Platformer"}),
+            json!({"game_id": "modern", "name": "Modern", "path_exists": true,
+                   "play_count": 0, "year": "2024-05-01", "genre": "Platformer"}),
+            json!({"game_id": "undated", "name": "Undated", "path_exists": true,
+                   "play_count": 0, "genre": "Platformer"}),
+            json!({"game_id": "retro", "name": "Retro", "path_exists": true,
+                   "play_count": 0, "year": 1994, "genre": "Platformer"}),
+        ];
+        let criteria = picker::PickerCriteria {
+            mood: "retro".to_owned(),
+            ..Default::default()
+        };
+        let picked = picker::pick_games(&games, &[], &criteria);
+        let ids: Vec<&str> = picked
+            .iter()
+            .filter_map(|g| g.get("game_id").and_then(Value::as_str))
+            .collect();
+        assert!(
+            ids.contains(&"retro"),
+            "the 1994 game must qualify: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"missing"),
+            "missing ROMs are unlaunchable: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"modern"),
+            "ISO release dates are not retro: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"undated"),
+            "an unknown year is not retro: {ids:?}"
+        );
+    }
+
     #[test]
     fn milestones_use_python_half_to_even_rounding() {
         let state = json!({

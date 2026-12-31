@@ -1,6 +1,7 @@
 """DataHandlers capability handlers. Saves, save tools, highscores, Gameyfin, and platform documents."""
 
 import copy
+import hashlib
 import mimetypes
 import re
 from pathlib import Path
@@ -18,10 +19,26 @@ from pkg.parity.parity_highscores import table as highscore_table
 from pkg.parity.parity_netplay import lobby as netplay_lobby
 from pkg.platform_compat import open_path, user_symlink_component
 from saves import backup_saves, discover_save_paths, inspect_save_backup, list_backup_metadata, preview_restore, restore_saves
-from webapp_state import INSTALLS, JOB_MANAGER, PROCESS_LOCK, approved_media_path, game_from_payload, game_from_query, load_state_view, resolve_library_game, safe_document_file, sanitize_document_records, transact_state
+from webapp_state import INSTALLS, JOB_MANAGER, PROCESS_LOCK, approved_media_path, bump_media_epoch, clear_file_probe_cache, game_from_payload, game_from_query, load_state_view, resolve_library_game, safe_document_file, sanitize_document_records, transact_state
 
 
 AUDIO_SUFFIXES = frozenset({".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac"})
+
+
+def highscore_export_dir(game):
+    """The per-game folder under ``DATA/highscores``.
+
+    A title with no ASCII letters or digits (Japanese, Cyrillic, "!!!") slugged
+    to "", so every such game exported into ``DATA/highscores`` itself and
+    overwrote the previous game's files. Those fall back to a stable digest of
+    the game identity instead.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", str(game.get("name", "game")).casefold()).strip("-")
+    if slug:
+        return DATA.parent / "highscores" / slug
+    stable = str(game.get("game_id") or game.get("path") or game.get("name") or "game")
+    digest = hashlib.sha256(stable.encode("utf-8")).hexdigest()[:12]
+    return DATA.parent / "highscores" / f"game-{digest}"
 
 
 class DataHandlers:
@@ -254,6 +271,11 @@ class DataHandlers:
         def mutate(state):
             return rename_platform(state, old, new, migrate_media=migrate_media)
         _, result = transact_state(mutate)
+        # The rename can move media on disk and changes what every cached path
+        # probe answers; media URLs are epoch-stamped, so both have to move too.
+        clear_file_probe_cache()
+        if migrate_media:
+            bump_media_epoch()
         self.send_json(200, result)
 
     @route("POST", "/api/v2/platform/delete")
@@ -266,6 +288,11 @@ class DataHandlers:
         def mutate(state):
             return delete_platform(state, name, delete_media=delete_media)
         _, result = transact_state(mutate)
+        # Deleted media files must stop resolving through the probe cache, and
+        # the browser has to drop the epoch-stamped URLs it still holds.
+        clear_file_probe_cache()
+        if delete_media:
+            bump_media_epoch()
         self.send_json(200, result)
 
     @route("POST", "/api/v2/bulk/find-replace")
@@ -633,8 +660,8 @@ class DataHandlers:
                 stable_library_id = str(library_id)
         job_key = f"gameyfin:{game_id}"
         with PROCESS_LOCK:
-            job = INSTALLS.get(job_key, {})
-            if job.get("state") == "installing":
+            previous = INSTALLS.get(job_key, {})
+            if previous.get("state") == "installing":
                 self.send_json(200, {"state": "installing", "gameyfin_id": game_id})
                 return
             INSTALLS[job_key] = {"state": "installing", "gameyfin_id": game_id}
@@ -670,11 +697,25 @@ class DataHandlers:
                 result = {"state": "done", "gameyfin_id": game_id, "game": installed}
             except (GameyfinError, OSError, ValueError, IndexError, KeyError) as error:
                 result = {"state": "error", "gameyfin_id": game_id, "error": str(error)}
+            except Exception as error:  # noqa: BLE001 - the claim must never stick
+                result = {"state": "error", "gameyfin_id": game_id, "error": str(error) or "Install failed"}
+            finally:
+                # In a finally: an exception outside the tuples above skipped the
+                # write and left the game at "installing" for good.
+                with PROCESS_LOCK:
+                    INSTALLS[job_key] = result
+
+        def release():
+            # submit() reused a job already queued/running under this name, so no
+            # worker of ours runs and the claim would never settle.
             with PROCESS_LOCK:
-                INSTALLS[job_key] = result
+                if previous:
+                    INSTALLS[job_key] = previous
+                else:
+                    INSTALLS.pop(job_key, None)
 
         try:
-            job = JOB_MANAGER.submit(job_key, worker)
+            job = JOB_MANAGER.submit(job_key, worker, on_unscheduled=release)
         except Exception:
             # Release the claimed slot: leaving it at "installing" made every later
             # retry answer 200 "installing" without ever running a worker (RH-98).
@@ -699,6 +740,8 @@ class DataHandlers:
         self.send_json(200, result)
 
     def run_ludusavi_tool(self, payload):
+        if self._save_management_off():
+            return
         settings = load_state().get("settings", {})
         game_name = str(payload.get("name", ""))
         if "id" in payload and not game_name:
@@ -711,6 +754,8 @@ class DataHandlers:
         self.send_json(200, result)
 
     def run_hoard_tool(self, payload):
+        if self._save_management_off():
+            return
         game_name = str(payload.get("name", ""))
         if "id" in payload and not game_name:
             game_name = game_from_payload(load_state(), payload).get("name", "")
@@ -720,8 +765,7 @@ class DataHandlers:
     def export_game_highscores(self, payload):
         state = load_state()
         game = game_from_payload(state, payload)
-        export_dir = DATA.parent / "highscores" / re.sub(r"[^a-z0-9]+", "-", str(game.get("name", "game")).casefold()).strip("-")
-        result = export_highscores(game, export_dir)
+        result = export_highscores(game, highscore_export_dir(game))
         self.send_json(200, result)
 
     def import_game_highscores(self, payload):

@@ -283,5 +283,31 @@ class SearchAllTests(unittest.TestCase):
         self.assertEqual(search_all({"settings": {}}, {"name": "x"}, providers=["nope"]), [])
 
 
+from pkg.parity import parity_metadata_providers as providers  # noqa: E402
+
+
+class PlatformSymmetryTests(unittest.TestCase):
+    """RH-168: `platform_equivalent` must be symmetric."""
+
+    def test_alias_table_applies_to_both_sides(self):
+        pairs = [
+            ("SNES", "Super Nintendo Entertainment System"),
+            ("Genesis", "Sega Genesis"),
+            ("N64", "Nintendo 64"),
+            ("PSX", "PlayStation"),
+        ]
+        for left, right in pairs:
+            self.assertEqual(
+                providers.platform_equivalent(left, right),
+                providers.platform_equivalent(right, left),
+                f"{left!r} vs {right!r} must compare the same both ways",
+            )
+
+    def test_unrelated_platforms_still_differ(self):
+        self.assertFalse(providers.platform_equivalent("SNES", "Sega Genesis"))
+        self.assertFalse(providers.platform_equivalent("", "SNES"))
+        self.assertTrue(providers.platform_equivalent("SNES", "snes"))
+
+
 if __name__ == "__main__":
     unittest.main()

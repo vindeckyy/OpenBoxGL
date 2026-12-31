@@ -122,10 +122,49 @@ def _clean_item(raw):
     points = raw.get("points")
     if isinstance(points, (int, float)) and not isinstance(points, bool):
         item["points"] = max(0, min(100_000, int(points)))
-    icon = raw.get("icon_url")
-    if isinstance(icon, str) and icon.strip().startswith("https://") and len(icon.strip()) <= 2000:
-        item["icon_url"] = icon.strip()
+    icon = _clean_icon_url(raw.get("icon_url"))
+    if icon:
+        item["icon_url"] = icon
     return item
+
+
+def _clean_icon_url(value) -> str:
+    """Accept only a plain public HTTPS image URL.
+
+    ``startswith("https://")`` passed ``https://user:pw@host/...``, a private IP,
+    and any junk after the scheme, all of which the UI then loaded.
+    """
+    from urllib.parse import urlsplit
+
+    from backend_io import is_public_ip
+
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 2000:
+        return ""
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return ""
+    if parsed.scheme.casefold() != "https":
+        return ""
+    if "@" in parsed.netloc:
+        return ""
+    host = (parsed.hostname or "").strip().strip("[]")
+    if not host or host.casefold() == "localhost" or host.casefold().endswith(".localhost"):
+        return ""
+    literal = host.split("%", 1)[0]
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(literal)
+    except ValueError:
+        pass  # a hostname: the download path resolves and checks it
+    else:
+        if not is_public_ip(literal):
+            return ""
+    return text
 
 
 def _clean_source(raw, plugin_id):

@@ -111,12 +111,16 @@ class EaImportTests(unittest.TestCase):
         self.opener = str(self.base / "explorer.exe")
 
     def test_imports_content_ids_and_launch_uri(self):
+        # PP-161: `ea_id` is the first <contentID> in document order, not the
+        # lexicographically smallest one. Sorting made the base-game id change
+        # whenever a DLC with a smaller id was installed, which duplicated the
+        # library entry on the next rescan.
         games = import_ea(environ={"ProgramFiles": str(self.base)}, opener=self.opener)
         self.assertEqual(len(games), 1)
         game = games[0]
         self.assertEqual(game["name"], "Test Game")
-        self.assertEqual(game["ea_id"], "111")
-        self.assertIn("origin2://game/launch?offerIds=111,222", game["launch"])
+        self.assertEqual(game["ea_id"], "222")
+        self.assertIn("origin2://game/launch?offerIds=222,111", game["launch"])
         self.assertEqual(game["install_dir"], str(self.game))
 
     def test_missing_manifest_is_skipped(self):

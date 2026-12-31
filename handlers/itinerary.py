@@ -28,7 +28,7 @@ from webapp_state import JOB_MANAGER, game_from_query, load_state_readonly, tran
 def _validate_plan_inputs(payload: dict) -> tuple[int, int, str, list[str] | None, bool]:
     if not isinstance(payload, dict):
         raise BadRequest("Request body must be an object.")
-    strategy = str(payload.get("strategy") or "quick-wins").strip()
+    strategy = str(payload.get("strategy") or "").strip() or "quick-wins"
     if strategy not in VALID_STRATEGIES:
         raise ItineraryInvalidStrategy(f"Unsupported strategy '{strategy}'.")
     horizon = clamp_horizon_days(payload.get("horizon_days"), 30)
@@ -94,10 +94,17 @@ def itinerary_plan(handler, payload):
             # from partial IGDB estimates.
             if ctx.is_cancelled():
                 return {"cancelled": True}
-            _, result = transact_state(lambda current: _store_plan(
-                current, horizon, minutes, strategy, platforms, data_dir,
-            ))
-            return result
+
+            def commit(current):
+                # Re-check inside the transaction: a cancel that lands while the
+                # write is waiting for the state lock still has to win, or the
+                # plan is stored from partial IGDB estimates anyway.
+                if ctx.is_cancelled():
+                    return None
+                return _store_plan(current, horizon, minutes, strategy, platforms, data_dir)
+
+            _, result = transact_state(commit)
+            return result if result is not None else {"cancelled": True}
 
         job = JOB_MANAGER.submit("itinerary-plan", worker, replace=True)
         handler.send_json(202, {"state": "queued", "job_id": job["job_id"]})
@@ -125,8 +132,13 @@ def itinerary_replan(handler, payload):
     if payload is not None and not isinstance(payload, dict):
         raise BadRequest("Request body must be an object.")
     body = payload or {}
-    if "strategy" in body and str(body["strategy"]).strip() not in VALID_STRATEGIES:
-        raise ItineraryInvalidStrategy(f"Unsupported strategy '{body['strategy']}'.")
+    # null/""/"   " means "keep the current strategy", the same way an omitted
+    # key does; only a real value is validated. This used to reject
+    # {"strategy": null} with ITINERARY_INVALID_STRATEGY.
+    raw_strategy = body.get("strategy")
+    strategy = "" if raw_strategy is None else str(raw_strategy).strip()
+    if strategy and strategy not in VALID_STRATEGIES:
+        raise ItineraryInvalidStrategy(f"Unsupported strategy '{raw_strategy}'.")
     data_dir = DATA.parent
     _, res = transact_state(lambda current: replan_itinerary(current, body, data_dir=data_dir))
     handler.send_json(200, res)

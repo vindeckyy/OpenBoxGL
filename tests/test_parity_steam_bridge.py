@@ -95,6 +95,24 @@ class BinaryCodecTests(unittest.TestCase):
         parsed = parse_shortcuts(data)
         self.assertEqual(encode_shortcuts(parsed), data)
 
+    def test_a_file_at_the_depth_limit_still_re_encodes(self):
+        # RH-154: the encoder counted the `shortcuts` wrapper as record #1 and gave its
+        # children depth 1, so a file the parser accepted at the limit failed to encode.
+        from pkg.parity.parity_steam_bridge import MAX_DEPTH
+
+        leaf = {"tag": 1, "key": "leaf", "value": "v"}
+        nested = leaf
+        # `records[0]` sits at depth 0, so this many wrappers puts the leaf exactly at the
+        # parser's deepest accepted level (one more and the parser itself refuses).
+        for level in range(MAX_DEPTH - 2):
+            nested = {"tag": 0, "key": f"l{level}", "value": [nested]}
+        document = {"root_key": "shortcuts", "records": [{"tag": 0, "key": "0", "value": [nested]}]}
+        encoded = encode_shortcuts(document)
+        reparsed = parse_shortcuts(encoded)
+        # The whole document survives a parse -> encode -> parse cycle at the limit.
+        self.assertEqual(encode_shortcuts(reparsed), encoded)
+        self.assertTrue(encoded.endswith(b"\x08\x08"))
+
     def test_legacy_file_without_the_root_terminator_is_repaired_on_encode(self):
         legacy = _document(_record(TYPE_STRING, "x", b"y"))[:-1]
         parsed = parse_shortcuts(legacy)

@@ -637,7 +637,6 @@
       "file": "retroarch-nes.yaml",
       "keys": [
         "adapter_id",
-        "core_path",
         "emulator_id",
         "executable_patterns",
         "extensions",

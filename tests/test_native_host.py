@@ -1228,6 +1228,126 @@ class TestNativeHostMacDeeplinks(unittest.TestCase):
                         main_func.index('![host parseUri:pending_uri]'),
                         '--selftest must not be gated behind URI parsing')
 
+class TestNativeHostAuditRegressions(unittest.TestCase):
+    """Tripwires for the IN-19..IN-24 and IN-30 host fixes.
+
+    The Windows and macOS hosts need their platform SDKs, so these read the
+    shipped sources; the Linux host is compiled by TestNativeHost above.
+    """
+
+    def setUp(self):
+        self.linux = (Path(__file__).resolve().parent.parent / 'native' / 'native_host.c').read_text(
+            encoding='utf-8'
+        )
+        self.windows = _win_host_source()
+        self.mac = _mac_host_source()
+
+    def _function(self, source, signature):
+        return _win_function(source, signature)
+
+    def test_geometry_records_restored_state_in_both_directions(self):
+        """IN-19: a single maximize latched window-geometry to maximized forever."""
+        linux = self._function(self.linux, 'save_geometry(void)')
+        self.assertIn('window_maximized = maximized;', linux)
+        self.assertNotIn('if (gtk_window_is_maximized(GTK_WINDOW(main_window))) {\n        window_maximized = TRUE;',
+                         linux)
+        # The screen size a maximized window reports must not be saved as the
+        # size to restore to.
+        self.assertIn('normal_width', linux)
+        self.assertIn('on_window_configure', self.linux)
+
+        windows = self._function(self.windows, 'save_geometry(void)')
+        self.assertIn('GetWindowPlacement(g_window, &placement)', windows)
+        self.assertIn('g_window_maximized = IsZoomed(g_window) ? 1 : 0;', windows)
+        self.assertIn('placement.rcNormalPosition', windows)
+        self.assertNotIn('if (IsZoomed(g_window)) {\n        g_window_maximized = 1;', windows)
+
+    def test_the_tray_can_quit_the_host(self):
+        """IN-20: with minimize_to_tray the tray was the only way back, and it could not quit."""
+        menu = self._function(self.linux, 'rebuild_tray_menu(void)')
+        self.assertIn('gtk_menu_item_new_with_label("Quit OpenBox")', menu)
+        self.assertIn('on_tray_quit', menu)
+        quit_callback = self._function(self.linux, 'on_tray_quit(GtkMenuItem *item, gpointer user_data)')
+        self.assertIn('gtk_widget_destroy(main_window)', quit_callback,
+                      'quitting must run the destroy handler that stops the server')
+
+    def test_the_data_dir_is_created_before_it_is_used(self):
+        """IN-21: on a fresh profile the log, the socket and inotify all failed."""
+        main = self.linux[self.linux.index('main(int argc, char **argv)'):]
+        mkdir_at = main.index('g_mkdir_with_parents(data_dir, 0700)')
+        self.assertLess(mkdir_at, main.index('O_RDONLY | O_DIRECTORY'),
+                        'the log file needs the data dir to exist first')
+        self.assertLess(mkdir_at, main.index('acquire_single_instance(&startup_request)'),
+                        'bind() needs the data dir to exist first')
+
+    def test_a_too_long_socket_path_never_truncates(self):
+        """IN-22: bind() used the truncated name while unlink() used the full one."""
+        acquire = self._function(self.linux, 'acquire_single_instance(const NativeRequest *request)')
+        self.assertIn('if (strlen(sock_path) >= sizeof(addr.sun_path))', acquire)
+        self.assertIn('unlink(addr.sun_path);', acquire)
+        self.assertIn('chmod(addr.sun_path, 0600);', acquire)
+        release = self._function(self.linux, 'release_single_instance(void)')
+        self.assertIn('unlink(server_sock_path);', release)
+
+    def test_ipc_reads_cannot_freeze_the_ui(self):
+        """IN-23: a stalled peer on openbox.sock blocked the main loop forever."""
+        handler = self._function(self.linux, 'on_socket_connection(GIOChannel *source, GIOCondition cond, gpointer data)')
+        self.assertIn('set_socket_timeout(client, SO_RCVTIMEO, IPC_SOCKET_TIMEOUT_MS)', handler)
+        acquire = self._function(self.linux, 'acquire_single_instance(const NativeRequest *request)')
+        self.assertIn('SO_SNDTIMEO', acquire)
+
+        accept = self.mac[self.mac.index('- (void)acceptSingleInstanceConnections'):]
+        self.assertIn('SO_RCVTIMEO', accept)
+        self.assertIn('if (count < 0 && errno == EINTR)', accept,
+                      'EINTR is not the end of the message')
+        self.assertIn('releaseSingleInstance', self.mac)
+        release = self.mac[self.mac.index('- (void)releaseSingleInstance'):]
+        self.assertIn('unlink(socket_path.fileSystemRepresentation)', release)
+        self.assertIn('[self releaseSingleInstance]', self.mac,
+                      'the socket must be unlinked on the normal quit path')
+
+    def test_a_server_that_dies_during_boot_is_not_signalled(self):
+        """IN-24: bootServer reaped the child and then signalled the stale pid."""
+        boot = self.mac[self.mac.index('- (BOOL)bootServer\n{'):]
+        boot = boot[:boot.index('- (void)stopServer\n{')]
+        reaped_at = boot.index('child_exited = YES;')
+        self.assertIn('_server_pid = 0;', boot)
+        self.assertLess(boot.index('_server_pid = 0;'), reaped_at,
+                        'the pid must be cleared before the boot loop breaks')
+
+    def test_dialogs_honour_the_page_options(self):
+        """IN-30: Linux ignored title/filters, never asked before overwriting."""
+        dialog = self._function(self.linux, 'handle_dialog(WebKitWebView *view, const char *id, JSCValue *args)')
+        self.assertIn('jsc_string_property(args, "title")', dialog)
+        self.assertIn('dialog_extension_filter(args)', dialog)
+        self.assertIn('gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE)',
+                      dialog)
+        self.assertLess(dialog.index('GTK_FILE_CHOOSER_ACTION_SAVE)'),
+                        dialog.index('gtk_file_chooser_set_do_overwrite_confirmation'))
+        self.assertIn('g_object_unref(dialog);', dialog)
+
+    def test_unknown_bridge_keys_do_not_sink_the_message(self):
+        """IN-30: one extra string option rejected the whole payload on Windows."""
+        parser = self._function(self.windows, 'json_parse_flat_object(const char *json, BridgeMessage *message)')
+        self.assertIn('if (slot) {', parser)
+        self.assertNotIn('if (!slot) {\n            goto invalid;\n        }', parser)
+        script = self.windows[self.windows.index('BRIDGE_SCRIPT ='):]
+        script = script[:script.index('true;\\n";')]
+        self.assertIn('var allowed = {kind:1, title:1, target:1, path:1, start_path:1, action:1};',
+                      script)
+        self.assertIn('Object.prototype.hasOwnProperty.call(allowed, key)', script)
+
+    def test_native_launchers_are_not_the_only_way_in(self):
+        """Every launcher needs its own macOS PATH entry point."""
+        root = Path(__file__).resolve().parent.parent
+        for name in ('openbox.sh', 'openbox-native.sh'):
+            text = (root / name).read_text(encoding='utf-8')
+            self.assertLess(
+                text.index('if [ "$(uname -s)" = "Darwin" ]; then'),
+                text.index('# Resolve the share dir'),
+                f'{name}: the Homebrew PATH prepend must run before any lookup',
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,12 @@ import { AppState, api, media, notify } from './state.js';
     let sim = null;
     let simFrame = 0;
     let simGen = 0;
+    // FE-82: ticket for in-flight loads, so a superseded or closed-dialog
+    // response cannot replace the graph or start a layout.
+    let loadGen = 0;
+    // FE-85: a finished node drag (or pan) is not a click on a node.
+    let dragStart = null;
+    let dragged = false;
 
     // Invalidate the running layout: a superseded or closed sim must not keep burning frames.
     function stopSim() {
@@ -80,7 +86,13 @@ import { AppState, api, media, notify } from './state.js';
       ctx = canvas.getContext('2d');
 
       $('closeConstellation').onclick = () => dialog.close();
-      dialog.addEventListener('close', stopSim);
+      dialog.addEventListener('close', () => {
+        // FE-82: a closed graph must not keep the rAF layout (or a tooltip)
+        // alive for a dialog nobody can see.
+        stopSim();
+        hovered = null;
+        hideTooltip();
+      });
       $('constellationRelayout').onclick = () => { startSim(); };
       renderKindLabels();
       $('constellationLimit').onchange = () => loadAndRender();
@@ -89,6 +101,8 @@ import { AppState, api, media, notify } from './state.js';
       canvas.onmousedown = e => {
         const p = pointOnCanvas(e.clientX, e.clientY);
         const n = nodeAt(p.x, p.y);
+        dragStart = { x: e.clientX, y: e.clientY };
+        dragged = false;
         if (n) {
           dragging = n;
         } else {
@@ -98,11 +112,23 @@ import { AppState, api, media, notify } from './state.js';
         lastMouse = { x: e.clientX, y: e.clientY };
       };
       window.addEventListener('mousemove', e => {
-        if (e.target !== canvas) return;
+        if (!dialog?.open) return;
+        // FE-85: the old `e.target !== canvas` guard dropped every move where
+        // something else was on top — including the tooltip itself — so hover
+        // and drag froze as soon as the pointer crossed it. Test the pointer
+        // against the canvas box instead.
+        const rect = canvas.getBoundingClientRect();
+        const inside = e.clientX >= rect.left && e.clientX <= rect.right
+          && e.clientY >= rect.top && e.clientY <= rect.bottom;
+        const moved = dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 4;
         if (dragging && typeof dragging === 'object') {
           const p = pointOnCanvas(e.clientX, e.clientY);
-          nodePos[dragging.i].x = p.x;
-          nodePos[dragging.i].y = p.y;
+          const slot = nodePos[dragging.i];
+          if (slot) {
+            slot.x = p.x;
+            slot.y = p.y;
+          }
+          if (moved) dragged = true;
           draw();
         } else if (e.buttons & 1) {
           const dx = e.clientX - lastMouse.x;
@@ -110,7 +136,15 @@ import { AppState, api, media, notify } from './state.js';
           camera.x += dx;
           camera.y += dy;
           lastMouse = { x: e.clientX, y: e.clientY };
+          if (moved) dragged = true;
           draw();
+        }
+        if (!inside) {
+          if (hovered) {
+            hovered = null;
+            draw();
+          }
+          return;
         }
         const p = pointOnCanvas(e.clientX, e.clientY);
         const n = nodeAt(p.x, p.y);
@@ -131,13 +165,27 @@ import { AppState, api, media, notify } from './state.js';
         draw();
       };
       canvas.onclick = e => {
+        // FE-85: releasing a drag fires a click on the same node that was just
+        // moved; only a real tap selects.
+        if (dragged) {
+          dragged = false;
+          return;
+        }
         const p = pointOnCanvas(e.clientX, e.clientY);
         const n = nodeAt(p.x, p.y);
-        if (n && n.game_id) {
-          document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: n.game_id } }));
-        }
+        if (!n || !n.game_id) return;
+        // FE-85: the graph is a map to the game, not a destination. Without
+        // closing, the selection happened behind the still-open modal.
+        dialog.close();
+        document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: n.game_id } }));
       };
-      window.addEventListener('resize', () => { resizeCanvas(); draw(); });
+      // FE-85: this listener lives for the life of the page, so it must not
+      // resize and repaint a canvas whose dialog is closed.
+      window.addEventListener('resize', () => {
+        if (!dialog?.open) return;
+        resizeCanvas();
+        draw();
+      });
     }
 
     function pointOnCanvas(clientX, clientY) {
@@ -157,20 +205,71 @@ import { AppState, api, media, notify } from './state.js';
       return null;
     }
 
+    function hideTooltip() {
+      const tip = $('constellationTooltip');
+      if (tip) tip.hidden = true;
+    }
+
+    function showEmpty(message) {
+      const el = $('constellationEmpty');
+      if (!el) return;
+      el.textContent = message;
+      el.hidden = false;
+    }
+
+    // FE-82: an empty or failed reply used to leave the previous graph painted
+    // underneath the "no connections" note.
+    function clearCanvas() {
+      if (!ctx || !canvas) return;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      hovered = null;
+      hideTooltip();
+    }
+
+    function checkedKinds() {
+      return [...document.querySelectorAll('#constellationKinds input:checked')].map(i => i.value);
+    }
+
     async function loadAndRender() {
       if (!canvas) return;
+      // FE-82: two quick filter changes (or closing the dialog mid-request) used
+      // to let whichever response landed last win, and a late one started a full
+      // O(n²) layout for a dialog that was no longer open.
+      const gen = ++loadGen;
       $('constellationLoading').hidden = false;
       $('constellationEmpty').hidden = true;
-      const kinds = [...document.querySelectorAll('#constellationKinds input:checked')].map(i => i.value).join(',');
+      stopSim();
+      hovered = null;
+      hideTooltip();
+      const kinds = checkedKinds();
       const limit = $('constellationLimit').value;
+      if (!kinds.length) {
+        // FE-84: `?kinds=` (empty) reads as "no kinds given" on the server, which
+        // means ALL kinds — so unchecking every box used to draw the full graph.
+        // Ask for nothing instead.
+        data = { nodes: [], edges: [] };
+        nodePos = [];
+        clearCanvas();
+        $('constellationLoading').hidden = true;
+        showEmpty(t('constellation.no_kinds'));
+        return;
+      }
       try {
-        data = await api(`/api/v2/library/constellation?kinds=${kinds}&limit=${limit}`);
-        if (!data.nodes || !data.nodes.length) {
+        const payload = await api(`/api/v2/library/constellation?kinds=${kinds.join(',')}&limit=${limit}`);
+        if (gen !== loadGen || !dialog?.open) return;
+        const nodes = Array.isArray(payload?.nodes) ? payload.nodes : [];
+        data = { nodes, edges: Array.isArray(payload?.edges) ? payload.edges : [] };
+        if (!nodes.length) {
+          nodePos = [];
+          clearCanvas();
           $('constellationLoading').hidden = true;
-          $('constellationEmpty').hidden = false;
+          showEmpty(t('constellation.empty'));
           return;
         }
-        nodePos = data.nodes.map((_, i) => {
+        nodePos = nodes.map((_, i) => {
           const angle = i * 2.4;
           const r = 10 + i * 2;
           return { x: Math.cos(angle) * r, y: Math.sin(angle) * r };
@@ -180,9 +279,13 @@ import { AppState, api, media, notify } from './state.js';
         $('constellationLoading').hidden = true;
         startSim();
       } catch(error) {
+        if (gen !== loadGen || !dialog?.open) return;
         // S35: a failed request used to leave the spinner up forever.
         $('constellationLoading').hidden = true;
-        $('constellationEmpty').hidden = false;
+        data = { nodes: [], edges: [] };
+        nodePos = [];
+        clearCanvas();
+        showEmpty(t('constellation.empty'));
         notify(error.message || String(error));
       }
     }
@@ -207,6 +310,12 @@ import { AppState, api, media, notify } from './state.js';
       if (!data?.nodes?.length) {
         stopSim();
         if (canvas) draw();
+        return;
+      }
+      // FE-82: `Relayout` and a late response both land here; a closed dialog has
+      // nothing to paint and no business burning O(n²) frames.
+      if (!dialog?.open) {
+        stopSim();
         return;
       }
       palette = resolveColors();
@@ -365,14 +474,36 @@ import { AppState, api, media, notify } from './state.js';
 
       // Tooltip
       const tip = $('constellationTooltip');
+      if (!tip) return;
       if (hovered) {
         tip.hidden = false;
         tip.textContent = hovered.name;
-        tip.style.left = (lastMouse.x + 12) + 'px';
-        tip.style.top = (lastMouse.y + 12) + 'px';
+        placeTooltip(lastMouse.x, lastMouse.y);
       } else {
         tip.hidden = true;
       }
+    }
+
+    // FE-83: `#constellationTooltip` used `position:fixed` with viewport
+    // coordinates, but `dialog[open]` keeps its `dialog-in` animation's transform
+    // (`both` fill mode), which makes the dialog the containing block for fixed
+    // descendants — so every tooltip was offset by the dialog's own position.
+    // The tooltip is anchored to the canvas wrap now (app.css), so the same
+    // point is expressed in that box and no ancestor transform can shift it.
+    function placeTooltip(clientX, clientY) {
+      const tip = $('constellationTooltip');
+      if (!tip) return;
+      // The containing block is the (positioned) canvas wrap's padding box, so the
+      // point is expressed against that box and the element's border kept out of
+      // the maths.
+      const box = tip.offsetParent || container || canvas;
+      const rect = box.getBoundingClientRect();
+      const x = clientX - rect.left - (box.clientLeft || 0) + 12;
+      const y = clientY - rect.top - (box.clientTop || 0) + 12;
+      const maxX = Math.max(4, (box.clientWidth || rect.width) - tip.offsetWidth - 4);
+      const maxY = Math.max(4, (box.clientHeight || rect.height) - tip.offsetHeight - 4);
+      tip.style.left = Math.min(Math.max(4, x), maxX) + 'px';
+      tip.style.top = Math.min(Math.max(4, y), maxY) + 'px';
     }
 
     export { openConstellation };

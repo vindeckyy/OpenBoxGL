@@ -251,23 +251,72 @@ def test_retroarch_core_token_yields_a_core_path():
 
 def test_a_missing_retroarch_core_reports_core_ok_false():
     """PP-26: core_ok must follow the file system, not the missing core_path."""
-    from pkg.parity.parity_emulator_defs import adapter_health, load_adapters
+    from pkg.parity.parity_emulator_defs import load_adapters, retroarch_core_file
 
     adapter = next(a for a in load_adapters(ROOT / "emulator_defs") if a["adapter_id"] == "retroarch-snes")
+    core = retroarch_core_file(adapter)
+    assert core is not None
     health = adapter_health(adapter)
-    assert health["core_ok"] is Path(adapter["core_path"]).is_file()
+    assert health["core_ok"] is core.is_file()
 
 
 def test_health_counts_every_retroarch_core():
     """PP-26: the registry health pass sees the same core every launch would load."""
-    from pkg.parity.parity_emulator_defs import load_registry
+    from pkg.parity.parity_emulator_defs import load_registry, retroarch_core_file
 
     registry = load_registry(ROOT / "emulator_defs", health=True)
     retroarch = [a for a in registry["adapters"] if a["adapter_id"].startswith("retroarch-")]
     assert retroarch
     for adapter in retroarch:
         assert "core_path" in adapter, f"{adapter['adapter_id']} reported health without its core path"
-        assert adapter["core_ok"] is Path(adapter["core_path"]).is_file(), adapter["adapter_id"]
+        core = retroarch_core_file(adapter)
+        assert core is not None, adapter["adapter_id"]
+        assert adapter["core_ok"] is core.is_file(), adapter["adapter_id"]
+
+
+def test_a_core_in_another_platform_directory_is_not_missing():
+    """IN-25: a core installed outside the definition's literal path is found.
+
+    ``retroarch-nes`` used to hardcode ``/usr/lib/libretro/fceumm_libretro.so``,
+    so a Fedora (/usr/lib64), Flatpak, macOS or Windows install where the core
+    really exists was reported as missing. The declared path must stay
+    authoritative when it exists, and the platform core directories are the
+    fallback when it does not.
+    """
+    import tempfile
+
+    from pkg.parity.parity_emulator_defs import (
+        _core_ok_for_adapter,
+        load_adapters,
+        retroarch_core_file,
+    )
+
+    adapters = {a["adapter_id"]: a for a in load_adapters(ROOT / "emulator_defs")}
+    for definition in sorted((ROOT / "emulator_defs").glob("retroarch-*.yaml")):
+        for line in definition.read_text(encoding="utf-8").splitlines():
+            # Every RetroArch definition names its core once, in
+            # retroarch_core; a literal core_path is one platform's layout.
+            assert not line.startswith("core_path:"), definition.name
+
+    with tempfile.TemporaryDirectory() as directory:
+        home = Path(directory)
+        cores = home / ".config" / "retroarch" / "cores"
+        cores.mkdir(parents=True)
+        core_name = Path(adapters["retroarch-snes"]["core_path"]).name
+        (cores / core_name).write_bytes(b"core")
+        adapter = dict(adapters["retroarch-snes"])
+        adapter["core_path"] = "/nonexistent/" + core_name
+        assert retroarch_core_file(adapter, home=home) == cores / core_name
+        assert _core_ok_for_adapter(adapter, home=home) is True
+        # The declared path still wins when it exists.
+        (home / core_name).write_bytes(b"core")
+        adapter["core_path"] = str(home / core_name)
+        assert retroarch_core_file(adapter, home=home) == home / core_name
+        # And a core that exists nowhere is still reported missing.
+        (cores / core_name).unlink()
+        adapter["core_path"] = "/nonexistent/" + core_name
+        assert retroarch_core_file(adapter, home=home) is not None
+        assert _core_ok_for_adapter(adapter, home=home) is False
 
 
 def run_all_tests():
@@ -293,6 +342,7 @@ def run_all_tests():
         test_retroarch_core_token_yields_a_core_path,
         test_a_missing_retroarch_core_reports_core_ok_false,
         test_health_counts_every_retroarch_core,
+        test_a_core_in_another_platform_directory_is_not_missing,
     ]
     failures = 0
     for test in tests:

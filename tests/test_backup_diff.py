@@ -158,6 +158,43 @@ def test_diff_handler_exists():
         "HealthHandlers missing _api_get_api_v2_backup_diff"
 
 
+def test_backups_listing_survives_a_rotated_archive():
+    """A backup pruned between glob() and stat() must not 500 the listing."""
+    from unittest import mock
+
+    from handlers import health as health_handlers
+
+    class Handler(health_handlers.HealthHandlers):
+        def __init__(self):
+            self.responses = []
+
+        def send_json(self, status, payload):
+            self.responses.append((status, payload))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        backups = Path(tmp) / "backups"
+        backups.mkdir(parents=True)
+        kept = backups / "OpenBoxBackup-20260101-000000.zip"
+        kept.write_bytes(b"PK")
+        rotated = backups / "OpenBoxBackup-20250101-000000.zip"
+        rotated.write_bytes(b"PK")
+        original_stat = Path.stat
+
+        def stat_after_rotation(path, *args, **kwargs):
+            # The archive is in glob()'s listing but retention already deleted it.
+            if path.name == rotated.name:
+                raise FileNotFoundError(str(path))
+            return original_stat(path, *args, **kwargs)
+
+        handler = Handler()
+        with mock.patch.object(health_handlers, "DATA", Path(tmp) / "library.json"), \
+             mock.patch.object(Path, "stat", stat_after_rotation):
+            handler._api_get_api_backups(None)
+    status, payload = handler.responses[-1]
+    assert status == 200, status
+    assert [item["name"] for item in payload["backups"]] == [kept.name], payload["backups"]
+
+
 def test_diff_settings_changed():
     """diff_manifests() should detect settings changes."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -316,6 +353,7 @@ def run_all_tests():
         test_diff_route_registered,
         test_diff_route_in_public_get_paths,
         test_diff_handler_exists,
+        test_backups_listing_survives_a_rotated_archive,
         test_diff_settings_changed,
         test_diff_settings_unchanged,
         test_diff_redacted_backup_does_not_invent_settings_changes,

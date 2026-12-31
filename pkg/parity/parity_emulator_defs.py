@@ -214,14 +214,53 @@ def _parse_yaml_scalar(raw):
     return _unquote_yaml(trimmed)
 
 
+def _split_yaml_block_mapping(text):
+    """``key: value`` -> ``(key, value)``, or ``None`` when *text* is a scalar.
+
+    A YAML block mapping needs whitespace (or end of line) after the colon, so
+    ``C:\\games\\ps3`` stays one scalar while ``path: /games/ps3`` splits. That
+    is the rule PyYAML follows, and the fallback has to agree with it or a
+    ``- path: /games/ps3`` list item in ``config.yml`` comes back as the string
+    ``"path: /games/ps3"`` instead of a mapping and every consumer drops it.
+    """
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if quote == '"' and not escaped and char == "\\":
+                escaped = True
+                continue
+            if not escaped and char == quote:
+                quote = None
+            escaped = False
+        elif char in "\"'":
+            quote = char
+            escaped = False
+        elif char == ":" and (index + 1 == len(text) or text[index + 1] in " \t"):
+            key = _unquote_yaml(text[:index].strip())
+            if not key:
+                return None
+            return key, text[index + 1:].strip()
+    return None
+
+
+def _parse_yaml_list_item(raw):
+    """One ``- ...`` list item: a ``key: value`` mapping, or a plain scalar."""
+    split = _split_yaml_block_mapping(raw)
+    if split is not None:
+        return {split[0]: _parse_yaml_scalar(split[1])}
+    return _parse_yaml_scalar(raw)
+
+
 def _parse_yaml(text):
     """Parse an emulator definition: PyYAML when present, otherwise this subset.
 
     The fallback is the parser the AppImage and Windows zip actually run (the
     runtime ships no PyYAML), so it mirrors ``crates/openbox-emulators/src/defs.rs``
     ``parse_yaml_def``: unquoted ``#`` comments are stripped, ``[]``/``{}`` flow
-    collections and ``- item`` lists are read, and one level of nested mapping
-    (including lists under a nested key, e.g. ``state.template``) is supported.
+    collections, ``- item`` lists (including one-line ``- key: value`` mappings)
+    are read, and one level of nested mapping (including lists under a nested
+    key, e.g. ``state.template``) is supported.
     """
     if yaml is not None:
         return yaml.safe_load(text)
@@ -249,7 +288,7 @@ def _parse_yaml(text):
         if current is None:
             continue
         if trimmed.startswith("- "):
-            item = _parse_yaml_scalar(trimmed[2:])
+            item = _parse_yaml_list_item(trimmed[2:])
             holder = data.get(current) if current_sub is None else None
             if current_sub is not None and isinstance(data.get(current), dict):
                 holder = data[current].get(current_sub)
@@ -386,6 +425,85 @@ def _core_choice(value) -> str:
 
 RETROARCH_SYSTEM_CORE_DIR = libretro_system_core_dir()
 RETROARCH_FLATPAK_APP_ID = "org.libretro.RetroArch"
+
+
+def retroarch_core_dirs(home=None) -> list:
+    """Every directory RetroArch may keep its libretro cores in on this host.
+
+    The system core directory is not the same everywhere: Fedora and the other
+    64-bit RPM distributions use ``/usr/lib64/libretro``, NixOS keeps cores in
+    the store, and a Flatpak or per-user RetroArch keeps them under the user's
+    config. Checking only the Debian/Arch path reported a healthy core as
+    missing (IN-25).
+    """
+    try:
+        folder = Path(home) if home is not None else Path.home()
+    except (RuntimeError, OSError):  # pragma: no cover - no resolvable home
+        folder = None
+    dirs = []
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            dirs.append(Path(appdata) / "RetroArch" / "cores")
+        program_files = os.environ.get("PROGRAMFILES")
+        if program_files:
+            dirs.append(Path(program_files) / "RetroArch" / "cores")
+    elif IS_MACOS:  # pragma: no cover - macOS branch exercised on the macOS CI job
+        if folder is not None:
+            dirs.append(folder / "Library" / "Application Support" / "RetroArch" / "cores")
+        dirs.append(Path("/Applications/RetroArch.app/Contents/Resources/cores"))
+    else:
+        dirs.extend(
+            [
+                Path("/usr/lib/libretro"),
+                Path("/usr/lib64/libretro"),
+                Path("/usr/local/lib/libretro"),
+                Path("/usr/local/lib64/libretro"),
+            ]
+        )
+        if folder is not None:
+            dirs.append(folder / ".config" / "retroarch" / "cores")
+            dirs.extend(
+                [
+                    folder
+                    / ".var"
+                    / "app"
+                    / RETROARCH_FLATPAK_APP_ID
+                    / "config"
+                    / "retroarch"
+                    / "cores"
+                ]
+            )
+    return dirs
+
+
+def retroarch_core_file(adapter, home=None):
+    """The core file this adapter loads, or None when it declares no core.
+
+    A definition's ``core_path`` names the location for the platform that
+    generated it. When that exact file is absent the same core name is looked
+    for in the platform's RetroArch core directories, so one Linux literal in a
+    definition no longer hides a core that is actually installed elsewhere.
+    """
+    if not isinstance(adapter, dict):
+        return None
+    declared = str(adapter.get("core_path") or "").strip()
+    if declared and Path(declared).is_file():
+        return Path(declared)
+    name = Path(declared).name if declared else ""
+    if not name:
+        choice = _core_choice(adapter.get("retroarch_core"))
+        name = libretro_core_filename(choice) if choice else ""
+    if name:
+        for folder in retroarch_core_dirs(home):
+            candidate = folder / name
+            try:
+                if candidate.is_file():
+                    return candidate
+            except OSError:
+                continue
+    return Path(declared) if declared else None
+
 
 def resolved_startup_args(adapter) -> list:
     """The startup arguments with the definition's core path in place of {retroarch_core}."""
@@ -656,17 +774,21 @@ def _firmware_ok_for_adapter(adapter, home=None):
         return True
 
 
-def _core_ok_for_adapter(adapter, which=None):
+def _core_ok_for_adapter(adapter, which=None, home=None):
     which = which or shutil.which
-    core = adapter.get("core_path")
+    core = str(adapter.get("core_path") or "").strip()
     if not core:
-        # No core requirement (e.g., dolphin, pcsx2)
+        # No declared core path, so there is nothing to verify here: dolphin
+        # and pcsx2 load no core, and the Windows definitions point -L at
+        # {EmulatorDir}\cores. Reporting those as broken would be a false
+        # negative, so they stay green.
         return True
-    # Core path is absolute; check existence
-    # Also consider that RetroArch itself may not be installed; but core drift is separate from emulator install
+    # Core drift is separate from whether RetroArch itself is installed, and a
+    # definition's literal path is only one of the places the core may live.
+    found = retroarch_core_file(adapter, home=home)
     try:
-        return Path(core).is_file()
-    except Exception:
+        return bool(found is not None and found.is_file())
+    except OSError:
         return False
 
 
@@ -674,7 +796,7 @@ def adapter_health(adapter, which=None, home=None):
     return {
         "bios_ok": _bios_ok_for_adapter(adapter, home=home),
         "firmware_ok": _firmware_ok_for_adapter(adapter, home=home),
-        "core_ok": _core_ok_for_adapter(adapter, which=which),
+        "core_ok": _core_ok_for_adapter(adapter, which=which, home=home),
     }
 
 
@@ -1196,11 +1318,43 @@ def _launch_emulator_id(game, args, emulator_id=""):
             return canonical_emulator_id(candidate)
         except ValueError:
             continue
+    # ``flatpak run org.libretro.RetroArch ...`` launches an emulator too: naming it from
+    # the Flatpak app id is what keeps managed emulator settings from being skipped.
+    app_id = flatpak_app_id_from_argv(args)
+    if app_id:
+        try:
+            return canonical_emulator_id(app_id)
+        except ValueError:
+            pass
     executable = Path(str(args[0] if args else "")).name.casefold()
     if executable == "mame" or executable.startswith("mame"):
         return "mame"
     if "retroarch" in executable:
         return "retroarch"
+    return ""
+
+
+def flatpak_app_id_from_argv(args):
+    """The Flatpak application id a ``flatpak run <app-id> ...`` wrapper launches.
+
+    ``flatpak run`` accepts its own options (``--arch``, ``--command``, ...) before the app
+    id, so the first non-option argument after ``run`` is the app id.
+    """
+    parts = [str(part) for part in (args or [])]
+    if not parts:
+        return ""
+    executable = Path(parts[0].replace("\\", "/")).name.casefold()
+    if executable.endswith(".exe"):
+        executable = executable[:-4]
+    if executable != "flatpak":
+        return ""
+    try:
+        run_index = parts.index("run", 1)
+    except ValueError:
+        return ""
+    for arg in parts[run_index + 1:]:
+        if not arg.startswith("-"):
+            return arg
     return ""
 
 

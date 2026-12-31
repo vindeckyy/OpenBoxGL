@@ -1,6 +1,7 @@
 //! External integrations: OBS recording directory/status/attach and MAME high scores
 //! export/import (`pkg/parity/parity_integrations.py`).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use jiff::Timestamp;
 use openbox_io::{atomic_copy_stream, atomic_write_text};
 use openbox_platform::{
-    contained_path, expand_user, home_dir, safe_filename_component, user_symlink_component, which,
+    contained_path, expand_user, home_dir, safe_filename_component, user_symlink_component,
 };
 use serde_json::{Map, Value, json};
 
@@ -105,7 +106,9 @@ pub fn export_highscores(
         }
         let dst = export_dir.join(fname);
         fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-        copied.push(dst.to_string_lossy().into_owned());
+        // Record the bundle-relative name: an absolute path in the manifest made the
+        // bundle un-restorable as soon as it was moved to another folder or machine.
+        copied.push(fname.to_owned());
     }
     let rom = game
         .get("rom_name")
@@ -212,17 +215,29 @@ pub fn import_highscores(
     let mut restored = Vec::new();
     for file_str in files {
         let cand = Path::new(&file_str);
-        let joined = if cand.is_absolute() {
+        // Manifests written by older builds hold absolute paths. Prefer the entry when it
+        // still resolves inside the bundle, then fall back to its file name inside the
+        // bundle, so a moved/restored bundle keeps importing.
+        let inside_bundle = |p: &Path| -> Option<PathBuf> {
+            let source = fs::canonicalize(p).ok()?;
+            if source.starts_with(&folder_resolved) && source.is_file() {
+                Some(source)
+            } else {
+                None
+            }
+        };
+        let primary = if cand.is_absolute() {
             cand.to_path_buf()
         } else {
             folder.join(cand)
         };
-        let Ok(source) = fs::canonicalize(&joined) else {
+        let source = inside_bundle(&primary).or_else(|| {
+            let name = cand.file_name()?;
+            inside_bundle(&folder.join(name))
+        });
+        let Some(source) = source else {
             continue;
         };
-        if !source.starts_with(&folder_resolved) || !source.is_file() {
-            continue;
-        }
         let sname = source
             .file_name()
             .and_then(|n| n.to_str())
@@ -268,23 +283,53 @@ pub fn obs_recording_directory(home: Option<&Path>) -> PathBuf {
             let Ok(text) = fs::read_to_string(&ini) else {
                 continue;
             };
+            // `[Output] Mode=Advanced` decides which section holds the recording
+            // path: `AdvOut/RecFilePath` for Advanced, `SimpleOutput/FilePath`
+            // otherwise. Taking whichever section came first returned the stale
+            // Simple path for an Advanced profile. Collected first because the
+            // `[Output]` section can appear after the one holding the path.
             let mut section = String::new();
-            for line in text.lines() {
+            let mut mode = String::new();
+            let mut simple = String::new();
+            let mut advanced = String::new();
+            for line in text.trim_start_matches('\u{feff}').lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
                     section = trimmed[1..trimmed.len() - 1].trim().to_owned();
                     continue;
                 }
-                if section != "SimpleOutput" && section != "AdvOut" {
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                if val.is_empty() {
                     continue;
                 }
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    if (key == "FilePath" || key == "RecFilePath") && !val.is_empty() {
-                        return expand_user(Path::new(val));
+                match (section.as_str(), key) {
+                    ("Output", "Mode") => mode = val.to_lowercase(),
+                    ("SimpleOutput", "FilePath") if simple.is_empty() => {
+                        simple = val.to_owned();
                     }
+                    ("AdvOut", "RecFilePath") if advanced.is_empty() => {
+                        advanced = val.to_owned();
+                    }
+                    _ => {}
                 }
+            }
+            let chosen = if mode == "advanced" {
+                if advanced.is_empty() {
+                    simple
+                } else {
+                    advanced
+                }
+            } else if simple.is_empty() {
+                advanced
+            } else {
+                simple
+            };
+            if !chosen.is_empty() {
+                return expand_user(Path::new(&chosen));
             }
         }
     }
@@ -293,14 +338,30 @@ pub fn obs_recording_directory(home: Option<&Path>) -> PathBuf {
 
 fn find_latest_recording_in(dir: &Path, since_secs: Option<f64>) -> Option<String> {
     const EXTS: &[&str] = &["mp4", "mkv", "mov", "flv", "webm"];
-    fn walk(dir: &Path, since_secs: Option<f64>, best: &mut Option<(f64, PathBuf)>) {
+    /// `GET /api/v2/obs/status` scans `~/Videos` on every call, so a directory symlink
+    /// loop there used to recurse until the stack overflowed. Cap the depth and never
+    /// re-enter a directory: both are needed, since a loop is not always a deep tree.
+    const MAX_WALK_DEPTH: usize = 64;
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        since_secs: Option<f64>,
+        best: &mut Option<(f64, PathBuf)>,
+    ) {
+        if depth >= MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_dir() {
-                walk(&p, since_secs, best);
+                let real = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if visited.insert(real) {
+                    walk(&p, depth + 1, visited, since_secs, best);
+                }
             } else if p.is_file() {
                 let ext = p
                     .extension()
@@ -333,7 +394,11 @@ fn find_latest_recording_in(dir: &Path, since_secs: Option<f64>) -> Option<Strin
         return None;
     }
     let mut best = None;
-    walk(&root, since_secs, &mut best);
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    if let Ok(real) = fs::canonicalize(&root) {
+        visited.insert(real);
+    }
+    walk(&root, 0, &mut visited, since_secs, &mut best);
     best.map(|(_, p)| p.to_string_lossy().into_owned())
 }
 
@@ -347,7 +412,10 @@ fn pgrep_running(name: &str) -> bool {
 pub fn obs_recording_status(home: Option<&Path>) -> Value {
     let dir = obs_recording_directory(home);
     let latest = find_latest_recording_in(&dir, None);
-    let running = which("obs").is_some() && pgrep_running("obs");
+    // The `obs` executable is not on PATH for a Flatpak install (which
+    // `obs_recording_directory` explicitly supports), so gating on it reported
+    // `running: false` forever. The process is called `obs` either way.
+    let running = pgrep_running("obs");
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(120))
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -361,8 +429,33 @@ pub fn obs_recording_status(home: Option<&Path>) -> Value {
     })
 }
 
+/// Video containers `attach_recording` accepts.
+const RECORDING_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "flv", "webm"];
+
 pub fn attach_recording(game: &mut Map<String, Value>, video_path: &str) -> Result<String, String> {
-    let path = expand_user(Path::new(video_path));
+    let text = video_path.trim();
+    if text.is_empty() || text.contains('\0') {
+        return Err("Recording path is empty or invalid.".to_owned());
+    }
+    let path = expand_user(Path::new(text));
+    if !path.is_absolute() {
+        return Err("Recording path must be absolute.".to_owned());
+    }
+    // `/api/v2/obs/attach` is reachable over HTTP, so this is the only gate between a
+    // caller and `library.json`: without these checks any existing file (`/etc/passwd`,
+    // an SSH key, a symlink to either) could be attached and recorded as the game's
+    // video, and the error message alone was a local file-existence oracle.
+    if user_symlink_component(&path).is_some() {
+        return Err("Recording path may not contain a symlink.".to_owned());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !RECORDING_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("Recording must be a video file (.mp4, .mkv, .mov, .flv or .webm).".to_owned());
+    }
     if !path.is_file() {
         return Err("Recording file not found.".to_owned());
     }
@@ -376,4 +469,161 @@ pub fn attach_recording(game: &mut Map<String, Value>, video_path: &str) -> Resu
         game.insert("video".into(), Value::String(s.clone()));
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File names of the installed high-score files, whatever their directory.
+    fn installed_names(paths: &[String]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_recording_must_be_a_video_file_inside_the_users_own_tree() {
+        // RH-149: any existing file (`/etc/passwd`, a symlink to it) could be attached.
+        let mut game = Map::new();
+        assert!(attach_recording(&mut game, "/etc/passwd").is_err());
+        assert!(attach_recording(&mut game, "").is_err());
+        assert!(attach_recording(&mut game, "relative.mp4").is_err());
+        assert!(attach_recording(&mut game, "/nonexistent/clip.mp4").is_err());
+        assert!(game.get("video_recording").is_none());
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let clip = dir.path().join("clip.mp4");
+        fs::write(&clip, b"MP4").expect("write");
+        let attached = attach_recording(&mut game, &clip.to_string_lossy()).expect("attach");
+        assert_eq!(game["video_recording"], json!(attached));
+        assert_eq!(game["video"], json!(attached));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_recording_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("real.mp4");
+        fs::write(&real, b"MP4").expect("write");
+        let link = dir.path().join("link.mp4");
+        symlink(&real, &link).expect("symlink");
+
+        let mut game = Map::new();
+        let err = attach_recording(&mut game, &link.to_string_lossy()).expect_err("must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(game.get("video_recording").is_none());
+    }
+
+    #[test]
+    fn an_exported_highscore_manifest_is_relocatable() {
+        // RH-148: absolute paths in the manifest made a moved bundle un-restorable.
+        let home = tempfile::tempdir().expect("home");
+        let root = mame_highscore_path(Some(home.path()));
+        fs::create_dir_all(&root).expect("hi dir");
+        fs::write(root.join("pacman.hi"), b"HI").expect("hi");
+
+        let bundle_a = home.path().join("bundle-a");
+        let game = json!({"name": "Pac-Man", "rom_name": "pacman"});
+        let manifest = export_highscores(&game, &bundle_a, Some(home.path())).expect("export");
+        assert_eq!(manifest["files"], json!(["pacman.hi"]));
+
+        // Move the bundle somewhere else and restore from the new location.
+        let bundle_b = home.path().join("moved").join("bundle-b");
+        fs::create_dir_all(bundle_b.parent().unwrap()).expect("parent");
+        fs::rename(&bundle_a, &bundle_b).expect("move");
+        let restored = import_highscores(&game, &bundle_b, Some(home.path())).expect("import");
+        assert_eq!(installed_names(&restored), vec!["pacman.hi".to_owned()]);
+    }
+
+    #[test]
+    fn an_absolute_manifest_entry_falls_back_to_the_bundle() {
+        // A manifest written by an older build holds the exporter's absolute path; the
+        // importer must resolve the file inside the bundle instead of skipping it.
+        let home = tempfile::tempdir().expect("home");
+        let root = mame_highscore_path(Some(home.path()));
+        fs::create_dir_all(&root).expect("hi dir");
+        let bundle = home.path().join("bundle");
+        fs::create_dir_all(&bundle).expect("bundle");
+        fs::write(bundle.join("pacman.hi"), b"HI").expect("hi");
+        fs::write(
+            bundle.join("highscores.json"),
+            serde_json::to_string(&json!({
+                "format": 1,
+                "rom": "pacman",
+                "files": ["/home/someone-else/bundle/pacman.hi"],
+            }))
+            .unwrap(),
+        )
+        .expect("manifest");
+
+        let game = json!({"name": "Pac-Man", "rom_name": "pacman"});
+        let restored = import_highscores(&game, &bundle, Some(home.path())).expect("import");
+        assert_eq!(installed_names(&restored), vec!["pacman.hi".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_directory_symlink_loop_terminates() {
+        // RH-142: `GET /api/v2/obs/status` walks `~/Videos` on every call; a loop there
+        // recursed until the stack overflowed.
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let videos = dir.path().join("Videos");
+        fs::create_dir_all(videos.join("inner")).expect("dirs");
+        let clip = videos.join("inner").join("clip.mp4");
+        fs::write(&clip, b"MP4").expect("clip");
+        symlink(&videos, videos.join("inner").join("loop")).expect("loop symlink");
+
+        let found = find_latest_recording_in(&videos, None).expect("found a recording");
+        assert_eq!(found, clip.to_string_lossy());
+    }
+
+    #[test]
+    fn obs_advanced_mode_reads_the_advanced_recording_path() {
+        // PP-168: the reader took whichever section came first, so an Advanced
+        // profile returned the stale `[SimpleOutput]` path.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let profile = dir
+            .path()
+            .join(".config/obs-studio/basic/profiles/Untitled");
+        fs::create_dir_all(&profile).expect("profile");
+        fs::write(
+            profile.join("basic.ini"),
+            "[SimpleOutput]\nFilePath=/old\n[Output]\nMode=Advanced\n[AdvOut]\nRecFilePath=/new-clips\n",
+        )
+        .expect("ini");
+        assert_eq!(
+            obs_recording_directory(Some(dir.path())),
+            PathBuf::from("/new-clips")
+        );
+    }
+
+    #[test]
+    fn a_percent_token_in_basic_ini_is_not_a_configparser_error() {
+        // PP-168: OBS writes `%` strftime tokens into FilePath.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let profile = dir
+            .path()
+            .join(".config/obs-studio/basic/profiles/Untitled");
+        fs::create_dir_all(&profile).expect("profile");
+        fs::write(
+            profile.join("basic.ini"),
+            "[SimpleOutput]\nFilePath=/tmp/%CCYY-recordings\n",
+        )
+        .expect("ini");
+        assert_eq!(
+            obs_recording_directory(Some(dir.path())),
+            PathBuf::from("/tmp/%CCYY-recordings")
+        );
+    }
 }

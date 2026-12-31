@@ -54,13 +54,30 @@ function Resolve-ServerBin {
     return $null
 }
 
+function Test-PythonInterpreter {
+    param([string] $Candidate)
+    # Windows 10/11 ship an App Execution Alias at
+    # %LOCALAPPDATA%\Microsoft\WindowsApps\python.exe that opens the Microsoft
+    # Store and exits 9009. Get-Command finds it before py.exe, so selecting it
+    # broke the Python fallback on every clean machine: reject the alias path
+    # and verify the version before accepting any candidate.
+    if (-not $Candidate) { return $false }
+    if ($Candidate -match '\\Microsoft\\WindowsApps\\') { return $false }
+    try {
+        & $Candidate -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Resolve-Python {
     if ($env:OPENBOX_PYTHON) { return $env:OPENBOX_PYTHON }
-    foreach ($name in @('python.exe', 'py.exe')) {
+    foreach ($name in @('python.exe', 'python3.exe', 'py.exe')) {
         $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
+        if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
     }
-    throw 'Neither openbox-server.exe nor Python 3 was found. Install Python 3.11+ or set OPENBOX_SERVER_BIN.'
+    throw 'Neither openbox-server.exe nor a Python 3.11+ interpreter was found. Install Python 3.11+ or set OPENBOX_SERVER_BIN.'
 }
 
 function Find-NativeHost {
@@ -106,9 +123,16 @@ $env:OPENBOX_ROOT = $script:ShareDir
 $env:OPENBOX_SHARE = $script:ShareDir
 
 # ``--web`` skips the native host entirely and forwards the remaining flags.
-# Library maintenance runs headless: no native host, no window.
-$libraryCommands = @('--check-library', '--repair-library', '--migrate-library', '--rollback-library')
-if (@($Arguments | Where-Object { $libraryCommands -contains $_ }).Count -gt 0) {
+# Flags the server or the web app handles and then exits must never reach the
+# native host either: it ignores them and opens a plain window, so
+# ``openbox --help`` or ``openbox --backup out.zip`` launched the GUI instead.
+# ``--version`` is deliberately absent: no backend implements it yet.
+$headlessFlags = @(
+    '--help', '-h', '--dump-contracts', '--backup', '--restore-backup',
+    '--launcher', '--game-mode',
+    '--check-library', '--repair-library', '--migrate-library', '--rollback-library'
+)
+if (@($Arguments | Where-Object { $headlessFlags -contains $_ }).Count -gt 0) {
     Invoke-WebApp -Forwarded $Arguments
     exit $LASTEXITCODE
 }

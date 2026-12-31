@@ -10,8 +10,10 @@ from pathlib import Path
 from pkg.platform_compat import (
     IS_MACOS,
     IS_WINDOWS,
+    UnsafeIdentifier,
     epic_manifest_paths,
     join_command,
+    safe_filename_component,
     steam_candidate_roots,
     steam_install_roots,
     url_opener_command,
@@ -135,12 +137,20 @@ def import_steam(home=None, errors=None):
                             app_id, name = values.get("appid"), values.get("name")
                             if not app_id or not name or app_id in seen:
                                 continue
+                            # A malformed manifest must not smuggle flags into
+                            # ``steam -applaunch {app_id}`` /
+                            # ``steam://rungameid/{app_id}``: require pure ASCII
+                            # digits, like the Lutris/GOG/EA importers.
+                            if not app_id.isascii() or not app_id.isdigit() or len(app_id) > 10:
+                                continue
                             seen.add(app_id)
                             # An appmanifest without ``installdir`` used to
                             # resolve to ``steamapps/common`` itself, which
                             # always exists: the game was reported as installed
                             # and pointed at every other Steam game's folder.
                             installdir = str(values.get("installdir") or "").strip()
+                            if "/" in installdir or "\\" in installdir or installdir in {".", ".."}:
+                                installdir = ""
                             install_dir = library / "steamapps/common" / installdir if installdir else None
                             games.append({
                                 "name": name,
@@ -394,12 +404,22 @@ def _lutris_record_source(record):
 
 
 def _lutris_cover_path(home, slug):
+    """The Lutris coverart file for *slug*, or "".
+
+    ``slug`` comes straight out of Lutris JSON, so it is validated as a single
+    path component: ``../..`` or a separator used to be joined onto
+    ``coverart/`` and probed files outside it.
+    """
+    try:
+        slug = safe_filename_component(slug, field="slug")
+    except (UnsafeIdentifier, ValueError, TypeError):
+        return ""
     return next((
         path for base in (
             home / ".local/share/lutris/coverart",
             home / ".var/app/net.lutris.Lutris/data/lutris/coverart",
         ) for suffix in (".jpg", ".png", ".webp")
-        if slug and (path := base / f"{slug}{suffix}").is_file()
+        if (path := base / f"{slug}{suffix}").is_file()
     ), "")
 
 

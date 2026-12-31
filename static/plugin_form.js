@@ -16,12 +16,19 @@ function numericAttr(name, value) {
  * Render schema fields into HTML. Each row carries `data-setting`, so the
  * Settings search sees dynamically rendered plugin settings.
  */
-export function pluginSettingsFields(schema = {}, values = {}, { pluginName = '', idPrefix = 'plugin' } = {}) {
+export function pluginSettingsFields(schema = {}, values = {}, { pluginName = '', idPrefix = 'plugin', settingsField = true } = {}) {
   const properties = schema.properties || {};
   const required = new Set(schema.required || []);
   return Object.entries(properties).map(([name, field]) => {
     const value = fieldValue(values, name, field);
     const dataSetting = escapeHtml([name, field.title || '', pluginName].filter(Boolean).join(' '));
+    // FE-96: only the copy inside the Settings dialog belongs to the settings
+    // search/tab filter. The same form is rendered into the Plugins and
+    // Storefront dialogs, where `data-settings-panel` made Settings' search hide
+    // fields that dialog had nothing to do with.
+    const wrapper = settingsField
+      ? `class="field wide settings-field" data-settings-panel="plugins" data-setting="${dataSetting}"`
+      : 'class="field wide"';
     const label = `<span>${escapeHtml(field.title || name)}${required.has(name) ? ' *' : ''}</span>`;
     const desc = field.description ? `<small>${escapeHtml(field.description)}</small>` : '';
     const fieldName = escapeHtml(name);
@@ -39,7 +46,7 @@ export function pluginSettingsFields(schema = {}, values = {}, { pluginName = ''
     } else {
       input = `<input type="text" name="${fieldName}" data-plugin-setting-type="string" value="${escapeHtml(String(value ?? ''))}"${numericAttr('maxlength', field.maxLength)}>`
     }
-    return `<label class="field wide settings-field" data-settings-panel="plugins" data-setting="${dataSetting}" data-plugin-setting-row="${fieldName}" data-plugin-settings-prefix="${escapeHtml(idPrefix)}">${label}${input}${desc}</label>`;
+    return `<label ${wrapper} data-plugin-setting-row="${fieldName}" data-plugin-settings-prefix="${escapeHtml(idPrefix)}">${label}${input}${desc}</label>`;
   }).join('');
 }
 
@@ -60,8 +67,8 @@ export function collectPluginSettings(container) {
  * Render fields plus an optional Save button. `onSave` receives the collected
  * values and the container. The caller owns the request and success behavior.
  */
-export function renderPluginSettings(container, schema, values, { onSave, pluginName = '', idPrefix = 'plugin', saveLabel = 'Save plugin settings' } = {}) {
-  const fields = pluginSettingsFields(schema, values, { pluginName, idPrefix });
+export function renderPluginSettings(container, schema, values, { onSave, pluginName = '', idPrefix = 'plugin', saveLabel = 'Save plugin settings', settingsField = true } = {}) {
+  const fields = pluginSettingsFields(schema, values, { pluginName, idPrefix, settingsField });
   container.innerHTML = `<div class="form-grid" data-plugin-settings-fields>${fields || '<p class="description">This plugin has no settings.</p>'}</div>${onSave ? `<div class="extras"><button type="button" class="icon-button" data-plugin-settings-save>${escapeHtml(saveLabel)}</button></div>` : ''}`;
   if (onSave) {
     container.querySelector('[data-plugin-settings-save]').onclick = () => onSave(collectPluginSettings(container), container);

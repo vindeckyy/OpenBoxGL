@@ -98,14 +98,21 @@ def normalize_platform(value):
 def platform_equivalent(left, right):
     if not left or not right:
         return False
-    if normalize_platform(left) == normalize_platform(right):
+    left_norm = normalize_platform(left)
+    right_norm = normalize_platform(right)
+    if left_norm == right_norm:
         return True
     try:
         from metadata import PLATFORM_ALIASES
     except ImportError:
         return False
-    alias = PLATFORM_ALIASES.get(str(left), str(left))
-    return normalize_platform(alias) == normalize_platform(right)
+    # Apply the alias table to *both* sides: running it on ``left`` only made the
+    # relation asymmetric, so ``("SNES", "Super Nintendo Entertainment System")``
+    # was true while the reversed call was false and candidate scores were
+    # penalised depending on argument order.
+    left_alias = normalize_platform(PLATFORM_ALIASES.get(str(left), str(left)))
+    right_alias = normalize_platform(PLATFORM_ALIASES.get(str(right), str(right)))
+    return left_alias == right_norm or left_norm == right_alias or left_alias == right_alias
 
 
 def title_similarity(left, right):

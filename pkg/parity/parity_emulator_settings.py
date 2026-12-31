@@ -579,6 +579,34 @@ def _first_line(text):
     return ""
 
 
+#: Flatpak installation scopes for a probe, in order. The first entry omits the
+#: scope flag so Flatpak inspects *both* installs: many distributions (SteamOS,
+#: Bazzite, Fedora, Ubuntu software centres) install emulators system-wide, and a
+#: hardcoded ``--user`` reported them as missing.
+FLATPAK_PROBE_SCOPES = ((), ("--user",), ("--system",))
+
+
+def _probe_flatpak(run, flatpak, head, app_id, timeout):
+    """Run ``flatpak <head[0]> <scope> <head[1:]> <app_id>`` once per scope.
+
+    Returns the first successful ``(ok, text, error)`` triple, else the last error.
+    """
+    last_error = ""
+    for scope in FLATPAK_PROBE_SCOPES:
+        command = [flatpak]
+        if head:
+            command.append(head[0])
+        command.extend(scope)
+        command.extend(head[1:])
+        command.append(app_id)
+        ok, text, error = _run_capture(run, command, timeout)
+        if ok:
+            return ok, text, error
+        if error:
+            last_error = error
+    return False, "", last_error
+
+
 def _parse_remote_version(text):
     for line in str(text or "").splitlines():
         stripped = line.strip()
@@ -613,18 +641,16 @@ def _probe_version(emulator_id, definition, *, timeout, which, run):
 
     if flatpak and app_id:
         if not native_binary:
-            ok, text, error = _run_capture(
-                run, [flatpak, "info", "--user", "--show-version", app_id], timeout
+            ok, text, error = _probe_flatpak(
+                run, flatpak, ["info", "--show-version"], app_id, timeout
             )
             flatpak_installed = ok
             if ok:
                 version = _first_line(text)
             elif error:
                 errors.append(error)
-        ok, text, error = _run_capture(
-            run,
-            [flatpak, "remote-info", "--user", "flathub", app_id],
-            timeout * 2,
+        ok, text, error = _probe_flatpak(
+            run, flatpak, ["remote-info", "flathub"], app_id, timeout * 2
         )
         if ok:
             latest_version = _parse_remote_version(text)

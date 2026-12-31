@@ -137,5 +137,42 @@ class TimelineGroupsTest(unittest.TestCase):
         self.assertNotIn("ended", result["groups"][0]["entries"][0])
 
 
+class WrappedRegressionTests(unittest.TestCase):
+    """RH-171 regressions."""
+
+    def test_new_games_counts_games_not_sessions_and_top_uses_year_playtime(self):
+        state = {
+            "games": [
+                {"game_id": "legacy", "name": "Legacy Epic", "playtime_seconds": 1_800_000,
+                 "added_at": "2020-01-01T00:00:00", "platform": "PC", "genre": "RPG"},
+                {"game_id": "fresh", "name": "Fresh Indie", "playtime_seconds": 600,
+                 "added_at": "2026-03-01T00:00:00", "platform": "Switch", "genre": "Puzzle"},
+            ],
+            "history": [
+                {"game_id": "fresh", "started": "2026-03-02T20:00:00", "seconds": 3600},
+                {"game_id": "fresh", "started": "2026-03-03T20:00:00", "seconds": 3600},
+                {"game_id": "legacy", "started": "2026-01-02T20:00:00", "seconds": 60},
+            ],
+        }
+        summary = wrapped_summary(state, 2026)
+        self.assertEqual(summary["totals"]["new_games"], 1)
+        self.assertEqual(summary["totals"]["games_played"], 2)
+        # 500h of all-time playtime but only 60s inside 2026.
+        self.assertEqual(summary["top"]["game"]["game_id"], "fresh")
+        self.assertEqual(summary["top"]["game"]["playtime_seconds"], 7200)
+        self.assertEqual(summary["top"]["platform"]["platform"], "Switch")
+
+    def test_busiest_month_ties_go_to_the_earliest_month(self):
+        state = {
+            "games": [{"game_id": "g1", "name": "A", "playtime_seconds": 10,
+                       "added_at": "2026-01-01T00:00:00"}],
+            "history": [
+                {"game_id": "g1", "started": "2026-01-05T20:00:00", "seconds": 600},
+                {"game_id": "g1", "started": "2026-02-05T20:00:00", "seconds": 600},
+            ],
+        }
+        self.assertEqual(wrapped_summary(state, 2026)["busiest_month"]["month"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

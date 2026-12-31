@@ -111,11 +111,13 @@
   --bg: #eef2f6;
   --bigbox-bg: #cfe8f5;
   --bigbox-copy: #4d5d75;
+  --bigbox-status-fg: var(--bigbox-copy);
+  --bigbox-status-strong: var(--rating);
   --bigbox-foot: #4d5d75;
   --bigbox-head-muted: #4A5A72;
   --black: #000;
   --border-card: #d5dde8;
-  --border-control: #d0dae8;
+  --border-control: #6e8db8;
   --border-sheet: #ffffff55;
   --brand: #08678A;
   --card-muted: #5f6d83;
@@ -243,7 +245,11 @@
   --state-hover: #00000012;
   --state-press: #00000022;
   --mood-primary: var(--brand);
-  --mood-ink: var(--white);
+  /* FE-99: `--white` on the brand measured 1.17:1-1.97:1 in five of the six
+     themes. `--on-active` is the token the theme already uses for text on a
+     brand-coloured surface (dark ink on a bright brand, white on Harbor
+     Light's dark one), so the mood fallback follows it. */
+  --mood-ink: var(--on-active);
   --mood-secondary: var(--accent);
   --mood-glow: var(--accent-ghost);
   --mood-tint: transparent;

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import threading
 import time
 import zlib
@@ -448,13 +449,22 @@ def _normalize_jeu(payload):
 
 
 def _rating(node):
+    """ScreenScraper's 0-20 grade on OpenBox's 0-5 scale.
+
+    A `/20` divisor is the IGDB conversion (`/100` -> `/5`); ScreenScraper grades
+    are already out of 20, so dividing by 20 produced a 0.0-1.0 number and
+    `static/library.js` displayed `1 / 5` for a perfect score.
+    """
     value = _text(node)
     if not value:
         return None
     try:
-        return round(float(value) / 20, 2)  # SS grades /20 -> OpenBox /5
+        rating = float(value) / 4
     except ValueError:
         return None
+    if not math.isfinite(rating) or rating < 0:
+        return None
+    return round(min(5.0, rating), 2)
 
 
 def choose_media(metadata, media_kinds, region_priority=None, limit=20):

@@ -164,6 +164,100 @@ pub fn save_credentials(data_dir: &Path, username: &str, api_key: &str) -> Resul
     Ok(profile)
 }
 
+const SEVEN_ZIP_HINT: &str = "Install py7zr or 7z to hash ROMs inside .7z archives.";
+
+/// Coerce an integer field that the RetroAchievements PHP API may serialise
+/// either as a JSON number or as a numeric string (`"NumAwardedToUser": "12"`).
+///
+/// `.and_then(Value::as_i64)` alone silently dropped stringified counts to 0
+/// while Python's `int(...)` parsed them (RH-167).
+fn int_field(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Largest non-directory member of a `.7z` archive from `7z l -slt` output.
+///
+/// Kept as a pure function over the listing text so the selection logic is
+/// testable without a `7z` binary present.
+fn parse_seven_zip_slt(listing: &str) -> Option<String> {
+    struct Entry {
+        path: String,
+        size: u64,
+        has_size: bool,
+        dir: bool,
+    }
+    let mut best: Option<(u64, String)> = None;
+    let mut current: Option<Entry> = None;
+    let flush = |entry: Option<Entry>, best: &mut Option<(u64, String)>| {
+        let Some(entry) = entry else {
+            return;
+        };
+        // The archive's own record carries `Physical Size`, never `Size`.
+        if entry.dir || !entry.has_size || entry.path.is_empty() {
+            return;
+        }
+        if best.as_ref().is_none_or(|(size, _)| entry.size > *size) {
+            *best = Some((entry.size, entry.path));
+        }
+    };
+    for line in listing.lines() {
+        if line.trim().is_empty() {
+            flush(current.take(), &mut best);
+            continue;
+        }
+        let Some((key, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        match key.trim() {
+            "Path" => {
+                flush(current.take(), &mut best);
+                current = Some(Entry {
+                    path: value.to_owned(),
+                    size: 0,
+                    has_size: false,
+                    dir: false,
+                });
+            }
+            "Size" => {
+                if let Some(entry) = current.as_mut() {
+                    entry.size = value.trim().parse::<u64>().unwrap_or(0);
+                    entry.has_size = true;
+                }
+            }
+            "Folder" => {
+                if let Some(entry) = current.as_mut() {
+                    entry.dir |= value.trim() == "+";
+                }
+            }
+            "Attributes" => {
+                if let Some(entry) = current.as_mut() {
+                    entry.dir |= value.contains('D');
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(current.take(), &mut best);
+    best.map(|(_, path)| path)
+}
+
+/// Largest non-directory member name inside a `.7z` archive, via `7z l -slt`.
+fn seven_zip_largest_member(archive: &Path) -> Result<String, String> {
+    let mut cmd = Command::new("7z");
+    cmd.args(["l", "-slt", "--"]).arg(archive);
+    let out = run_command_timeout(cmd, Duration::from_secs(60), 8 * 1024 * 1024)
+        .map_err(|_| SEVEN_ZIP_HINT.to_owned())?;
+    if !out.status.success() {
+        return Err(SEVEN_ZIP_HINT.to_owned());
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    parse_seven_zip_slt(&listing).ok_or_else(|| "Archive contains no ROM files.".to_owned())
+}
+
 pub fn archive_rom_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let ext = path
         .extension()
@@ -205,12 +299,17 @@ pub fn archive_rom_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Ok(buf);
     }
     if ext == ".7z" {
+        // Extract the single largest member, like the `.zip` branch above: a
+        // bare `7z e -so` concatenated *every* member (ROM + readme + cue) onto
+        // stdout and hashed garbage. `--` keeps a leading `-` in the path from
+        // being read as a 7z switch (RH-167).
+        let member = seven_zip_largest_member(path)?;
         let mut cmd = Command::new("7z");
-        cmd.args(["e", "-so"]).arg(path);
+        cmd.args(["e", "-so", "--"]).arg(path).arg(&member);
         let out = run_command_timeout(cmd, Duration::from_secs(60), MAX_ROM_BYTES as usize + 1)
-            .map_err(|_| "Install py7zr or 7z to hash ROMs inside .7z archives.".to_owned())?;
+            .map_err(|_| SEVEN_ZIP_HINT.to_owned())?;
         if !out.status.success() || out.stdout.is_empty() {
-            return Err("Install py7zr or 7z to hash ROMs inside .7z archives.".to_owned());
+            return Err(SEVEN_ZIP_HINT.to_owned());
         }
         if out.stdout.len() as u64 > MAX_ROM_BYTES {
             return Err("ROM archive member is too large.".to_owned());
@@ -612,13 +711,7 @@ pub fn match_game(
         })
         .ok_or_else(|| "RetroAchievements did not return a matching system.".to_owned())?;
     let digest = game_hash(game)?;
-    let console_id = console
-        .get("ID")
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        })
+    let console_id = int_field(console.get("ID"))
         .ok_or_else(|| "RetroAchievements returned an unusable system ID.".to_owned())?;
     let games = cached(
         &cache_directory.join(format!("system-{console_id}.json")),
@@ -645,13 +738,7 @@ pub fn match_game(
             })
         })
         .ok_or_else(|| "This ROM hash is not linked to a RetroAchievements game.".to_owned())?;
-    let matched_id = matched
-        .get("ID")
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        })
+    let matched_id = int_field(matched.get("ID"))
         .ok_or_else(|| "RetroAchievements returned an unusable game ID.".to_owned())?;
     Ok((matched_id, digest))
 }
@@ -671,27 +758,14 @@ pub fn game_progress(game_id: i64, credentials: &RaCredentials) -> Result<Value,
         Some(Value::Array(a)) => a.iter().collect(),
         _ => Vec::new(),
     };
-    let earned = data
-        .get("NumAwardedToUser")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let earned_hc = data
-        .get("NumAwardedToUserHardcore")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let total = data
-        .get("NumAchievements")
-        .and_then(Value::as_i64)
-        .unwrap_or(ach_list.len() as i64);
+    let earned = int_field(data.get("NumAwardedToUser")).unwrap_or(0);
+    let earned_hc = int_field(data.get("NumAwardedToUserHardcore")).unwrap_or(0);
+    let total = int_field(data.get("NumAchievements")).unwrap_or(ach_list.len() as i64);
     let beaten = data
         .get("Beaten")
         .filter(|v| !v.is_null() && v.as_str() != Some(""))
         .or_else(|| data.get("NumAwardedToUserBeaten"))
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        })
+        .and_then(|v| int_field(Some(v)))
         .unwrap_or(0);
     let achievements: Vec<Value> = ach_list
         .into_iter()
@@ -717,7 +791,7 @@ pub fn game_progress(game_id: i64, credentials: &RaCredentials) -> Result<Value,
                 "id": item.get("ID").cloned().unwrap_or(Value::Null),
                 "title": item.get("Title").and_then(Value::as_str).unwrap_or(""),
                 "description": item.get("Description").and_then(Value::as_str).unwrap_or(""),
-                "points": item.get("Points").and_then(Value::as_i64).unwrap_or(0),
+                "points": int_field(item.get("Points")).unwrap_or(0),
                 "badge": badge,
                 "earned": de.is_some() || deh.is_some(),
                 "hardcore": deh.is_some(),
@@ -1199,5 +1273,58 @@ mod tests {
             assert!(error.contains("line breaks"), "{error}");
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    // RH-167: `7z e -so` used to concatenate every member; the listing must be
+    // used to pick the single largest non-directory member instead.
+    #[test]
+    fn seven_zip_listing_selects_the_largest_member() {
+        let listing = "Listing archive: game.7z\n\
+\n\
+--\n\
+Path = game.7z\n\
+Type = 7z\n\
+Physical Size = 4096\n\
+\n\
+Path = roms/\n\
+Size = 0\n\
+Folder = +\n\
+Attributes = D\n\
+\n\
+Path = roms/game.sfc\n\
+Size = 524288\n\
+Folder = -\n\
+Attributes = A\n\
+\n\
+Path = readme.txt\n\
+Size = 120\n\
+Attributes = A\n\
+\n\
+Path = game.cue\n\
+Size = 64\n\
+Attributes = A\n";
+        assert_eq!(
+            parse_seven_zip_slt(listing).as_deref(),
+            Some("roms/game.sfc")
+        );
+    }
+
+    #[test]
+    fn seven_zip_listing_ignores_archives_without_files() {
+        let listing = "Path = empty.7z\nType = 7z\nPhysical Size = 32\n\nPath = docs/\nSize = 0\nFolder = +\nAttributes = D\n";
+        assert_eq!(parse_seven_zip_slt(listing), None);
+        assert_eq!(parse_seven_zip_slt(""), None);
+    }
+
+    // RH-167: the PHP API returns some counters as JSON strings.
+    #[test]
+    fn int_field_accepts_numbers_and_numeric_strings() {
+        assert_eq!(int_field(Some(&json!(12))), Some(12));
+        assert_eq!(int_field(Some(&json!("12"))), Some(12));
+        assert_eq!(int_field(Some(&json!(" 12 "))), Some(12));
+        assert_eq!(int_field(Some(&json!(12.0))), Some(12));
+        assert_eq!(int_field(Some(&json!("nope"))), None);
+        assert_eq!(int_field(Some(&Value::Null)), None);
+        assert_eq!(int_field(None), None);
     }
 }

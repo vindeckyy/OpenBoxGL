@@ -155,10 +155,17 @@ def import_msu1(folder, errors=None):
     games = []
     seen: set[str] = set()
     now = _imported_at()
+    # One scan per parent directory, not one per `.msu` folder: a pack root with N
+    # packs re-read the same directory N times and appended the same OSError N
+    # times. Memoizing also keeps the error list from growing quadratically.
+    sibling_cache: dict[Path, dict[str, Path]] = {}
     for path in _walk_dirs(root, errors):
         msu_dir = path
         stem = path.name[: -len(".msu")]
-        roms = _sibling_roms(msu_dir.parent, errors)
+        roms = sibling_cache.get(msu_dir.parent)
+        if roms is None:
+            roms = _sibling_roms(msu_dir.parent, errors)
+            sibling_cache[msu_dir.parent] = roms
         rom = roms.get(stem.casefold())
         if rom is None:
             errors.append(f"{msu_dir}: no matching .sfc or .smc ROM found")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -62,12 +63,41 @@ def _local_tag(tag: str) -> str:
     return str(tag).rsplit("}", 1)[-1]
 
 
+def _looks_like_xml(text: str) -> bool:
+    """True when *text* is XML markup rather than a filesystem path.
+
+    The BOM has to be skipped with the whitespace: a UTF-8 BOM survives
+    ``str.lstrip()``, so ``"\ufeff<LaunchBox>..."`` did not start with ``"<"`` and
+    the whole document was handed to ``Path()`` as a filename.
+    """
+    return str(text).lstrip("\ufeff \t\r\n").startswith("<")
+
+
+def _read_bounded(path: Path, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` from *path*, refusing anything longer.
+
+    ``stat().st_size`` is a hint, not a bound: a FIFO, ``/dev/zero``, or a file
+    that grows between the check and the read all report a small size and then
+    read forever. Reading one byte past the limit is what actually caps memory.
+    """
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise LaunchBoxImportError(f"Could not read LaunchBox XML {path}: {exc}") from exc
+    if len(data) > max_bytes:
+        raise LaunchBoxImportError(
+            f"LaunchBox XML is too large (limit is {max_bytes} bytes)."
+        )
+    return data
+
+
 def _source_bytes(source: str | bytes | Path, max_bytes: int) -> tuple[bytes, str]:
     if max_bytes <= 0:
         raise ValueError("max_xml_bytes must be positive.")
     if isinstance(source, (bytes, bytearray)):
         data, label = bytes(source), "<memory>"
-    elif isinstance(source, Path) or (isinstance(source, str) and not source.lstrip().startswith("<")):
+    elif isinstance(source, Path) or (isinstance(source, str) and not _looks_like_xml(source)):
         path = Path(source).expanduser()
         label = str(path)
         try:
@@ -76,11 +106,11 @@ def _source_bytes(source: str | bytes | Path, max_bytes: int) -> tuple[bytes, st
                 raise LaunchBoxImportError(
                     f"LaunchBox XML is too large ({size} bytes; limit is {max_bytes} bytes)."
                 )
-            data = path.read_bytes()
         except LaunchBoxImportError:
             raise
         except OSError as exc:
             raise LaunchBoxImportError(f"Could not read LaunchBox XML {path}: {exc}") from exc
+        data = _read_bounded(path, max_bytes)
     else:
         data, label = str(source).encode("utf-8"), "<memory>"
     if len(data) > max_bytes:
@@ -182,11 +212,16 @@ def _parse_game(elem: ET.Element) -> dict[str, Any]:
             continue
         if ob_field == "rating":
             try:
-                entry[ob_field] = float(value)
+                rating = float(value)
             except ValueError:
                 continue
-        else:
-            entry[ob_field] = value
+            # ``float("nan")``/``float("inf")`` are not JSON, and OpenBox stores a
+            # 0..5 rating: anything outside that range is dropped instead of
+            # being written into the library and breaking ``JSON.parse``.
+            if math.isfinite(rating) and 0 < rating <= 5:
+                entry[ob_field] = round(rating, 2)
+            continue
+        entry[ob_field] = value
     if screenshots:
         entry["screenshots"] = screenshots
     return entry
@@ -366,10 +401,41 @@ def _overwrite_fields(options: dict[str, Any]) -> set[str]:
         options.get("overwrite_user_fields", options.get("replace_fields", options.get("overwrite", []))),
     )
     if value is True:
-        return set(_FIELD_MAP.values()) | {"path", "year", "screenshots"}
+        # The mapped emulator fields are user fields, so leaving them out of the
+        # "overwrite everything" set sent them to review instead of applying them:
+        # `overwrite_fields=True` promised the user the imported emulator would
+        # win and then quietly did not.
+        return set(_FIELD_MAP.values()) | {
+            "path", "year", "screenshots",
+            "emulator_id", "emulator_adapter_id", "emulator_profile_id",
+        }
     if isinstance(value, str):
         return {value}
     return {str(field) for field in value} if isinstance(value, (list, tuple, set)) else set()
+
+
+_IDENTITY_FIELDS = frozenset({"launchbox_source_id", "source_identity", "source_identities"})
+
+
+def _merged_identities(target: dict[str, Any], imported: dict[str, Any]) -> list[str]:
+    """Union of the stored identities on both sides, sorted and deduplicated.
+
+    Writing ``[f"launchbox:{source_id}"]`` over ``source_identities`` destroyed
+    the ``steam:``/``heroic:``/``esde:``/``path:`` identities a merged game
+    already carried, so the next import from those sources could no longer match
+    it and added a duplicate.
+    """
+    values: set[str] = set()
+    for side in (target, imported):
+        if not isinstance(side, dict):
+            continue
+        listed = side.get("source_identities")
+        if isinstance(listed, (list, tuple, set)):
+            values.update(str(item).strip() for item in listed)
+        primary = str(side.get("source_identity") or "").strip()
+        if primary:
+            values.add(primary)
+    return sorted(value for value in values if value)
 
 
 def _changes(existing: dict[str, Any], imported: dict[str, Any], options: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -377,7 +443,10 @@ def _changes(existing: dict[str, Any], imported: dict[str, Any], options: dict[s
     changes: dict[str, Any] = {}
     review: list[str] = []
     for field, value in imported.items():
-        if field == "launchbox_emulator_id" or value in (None, "", [], {}):
+        # The identity fields are handled below: a plain field overwrite replaced
+        # the game's primary identity (`steam:...`) with this source's, which the
+        # union of `source_identities` is there to prevent.
+        if field in _IDENTITY_FIELDS or value in (None, "", [], {}):
             continue
         old = existing.get(field)
         if old == value:
@@ -387,9 +456,15 @@ def _changes(existing: dict[str, Any], imported: dict[str, Any], options: dict[s
                 review.append(field)
                 continue
         changes[field] = copy.deepcopy(value)
-    for field in ("launchbox_source_id", "source_identity", "source_identities"):
-        if imported.get(field) and existing.get(field) != imported[field]:
-            changes[field] = copy.deepcopy(imported[field])
+    if imported.get("launchbox_source_id") and existing.get("launchbox_source_id") != imported["launchbox_source_id"]:
+        changes["launchbox_source_id"] = imported["launchbox_source_id"]
+    if not str(existing.get("source_identity") or "").strip() and imported.get("source_identity"):
+        # Keep a game's primary identity (steam:, heroic:, ...): only fill it in
+        # when the merge target has none.
+        changes["source_identity"] = imported["source_identity"]
+    merged_identities = _merged_identities(existing, imported)
+    if merged_identities and merged_identities != sorted(str(item) for item in (existing.get("source_identities") or [])):
+        changes["source_identities"] = merged_identities
     return changes, sorted(set(review))
 
 
@@ -525,14 +600,23 @@ def _find_target(games: list[dict[str, Any]], operation: dict[str, Any]) -> dict
     # whatever game happens to sit at the old index.
     target_id = str(operation.get("target_game_id") or "")
     source_id = str(operation.get("source_id") or "")
-    for game in games:
-        if target_id and str(game.get("game_id") or game.get("id") or "") == target_id:
-            return game
-        if source_id and _launchbox_id(game) == source_id:
-            return game
+    if target_id:
+        # One pass per identity: checking both in the same loop let an earlier
+        # game that merely matched ``source_id`` win over the explicitly
+        # targeted ``target_game_id``.
+        for game in games:
+            if str(game.get("game_id") or game.get("id") or "") == target_id:
+                return game
+        # A targeted game that is gone is a stale plan, never a licence to merge
+        # into whatever matches the source identity instead.
+        return None
+    if source_id:
+        for game in games:
+            if _launchbox_id(game) == source_id:
+                return game
     # The positional hint applies only when the operation carries no stronger
     # identity — never merge into an index that contradicts them.
-    if target_id or source_id:
+    if source_id:
         return None
     target_index = operation.get("target_index")
     if isinstance(target_index, int) and 0 <= target_index < len(games):
@@ -565,6 +649,14 @@ def apply_import_plan(
     if source_digest is not None and str(source_digest) != str(plan.get("source_digest") or ""):
         raise StaleImportPlan("LaunchBox XML changed since the preview; review it again.")
     games, _settings = _games_and_settings(current_games)
+    if plan.get("exclusions_digest") and isinstance(current_games, dict):
+        # With no source the plan cannot be rebuilt, so the one input that can
+        # still have moved -- the library's import exclusions -- is checked here.
+        # Otherwise a game the user excluded after the preview was imported anyway.
+        plan_options = plan.get("options") if isinstance(plan.get("options"), dict) else {}
+        current_exclusions = _exclusions({**plan_options, **(options or {})}, _settings)
+        if _digest(current_exclusions) != str(plan["exclusions_digest"]):
+            raise StaleImportPlan("OpenBox import exclusions changed since the LaunchBox preview; review it again.")
     if _digest(games) != str(plan.get("base_digest") or ""):
         raise StaleImportPlan("OpenBox library changed since the LaunchBox preview; review it again.")
     result_games = copy.deepcopy(games)

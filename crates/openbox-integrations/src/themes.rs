@@ -110,13 +110,98 @@ pub fn theme_folder(name: &str, data_parent: &Path, app_root: &Path) -> Option<P
     None
 }
 
+/// Reject a theme stylesheet that can reach another host.
+///
+/// The old check was `contains("@import") && contains("http")`, which a protocol-relative
+/// `@import url("//evil.example/a.css")`, a CSS escape (`@\\69 mport`), or a plain
+/// `background: url(https://...)` all walked straight past. A local theme needs no
+/// `@import` and no remote asset at all, so both are refused outright.
+fn theme_css_remote_reference(text: &str) -> Option<&'static str> {
+    // CSS escapes are stripped first: `@\\69 mport` and `ur\\6c (...)` mean `@import` and
+    // `url(` once a browser decodes them.
+    let mut decoded = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let mut hex = String::new();
+            while hex.len() < 6 && chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+                if let Some(n) = chars.next() {
+                    hex.push(n);
+                }
+            }
+            if !hex.is_empty() {
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    decoded.push(ch);
+                }
+                // A single trailing whitespace after a hex escape is part of the escape.
+                if chars.peek().is_some_and(|n| n.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                continue;
+            }
+            if let Some(escaped) = chars.next() {
+                decoded.push(escaped);
+            }
+            continue;
+        }
+        decoded.push(c);
+    }
+    let lowered = decoded.to_lowercase();
+    if lowered.contains("@import") {
+        return Some("Theme CSS may not use @import.");
+    }
+    let mut rest = lowered.as_str();
+    while let Some(idx) = rest.find("url(") {
+        let tail = &rest[idx + 4..];
+        let arg = tail.trim_start();
+        // `url("...")`, `url('...')` and bare `url(...)` are all valid CSS.
+        let quote = arg.chars().next().filter(|c| *c == '"' || *c == '\'');
+        let body = quote.map_or(arg, |_| &arg[1..]);
+        let taken = match quote {
+            Some(q) => body.find(q).unwrap_or(body.len()),
+            None => body
+                .find(|c: char| c == ')' || c == ';' || c.is_whitespace())
+                .unwrap_or(body.len()),
+        };
+        let target = body[..taken].trim();
+        if target.starts_with("//")
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("ftp://")
+            || target.starts_with("data:")
+        {
+            return Some("Theme CSS may not reference remote or inline assets.");
+        }
+        rest = &body[taken.min(body.len())..];
+    }
+    None
+}
+
 pub fn theme_relative_audio(value: Option<&Value>) -> String {
     let text = value.and_then(Value::as_str).unwrap_or("").trim();
     if text.is_empty() || text.len() > 300 {
         return String::new();
     }
-    let cand = Path::new(text);
-    if cand.is_absolute() || cand.components().any(|c| matches!(c, Component::ParentDir)) {
+    // Normalize the separator *before* validating: on Linux `..\\..\\secret.ogg` is a
+    // single `Normal` component, so the check passed and the result was rewritten into
+    // `../../secret.ogg`. Replace first, then judge the normalized string.
+    let normalized = text.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.starts_with("//") {
+        return String::new();
+    }
+    // A Windows drive or an alternate data stream (`C:/...`, `x:`) is absolute there.
+    if normalized.as_bytes().get(1).is_some_and(|b| *b == b':') {
+        return String::new();
+    }
+    let cand = Path::new(&normalized);
+    if cand.is_absolute()
+        || cand.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
         return String::new();
     }
     let ext = cand
@@ -127,7 +212,7 @@ pub fn theme_relative_audio(value: Option<&Value>) -> String {
     if !THEME_AUDIO_EXTENSIONS.contains(&ext.as_str()) {
         return String::new();
     }
-    cand.to_string_lossy().replace('\\', "/")
+    normalized
 }
 
 pub fn theme_sound_config(folder: &Path, name: &str) -> Value {
@@ -206,9 +291,8 @@ pub fn import_theme_file(source_raw: &str, data_parent: &Path) -> Result<String,
     }
     let text =
         fs::read_to_string(&source).map_err(|_| "Theme file is not valid UTF-8 CSS.".to_owned())?;
-    let lowered = text.to_lowercase();
-    if lowered.contains("@import") && lowered.contains("http") {
-        return Err("Theme CSS may not contain remote @import.".to_owned());
+    if let Some(reason) = theme_css_remote_reference(&text) {
+        return Err(reason.to_owned());
     }
     if text.len() > 256 * 1024 {
         return Err("Theme file is too large (max 256 KiB).".to_owned());
@@ -232,4 +316,63 @@ pub fn import_theme_file(source_raw: &str, data_parent: &Path) -> Result<String,
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio(value: &str) -> String {
+        theme_relative_audio(Some(&Value::String(value.to_owned())))
+    }
+
+    #[test]
+    fn backslash_traversal_is_rejected_not_rewritten() {
+        // RH-155: on Linux `..\..\secret.ogg` is one `Normal` component, so the check
+        // passed and the result was rewritten into `../../secret.ogg`.
+        for bad in [
+            r"..\..\secret.ogg",
+            r"..\secret.ogg",
+            r"sub\..\..\secret.ogg",
+            "/etc/secret.ogg",
+            r"C:\Windows\secret.ogg",
+            "..\\..\\secret.MP3",
+        ] {
+            assert_eq!(audio(bad), "", "{bad} must be rejected");
+        }
+        assert_eq!(audio("theme.ogg"), "theme.ogg");
+        assert_eq!(audio(r"sub\theme.ogg"), "sub/theme.ogg");
+        assert_eq!(audio("../theme.ogg"), "");
+        assert_eq!(audio("notes.txt"), "");
+    }
+
+    #[test]
+    fn remote_css_references_are_refused() {
+        // RH-155: `contains("@import") && contains("http")` missed protocol-relative
+        // imports, CSS escapes, and remote `url(...)` inside any other declaration.
+        for css in [
+            "@import url(\"https://evil.example/a.css\");",
+            "@import url(\"//evil.example/a.css\");",
+            "@import 'local.css';",
+            r"@\69 mport url('//evil.example/a.css');",
+            "body { background: url(https://evil.example/a.png); }",
+            ".x { background: url(\"//evil.example/a.png\"); }",
+            "@font-face { src: url(http://evil.example/f.woff2); }",
+        ] {
+            assert!(
+                theme_css_remote_reference(css).is_some(),
+                "{css} must be refused"
+            );
+        }
+        for css in [
+            "body { background: url(theme/backdrop.png); }",
+            "@media (prefers-color-scheme: dark) { body { color: #fff; } }",
+            ":root { --accent: #ff8800; }",
+        ] {
+            assert!(
+                theme_css_remote_reference(css).is_none(),
+                "{css} must be accepted"
+            );
+        }
+    }
 }

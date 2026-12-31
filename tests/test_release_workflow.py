@@ -131,6 +131,37 @@ def test_required_assets_checked_before_publish():
     print("  required assets checked before publish: ok")
 
 
+def test_sbom_names_survive_a_branch_ref() -> None:
+    """IN-28: a dispatch run on release/3.2.1 must not put a slash in a file name.
+
+    gen_sbom.py happily creates ``OpenBox-release/3.2.1-sbom.json``, and the
+    ``OpenBox-*-sbom.json`` upload glob never matches across a directory, so
+    the Linux job failed on any slash-containing ref. Every job that derives a
+    name from the ref has to sanitize it, and the publish job has to look for
+    the sanitized name the build job produced.
+    """
+    content = _workflow()
+    linux_sbom = _job_block(content, "build").split("Generate SBOM", 1)[1].split(
+        "Verify zsync metadata", 1)[0]
+    assert 'SAFE_VERSION="${VERSION//\\//-}"' in linux_sbom, (
+        "the Linux SBOM name must replace slashes from the ref")
+    assert "OpenBox-$SAFE_VERSION-sbom.json" in linux_sbom
+    assert "OpenBox-$VERSION-sbom.json" not in linux_sbom
+    # The SBOM content still records the real version.
+    assert '--version "$VERSION"' in linux_sbom
+
+    windows = content.split("Generate the ARM64 SBOM", 1)[1].split(
+        "Upload unsigned build outputs", 1)[0]
+    assert "-replace '[\\\\/]', '-'" in windows, (
+        "the Windows ARM64 SBOM name must sanitize the ref")
+    assert 'OpenBox-$safeVersion-arm64-windows-sbom.json' in windows
+
+    publish = _job_block(content, "publish")
+    assert 'windows_arm64_sbom="OpenBox-${ref_version//\\//-}-arm64-windows-sbom.json"' in publish, (
+        "publish must look for the sanitized SBOM name")
+    print("  slash-free SBOM names: ok")
+
+
 def test_the_notarized_macos_installer_reaches_publish():
     """A signed release shipped the "not notarized" installer.
 
@@ -235,6 +266,7 @@ def main():
     test_tag_format_gate()
     test_validation_runs_before_destructive_steps()
     test_required_assets_checked_before_publish()
+    test_sbom_names_survive_a_branch_ref()
     test_the_notarized_macos_installer_reaches_publish()
     test_windows_zip_entry_gate()
     print("release workflow dry-run: ok")

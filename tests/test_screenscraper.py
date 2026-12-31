@@ -162,7 +162,16 @@ class ChooseMediaTest(unittest.TestCase):
 
 class NormalizeTest(unittest.TestCase):
     def test_rating_converts_to_five_scale(self):
-        self.assertEqual(ss._rating({"text": "16"}), 0.8)
+        # PP-167: ScreenScraper grades are out of 20 and OpenBox stores 0..5, so the
+        # divisor is 4. Dividing by 20 (the IGDB `/100` conversion) turned a 16/20
+        # grade into 0.8 and a perfect score into 1.0, displayed as "1 / 5".
+        self.assertEqual(ss._rating({"text": "16"}), 4.0)
+        self.assertEqual(ss._rating({"text": "20"}), 5.0)
+        self.assertEqual(ss._rating({"text": "0"}), 0.0)
+        # Out-of-range and non-finite grades are dropped, not clamped into the library.
+        self.assertEqual(ss._rating({"text": "40"}), 5.0)
+        self.assertIsNone(ss._rating({"text": "-4"}))
+        self.assertIsNone(ss._rating({"text": "nan"}))
         self.assertIsNone(ss._rating({"text": ""}))
         self.assertIsNone(ss._rating("junk"))
 
@@ -183,7 +192,7 @@ class NormalizeTest(unittest.TestCase):
         }}}
         metadata = ss._normalize_jeu(payload)
         self.assertEqual(metadata["name"], "Super Game")
-        self.assertEqual(metadata["rating"], 1.0)
+        self.assertEqual(metadata["rating"], 5.0)
         self.assertEqual(metadata["id"], 1234)
         kinds = {entry["kind"] for entry in metadata["media"]}
         self.assertIn("cover", kinds)

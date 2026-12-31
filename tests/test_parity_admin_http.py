@@ -109,6 +109,23 @@ class AdminHttpTests(unittest.TestCase):
         _, trash = self.request("/api/v2/library/trash")
         self.assertEqual(len(trash["items"]), 1)
 
+    def test_platform_rename_and_delete_bump_the_media_and_probe_caches(self):
+        from pkg.state.cache import FILE_PROBE_CACHE
+        import webapp_state
+
+        FILE_PROBE_CACHE["/tmp/stale"] = (True, 0.0)
+        epoch_before = webapp_state.MEDIA_EPOCH["value"]
+        status, _ = self.request("/api/v2/platform/rename", {"old": "NES", "new": "Famicom", "migrate_media": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(dict(FILE_PROBE_CACHE), {})
+        self.assertEqual(webapp_state.MEDIA_EPOCH["value"], epoch_before + 1)
+
+        FILE_PROBE_CACHE["/tmp/stale"] = (True, 0.0)
+        status, _ = self.request("/api/v2/platform/delete", {"name": "SNES", "confirm": "SNES", "delete_media": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(dict(FILE_PROBE_CACHE), {})
+        self.assertEqual(webapp_state.MEDIA_EPOCH["value"], epoch_before + 2)
+
     def test_platform_documents_can_be_reordered_but_not_replaced(self):
         platform = "DocsTest"
         first = Path(self.tempdir.name) / "media" / "first.txt"
@@ -219,6 +236,99 @@ class AdminHttpTests(unittest.TestCase):
         self.assertIn(caught.exception.code, (400, 404))
         caught.exception.close()
 
+    def test_plugin_settings_reject_falsy_non_object_values(self):
+        plugin_id = "test.values"
+        package = Path(self.tempdir.name) / "values.zip"
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("plugin.json", json.dumps({
+                "id": plugin_id, "name": "Values", "version": "1", "api_version": 2, "hooks": [],
+                "settings": {"type": "object", "properties": {"mode": {"type": "string", "default": "fast"}}},
+            }))
+            archive.writestr("plugin.py", "VALUE = 1\n")
+        self.assertEqual(self.request("/api/v2/plugins/install", {"path": str(package)})[0], 200)
+        self.assertEqual(
+            self.request("/api/v2/plugins/settings", {"id": plugin_id, "values": {"mode": "slow"}})[0], 200,
+        )
+        # A falsy non-object used to be coerced to {} and wiped every setting.
+        for bad in ([], "", 0, False):
+            with self.assertRaises(urllib.error.HTTPError, msg=repr(bad)) as caught:
+                self.request("/api/v2/plugins/settings", {"id": plugin_id, "values": bad})
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+        _, settings = self.request(f"/api/v2/plugins/settings?id={plugin_id}")
+        self.assertEqual(settings["values"]["mode"], "slow")
+
+    def test_theme_import_normalizes_an_uppercase_suffix(self):
+        source = Path(self.tempdir.name) / "Fancy.CSS"
+        source.write_text(":root{--bg:#101010;}\n", encoding="utf-8")
+        status, payload = self.request("/api/v2/themes/import", {"path": str(source)})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["theme"], "Fancy")
+        self.assertTrue((Path(self.tempdir.name) / "themes" / "Fancy.css").is_file())
+        # Uppercase on disk made the theme unselectable on Linux.
+        status, selected = self.request("/api/v2/themes/select", {"name": "Fancy"})
+        self.assertEqual(status, 200)
+        self.assertEqual(selected["selected"], "Fancy")
+
+    def test_webhook_string_events_and_out_of_range_knobs(self):
+        from handlers import extensions
+
+        with mock.patch.object(extensions, "validate_webhook"):
+            status, payload = self.request("/api/v2/webhooks", {
+                "webhooks": [{
+                    "url": "https://example.com/hook",
+                    "events": "library.changed",
+                    "attempts": 99,
+                    "timeout": 0,
+                }],
+                "attempts": 1000,
+                "timeout": -4,
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual([item["events"] for item in payload["webhooks"]], [["library.changed"]])
+        _, listing = self.request("/api/v2/webhooks")
+        self.assertEqual(listing["attempts"], 5)
+        self.assertEqual(listing["timeout"], 1)
+        self.assertEqual(listing["webhooks"][0]["attempts"], 5)
+        self.assertEqual(listing["webhooks"][0]["timeout"], 1)
+        with mock.patch.object(extensions, "validate_webhook"):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request("/api/v2/webhooks", {
+                    "webhooks": [{"url": "https://example.com/hook", "events": {"nope": 1}}],
+                })
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+
+    def test_webhook_test_rejects_non_objects_and_uses_the_stored_secret(self):
+        from handlers import extensions
+
+        with mock.patch.object(extensions, "validate_webhook"), \
+             mock.patch.object(extensions, "test_ping", return_value={"ok": True}) as ping:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request("/api/v2/webhooks/test", {"webhook": "https://example.com/hook"})
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+            ping.assert_not_called()
+
+            status, _ = self.request("/api/v2/webhooks", {
+                "webhooks": [{
+                    "id": "wh-secret",
+                    "url": "https://example.com/hook",
+                    "events": ["library.changed"],
+                    "secret": "s3cret",
+                }],
+            })
+            self.assertEqual(status, 200)
+            _, listing = self.request("/api/v2/webhooks")
+            saved = listing["webhooks"][0]
+            self.assertTrue(saved["secret_set"])
+            self.assertNotIn("secret", saved)
+            # Testing the saved config must sign with the stored secret, not the
+            # redacted placeholder.
+            status, _ = self.request("/api/v2/webhooks/test", {"webhook": saved})
+            self.assertEqual(status, 200)
+            self.assertEqual(ping.call_args.args[0]["secret"], "s3cret")
+
     def test_plugin_repair_reuses_a_recorded_local_package(self):
         from handlers import extensions
         plugin_id = "test.localrepair"
@@ -308,6 +418,19 @@ class AdminHttpTests(unittest.TestCase):
         self.assertEqual(applied["matched"], 1)
         _, library = self.request("/api/v2/library")
         self.assertEqual({game["name"] for game in library["games"]}, {"0", "Beta"})
+
+    def test_bulk_find_replace_rejects_a_string_selection(self):
+        # A string id list used to be iterated character by character, so "12"
+        # edited the games at positions 1 and 2.
+        for bad in ("12",):
+            with self.assertRaises(urllib.error.HTTPError, msg=repr(bad)) as caught:
+                self.request("/api/v2/bulk/find-replace", {
+                    "ids": bad, "field": "name", "find": "a", "replace": "A", "dry_run": False,
+                })
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+        _, library = self.request("/api/v2/library")
+        self.assertEqual({game["name"] for game in library["games"]}, {"Alpha", "Beta"})
 
     def test_bulk_find_replace_rejects_an_unknown_field(self):
         with self.assertRaises(urllib.error.HTTPError) as caught:

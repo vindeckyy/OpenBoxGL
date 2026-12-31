@@ -73,13 +73,30 @@ function Fetch {
     }
 }
 
+function Test-PythonInterpreter {
+    param([string] $Candidate)
+    # Windows 10/11 ship an App Execution Alias at
+    # %LOCALAPPDATA%\Microsoft\WindowsApps\python.exe that opens the Microsoft
+    # Store and exits 9009. Get-Command finds it before py.exe, so selecting it
+    # broke the installer on every clean machine: reject the alias path and
+    # verify the version before accepting any candidate.
+    if (-not $Candidate) { return $false }
+    if ($Candidate -match '\\Microsoft\\WindowsApps\\') { return $false }
+    try {
+        & $Candidate -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Resolve-Python {
     if ($env:OPENBOX_PYTHON) { return $env:OPENBOX_PYTHON }
-    foreach ($name in @('python.exe', 'py.exe')) {
+    foreach ($name in @('python.exe', 'python3.exe', 'py.exe')) {
         $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
+        if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
     }
-    Die 'No Python 3 interpreter found. Install Python 3.11+ or set OPENBOX_PYTHON.'
+    Die 'No Python 3.11+ interpreter found. Install Python 3.11+ or set OPENBOX_PYTHON.'
 }
 
 function Resolve-Arch {

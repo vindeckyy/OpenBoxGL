@@ -85,7 +85,13 @@ def normalize_memory_key(value):
 
 
 def _safe_component(value):
-    return _SAFE_COMPONENT.sub("_", str(value or "")) or "unknown"
+    cleaned = _SAFE_COMPONENT.sub("_", str(value or ""))
+    # ``_SAFE_COMPONENT`` allows ``.``, so a game_id of ``".."`` resolved
+    # ``media/memories/<id>/`` straight to ``media/``. Dot-only components are
+    # never a real id.
+    if not cleaned or set(cleaned) == {"."}:
+        return "unknown"
+    return cleaned
 
 
 def _retroarch_cfg_screenshot_dir(home):
@@ -509,14 +515,18 @@ def _stage_candidate(candidate, games, dedupe, media_root, caps,
         if held >= caps["max_per_game"]:
             counts["skipped"] += 1
             return None
+    elif pending_unassigned + len(plan["unassigned"]) >= MAX_UNASSIGNED:
+        # Cap *before* the copy below: checking afterwards left the file in
+        # ``media/memories/unassigned/``, recorded it in the dedupe index and
+        # charged it against ``max_bytes``, leaking orphans and starving real
+        # assignments of byte budget.
+        counts["skipped"] += 1
+        return None
     entry = _import_candidate_file(candidate, game_id, digest, size, media_root, counts)
     if entry is None:
         return None
     dedupe.record(size, digest, Path(entry["path"]))
     if game_id is None:
-        if pending_unassigned + len(plan["unassigned"]) >= MAX_UNASSIGNED:
-            counts["skipped"] += 1
-            return entry
         entry["hint"] = candidate.title_id or next(iter(candidate.names), "")
         plan["unassigned"].append(entry)
         counts["unassigned"] += 1

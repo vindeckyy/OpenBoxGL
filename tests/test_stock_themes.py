@@ -257,6 +257,11 @@ CONTRAST_PAIRS = [
     ("text-health-warn", "surface-health-warn", 4.5, "health warn"),
     ("text-health-fail", "surface-health-fail", 4.5, "health fail"),
     ("border-input", "surface-field", 3.0, "input boundary (WCAG 1.4.11)"),
+    # FE-99: the static fallbacks the themes carry.
+    ("mood-ink", "mood-primary", 4.5, "mood fallback ink (FE-99)"),
+    ("badge-danger-fg", "badge-pending-bg", 4.5, "danger badge (FE-99)"),
+    ("border-control", "panel", 3.0, "control boundary on the panel (FE-99, WCAG 1.4.11)"),
+    ("border-control", "surface-card", 3.0, "control boundary on a card (FE-99, WCAG 1.4.11)"),
     ("focus", "surface-card", 3.0, "focus ring"),
     ("badge-danger-fg", "surface-card", 4.5, "danger text"),
     ("section-muted", "surface-deep", 4.5, "ratio count"),
@@ -268,7 +273,36 @@ CONTRAST_PAIRS = [
 ]
 
 
+# Tokens a theme inherits from app.css instead of redeclaring. The browser resolves
+# their var() references against the *merged* cascade, so the per-file matrix above
+# cannot see them: a theme that only overrides --bigbox-bg still has to keep the
+# status text readable on it.
+INHERITED_CONTRAST_PAIRS = [
+    ("bigbox-status-fg", "bigbox-bg", 4.5, "Big Box status hint (FE-99)"),
+    ("bigbox-status-strong", "bigbox-bg", 4.5, "Big Box status strong (FE-99)"),
+    ("mood-ink", "mood-primary", 4.5, "mood fallback ink (FE-99)"),
+]
+
+
 class ContrastMatrixTests(unittest.TestCase):
+    def test_inherited_tokens_hold_their_contrast_in_every_stock_theme(self):
+        base = _parse_root_vars(APP_CSS.read_text(encoding="utf-8"))
+        for path in stock_theme_sources(ROOT):
+            tokens = {**base, **_parse_root_vars(path.read_text(encoding="utf-8"))}
+            for fg, bg, minimum, label in INHERITED_CONTRAST_PAIRS:
+                a, b = _resolve_color(tokens, fg), _resolve_color(tokens, bg)
+                self.assertIsNotNone(a, f"{path.name}: --{fg} must resolve to a colour")
+                self.assertIsNotNone(b, f"{path.name}: --{bg} must resolve to a colour")
+                self.assertGreaterEqual(_contrast_ratio(a, b), minimum,
+                                        f"{path.name}: {label} (--{fg} on --{bg}) is {_contrast_ratio(a, b):.2f}:1")
+
+    def test_locked_trophies_keep_their_text_readable(self):
+        """FE-99: `opacity:.72` on the card dimmed its labels to 2.99:1; the lock cue
+        is on the icon now and the text keeps its full contrast."""
+        css = APP_CSS.read_text(encoding="utf-8")
+        self.assertNotIn(".trophy-card.is-locked { opacity:", css)
+        self.assertIn(".trophy-card.is-locked .trophy-card-icon {", css)
+
     def test_every_stock_theme_meets_the_matrix(self):
         for path in [APP_CSS, *stock_theme_sources(ROOT)]:
             tokens = _parse_root_vars(path.read_text(encoding="utf-8"))

@@ -32,8 +32,12 @@ static GAMEYFIN_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{1,
 static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
 static SCHEME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*://").unwrap());
-static DISPOSITION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)filename\*?=(?:UTF-8'')?"?([^";]+)"?"#).unwrap());
+/// `filename*=UTF-8''name` (RFC 6266) — checked first, because it is the one
+/// spelling that carries the real, non-ASCII-safe name.
+static DISPOSITION_EXTENDED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)filename\*\s*=\s*([^;]+)"#).unwrap());
+static DISPOSITION_PLAIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)filename\s*=\s*"?([^";]*)"?"#).unwrap());
 
 fn slug(value: &str) -> String {
     let lowered = value.to_lowercase();
@@ -84,6 +88,75 @@ fn same_origin(base: &str, cand: &str) -> bool {
     }
 }
 
+/// At most 4096 bytes of an error body, for a message.
+///
+/// `resp.text().await` buffered the whole body before the 400-character slice
+/// kept any of it, so a large (or endless) error page was read into memory first.
+async fn error_detail(resp: reqwest::Response) -> String {
+    const LIMIT: usize = 4096;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(data) = chunk else { break };
+        let room = LIMIT.saturating_sub(buf.len());
+        if room == 0 {
+            break;
+        }
+        buf.extend_from_slice(&data[..data.len().min(room)]);
+        if buf.len() >= LIMIT {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).chars().take(400).collect()
+}
+
+/// The filename a `Content-Disposition` header asks for, sanitized.
+///
+/// `filename*` wins over the plain `filename`: it is the RFC 6266 spelling and
+/// the one that carries the real name. The value is then reduced to a bare name
+/// and every `.`/`..`/control-character form is rejected, so a traversal segment
+/// can never become the download target.
+fn disposition_filename(disposition: &str) -> Option<String> {
+    let raw = DISPOSITION_EXTENDED_RE
+        .captures(disposition)
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            let value = m.as_str().trim().trim_matches('"');
+            // `UTF-8''name`: charset and language are optional.
+            let value = match value.split_once("''") {
+                Some((_, rest)) => rest,
+                None => value,
+            };
+            percent_encoding::percent_decode_str(value)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .or_else(|| {
+            DISPOSITION_PLAIN_RE
+                .captures(disposition)
+                .and_then(|c| c.get(1))
+                .map(|m| {
+                    percent_encoding::percent_decode_str(m.as_str())
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+        })?;
+    let last = raw
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    if last.is_empty() || last.len() > 255 {
+        None
+    } else {
+        Some(last)
+    }
+}
+
 pub fn normalize_base_url(url: &str) -> Result<String, String> {
     let mut value = url.trim().trim_end_matches('/').to_owned();
     if value.is_empty() {
@@ -93,6 +166,13 @@ pub fn normalize_base_url(url: &str) -> Result<String, String> {
         value = format!("https://{value}");
     }
     let (scheme, host, _) = origin_tuple(&value)?;
+    let parsed =
+        Url::parse(&value).map_err(|_| "Gameyfin URL must use HTTP(S) with a host.".to_owned())?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        // Every request is `base_url + "/path"`, so a query or fragment on the base
+        // URL produced a malformed URL rather than the request the user meant.
+        return Err("Gameyfin URL may not contain a query or fragment.".to_owned());
+    }
     let allow_http = std::env::var("OPENBOX_ALLOW_HTTP_GAMEYFIN").as_deref() == Ok("1");
     if scheme == "http"
         && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
@@ -268,8 +348,7 @@ impl GameyfinClient {
                 .unwrap_or("")
                 .to_owned();
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                let detail: String = text.chars().take(400).collect();
+                let detail = error_detail(resp).await;
                 return Err(format!(
                     "Gameyfin request failed ({}): {}",
                     status.as_u16(),
@@ -425,8 +504,7 @@ impl GameyfinClient {
             }
             let status = resp.status();
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                let detail: String = text.chars().take(400).collect();
+                let detail = error_detail(resp).await;
                 return Err(format!(
                     "Gameyfin request failed ({}): {}",
                     status.as_u16(),
@@ -452,31 +530,8 @@ impl GameyfinClient {
                 .get("content-disposition")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            let filename = DISPOSITION_RE
-                .captures(disp)
-                .and_then(|c| c.get(1))
-                .map(|m| {
-                    percent_encoding::percent_decode_str(m.as_str())
-                        .decode_utf8_lossy()
-                        .into_owned()
-                })
-                .and_then(|s| {
-                    let last = s
-                        .replace('\\', "/")
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("")
-                        .trim_start_matches('.')
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect::<String>();
-                    if last.is_empty() || last == "." || last == ".." {
-                        None
-                    } else {
-                        Some(last)
-                    }
-                })
-                .unwrap_or_else(|| format!("gameyfin-{gid}.bin"));
+            let filename =
+                disposition_filename(disp).unwrap_or_else(|| format!("gameyfin-{gid}.bin"));
             let target = dest.join(filename);
             let mut tmp_file = tempfile::Builder::new()
                 .prefix(&format!(".gameyfin-{gid}-"))

@@ -621,10 +621,16 @@ def _validate_webhook_host(parsed, host: str, scheme: str, *, openbox_port=None,
 
 def _validate_webhook_attempts(config: dict) -> None:
     try:
-        int(config.get("attempts") or DEFAULT_ATTEMPTS)
-        int(config.get("timeout") or DEFAULT_TIMEOUT)
+        attempts = int(config.get("attempts") or DEFAULT_ATTEMPTS)
+        timeout = int(config.get("timeout") or DEFAULT_TIMEOUT)
     except (TypeError, ValueError) as error:
         raise ValueError("Webhook attempts and timeout must be numbers.") from error
+    # Delivery clamps these, but accepting an unbounded value (or a negative one)
+    # stored a config that behaved nothing like it read.
+    if not 1 <= attempts <= MAX_ATTEMPTS:
+        raise ValueError(f"Webhook attempts must be between 1 and {MAX_ATTEMPTS}.")
+    if not 1 <= timeout <= MAX_TIMEOUT:
+        raise ValueError(f"Webhook timeout must be between 1 and {MAX_TIMEOUT} seconds.")
 
 
 def validate_webhook(config, *, openbox_port=None, resolver=None) -> None:

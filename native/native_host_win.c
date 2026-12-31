@@ -509,8 +509,11 @@ hex_value(unsigned char character)
 /*
  * Flat bridge message. The injected script posts a JSON object whose values
  * are all strings, so the host can parse it strictly without a general JSON
- * parser: anything nested, numeric, or unknown is rejected outright rather
- * than silently ignored. Every field is optional and defaults to NULL.
+ * parser: anything nested or non-string is rejected outright rather than
+ * silently ignored. Unknown *string* keys are skipped instead of rejected,
+ * because the script forwards every string option the page passes, and one
+ * new option (defaultName, filters, ...) must not sink the whole message.
+ * Every field is optional and defaults to NULL.
  */
 typedef struct {
     char *id;
@@ -603,10 +606,9 @@ json_parse_flat_object(const char *json, BridgeMessage *message)
         }
         size_t key_length = (size_t)(cursor - key);
         cursor++; /* closing quote */
+        /* An unknown key is parsed and dropped, not rejected: see the struct
+         * comment. The value still has to be a plain string. */
         char **slot = bridge_message_slot(message, key, key_length);
-        if (!slot) {
-            goto invalid;
-        }
         while (cursor < end && (*cursor == ' ' || *cursor == '\t')) {
             cursor++;
         }
@@ -689,8 +691,12 @@ json_parse_flat_object(const char *json, BridgeMessage *message)
             sb_free(&value);
             goto invalid;
         }
-        free(*slot);
-        *slot = sb_take(&value);
+        if (slot) {
+            free(*slot);
+            *slot = sb_take(&value);
+        } else {
+            sb_free(&value);
+        }
 
         while (cursor < end && (*cursor == ' ' || *cursor == '\t')) {
             cursor++;
@@ -1766,13 +1772,27 @@ save_geometry(void)
     if (!g_geometry_path || !g_window) {
         return;
     }
-    if (IsZoomed(g_window)) {
-        g_window_maximized = 1;
-    }
-    RECT rect;
-    if (!GetWindowRect(g_window, &rect)) {
+    /*
+     * Record the maximized state in both directions. Only ever setting it
+     * when maximized latched window-geometry to "maximized" the first time
+     * the window was maximized, so every later launch reopened maximized
+     * even after the user restored and resized it.
+     */
+    WINDOWPLACEMENT placement;
+    memset(&placement, 0, sizeof(placement));
+    placement.length = sizeof(placement);
+    if (!GetWindowPlacement(g_window, &placement)) {
         return;
     }
+    /* IsZoomed, not showCmd: a minimized window keeps WS_MAXIMIZE, so it
+     * still reports maximized and does not lose the saved state. */
+    g_window_maximized = IsZoomed(g_window) ? 1 : 0;
+    /*
+     * rcNormalPosition is the restored rect. GetWindowRect reports the
+     * whole screen while maximized, which would be written as the size to
+     * unmaximize to on the next launch.
+     */
+    RECT rect = placement.rcNormalPosition;
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
     if (width < 400 || height < 300) {
@@ -3124,10 +3144,12 @@ static const char *BRIDGE_SCRIPT =
     "};\n"
     "(function(){\n"
     "  function post(id, method, args) {\n"
-    "    var payload = {id:id, method:method, kind:'', title:'', target:'', path:'', action:''};\n"
+    "    var payload = {id:id, method:method, kind:'', title:'', target:'', path:'', start_path:'', action:''};\n"
+    "    var allowed = {kind:1, title:1, target:1, path:1, start_path:1, action:1};\n"
     "    if (args) {\n"
     "      for (var key in args) {\n"
-    "        if (Object.prototype.hasOwnProperty.call(args, key) && typeof args[key] === 'string') {\n"
+    "        if (Object.prototype.hasOwnProperty.call(allowed, key) &&\n"
+    "            typeof args[key] === 'string') {\n"
     "          payload[key] = args[key];\n"
     "        }\n"
     "      }\n"

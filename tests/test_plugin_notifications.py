@@ -72,19 +72,33 @@ def test_resolution():
 def test_persistence():
     state = {"notifications": []}
     fake_openbox = SimpleNamespace(update_state=lambda mutator: mutator(state))
-    with mock.patch.dict(sys.modules, {"openbox": fake_openbox}):
+    clock = ["2026-01-01T00:00:00+00:00"]
+    with mock.patch.dict(sys.modules, {"openbox": fake_openbox}), \
+         mock.patch("notifications._now", side_effect=lambda: clock[0]):
         plugins._persist_plugin_notification(
             "notify.plugin", "app_startup", {"level": "success", "message": "Loaded"},
         )
         plugins._persist_plugin_notification(
             "notify.plugin", "app_startup", {"level": "success", "message": "Loaded"},
         )
-    items = state["notifications"]
-    assert len(items) == 1, items
-    item = items[0]
-    assert item["kind"] == "plugin" and item["source"] == "notify.plugin"
-    assert item["dedupe_key"] == "plugin:notify.plugin:app_startup"
-    assert item["title"] == "Loaded" and item["level"] == "success"
+        items = state["notifications"]
+        assert len(items) == 1, items
+        item = items[0]
+        assert item["kind"] == "plugin" and item["source"] == "notify.plugin"
+        assert item["dedupe_key"].startswith("plugin:notify.plugin:app_startup:")
+        assert item["title"] == "Loaded" and item["level"] == "success"
+
+        # The same event in a later dedupe window is a new notification. A
+        # static dedupe key suppressed every future occurrence for the life of
+        # the feed, so a plugin notifying once per session only ever appeared
+        # once.
+        clock[0] = "2026-01-01T01:00:00+00:00"
+        plugins._persist_plugin_notification(
+            "notify.plugin", "app_startup", {"level": "success", "message": "Loaded"},
+        )
+        titles = [entry["title"] for entry in state["notifications"]]
+        assert titles == ["Loaded", "Loaded"], titles
+        assert state["notifications"][0]["id"] != state["notifications"][1]["id"]
 
 
 def test_event_fanout():

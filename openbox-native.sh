@@ -3,6 +3,19 @@
 # server and renders the one UI in a native window.
 set -euo pipefail
 
+# An app started from the Finder inherits a minimal PATH, so the Homebrew and
+# MacPorts bins would be invisible to the server lookup, the maintenance
+# dispatch and the emulators. This has to run before either of those.
+if [ "$(uname -s)" = "Darwin" ]; then
+  for tool_dir in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/local/sbin /opt/local/bin; do
+    case ":$PATH:" in
+      *":$tool_dir:"*) ;;
+      *) PATH="$tool_dir:$PATH" ;;
+    esac
+  done
+  export PATH
+fi
+
 # Resolve the share dir. Works from the repo (script and app files colocated),
 # from a Makefile/Flatpak install (script in $BINDIR, app files in
 # $SHAREDIR/openbox), and inside the AppImage ($APPDIR).
@@ -34,29 +47,38 @@ if [ "${OPENBOX_BACKEND:-}" != "python" ]; then
   done
 fi
 
-# Library maintenance runs headless: no native host, no window.
-for arg in "$@"; do
-  case "$arg" in
+# Flags the server or the web app handles and then exits. They must never reach
+# the native host: it ignores them and opens a plain window, so `openbox
+# --help`, `openbox --backup out.zip` and library maintenance all launched the
+# GUI instead of doing what was asked.
+is_headless_flag()
+{
+  case "$1" in
+    --help|-h|--dump-contracts|--backup|--restore-backup|--launcher|--game-mode)
+      return 0 ;;
     --check-library|--repair-library|--migrate-library|--rollback-library)
-      if [ -n "$SERVER_BIN" ]; then
-        OPENBOX_ROOT="$SHARE" exec "$SERVER_BIN" "$@"
-      fi
-      exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@" ;;
+      return 0 ;;
   esac
-done
-HOST_BIN="${OPENBOX_NATIVE_HOST:-$SHARE/native_host}"
+  return 1
+}
 
-# An app started from the Finder inherits a minimal PATH, so the Homebrew
-# and MacPorts bins would be invisible to the launcher and the emulators.
-if [ "$(uname -s)" = "Darwin" ]; then
-  for tool_dir in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/local/sbin /opt/local/bin; do
-    case ":$PATH:" in
-      *":$tool_dir:"*) ;;
-      *) PATH="$tool_dir:$PATH" ;;
-    esac
-  done
-  export PATH
+for arg in "$@"; do
+  if is_headless_flag "$arg"; then
+    if [ -n "$SERVER_BIN" ]; then
+      OPENBOX_ROOT="$SHARE" exec "$SERVER_BIN" "$@"
+    fi
+    exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@"
+  fi
+done
+if [ "${1:-}" = "--web" ]; then
+  shift
+  if [ -n "$SERVER_BIN" ]; then
+    OPENBOX_ROOT="$SHARE" exec "$SERVER_BIN" "$@"
+  fi
+  exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@"
 fi
+
+HOST_BIN="${OPENBOX_NATIVE_HOST:-$SHARE/native_host}"
 
 run_web_app()
 {

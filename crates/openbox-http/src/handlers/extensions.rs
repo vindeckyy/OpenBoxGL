@@ -19,9 +19,9 @@ use openbox_plugins::host::{
     MAX_LIBRARY_ENTRIES, PLUGIN_API_VERSION_SUPPORTED, get_plugin_settings,
     get_plugin_settings_public, install_plugin, list_plugins, load_plugin_state, plugin_commands,
     plugin_credentials_summary, plugin_data_values, plugin_trust_status, remove_plugin,
-    resolve_plugin_dir, run_plugin_hook, sandbox_status, save_plugin_state, set_plugin_credentials,
-    set_plugin_data, set_plugin_enabled, set_plugin_permissions, set_plugin_settings,
-    set_plugin_trust,
+    resolve_plugin_dir, run_plugin_hook, sandbox_status, set_plugin_credentials, set_plugin_data,
+    set_plugin_enabled, set_plugin_permissions, set_plugin_settings, set_plugin_trust,
+    transact_plugin_state,
 };
 use openbox_plugins::stats::{plugin_stats_summaries, refresh_plugin_stats};
 use openbox_plugins::storefront::{plugin_storefront_catalog, plugin_storefront_import};
@@ -57,28 +57,30 @@ fn remember_plugin_source(root: &Path, plugin_id: &str, source: &str) {
     {
         record.insert("sha256".into(), json!(hash));
     }
-    let mut state = load_plugin_state(root);
-    let sources = state
-        .entry("local_sources")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !sources.is_object() {
-        *sources = Value::Object(Map::new());
-    }
-    if let Some(map) = sources.as_object_mut() {
-        map.insert(plugin_id.to_owned(), Value::Object(record));
-    }
-    let _ = save_plugin_state(root, &state);
+    let _ = transact_plugin_state(root, move |state| {
+        let sources = state
+            .entry("local_sources")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !sources.is_object() {
+            *sources = Value::Object(Map::new());
+        }
+        if let Some(map) = sources.as_object_mut() {
+            map.insert(plugin_id.to_owned(), Value::Object(record));
+        }
+        Ok(())
+    });
 }
 
 fn forget_plugin_source(root: &Path, plugin_id: &str) {
-    let mut state = load_plugin_state(root);
-    if let Some(sources) = state
-        .get_mut("local_sources")
-        .and_then(Value::as_object_mut)
-        && sources.remove(plugin_id).is_some()
-    {
-        let _ = save_plugin_state(root, &state);
-    }
+    let _ = transact_plugin_state(root, |state| {
+        if let Some(sources) = state
+            .get_mut("local_sources")
+            .and_then(Value::as_object_mut)
+        {
+            sources.remove(plugin_id);
+        }
+        Ok(())
+    });
 }
 
 fn installed_local_package(root: &Path, plugin_id: &str) -> Result<PathBuf, ApiError> {

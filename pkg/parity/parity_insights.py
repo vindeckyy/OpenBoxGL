@@ -180,9 +180,13 @@ def compute_top_platforms(
         counter[platform] += 1
         # F4c: platform totals include manual logged time.
         playtime[platform] += max(0, total_playtime_seconds(game))
-    items = []
-    for platform, count in counter.most_common(limit):
-        items.append({"platform": platform, "count": count, "playtime_seconds": playtime[platform]})
+    # Rank the *whole* set, then slice. `most_common(limit)` truncated before the
+    # playtime tie-break, so a platform with far more time lost to whichever
+    # platform happened to be counted first (RH-171).
+    items = [
+        {"platform": platform, "count": count, "playtime_seconds": playtime[platform]}
+        for platform, count in counter.items()
+    ]
     items.sort(key=lambda x: (-x["count"], -x["playtime_seconds"], x["platform"]))
     return items[:limit]
 
@@ -199,7 +203,8 @@ def compute_top_genres(games: list[dict[str, Any]], limit: int = 8) -> list[dict
             label = part.strip()
             if label:
                 counter[label] += 1
-    items = [{"genre": genre, "count": count} for genre, count in counter.most_common(limit)]
+    # Same as `compute_top_platforms`: sort everything first (RH-171).
+    items = [{"genre": genre, "count": count} for genre, count in counter.items()]
     items.sort(key=lambda x: (-x["count"], x["genre"]))
     return items[:limit]
 
@@ -451,7 +456,15 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
     in_year = [e for e in history if isinstance(e, dict) and _in_year(e.get("started"), year)]
 
     played_ids: set[str] = set()
-    new_games = 0
+    # Distinct games *added* this year. Counting per session reported
+    # ``new_games: 15`` for one game played 15 times.
+    new_game_ids: set[str] = set()
+    # Seconds/sessions logged *during* the wrapped year, per game. Ranking the
+    # ``top.*`` blocks off the raw game objects used their all-time
+    # ``playtime_seconds``, so a 500h legacy game played for a minute in the
+    # wrapped year became "#1 of the year".
+    year_seconds: dict[str, int] = {}
+    year_sessions: dict[str, int] = {}
     playtime = 0
     sessions = 0
     month_seconds = [0] * 12
@@ -474,6 +487,8 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
         playtime += seconds
         sessions += 1
         played_ids.add(game_id)
+        year_seconds[game_id] = year_seconds.get(game_id, 0) + seconds
+        year_sessions[game_id] = year_sessions.get(game_id, 0) + 1
         month_seconds[d.month - 1] += seconds
         weekday_seconds[d.weekday()] += seconds
 
@@ -482,7 +497,7 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
 
         added = _parse_date(game.get("added_at") or "")
         if added and added.year == year:
-            new_games += 1
+            new_game_ids.add(game_id)
 
         gy = game.get("year")
         if gy:
@@ -508,7 +523,19 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
                 if field in p:
                     progress[field] += 1
 
-    year_games = [game_by_id[gid] for gid in played_ids if game_by_id.get(gid)]
+    # Year-scoped copies of the played games: ``compute_top_*`` rank on
+    # ``total_playtime_seconds`` / ``play_count``, so both are replaced with the
+    # values logged during ``year``.
+    year_games = []
+    for gid in played_ids:
+        base = game_by_id.get(gid)
+        if not base:
+            continue
+        scoped = dict(base)
+        scoped["playtime_seconds"] = max(0, year_seconds.get(gid, 0))
+        scoped["manual_playtime_seconds"] = 0
+        scoped["play_count"] = year_sessions.get(gid, 0)
+        year_games.append(scoped)
     top_game = compute_top_games(year_games, limit=1)
     top_platform = compute_top_platforms(year_games, limit=1)
     top_genre = compute_top_genres(year_games, limit=1)
@@ -548,7 +575,7 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
             "playtime_seconds": playtime,
             "sessions": sessions,
             "games_played": len(played_ids),
-            "new_games": new_games,
+            "new_games": len(new_game_ids),
         },
         "progress": progress,
         "streak": {"longest": streak["longest"]},

@@ -26,12 +26,13 @@ park so the radar stops resurfacing the title.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pkg.parity.parity_constellation import KIND_WEIGHT, PLATFORM_FAMILIES
-from pkg.parity.parity_picker import _estimated_minutes_for_genre
+from pkg.parity.parity_picker import _estimated_minutes_for_genre, _path_usable
 
 RADIO_PLAYLIST_NAME = "Backlog Radio"
 RADIO_PICK_LIMIT = 5
@@ -73,10 +74,14 @@ def _parse_dt(value: Any) -> datetime | None:
 
 
 def _nonneg(value: Any) -> float:
+    # "nan"/"inf"/"-inf" all convert successfully. A single ``inf`` in a play
+    # history makes ``seconds / max_genre_seconds`` become ``inf / inf = NaN``,
+    # which poisons every candidate score. Non-finite input is "no data".
     try:
-        return max(0.0, float(value or 0))
+        parsed = float(value or 0)
     except (TypeError, ValueError):
         return 0.0
+    return max(0.0, parsed) if math.isfinite(parsed) else 0.0
 
 
 def _game_key(game: dict) -> str:
@@ -134,7 +139,7 @@ def _eligible(game: dict) -> bool:
         return False
     if game.get("hidden") or game.get("hide_in_bigbox") or game.get("demo"):
         return False
-    if game.get("path_exists") is False and game.get("store_installed") is False:
+    if not _path_usable(game):
         return False
     return not _is_completed(game)
 

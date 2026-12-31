@@ -417,6 +417,7 @@ def test_halo_platform_collision():
 
 import json  # noqa: E402
 import os  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -428,6 +429,7 @@ from metadata import (  # noqa: E402
     create_match_preview_record,
     load_match_preview,
     run_match_preview_job,
+    save_match_preview,
 )
 
 
@@ -547,6 +549,107 @@ class MatchPreviewV2Tests(unittest.TestCase):
         )
         self.assertEqual(result["never"], 1)
         self.assertEqual(rejections, [("g-dup", proposed_id)])
+
+    def test_resume_from_checkpoint_keeps_the_first_pass_counts(self):
+        preview = create_match_preview_record(game_ids=["g-fuzzy"], data_dir=self.openbox.DATA)
+        preview_id = preview["preview_id"]
+
+        def transact(mutator):
+            state = {"games": [{"game_id": "g-fuzzy", "name": "Near Matchy", "platform": "NES"}], "settings": {}}
+            return state, mutator(state)
+
+        first = run_match_preview_job(
+            preview_id, database_path=self.db_path, transact_state=transact, data_dir=self.openbox.DATA,
+        )
+        buckets = ("auto_applied", "exact_review", "likely", "possible", "unmatched")
+        first_counts = {key: first["counts"][key] for key in buckets}
+        self.assertGreater(sum(first_counts.values()), 0)
+
+        resumed = run_match_preview_job(
+            preview_id,
+            database_path=self.db_path,
+            transact_state=transact,
+            data_dir=self.openbox.DATA,
+            checkpoint={"last_game_id": "g-fuzzy"},
+        )
+        # Nothing was left to process, so the counters must still describe the
+        # whole preview instead of resetting to zero on resume.
+        self.assertEqual({key: resumed["counts"][key] for key in buckets}, first_counts)
+        self.assertEqual(resumed["counts"]["processed"], first["counts"]["processed"])
+
+    def test_checkpoint_progress_is_reported_for_a_resume(self):
+        preview = create_match_preview_record(game_ids=["g-fuzzy"], data_dir=self.openbox.DATA)
+        reported = []
+
+        class Context:
+            def is_set(self):
+                return False
+
+            def progress(self, **kwargs):
+                reported.append(kwargs)
+
+        with mock.patch("metadata.MATCH_CHECKPOINT_SECONDS", 0):
+            run_match_preview_job(
+                preview["preview_id"],
+                database_path=self.db_path,
+                transact_state=lambda mutator: ({"games": []}, mutator({"games": []})),
+                cancel_event=Context(),
+                data_dir=self.openbox.DATA,
+            )
+        self.assertTrue(reported, "the job must persist a resume point")
+        self.assertEqual(reported[-1]["checkpoint"], {"last_game_id": "g-fuzzy"})
+
+    def test_concurrent_decision_batches_do_not_lose_updates(self):
+        items = {
+            game_id: {
+                "game_id": game_id,
+                "class": "likely",
+                "score": {},
+                "current": {},
+                "proposed": {"database_id": "20"},
+                "alternatives": [],
+            }
+            for game_id in ("g-a", "g-b")
+        }
+        save_match_preview({
+            "preview_id": "concurrent",
+            "revision": 1,
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "state": "ready",
+            "cancelled": False,
+            "job_id": None,
+            "scope": "library",
+            "target_count": 2,
+            "game_ids": [],
+            "import_batch_id": "",
+            "counts": {},
+            "items": items,
+            "decisions": {},
+            "auto_applied": [],
+        }, data_dir=self.openbox.DATA)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def apply(game_id):
+            try:
+                barrier.wait(timeout=10)
+                apply_match_decisions(
+                    "concurrent",
+                    [{"game_id": game_id, "action": "skip", "database_id": None}],
+                    data_dir=self.openbox.DATA,
+                )
+            except Exception as error:  # noqa: BLE001 - surfaced through the assertion
+                errors.append(error)
+
+        threads = [threading.Thread(target=apply, args=(game_id,)) for game_id in ("g-a", "g-b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(errors, [])
+        stored = load_match_preview("concurrent", data_dir=self.openbox.DATA)
+        self.assertEqual(sorted(stored["decisions"]), ["g-a", "g-b"])
+        self.assertEqual(stored["revision"], 3)
 
     def test_apply_replace_requires_allow_list(self):
         handler = DummyMetadataHandler()

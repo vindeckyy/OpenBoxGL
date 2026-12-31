@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "app"))
 from pkg.parity.parity_esde_import import (  # noqa: E402
     ESDEImportError,
     StaleESDEPlan,
+    _map_path,
     apply_import_plan,
     build_import_plan,
     parse_gamelist,
@@ -45,6 +46,21 @@ class ESDEImportTests(unittest.TestCase):
         self.assertEqual(Path(first["path"]).parts[-2:], Path("roms/quake.zip").parts)
         self.assertEqual(Path(first["cover"]).parts[-2:], Path("media/quake.png").parts)
         self.assertEqual(first["source_identity"], "esde:q1")
+
+    def test_map_path_keeps_the_original_case_of_a_windows_suffix(self):
+        # RH-145: the suffix was sliced from the case-folded key, so
+        # `D:/Roms/SNES/Chrono Trigger.sfc` became `/games/snes/chrono trigger.sfc`
+        # and no case-sensitive filesystem had it.
+        options = {"path_mappings": {"D:/Roms": "/games"}}
+        self.assertEqual(
+            _map_path("D:/Roms/SNES/Chrono Trigger.sfc", options),
+            "/games/SNES/Chrono Trigger.sfc",
+        )
+        # Case-insensitive matching still applies to the comparison.
+        self.assertEqual(
+            _map_path("d:/roms/SNES/Chrono Trigger.sfc", options),
+            "/games/SNES/Chrono Trigger.sfc",
+        )
 
     def test_parse_rejects_bad_root_and_giant_input(self):
         with self.assertRaises(ESDEImportError):

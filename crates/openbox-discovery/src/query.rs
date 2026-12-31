@@ -912,7 +912,13 @@ fn h_typed(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
             }
         }
         "myrating" | "my_rating" | "my-rating" => {
+            // `"nan"`/`"inf"` parse as `f64` but are not ratings: `NaN as i64`
+            // is 0 (matching every game) and `inf as i64` saturates to
+            // `i64::MAX`. Reject them instead of degrading the filter (RH-162).
             let v = value.trim_end_matches('+').parse::<f64>().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
             clause_node(json!({"kind": "user_rating_min", "value": v as i64}))
         }
         "esrb" => {
@@ -922,7 +928,13 @@ fn h_typed(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
             rule_node("esrb", Value::String(c))
         }
         "rating" => {
+            // `serde_json` silently serializes a non-finite float as `null`,
+            // which `clause_matches` then reads back as 0.0 — a `rating:nan`
+            // query would match every unrated game (RH-162).
             let v = value.trim_end_matches('+').parse::<f64>().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
             clause_node(json!({"kind": "rating_min", "value": v}))
         }
         "year" => {
@@ -1952,11 +1964,15 @@ fn int_or(v: Option<&Value>, default: i64) -> i64 {
 }
 
 fn float_or(v: Option<&Value>, default: f64) -> f64 {
-    match v {
+    // Reject `"nan"`/`"inf"`: a non-finite `time_to_beat_hours` makes every
+    // `long`/`over 20 hours` filter match, and a non-finite value cannot round
+    // trip through JSON (RH-162).
+    let parsed = match v {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
         Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
         _ => default,
-    }
+    };
+    if parsed.is_finite() { parsed } else { default }
 }
 
 fn game_year(game: &Value) -> Option<i64> {

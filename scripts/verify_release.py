@@ -16,6 +16,23 @@ import sys
 from pathlib import Path
 
 
+# y coordinates of the small-order points (orders 1, 2, 4 and 8), matching the
+# libsodium/ZIP-215 blacklist app/updates.py enforces. Both sign-bit variants
+# share a y value, and a small-order verification key makes signatures
+# forgeable, so all of them must be rejected here too: a standalone verifier
+# that accepts what the in-app updater rejects is a parity hole.
+_SMALL_ORDER_Y = frozenset(
+    int.from_bytes(bytes.fromhex(encoding), "little") & ((1 << 255) - 1)
+    for encoding in (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    )
+)
+
+
 def _point_decompress(public_bytes):
     """Decompress an Ed25519 public key to affine coordinates (RFC 8032)."""
     p = 2 ** 255 - 19
@@ -27,9 +44,10 @@ def _point_decompress(public_bytes):
     # sign bit must be masked before the range check (RFC 8032).
     if y >= p:
         raise ValueError("Invalid Ed25519 point: coordinate out of range.")
-    # Reject small-order points (identity, order 2, order 4): they are
-    # never valid verification keys for this application.
-    if y in (0, 1, p - 1):
+    # Reject small-order points (orders 1, 2, 4 and 8): they are never valid
+    # verification keys for this application. The order-8 pair used to slip
+    # through here even though app/updates.py already rejected it.
+    if y in _SMALL_ORDER_Y:
         raise ValueError("Invalid Ed25519 point: small-order point.")
     denominator = (d * y * y + 1) % p
     x2 = ((y * y - 1) * pow(denominator, p - 2, p)) % p
@@ -44,6 +62,19 @@ def _point_decompress(public_bytes):
 
 
 def verify_ed25519(public_bytes, signature, message):
+    """RFC 8032 Ed25519 verification with stdlib big ints.
+
+    Any malformed key or signature is a verification failure, not a crash: the
+    bytes come from the signature file next to the download, so a caller must
+    never have to catch a ValueError from them.
+    """
+    try:
+        return _verify_ed25519(public_bytes, signature, message)
+    except ValueError:
+        return False
+
+
+def _verify_ed25519(public_bytes, signature, message):
     """RFC 8032 Ed25519 verification with stdlib big ints."""
     p = 2 ** 255 - 19
     L = 2 ** 252 + 27742317777372353535851937790883648493
@@ -133,7 +164,13 @@ def main():
     if len(signature) != 64:
         print("invalid signature length", file=sys.stderr)
         return 1
-    if not verify_ed25519(public_bytes, signature, artifact_digest):
+    try:
+        valid = verify_ed25519(public_bytes, signature, artifact_digest)
+    except (ValueError, TypeError):
+        # Belt and braces: the helper already swallows malformed input, but a
+        # verification failure must never surface as a traceback.
+        valid = False
+    if not valid:
         print("signature verification failed", file=sys.stderr)
         return 1
 

@@ -1301,6 +1301,25 @@ class JobsAdapterTests(unittest.TestCase):
             _wait_for(webapp_state.JOB_MANAGER, "library-restore", {"done"})
             bump.assert_called_once()
 
+    def test_restore_library_backup_invalidates_every_cache(self):
+        import webapp_state
+        from openbox import DATA
+        from pkg.state.cache import FILE_PROBE_CACHE
+
+        archive = DATA.parent / "backups" / "OpenBoxBackup-caches.zip"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"PK")
+        FILE_PROBE_CACHE["/tmp/stale"] = (True, 0.0)
+        epoch_before = webapp_state.PLUGIN_EPOCH["value"]
+        with mock.patch("handlers.health.restore_backup", return_value={"items": ["library"], "files": []}):
+            status, _payload = self.request("POST", "/api/v2/backup/restore", {"path": str(archive)})
+            self.assertEqual(status, 202)
+            _wait_for(webapp_state.JOB_MANAGER, "library-restore", {"done"})
+        # The restore rewrote library.json behind every cache's back: the probe
+        # cache and the plugin epoch both have to move with it.
+        self.assertEqual(dict(FILE_PROBE_CACHE), {})
+        self.assertEqual(webapp_state.PLUGIN_EPOCH["value"], epoch_before + 1)
+
     def test_restore_library_backup_validation_errors(self):
         # Non-dict payload
         status, payload = self.request("POST", "/api/v2/backup/restore", "invalid-body")

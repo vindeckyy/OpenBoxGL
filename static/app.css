@@ -11,6 +11,11 @@
       --cover-title-start:#3A2A1C; --empty-action:#F58A2E; --achievement:#F2B55C;
       --lifecycle-bg:#3A2A18; --lifecycle-kicker:#F2C14E; --bigbox-bg:#241A10;
       --bigbox-copy:#D8C7AF;
+      /* FE-99: the Big Box hint sits on the --bigbox-bg gradient, where
+         --section-muted measured 3.26:1 and --rating 4.07:1. --bigbox-copy is
+         the token already tuned for text on that gradient; a theme can raise
+         the strong half where its own --rating falls short. */
+      --bigbox-status-fg:var(--bigbox-copy); --bigbox-status-strong:var(--rating);
       --scrollbar-thumb:#6E6252; --nav-muted:#C6BAAA; --top-status:#B4A897;
       --label-muted:#BCAF9E; --section-muted:#A89B8B; --platform-dot:#A89B8B;
       --platform-text:#D6CCBE; --icon-text:#E4DBCF; --card-muted:#B2A494;
@@ -1022,7 +1027,9 @@
     .trophy-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:var(--space-sm); }
     .trophy-card { display:flex; gap:var(--space-sm); padding:var(--space-sm) var(--space-sm); border:1px solid var(--trophy-card-border); border-radius:8px; background:var(--trophy-card-bg); }
     .trophy-card.is-earned { border-color:var(--trophy-earned-border); }
-    .trophy-card.is-locked { opacity:.72; }
+    /* FE-99: `opacity:.72` on the whole card dimmed its text with the icon and took
+       the smallest labels to 2.99:1. The locked cue now dims the icon only. */
+    .trophy-card.is-locked .trophy-card-icon { opacity:.55; }
     .trophy-card-icon { flex:none; width:28px; height:28px; border-radius:50%; border:2px solid var(--trophy-icon-border); background:var(--trophy-icon-bg); }
     .trophy-card.is-earned .trophy-card-icon { border-color:var(--trophy-gold); background:var(--trophy-gold); }
     .trophy-card-text { display:grid; gap:var(--space-2xs); min-width:0; }
@@ -1112,8 +1119,8 @@
     .osk-key:hover { background:var(--surface-hover); }
     .osk-key.osk-selected { outline:2px solid var(--focus); outline-offset:2px; background:var(--surface-hover); }
     .osk-key.osk-wide { flex:1; }
-    .bigbox-status { margin-left:var(--space-md); color:var(--section-muted); font-size:var(--font-body-small); }
-    .bigbox-status strong { color:var(--rating); }
+    .bigbox-status { margin-left:var(--space-md); color:var(--bigbox-status-fg); font-size:var(--font-body-small); }
+    .bigbox-status strong { color:var(--bigbox-status-strong); }
     .bigbox-battery { margin-left:var(--space-sm); color:var(--section-muted); font-size:var(--font-body-small); }
     @media(max-width:1120px) {
       .workspace { grid-template-columns:150px 1fr 340px; }
@@ -1249,13 +1256,16 @@
 
     /* Constellation (1.9.0) */
     .constellation-wrap { display:flex; flex-direction:column; gap:var(--space-md); }
-    .constellation-canvas { width:100%; height:60vh; border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--bg); cursor:grab; }
+    /* FE-83: the canvas wrap anchors the hover tooltip. `dialog[open]` keeps its
+       entry animation's transform, so a viewport-anchored `position:fixed`
+       tooltip was laid out against the dialog box instead. */
+    .constellation-canvas { position:relative; width:100%; height:60vh; border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--bg); cursor:grab; }
     .constellation-canvas:active { cursor:grabbing; }
     .constellation-controls { display:flex; flex-wrap:wrap; gap:var(--space-sm); align-items:center; }
     .constellation-legend { display:flex; gap:var(--space-xs); flex-wrap:wrap; }
     .constellation-legend span { display:inline-flex; align-items:center; gap:var(--space-2xs); font-size:var(--font-body-small); }
     .constellation-dot { width:10px; height:10px; border-radius:50%; }
-    .constellation-tooltip { position:fixed; z-index:1000; padding:var(--space-2xs) var(--space-xs); background:var(--panel); border:1px solid var(--border-card); border-radius:var(--radius-panel); pointer-events:none; font-size:var(--font-body-small); }
+    .constellation-tooltip { position:absolute; z-index:1000; padding:var(--space-2xs) var(--space-xs); background:var(--panel); border:1px solid var(--border-card); border-radius:var(--radius-panel); pointer-events:none; font-size:var(--font-body-small); }
 
     /* What's New and rotating tips (1.11.0) */
     .whats-new-dialog { width:min(720px,92vw); }

@@ -270,31 +270,42 @@ function getSearchWorker() {
     return w;
   } catch { return null; }
 }
+// FE-97: the worker receives a structured clone of `games`, so its own
+// `games === games` cache check could never hold and it rebuilt the full term
+// index on every keystroke. `_refreshCounter` already versions the library on the
+// UI thread; it travels with the payload as the worker's cache key.
+function libraryRefresh() {
+  return Number(AppState._refreshCounter) || 0;
+}
 function workerSearch(query, games) {
   const w = getSearchWorker();
   if (!w) return null;
   const id = String(++_workerSeq);
   return new Promise((resolve, reject) => {
     _workerPending.set(id, { resolve, reject });
-    try { w.postMessage({ id, type: 'search', query, games }); } catch (err) { _workerPending.delete(id); reject(err); }
+    try { w.postMessage({ id, type: 'search', query, games, refresh: libraryRefresh() }); } catch (err) { _workerPending.delete(id); reject(err); }
     // fallback timeout: if worker doesn't respond in 200ms, reject to fallback
     setTimeout(() => {
       if (_workerPending.has(id)) { _workerPending.delete(id); reject(new Error('Worker timeout')); }
     }, 200);
   });
 }
-async function searchWithFallback(query, games) {
-  // Try worker first, fallback to main-thread advancedQueryMatches + trigramScore
-  try {
-    const res = await workerSearch(query, games);
-    if (res && Array.isArray(res.results)) return res.results;
-  } catch { /* fallback */ }
-  // Main-thread fallback: identical logic to worker.search.js searchGames
+// FE-97: `alternate_names` is an array in some payloads and a single string in
+// others; the `Array.isArray(x) ? x : []` spread silently dropped the string form.
+function alternateNamesOf(game) {
+  const raw = game && game.alternate_names;
+  if (Array.isArray(raw)) return raw.filter(Boolean);
+  return raw === undefined || raw === null || raw === '' ? [] : [raw];
+}
+// The UI-thread scan, kept as its own function so `verifyWorkerParity()` has a
+// real reference implementation to compare the worker against.
+function mainThreadSearch(query, games) {
+  // Identical logic to worker.search.js searchGames
   const q = String(query || '').trim().toLowerCase();
   if (!q) return games.slice();
   const qTrigrams = trigramsOf(q);
   return games.filter(game => {
-    const hay = [game.name, game.sort_title, ...(Array.isArray(game.alternate_names) ? game.alternate_names : [])].filter(Boolean).join(' ').toLowerCase();
+    const hay = [game.name, game.sort_title, ...alternateNamesOf(game)].filter(Boolean).join(' ').toLowerCase();
     if (hay.includes(q)) return true;
     if (qTrigrams.size >= 3) {
       const hayTri = trigramsOf(hay);
@@ -313,6 +324,14 @@ async function searchWithFallback(query, games) {
     }
     return false;
   });
+}
+async function searchWithFallback(query, games) {
+  // Try worker first, fallback to main-thread advancedQueryMatches + trigramScore
+  try {
+    const res = await workerSearch(query, games);
+    if (res && Array.isArray(res.results)) return res.results;
+  } catch { /* fallback */ }
+  return mainThreadSearch(query, games);
 }
 // Facet counts for the filter chips. Counting every game on the UI thread
 // costs a long task on each render, so the counts come from the search
@@ -375,7 +394,13 @@ function requestFacetCounts() {
 function applyFacetCounts(data) {
   // A reply for an older generation is stale: a newer request is in flight.
   if (!data || data.generation !== _facetGeneration) return;
-  if (!data.counts) return;
+  if (data.error || !data.counts) {
+    // FE-97: an error reply left `aria-busy="true"` on the filter chips for the
+    // rest of the session. Count on the UI thread and retire the spinner.
+    _facetCounts = facetCounts(AppState.games, AppState.appSettings.platform_categories || {});
+    setFacetBusy(false);
+    return;
+  }
   _facetCounts = data.counts;
   setFacetBusy(false);
   renderPlatforms();
@@ -384,14 +409,17 @@ function applyFacetCounts(data) {
 
 // Expose for testing that worker and main produce identical results (F1 acceptance)
 async function verifyWorkerParity(query, games) {
-  const main = await searchWithFallback(query, games);
+  // FE-97: this called `searchWithFallback()`, which prefers the worker — so the
+  // "main thread" side of the comparison was the worker again and the check could
+  // never fail. Compare against the real scan.
+  const main = mainThreadSearch(query, games);
   try {
     const w = getSearchWorker();
     if (!w) return { parity: true, reason: 'no-worker-fallback' };
     const id = String(++_workerSeq);
     const workerRes = await new Promise((resolve, reject) => {
       _workerPending.set(id, { resolve, reject });
-      w.postMessage({ id, type: 'search', query, games });
+      w.postMessage({ id, type: 'search', query, games, refresh: libraryRefresh() });
       setTimeout(() => { if (_workerPending.has(id)) { _workerPending.delete(id); reject(new Error('timeout')); } }, 500);
     });
     const wResults = workerRes.results || [];

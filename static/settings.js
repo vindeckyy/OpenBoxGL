@@ -135,10 +135,16 @@ import { initCompatReport } from './compat.js';
     async function validateControllerMap({ prompt = true } = {}) {
       const inputs = controllerMappingInputs();
       if (!inputs.length) return true;
+      // FE-89: this pass rewrote `dataset.previous` as it walked the inputs, so a
+      // swap asked for from the *later* input read the earlier input's brand-new
+      // value as its "previous" one and left both fields on the same button. The
+      // last validated values are snapshotted for the whole pass and only written
+      // back once the map is good.
+      const committed = new Map(inputs.map(input => [input, String(input.dataset.previous ?? '')]));
       const seen = new Map();
       for (const input of inputs) {
         const value = String(input.value ?? '').trim();
-        if (!value) { input.dataset.previous = value; continue; }
+        if (!value) continue;
         const other = seen.get(value);
         if (!other) { seen.set(value, input); continue; }
         if (!prompt) {
@@ -148,13 +154,15 @@ import { initCompatReport } from './compat.js';
         }
         const swap = await confirmAction({ title: 'Swap controller buttons', message: `Button ${value} is already assigned to ${other.dataset.controller}. Swap assignments?` });
         if (swap) {
-          const duplicate = input.value;
-          input.value = other.dataset.previous || '';
-          other.value = duplicate;
+          // The field the user just edited keeps their new button; the field it
+          // collides with takes the edited field's previous one.
+          const edited = committed.get(input) !== value ? input : other;
+          const displaced = edited === input ? other : input;
+          displaced.value = committed.get(edited) || '';
           showMappingError('controllerMapError', '');
           return validateControllerMap({ prompt: false });
         }
-        input.value = input.dataset.previous || '';
+        input.value = committed.get(input) || '';
         showMappingError('controllerMapError', '');
         return validateControllerMap({ prompt: false });
       }
@@ -173,13 +181,14 @@ import { initCompatReport } from './compat.js';
           }
           const keep = await confirmAction({ title: 'Keep D-pad button?', message: `Button ${value} is the D-pad on most controllers. Keep it for ${input.dataset.controller}?` });
           if (!keep) {
-            input.value = input.dataset.previous || '';
+            input.value = committed.get(input) || '';
             showMappingError('controllerMapError', '');
             return validateControllerMap({ prompt: false });
           }
         }
-        input.dataset.previous = input.value;
       }
+      // The map validated: every field's value becomes its "previous" one.
+      for (const input of inputs) input.dataset.previous = input.value;
       showMappingError('controllerMapError', '');
       return true;
     }
@@ -305,10 +314,17 @@ import { initCompatReport } from './compat.js';
     }
 
     function applySettingsVisibility() {
-      const query = $('settingsSearch').value.toLowerCase().trim();
+      // FE-96: `.settings-field` markup is also rendered *outside* this dialog —
+      // the plugin form appears in `#storefrontDialog` and `#pluginsDialog`, both
+      // of which take the same `data-settings-panel` attribute. A document-wide
+      // pass hid those plugin fields whenever Settings was searched or a tab other
+      // than "plugins" was selected.
+      const dialog = $('settingsDialog');
+      const search = $('settingsSearch');
+      const query = (search?.value || '').toLowerCase().trim();
       let matches = 0;
-      document.querySelectorAll('.settings-field').forEach(field => {
-        if (field.hasAttribute('data-settings-exempt') || field.contains($('settingsSearch'))) {
+      (dialog || document).querySelectorAll('.settings-field').forEach(field => {
+        if (field.hasAttribute('data-settings-exempt') || (search && field.contains(search))) {
           field.hidden = false;
           return;
         }
@@ -346,7 +362,8 @@ import { initCompatReport } from './compat.js';
       settingsCategory = category;
       const help = $('settingsCategoryHelp');
       if (help) help.textContent = t(SETTINGS_HELP[category] || 'settings.help_default');
-      document.querySelectorAll('.settings-nav-item').forEach(button => {
+      // FE-96: scoped like the field pass above; the nav only exists in Settings.
+      ($('settingsDialog') || document).querySelectorAll('.settings-nav-item').forEach(button => {
         button.classList.toggle('active', button.dataset.settingsCategory === category);
       });
       applySettingsVisibility();
@@ -802,7 +819,11 @@ import { initCompatReport } from './compat.js';
         const detected = Object.entries(result.detected).filter(([platform]) => !result.profiles[platform]);
         $('detectedProfiles').innerHTML = detected.length ? `<button type="button" class="icon-button" id="useDetected">Add ${detected.length} detected profiles</button>` : '';
         if ($('useDetected')) $('useDetected').onclick = () => {
-          const lines = Object.entries(result.detected).map(([platform,command]) => `${platform} = ${command}`).join('\n');
+          // FE-91: the button offers "Add N detected profiles" but appended *every*
+          // detected platform, so a profile the user had already customised was
+          // overwritten by the detected command. Only the platforms the button
+          // counted are added.
+          const lines = detected.map(([platform,command]) => `${platform} = ${command}`).join('\n');
           $('profilesText').value = [$('profilesText').value, lines].filter(Boolean).join('\n');
         };
         perfDraft = Object.fromEntries(Object.entries(perf.perf_profiles || {}).map(([name,value]) => [name,{...value}]));
@@ -863,6 +884,46 @@ import { initCompatReport } from './compat.js';
     }
     const EMULATOR_SETTINGS_IDS = {'org.mamedev.MAME': 'mame', 'org.libretro.RetroArch': 'retroarch'};
     let emulatorSettingsDraft = null;
+    function sameEmulatorValues(a, b) {
+      const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+      for (const key of keys) {
+        if (JSON.stringify(a?.[key] ?? null) !== JSON.stringify(b?.[key] ?? null)) return false;
+      }
+      return true;
+    }
+    // FE-92: fold what the visible platform shows back into the draft, keeping
+    // only the keys that genuinely override the global defaults.
+    function stashEmulatorPlatform() {
+      const draft = emulatorSettingsDraft;
+      if (!draft) return;
+      const values = readEmulatorSettingsValues();
+      if (draft.platform === 'global') { draft.global = values; return; }
+      const overrides = {};
+      for (const [key, value] of Object.entries(values)) {
+        if (String(value) !== String(draft.global?.[key] ?? '')) overrides[key] = value;
+      }
+      draft.platforms[draft.platform] = overrides;
+    }
+    // FE-92: every platform the dialog has edits for, not just the visible one.
+    function emulatorDirtyPlatforms() {
+      const draft = emulatorSettingsDraft;
+      if (!draft) return [];
+      const names = new Set([
+        'global',
+        draft.platform || 'global',
+        ...Object.keys(draft.platforms || {}),
+        ...Object.keys(draft.original?.platforms || {}),
+      ]);
+      const dirty = [];
+      for (const name of names) {
+        const before = name === 'global' ? draft.original?.global : draft.original?.platforms?.[name];
+        const after = name === 'global' ? draft.global : draft.platforms?.[name];
+        if (!sameEmulatorValues(before, after)) dirty.push(name);
+      }
+      // The visible platform is always written so toggle-only edits still land.
+      if (!dirty.includes(draft.platform || 'global')) dirty.push(draft.platform || 'global');
+      return dirty;
+    }
     function renderEmulatorSettings() {
       if (!emulatorSettingsDraft) return;
       const { entry, platform } = emulatorSettingsDraft;
@@ -899,9 +960,14 @@ import { initCompatReport } from './compat.js';
         }).join('');
         return `<fieldset class="wide" data-plugin-emulator-section="${escapeHtml(section.plugin_id)}:${escapeHtml(section.emulator_id)}"><legend>${escapeHtml(section.plugin_name)} · ${escapeHtml(section.label)}</legend><label class="check"><input type="checkbox" data-plugin-emulator-managed ${section.managed ? 'checked' : ''}> Let this plugin manage ${escapeHtml(section.label)} settings</label><div class="form-grid">${fields || '<p class="description">No plugin settings.</p>'}</div><button type="button" class="icon-button" data-save-plugin-emulator>Save plugin settings</button></fieldset>`;
       }).join('');
+      // FE-92: both boxes were rendered from the server snapshot, so the values
+      // the user had just toggled were thrown away every time they changed the
+      // platform. The draft carries them across renders.
+      const managedDraft = emulatorSettingsDraft.managed ?? Boolean(entry.managed);
+      const skipDraft = emulatorSettingsDraft.skipUpdateCheck ?? Boolean(entry.skip_update_check);
       $('emulatorSettingsBody').innerHTML = `
-        <label class="check wide"><input type="checkbox" id="emulatorManaged" ${entry.managed ? 'checked' : ''}> Let OpenBox manage this emulator's launch settings</label>
-        <label class="check wide"><input type="checkbox" id="emulatorSkipUpdates" ${entry.skip_update_check ? 'checked' : ''}> Skip update checks for this emulator</label>
+        <label class="check wide"><input type="checkbox" id="emulatorManaged" ${managedDraft ? 'checked' : ''}> Let OpenBox manage this emulator's launch settings</label>
+        <label class="check wide"><input type="checkbox" id="emulatorSkipUpdates" ${skipDraft ? 'checked' : ''}> Skip update checks for this emulator</label>
         <label class="field wide"><span>Apply to</span><select id="emulatorSettingsPlatform"><option value="global" ${platform === 'global' ? 'selected' : ''}>Global defaults</option>${platformNames.map(name => `<option value="${escapeHtml(name)}" ${platform === name ? 'selected' : ''}>${escapeHtml(name)} override</option>`).join('')}</select></label>
         <div class="wide form-grid">${fields || '<p class="description">This emulator has no managed settings.</p>'}</div>
         ${platform !== 'global' ? `<div class="wide"><button type="button" class="icon-button" id="resetEmulatorPlatform">Reset ${escapeHtml(platform)} override</button></div>` : ''}
@@ -910,12 +976,10 @@ import { initCompatReport } from './compat.js';
         ${pluginFields}
       `;
       $('emulatorSettingsPlatform').onchange = event => {
+        // FE-92: the checkboxes were dropped here too — the draft now keeps them.
         emulatorSettingsDraft.managed = $('emulatorManaged').checked;
         emulatorSettingsDraft.skipUpdateCheck = $('emulatorSkipUpdates').checked;
-        const current = emulatorSettingsDraft.platform;
-        const currentValues = readEmulatorSettingsValues();
-        if (current === 'global') emulatorSettingsDraft.global = currentValues;
-        else emulatorSettingsDraft.platforms[current] = currentValues;
+        stashEmulatorPlatform();
         emulatorSettingsDraft.platform = event.target.value;
         renderEmulatorSettings();
       };
@@ -952,6 +1016,7 @@ import { initCompatReport } from './compat.js';
             skip_update_check: $('emulatorSkipUpdates').checked,
           })});
           delete emulatorSettingsDraft.platforms[name];
+          if (emulatorSettingsDraft.original?.platforms) delete emulatorSettingsDraft.original.platforms[name];
           emulatorSettingsDraft.platform = 'global';
           renderEmulatorSettings();
           notify(`${name} override removed`);
@@ -969,6 +1034,15 @@ import { initCompatReport } from './compat.js';
           global: { ...entry.global },
           platforms: Object.fromEntries(Object.entries(entry.platforms || {}).map(([name, values]) => [name, { ...values }])),
           plugins: result.plugins || [],
+          // FE-92: the checkbox state and the server's own values travel with the
+          // dialog, so a platform switch cannot revert the toggles and a save can
+          // tell an edited platform from a merely visited one.
+          managed: Boolean(entry.managed),
+          skipUpdateCheck: Boolean(entry.skip_update_check),
+          original: {
+            global: { ...entry.global },
+            platforms: Object.fromEntries(Object.entries(entry.platforms || {}).map(([name, values]) => [name, { ...values }])),
+          },
         };
         renderEmulatorSettings();
         const dialog = $('emulatorSettingsDialog');
@@ -978,16 +1052,23 @@ import { initCompatReport } from './compat.js';
         $('cancelEmulatorSettings').onclick = close;
         form.onsubmit = async event => {
           event.preventDefault();
-          const platform = emulatorSettingsDraft.platform;
-          const values = readEmulatorSettingsValues();
+          // FE-92: the draft accumulates edits for every platform the user visits,
+          // but only the visible one was posted — switching away from a platform
+          // and saving silently threw those edits away.
+          stashEmulatorPlatform();
+          const platforms = emulatorDirtyPlatforms();
           try {
-            await api('/api/v2/emulators/settings', {method: 'POST', body: JSON.stringify({
-              emulator_id: emulatorSettingsDraft.entry.emulator_id,
-              platform: platform === 'global' ? '' : platform,
-              values,
-              managed: $('emulatorManaged').checked,
-              skip_update_check: $('emulatorSkipUpdates').checked,
-            })});
+            for (const name of platforms) {
+              await api('/api/v2/emulators/settings', {method:'POST', body: JSON.stringify({
+                emulator_id: emulatorSettingsDraft.entry.emulator_id,
+                platform: name === 'global' ? '' : name,
+                values: name === 'global' ? emulatorSettingsDraft.global : emulatorSettingsDraft.platforms[name],
+                reset: name !== 'global' && !Object.keys(emulatorSettingsDraft.platforms[name] || {}).length,
+                managed: $('emulatorManaged').checked,
+                skip_update_check: $('emulatorSkipUpdates').checked,
+              })});
+            }
+            const platform = emulatorSettingsDraft.platform;
             notify(platform === 'global' ? 'Emulator defaults saved' : `${platform} overrides saved`);
             close();
           } catch (error) { notify(error.message); }
@@ -1289,7 +1370,9 @@ import { initCompatReport } from './compat.js';
       try {
         const result = await api(`/api/v2/plugins/settings?id=${encodeURIComponent(pluginId)}`);
         const values = result.values || {};
-        const fields = pluginSettingsFields(result.schema, values, { pluginName: pluginId, idPrefix: pluginId });
+        // FE-96: `#pluginsDialog` is its own surface — its fields must not carry
+        // the Settings search markers.
+        const fields = pluginSettingsFields(result.schema, values, { pluginName: pluginId, idPrefix: pluginId, settingsField: false });
         const credentialKeys = (result.credentials && result.credentials.keys) || [];
         const credentialClear = new Set();
         const credentialRows = credentialKeys.map(key => `
@@ -1299,8 +1382,12 @@ import { initCompatReport } from './compat.js';
             <button type="button" class="icon-button" data-clear-credential>Remove</button>
           </div>`).join('');
         const credentialsUi = `<div class="wide"><div class="section-title">Capability credentials</div><p class="description">Values are injected only into capability hooks and are never returned to this page.</p>${credentialRows || '<p class="description">No credentials stored.</p>'}<div class="emulator-item" data-credential-new><div><strong>Add credential</strong><small>Name and secret value</small></div><input type="text" data-credential-key placeholder="name" aria-label="Credential name"><input type="password" data-credential-value placeholder="value" autocomplete="new-password" aria-label="Credential value"></div></div>`;
-        $('pluginList').innerHTML = `<h3>${escapeHtml(t('plugins.settings_title'))}</h3><div class="form-grid">${fields || `<p class="description">${escapeHtml(t('plugins.browse_empty'))}</p>`}${credentialsUi}</div><div class="extras"><button type="button" class="primary" id="savePluginSettings">${escapeHtml(t('plugins.settings_save'))}</button><button type="button" class="icon-button" id="backPluginSettings">${escapeHtml(t('plugins.browse_back'))}</button></div>`;
-        document.querySelectorAll('[data-clear-credential]').forEach(button => button.onclick = () => {
+        // FE-96: every query below used to run on `document`, so a second plugin
+        // form elsewhere in the DOM (the storefront's, or the plugins dialog) could
+        // contribute its `Clear stored` ticks — clearing the wrong plugin's secret.
+        const form = $('pluginList');
+        form.innerHTML = `<h3>${escapeHtml(t('plugins.settings_title'))}</h3><div class="form-grid">${fields || `<p class="description">${escapeHtml(t('plugins.browse_empty'))}</p>`}${credentialsUi}</div><div class="extras"><button type="button" class="primary" id="savePluginSettings">${escapeHtml(t('plugins.settings_save'))}</button><button type="button" class="icon-button" id="backPluginSettings">${escapeHtml(t('plugins.browse_back'))}</button></div>`;
+        form.querySelectorAll('[data-clear-credential]').forEach(button => button.onclick = () => {
           const row = button.closest('[data-credential-row]');
           if (!row) return;
           credentialClear.add(row.dataset.credentialKey);
@@ -1308,15 +1395,15 @@ import { initCompatReport } from './compat.js';
         });
         $('backPluginSettings').onclick = () => openPlugins();
         $('savePluginSettings').onclick = async () => {
-          const body = collectPluginSettings($('pluginList'));
+          const body = collectPluginSettings(form);
           const credentialValues = {};
-          document.querySelectorAll('[data-credential-row], [data-credential-new]').forEach(row => {
+          form.querySelectorAll('[data-credential-row], [data-credential-new]').forEach(row => {
             const key = row.dataset.credentialKey || row.querySelector('[data-credential-key]')?.value.trim();
             const value = row.querySelector('[data-credential-value]')?.value || '';
             if (key && value) credentialValues[key] = value;
           });
           try {
-            await api('/api/v2/plugins/settings',{method:'POST',body:JSON.stringify({id:pluginId,values:body,clear_secrets:[...document.querySelectorAll('[data-plugin-clear-secret]:checked')].map(input => input.dataset.pluginClearSecret)})});
+            await api('/api/v2/plugins/settings',{method:'POST',body:JSON.stringify({id:pluginId,values:body,clear_secrets:[...form.querySelectorAll('[data-plugin-clear-secret]:checked')].map(input => input.dataset.pluginClearSecret)})});
             if (Object.keys(credentialValues).length || credentialClear.size) {
               await api('/api/v2/plugins/credentials',{method:'POST',body:JSON.stringify({id:pluginId,values:credentialValues,clear:[...credentialClear]})});
             }
@@ -1731,9 +1818,17 @@ import { initCompatReport } from './compat.js';
     if ($('addGamescopePreset')) $('addGamescopePreset').onclick = () => {
       const container = $('gamescopeCustomPresets');
       if (!container) return;
-      if (container.querySelectorAll('[data-preset-row]').length >= 16) return notify(t('notify.settings.gamescope_limit'));
-      container.insertAdjacentHTML('beforeend', gamescopePresetRow({}, container.querySelectorAll('[data-preset-row]').length));
-      container.querySelector(`[data-preset-row="${container.querySelectorAll('[data-preset-row]').length - 1}"] .preset-delete`).onclick = event => event.target.closest('[data-preset-row]').remove();
+      const rows = [...container.querySelectorAll('[data-preset-row]')];
+      if (rows.length >= 16) return notify(t('notify.settings.gamescope_limit'));
+      // FE-94: the new row's id was the *number* of rows, so after deleting an
+      // earlier row the next add reused an existing id. `querySelector` returned
+      // that first row, and its delete button was rebound to the new one. Ids only
+      // have to be unique; the collector reads the rows in DOM order.
+      const rowId = String(rows.reduce((max, row) => Math.max(max, Number(row.dataset.presetRow) || 0), -1) + 1);
+      container.insertAdjacentHTML('beforeend', gamescopePresetRow({}, rowId));
+      const row = container.querySelector(`[data-preset-row="${rowId}"]`);
+      const remove = row?.querySelector('.preset-delete');
+      if (row && remove) remove.onclick = () => row.remove();
     };
     // ── Library export (1.8.0) ─────────────────────────────────────────────
     if ($('saveSteamCredentials')) $('saveSteamCredentials').onclick = async () => {
@@ -2007,7 +2102,11 @@ import { initCompatReport } from './compat.js';
           const jobState = status.job?.state || '';
           if (jobState === 'done' || jobState === 'error' || jobState === 'cancelled') {
             const added = status.job?.added ?? 0;
-            const text = t('settings.memories_import_done', {added});
+            // FE-93: `error` and `cancelled` fell through to the same
+            // "… screenshots imported" line, so a dead import read as a success.
+            const text = jobState === 'done'
+              ? t('settings.memories_import_done', {added})
+              : t(jobState === 'cancelled' ? 'settings.memories_import_cancelled' : 'settings.memories_import_failed');
             if (statusEl) statusEl.textContent = text;
             notify(text);
             return;

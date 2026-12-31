@@ -1452,7 +1452,10 @@ fn collect_merged_base_ra_lines(
 ) -> (Vec<String>, Vec<PathBuf>) {
     let mut merged_lines = Vec::new();
     let mut unreadable_paths = Vec::new();
-    let mut seen_keys = HashSet::new();
+    // RetroArch applies `|`-separated `--appendconfig` files left to right, later files
+    // winning, so the merge must let the *last* value of a key win too. Keep the first
+    // position of each key for a stable output order but overwrite its value in place.
+    let mut key_positions: HashMap<String, usize> = HashMap::new();
 
     let mut push_filtered = |line: &str| {
         let trimmed = line.trim();
@@ -1464,8 +1467,12 @@ fn collect_merged_base_ra_lines(
             if RA_SESSION_OWNED_KEYS.contains(&key.as_str()) {
                 return;
             }
-            if seen_keys.insert(key) {
-                merged_lines.push(trimmed.to_owned());
+            match key_positions.get(&key) {
+                Some(&idx) => merged_lines[idx] = trimmed.to_owned(),
+                None => {
+                    key_positions.insert(key, merged_lines.len());
+                    merged_lines.push(trimmed.to_owned());
+                }
             }
         }
     };
@@ -3848,6 +3855,57 @@ mod tests {
             rom_stem: "game".to_owned(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_later_appendconfig_file_overrides_an_earlier_one() {
+        // RH-139: RetroArch applies `--appendconfig` files left to right with the later
+        // file winning, but the merge kept the *first* value of every key and inverted
+        // precedence whenever Quick Resume rewrote the flag.
+        let dir = TempDir::new().unwrap();
+        let managed = dir.path().join("managed.cfg");
+        fs::write(&managed, "video_scale = \"1\"\nrewind_enable = \"false\"\n").unwrap();
+        let user = dir.path().join("user.cfg");
+        fs::write(&user, "video_scale = \"4\"\n").unwrap();
+        let argv = vec![
+            "retroarch".to_owned(),
+            "--appendconfig".to_owned(),
+            format!("{}|{}", managed.display(), user.display()),
+            "/roms/game.sfc".to_owned(),
+        ];
+        let (lines, unreadable) = collect_merged_base_ra_lines(&argv, None, "SNES");
+        assert!(unreadable.is_empty());
+        assert_eq!(
+            lines,
+            vec![
+                "video_scale = \"4\"".to_owned(),
+                "rewind_enable = \"false\"".to_owned()
+            ],
+            "the last value of a key must win while the first position is kept"
+        );
+    }
+
+    #[test]
+    fn state_owned_keys_never_reach_the_merged_config() {
+        let dir = TempDir::new().unwrap();
+        let managed = dir.path().join("managed.cfg");
+        let owned = RA_SESSION_OWNED_KEYS
+            .first()
+            .copied()
+            .unwrap_or("savestate_auto_load");
+        fs::write(
+            &managed,
+            format!("{owned} = \"true\"\nvideo_scale = \"2\"\n"),
+        )
+        .unwrap();
+        let argv = vec![
+            "retroarch".to_owned(),
+            "--appendconfig".to_owned(),
+            managed.to_string_lossy().into_owned(),
+            "/roms/game.sfc".to_owned(),
+        ];
+        let (lines, _) = collect_merged_base_ra_lines(&argv, None, "SNES");
+        assert_eq!(lines, vec!["video_scale = \"2\"".to_owned()]);
     }
 
     #[test]

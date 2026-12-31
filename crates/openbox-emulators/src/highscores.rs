@@ -181,6 +181,18 @@ pub fn parse_hi2txt_output(text: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// `hi2txt` takes the ROM name as a positional argument, so a name beginning with `-`
+/// (`-h`, `--xml=...`) would be parsed as an option and let the caller inject flags.
+/// ROM names are bare stems: allow an alphanumeric/underscore head plus dots and dashes.
+fn valid_rom_name(rom: &str) -> bool {
+    let mut chars = rom.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => {}
+        _ => return false,
+    }
+    rom.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 pub fn parse_file(path: &Path, rom_name: &str) -> Value {
     let expanded = expand_user(path);
     let rom = if !rom_name.trim().is_empty() {
@@ -208,11 +220,20 @@ pub fn parse_file(path: &Path, rom_name: &str) -> Value {
     if !expanded.is_file() {
         return make(false, Vec::new(), "High score file not found.");
     }
+    if !valid_rom_name(&rom) {
+        return make(
+            false,
+            Vec::new(),
+            "Invalid ROM name for hi2txt (must start with a letter, digit, or underscore).",
+        );
+    }
     let tool = which("hi2txt").or_else(|| which("hi2txt.exe"));
     let Some(bin) = tool else {
         return make(false, Vec::new(), "hi2txt is not installed.");
     };
     let mut cmd = Command::new(bin);
+    // `rom` is validated above (never starts with `-`) and `expanded` is an absolute path,
+    // so neither positional argument can be re-read as an option.
     cmd.args(["--format", "json", &rom, &expanded.to_string_lossy()]);
     let out = match openbox_platform::run_command_timeout(
         cmd,
@@ -311,5 +332,52 @@ pub fn table_for_game(game: &Value, home: Option<&Path>) -> Value {
             "scores": [],
             "message": format!("High score file is outside the MAME directory: {err}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rom_names_that_would_be_read_as_options_are_rejected() {
+        // RH-138: hi2txt takes the ROM name positionally, so a leading `-` injected flags.
+        for bad in [
+            "-h",
+            "--xml=/tmp/x",
+            "-w",
+            " -r",
+            "",
+            ".hidden",
+            "has space",
+        ] {
+            assert!(!valid_rom_name(bad), "{bad:?} must be rejected");
+        }
+        for good in [
+            "pacman", "mk2", "sf2ce", "_lead", "a.b.c", "dk-jr", "Pac-Man",
+        ] {
+            assert!(valid_rom_name(good), "{good:?} must be accepted");
+        }
+        assert!(
+            !valid_rom_name(&"a".repeat(65)),
+            "over-long names are rejected"
+        );
+        assert!(valid_rom_name(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn an_injected_rom_name_is_refused_before_hi2txt_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hi = dir.path().join("pacman.hi");
+        fs::write(&hi, b"HI").expect("write");
+        let result = parse_file(&hi, "-h");
+        assert_eq!(result["parsed"], json!(false));
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Invalid ROM name"),
+            "unexpected message: {result:?}"
+        );
     }
 }

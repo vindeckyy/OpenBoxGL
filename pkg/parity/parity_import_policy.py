@@ -16,6 +16,13 @@ def exclusion_key(game):
         return ("ea", str(game["ea_id"]))
     if game.get("ubisoft_id"):
         return ("ubisoft", str(game["ubisoft_id"]))
+    # Arcade sets are identified by their source plus ROM name, so the same
+    # (source, external_id) exclusion entry can skip one. Without this an
+    # arcade import had no key to match and always slipped through.
+    rom_name = str(game.get("rom_name") or "").strip()
+    source = str(game.get("source") or "").strip()
+    if rom_name and source:
+        return (source, rom_name)
     return None
 
 
@@ -78,21 +85,30 @@ def remove_exclusion(state, source, external_id):
     return removed
 
 
+def is_excluded(game, blocked) -> bool:
+    """Whether *game* matches one of *blocked*.
+
+    The case normalization lives here so `filter_imported` and the Setup Center's
+    ``"exclusions"`` group always agree: a game must never be hidden by one and
+    shown as an addition by the other.
+    """
+    key = exclusion_key(game)
+    if not key:
+        return False
+    normalized = tuple(
+        str(part).casefold() if index == 0 or (len(key) == 3 and index == 1) else str(part)
+        for index, part in enumerate(key)
+    )
+    return normalized in blocked or (
+        len(normalized) >= 2 and (normalized[0], normalized[1]) in blocked
+    )
+
+
 def filter_imported(imported, state):
     blocked = exclusion_set(state)
     if not blocked:
         return imported
-    kept = []
-    for game in imported:
-        key = exclusion_key(game)
-        if not key:
-            kept.append(game)
-            continue
-        normalized = tuple(str(part).casefold() if index == 0 or (len(key) == 3 and index == 1) else str(part) for index, part in enumerate(key))
-        if normalized in blocked or (len(normalized) >= 2 and (normalized[0], normalized[1]) in blocked):
-            continue
-        kept.append(game)
-    return kept
+    return [game for game in imported if not is_excluded(game, blocked)]
 
 
 def main():

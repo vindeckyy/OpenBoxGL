@@ -88,6 +88,12 @@ class HoardRouteTests(unittest.TestCase):
         patcher = mock.patch("pkg.parity.parity_save_tools.which_tool", return_value="/usr/bin/hoard")
         patcher.start()
         self.addCleanup(patcher.stop)
+        settings = mock.patch(
+            "handlers.data.load_state_view",
+            return_value={"settings": {"save_management_enabled": True}},
+        )
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def test_request_supplied_name_is_rejected(self):
         with mock.patch("subprocess.Popen") as popen:
@@ -103,6 +109,24 @@ class HoardRouteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.handler.run_hoard_tool({"action": "backup", "id": 0})
         popen.assert_not_called()
+        self.handler.send_json.assert_not_called()
+
+    def test_save_management_disabled_blocks_the_tool(self):
+        from api_errors import BadRequest
+
+        with mock.patch(
+            "handlers.data.load_state_view",
+            return_value={"settings": {"save_management_enabled": False}},
+        ), mock.patch("pkg.parity.parity_save_tools.run_hoard") as run_hoard, \
+             mock.patch("pkg.parity.parity_save_tools.run_ludusavi") as run_ludusavi:
+            for call in (
+                lambda: self.handler.run_hoard_tool({"action": "backup", "name": "Chrono Trigger"}),
+                lambda: self.handler.run_ludusavi_tool({"action": "backup", "name": "Chrono Trigger"}),
+            ):
+                with self.assertRaises(BadRequest):
+                    call()
+        run_hoard.assert_not_called()
+        run_ludusavi.assert_not_called()
         self.handler.send_json.assert_not_called()
 
 

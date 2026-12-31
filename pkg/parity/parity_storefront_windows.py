@@ -77,6 +77,34 @@ def _relative(install_dir: Path, value) -> Path:
     return install_dir / str(value or "").replace("\\", os.sep)
 
 
+def _task_path(install_dir: Path, value) -> Path:
+    """A ``playTasks`` path, which GOG writes relative to the install dir.
+
+    A leading ``\\`` is the manifest's own root marker (``\\bin\\game.exe``), but
+    ``Path("/bin/game.exe")`` is absolute and ``install_dir / it`` discards the
+    left side, so the task never resolved inside the install dir. Registry ``exe``
+    values are genuine absolute paths and do not go through here.
+    """
+    text = str(value or "").strip().replace("\\", os.sep).lstrip("/" + os.sep)
+    return install_dir / text if text else install_dir
+
+
+def _split_arguments(text) -> list[str]:
+    """``split_command`` on untrusted manifest text, or ``[]`` when it cannot parse.
+
+    ``shlex.split`` raises ``ValueError`` on an unmatched quote, and ``arguments``
+    and ``launchParam`` come from a downloaded manifest, so the exception used to
+    abort the whole GOG import.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    try:
+        return split_command(raw)
+    except ValueError:
+        return []
+
+
 def _read_json(path: Path):
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -112,25 +140,37 @@ def _find_gog_info(install_dir: Path, game_id: str):
         except OSError:  # pragma: no cover - defensive filesystem error
             continue
     candidates = top_level + nested
-    match = next((item for item in candidates if str(item.stem).endswith(str(game_id))), None)
+    # `endswith` matched a DLC manifest whose id merely ends with the base id
+    # (`goggame-100042.info` for game 42) and could take the DLC's executable.
+    match = next((item for item in candidates if item.stem == f"goggame-{game_id}"), None)
     return match or (candidates[0] if candidates else None)
 
 
 def _gog_task(install_dir: Path, info):
+    """The first usable ``playTasks`` entry, primary tasks first.
+
+    The first primary task used to be chosen even when it was a URL task or
+    pointed outside the install dir, and the function then returned ``("", [])``
+    instead of trying the remaining tasks -- a game whose primary task was
+    unusable imported as nothing at all.
+    """
     tasks = info.get("playTasks") if isinstance(info, dict) else None
     if not isinstance(tasks, list):
         return "", []
-    chosen = next(
-        (task for task in tasks if isinstance(task, dict) and task.get("isPrimary")),
-        next((task for task in tasks if isinstance(task, dict) and task.get("path")), None),
-    )
-    if not chosen:
-        return "", []
-    exe = _relative(install_dir, chosen.get("path"))
-    if not exe.is_file() or not _inside(install_dir, exe):
-        return "", []
-    arguments = str(chosen.get("arguments") or "").strip()
-    return str(exe), split_command(arguments) if arguments else []
+    candidates = [
+        task for task in tasks
+        if isinstance(task, dict)
+        and task.get("path")
+        and str(task.get("type") or "filetask").strip().casefold() != "url"
+    ]
+    # Stable sort: primary tasks keep their relative order, then the rest.
+    candidates.sort(key=lambda task: 0 if task.get("isPrimary") else 1)
+    for task in candidates:
+        exe = _task_path(install_dir, task.get("path"))
+        if not exe.is_file() or not _inside(install_dir, exe):
+            continue
+        return str(exe), _split_arguments(task.get("arguments"))
+    return "", []
 
 
 def _gog_game(install_dir: Path, game_id: str, values: dict, errors=None):
@@ -152,8 +192,7 @@ def _gog_game(install_dir: Path, game_id: str, values: dict, errors=None):
             candidate = _relative(install_dir, raw_exe)
             if candidate.is_file() and _inside(install_dir, candidate):
                 exe = str(candidate)
-                raw_args = str(values.get("launchParam") or "").strip()
-                arguments = split_command(raw_args) if raw_args else []
+                arguments = _split_arguments(values.get("launchParam"))
     if not exe:
         _error(errors, f"GOG {name}: no launchable executable in {install_dir}")
         return None
@@ -211,8 +250,13 @@ def _ea_roots(environ, registry) -> list[Path]:
             if not isinstance(values, dict):
                 continue
             value = values.get("Install Dir") or values.get("InstallDir") or values.get("Path")
-            if value:
-                roots.append(Path(os.path.expandvars(str(value))))
+            if not value:
+                continue
+            # Registry values are quoted often enough that the quotes reached
+            # `Path`; a relative value is not a usable root at all.
+            candidate = Path(os.path.expandvars(str(value).strip().strip('"')))
+            if candidate.is_absolute():
+                roots.append(candidate)
     seen = set()
     unique = []
     for path in roots:
@@ -231,11 +275,18 @@ def _ea_content_ids(path: Path) -> list[str]:
     except (OSError, ElementTree.ParseError):
         return []
     ids = []
-    for node in root.iter("contentID"):
+    for node in root.iter():
+        # EA writes `<DiPManifest xmlns="...">`, so `root.iter("contentID")`
+        # matched nothing at all in a namespaced manifest.
+        if str(node.tag).rsplit("}", 1)[-1].casefold() != "contentid":
+            continue
         value = _id(node.text)
         if value and value not in ids:
             ids.append(value)
-    return sorted(ids)
+    # Document order, not sorted: the first <contentID> is the base game, so
+    # installing a DLC with a smaller id used to change `ea_id` and duplicate
+    # the library entry on the next rescan.
+    return ids
 
 
 def import_ea(*, environ=None, registry=None, opener=None, errors=None) -> list[dict]:

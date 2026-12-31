@@ -134,10 +134,14 @@ if [ "${1:-}" = "--web" ]; then
   shift
   exec "$server" "$@"
 fi
-# Headless maintenance and Game Mode refusal bypass the native GUI host.
+# Flags the server handles and then exits bypass the native GUI host, which
+# ignores them and opens a plain window: --help printed nothing, --backup
+# launched the GUI instead of writing an archive.
 for arg in "$@"; do
   case "$arg" in
-    --game-mode|--check-library|--repair-library|--migrate-library|--rollback-library|--dump-contracts)
+    --help|-h|--game-mode|--backup|--restore-backup|--launcher|--dump-contracts)
+      exec "$server" "$@" ;;
+    --check-library|--repair-library|--migrate-library|--rollback-library)
       exec "$server" "$@" ;;
   esac
 done

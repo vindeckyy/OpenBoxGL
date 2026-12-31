@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use openbox_core::ApiError;
-use openbox_platform::resolve_non_strict;
+use openbox_platform::{expand_user, resolve_non_strict};
 use openbox_runtime::media_probe::{MEDIA_PATH_FIELDS, MediaProbeService};
 use rand::RngCore;
 use serde_json::{Map, Value, json};
@@ -59,7 +59,16 @@ fn file_hash(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn move_file(source: &Path, dest: &Path) -> Result<(), ApiError> {
+/// What `move_file` did, so a rollback can tell a real move from a de-duplication.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MoveOutcome {
+    /// `source` was moved to `dest`, which did not exist before.
+    Moved,
+    /// `dest` already held identical bytes and `source` was removed.
+    Deduplicated,
+}
+
+fn move_file(source: &Path, dest: &Path) -> Result<MoveOutcome, ApiError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
@@ -70,7 +79,7 @@ fn move_file(source: &Path, dest: &Path) -> Result<(), ApiError> {
             && h1 == h2
         {
             let _ = fs::remove_file(source);
-            return Ok(());
+            return Ok(MoveOutcome::Deduplicated);
         }
         return Err(ApiError::bad_request(format!(
             "Destination already exists: {}",
@@ -84,7 +93,32 @@ fn move_file(source: &Path, dest: &Path) -> Result<(), ApiError> {
         }
         fs::remove_file(source).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
-    Ok(())
+    Ok(MoveOutcome::Moved)
+}
+
+/// Undo one migration step.
+///
+/// The rollback used to `fs::rename(&dest, &source)` unconditionally. For a
+/// `Deduplicated` step that deleted a `dest` that existed *before* the migration and
+/// belonged to another game; and across devices the rename simply failed, leaving the
+/// files moved while the library JSON was restored to the old paths. Copy back, then
+/// remove only what this migration actually moved.
+fn restore_file(source: &Path, dest: &Path, outcome: MoveOutcome) {
+    if source.exists() || !dest.exists() {
+        return;
+    }
+    if let Some(parent) = source.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::copy(dest, source).is_err() {
+        return;
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(source) {
+        let _ = f.sync_all();
+    }
+    if outcome == MoveOutcome::Moved {
+        let _ = fs::remove_file(dest);
+    }
 }
 
 fn migrate_games_paths(
@@ -110,7 +144,11 @@ fn migrate_games_paths(
         .filter_map(|&idx| games[idx].as_object().map(|o| (idx, o.clone())))
         .collect();
 
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf, MoveOutcome)> = Vec::new();
+    // Two games (or two fields on one game) can reference the same media file. The second
+    // reference used to fail `approved_media_path` because the source was already gone,
+    // which left a dangling old path in the library.
+    let mut moved_map: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut moved_count = 0usize;
     let mut skipped = 0usize;
 
@@ -138,6 +176,23 @@ fn migrate_games_paths(
             }
             let probe = MediaProbeService::new(data_dir);
             for (field, raw) in pairs {
+                let raw_key = expand_user(Path::new(&raw));
+                // Already moved for an earlier reference: only re-point this field.
+                if let Some(dest) = moved_map.get(&raw_key) {
+                    let dest_str = dest.to_string_lossy().into_owned();
+                    if field == "screenshots" {
+                        if let Some(Value::Array(arr)) = obj.get_mut("screenshots") {
+                            for item in arr.iter_mut() {
+                                if item.as_str() == Some(&raw) {
+                                    *item = Value::String(dest_str.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        obj.insert(field, Value::String(dest_str));
+                    }
+                    continue;
+                }
                 let Ok(source) = probe.approved_media_path(&raw, true) else {
                     skipped += 1;
                     continue;
@@ -151,9 +206,11 @@ fn migrate_games_paths(
                     continue;
                 };
                 let dest = dest_root.join(rel);
-                move_file(&source, &dest)?;
+                let outcome = move_file(&source, &dest)?;
                 let dest_str = dest.to_string_lossy().into_owned();
-                moved.push((source, dest));
+                moved_map.insert(raw_key, dest.clone());
+                moved_map.insert(source.clone(), dest.clone());
+                moved.push((source, dest, outcome));
                 moved_count += 1;
                 if field == "screenshots" {
                     if let Some(Value::Array(arr)) = obj.get_mut("screenshots") {
@@ -172,10 +229,8 @@ fn migrate_games_paths(
     })();
 
     if let Err(err) = res {
-        for (source, dest) in moved.into_iter().rev() {
-            if dest.exists() && !source.exists() {
-                let _ = fs::rename(&dest, &source);
-            }
+        for (source, dest, outcome) in moved.into_iter().rev() {
+            restore_file(&source, &dest, outcome);
         }
         for (idx, snap) in snapshots {
             games[idx] = Value::Object(snap);
@@ -561,6 +616,82 @@ pub fn bulk_update_with_media(
         }
     }
     Ok((changed, moved, errors))
+}
+
+#[cfg(test)]
+mod migration_rollback_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-migration-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn a_de_duplicated_move_reports_its_outcome() {
+        // RH-150: `move_file` deleted the source and reported success like a real move, so
+        // a rollback then deleted a `dest` that had existed before the migration.
+        let dir = temp_dir("dedup");
+        let src = dir.join("media/SNES/cover.png");
+        let dest = dir.join("media/PlayStation/cover.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&src, b"PNG").unwrap();
+        fs::write(&dest, b"PNG").unwrap();
+
+        assert_eq!(move_file(&src, &dest).unwrap(), MoveOutcome::Deduplicated);
+        assert!(!src.exists());
+
+        // Rolling back restores the source and leaves the pre-existing destination alone.
+        restore_file(&src, &dest, MoveOutcome::Deduplicated);
+        assert_eq!(fs::read(&src).unwrap(), b"PNG");
+        assert!(dest.exists(), "a pre-existing destination must survive");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_real_move_rolls_back_without_a_rename() {
+        let dir = temp_dir("move");
+        let src = dir.join("media/SNES/game.png");
+        let dest = dir.join("media/Arcade/game.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"PNG").unwrap();
+
+        assert_eq!(move_file(&src, &dest).unwrap(), MoveOutcome::Moved);
+        assert!(!src.exists() && dest.exists());
+
+        restore_file(&src, &dest, MoveOutcome::Moved);
+        assert_eq!(fs::read(&src).unwrap(), b"PNG");
+        assert!(!dest.exists(), "a copied move is removed on rollback");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_destination_holding_different_bytes_is_refused() {
+        let dir = temp_dir("collision");
+        let src = dir.join("media/SNES/cover.png");
+        let dest = dir.join("media/Arcade/cover.png");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&src, b"ONE").unwrap();
+        fs::write(&dest, b"TWO").unwrap();
+
+        assert!(move_file(&src, &dest).is_err());
+        assert!(
+            src.exists(),
+            "a refused move must leave the source in place"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

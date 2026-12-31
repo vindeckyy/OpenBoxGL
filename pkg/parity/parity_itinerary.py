@@ -552,7 +552,9 @@ def replan_itinerary(
 
     horizon_days = clamp_horizon_days(body.get("horizon_days"), clamp_horizon_days(existing.get("horizon_days"), 30))
     minutes_per_day = clamp_minutes_per_day(body.get("minutes_per_day"), clamp_minutes_per_day(existing.get("minutes_per_day"), 60))
-    strategy = str(body.get("strategy") or existing.get("strategy") or "quick-wins").strip()
+    # A blank strategy (None, "", "   ") keeps the current one instead of being
+    # handed to the planner, which rejects "".
+    strategy = str(body.get("strategy") or "").strip() or str(existing.get("strategy") or "").strip() or "quick-wins"
     platforms = body.get("platforms") if "platforms" in body else existing.get("platforms")
     if platforms is not None and not isinstance(platforms, list):
         raise BadRequest("platforms must be a list of platform names.")

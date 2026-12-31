@@ -49,6 +49,7 @@ from pkg.parity.parity_setup_preview import (  # noqa: E402
     save_preview,
     scan_sources,
 )
+from pkg.parity.parity_setup_preview import _count_groups  # noqa: E402
 from pkg.state.operations import get_operation_service  # noqa: E402
 
 
@@ -706,6 +707,8 @@ class ParitySetupPreviewTests(unittest.TestCase):
         self.assertIn("duplicates", groups)
         self.assertIn("ambiguities", groups)
         self.assertIn("unsupported", groups)
+        # RH-152: the candidates are no longer pre-filtered, so a blocked game reaches
+        # the "exclusions" group (and `counts["exclusions"]`) instead of vanishing.
         excluded_only = [
             {
                 "name": "Steam Excluded",
@@ -715,9 +718,10 @@ class ParitySetupPreviewTests(unittest.TestCase):
                 "_source": {"type": "steam", "id": "99", "label": "steam", "path": str(other_path)},
             }
         ]
-        with mock.patch("pkg.parity.parity_setup_preview.filter_imported", side_effect=lambda rows, _state: rows):
-            exclusion_items = classify_candidates(excluded_only, state=state)
+        exclusion_items = classify_candidates(excluded_only, state=state)
         self.assertEqual(exclusion_items[0]["group"], "exclusions")
+        self.assertEqual(exclusion_items[0]["intended_action"], "exclude")
+        self.assertEqual(_count_groups(exclusion_items)["exclusions"], 1)
 
     def test_apply_decisions_validation_paths(self):
         preview = self._preview_with_items(

@@ -39,6 +39,9 @@
 #define API_TIMEOUT_SECONDS 30
 #define MAX_NATIVE_VALUE_BYTES 4096
 #define MAX_IPC_MESSAGE_BYTES 8192
+/* Single-instance IPC runs on the UI main loop, so neither a stalled reader
+ * nor a stalled writer may block it for longer than this. */
+#define IPC_SOCKET_TIMEOUT_MS 500
 
 typedef enum {
     NATIVE_REQUEST_NONE = 0,
@@ -75,11 +78,16 @@ static const char *server_bin_path = NULL;
 static const char *web_app_path = NULL;
 static const char *python_path = "python3";
 static int server_sock_fd = -1;
+static char *server_sock_path = NULL;
 static guint socket_watch_id = 0;
 static char *geometry_path = NULL;
 static int default_width = 1280;
 static int default_height = 780;
 static gboolean window_maximized = FALSE;
+/* Last size seen while the window was not maximized; a maximized window
+ * reports the screen, so this is what unmaximizing should return to. */
+static int normal_width = 0;
+static int normal_height = 0;
 static gboolean tray_enabled = FALSE;
 static gboolean minimize_to_tray = FALSE;
 static GtkStatusIcon *tray_icon = NULL;
@@ -978,6 +986,15 @@ dispatch_native_request(const NativeRequest *request)
     g_free(url);
 }
 
+static void
+set_socket_timeout(int fd, int option, int milliseconds)
+{
+    struct timeval timeout;
+    timeout.tv_sec = milliseconds / 1000;
+    timeout.tv_usec = (milliseconds % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof(timeout));
+}
+
 static gboolean
 read_ipc_line(int fd, char *buffer, gsize capacity)
 {
@@ -1018,6 +1035,13 @@ on_socket_connection(GIOChannel *source, GIOCondition cond, gpointer data)
     (void)data;
     int client = accept(g_io_channel_unix_get_fd(source), NULL, NULL);
     if (client >= 0) {
+        /*
+         * Accepted sockets inherit no timeout, and this handler runs on the
+         * GLib main loop: any local process that connects to openbox.sock and
+         * stalls without a newline used to block read_ipc_line() and freeze
+         * the whole window indefinitely. The receive timeout caps that.
+         */
+        set_socket_timeout(client, SO_RCVTIMEO, IPC_SOCKET_TIMEOUT_MS);
         char message[MAX_IPC_MESSAGE_BYTES];
         if (read_ipc_line(client, message, sizeof(message))) {
             if (strcmp(message, "focus") == 0) {
@@ -1070,10 +1094,27 @@ acquire_single_instance(const NativeRequest *request)
         g_free(sock_path);
         return TRUE;
     }
+    /* A running owner that stops reading must not hang this launch. */
+    set_socket_timeout(sock_fd, SO_SNDTIMEO, IPC_SOCKET_TIMEOUT_MS);
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
+    /*
+     * sun_path is only 108 bytes and both snprintf and strncpy truncate it
+     * silently: bind() then created the truncated name while unlink() and
+     * chmod() below used the full one, so a long OPENBOX_DATA_DIR left a
+     * socket with default permissions behind that was never cleaned up, and
+     * every restart tripped over it. Too long a path runs without single
+     * instance instead, exactly as the macOS host does.
+     */
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        g_printerr("native_host: the data directory path is too long for a unix socket; "
+                   "running without single instance\n");
+        close(sock_fd);
+        g_free(sock_path);
+        return TRUE;
+    }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 
     if (connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
@@ -1083,7 +1124,7 @@ acquire_single_instance(const NativeRequest *request)
         return FALSE;
     }
 
-    unlink(sock_path);
+    unlink(addr.sun_path);
 
     if (bind(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(sock_fd);
@@ -1095,8 +1136,12 @@ acquire_single_instance(const NativeRequest *request)
         g_free(sock_path);
         return TRUE;
     }
-    chmod(sock_path, 0600);
+    /* chmod/unlink address the name bind() actually created, never a
+     * separately rebuilt path that could differ. */
+    chmod(addr.sun_path, 0600);
     server_sock_fd = sock_fd;
+    g_free(server_sock_path);
+    server_sock_path = g_strdup(addr.sun_path);
 
     GIOChannel *channel = g_io_channel_unix_new(sock_fd);
     socket_watch_id = g_io_add_watch(channel, G_IO_IN, on_socket_connection, NULL);
@@ -1117,10 +1162,9 @@ release_single_instance(void)
         close(server_sock_fd);
         server_sock_fd = -1;
     }
-    if (data_dir) {
-        char *sock_path = g_build_filename(data_dir, "openbox.sock", NULL);
-        unlink(sock_path);
-        g_free(sock_path);
+    if (server_sock_path) {
+        unlink(server_sock_path);
+        g_clear_pointer(&server_sock_path, g_free);
     }
 }
 
@@ -1146,17 +1190,50 @@ load_geometry(void)
     }
 }
 
+/*
+ * Track the restored size continuously: a maximized window's configure
+ * events carry the screen size, so only non-maximized ones are recorded.
+ * Returning FALSE keeps GTK's own handling of the event intact.
+ */
+static gboolean
+on_window_configure(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    (void)event;
+    (void)user_data;
+    if (!gtk_window_is_maximized(GTK_WINDOW(widget))) {
+        int w = 0, h = 0;
+        gtk_window_get_size(GTK_WINDOW(widget), &w, &h);
+        if (w >= 400 && h >= 300) {
+            normal_width = w;
+            normal_height = h;
+        }
+    }
+    return FALSE;
+}
+
 static void
 save_geometry(void)
 {
     if (!geometry_path || !main_window) {
         return;
     }
-    if (gtk_window_is_maximized(GTK_WINDOW(main_window))) {
-        window_maximized = TRUE;
-    }
+    /*
+     * Record the maximized state in both directions. Only ever setting it
+     * when maximized latched window-geometry to "maximized" the first time
+     * the window was maximized, so every later launch reopened maximized
+     * even after the user unmaximized and resized it.
+     */
+    gboolean maximized = gtk_window_is_maximized(GTK_WINDOW(main_window));
+    window_maximized = maximized;
     int w = 0, h = 0;
-    gtk_window_get_size(GTK_WINDOW(main_window), &w, &h);
+    if (maximized && normal_width >= 400 && normal_height >= 300) {
+        /* gtk_window_get_size reports the screen while maximized; writing
+         * that would restore to a screen-sized window on next launch. */
+        w = normal_width;
+        h = normal_height;
+    } else {
+        gtk_window_get_size(GTK_WINDOW(main_window), &w, &h);
+    }
     if (w >= 400 && h >= 300) {
         char *contents = g_strdup_printf("%d %d %d\n", w, h, window_maximized ? 1 : 0);
         GError *error = NULL;
@@ -1228,6 +1305,25 @@ on_tray_show_menu(GtkMenuItem *item, gpointer user_data)
     on_tray_activate(NULL, NULL);
 }
 
+/*
+ * A tray icon whose only action hides the window would strand the user:
+ * with minimize_to_tray on, the window's close button hides it, so the tray
+ * menu is the only way out short of SIGTERM. Quitting goes through the
+ * window's destroy handler, which saves the geometry, stops the server and
+ * releases the single-instance socket.
+ */
+static void
+on_tray_quit(GtkMenuItem *item, gpointer user_data)
+{
+    (void)item;
+    (void)user_data;
+    if (main_window) {
+        gtk_widget_destroy(main_window);
+    } else {
+        gtk_main_quit();
+    }
+}
+
 static void
 rebuild_tray_menu(void)
 {
@@ -1277,6 +1373,10 @@ rebuild_tray_menu(void)
         gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), empty);
     }
     g_free(recent_path);
+    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), gtk_separator_menu_item_new());
+    GtkWidget *quit = gtk_menu_item_new_with_label("Quit OpenBox");
+    g_signal_connect(quit, "activate", G_CALLBACK(on_tray_quit), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), quit);
     gtk_widget_show_all(tray_menu);
 }
 
@@ -1380,6 +1480,68 @@ resolve_bridge(WebKitWebView *view, const char *id, const char *result_json)
     g_free(escaped_id);
 }
 
+/* Read one optional string property off a bridge args object. */
+static char *
+jsc_string_property(JSCValue *object, const char *name)
+{
+    if (!object) {
+        return NULL;
+    }
+    JSCValue *value = jsc_value_object_get_property(object, name);
+    char *text = NULL;
+    if (value && jsc_value_is_string(value)) {
+        text = jsc_value_to_string(value);
+    }
+    g_clear_object(&value);
+    return text;
+}
+
+/*
+ * args.filters is an array of extensions ("zip", ".zip"), the same shape
+ * macOS and Windows read. Anything else in the array is skipped; a bad entry
+ * must never make the dialog unusable.
+ */
+static GtkFileFilter *
+dialog_extension_filter(JSCValue *args)
+{
+    GtkFileFilter *filter = NULL;
+    JSCValue *filters = jsc_value_object_get_property(args, "filters");
+    if (filters && jsc_value_is_array(filters)) {
+        for (guint index = 0; index < 32; index++) {
+            JSCValue *entry = jsc_value_object_get_property_at_index(filters, index);
+            if (!entry || jsc_value_is_null(entry) || jsc_value_is_undefined(entry)) {
+                g_clear_object(&entry);
+                break;
+            }
+            char *text = jsc_value_is_string(entry) ? jsc_value_to_string(entry) : NULL;
+            if (text) {
+                char *extension = g_strstrip(text);
+                if (*extension == '.') {
+                    extension++;
+                }
+                gboolean clean = *extension && strlen(extension) <= 32;
+                for (const char *cursor = extension; clean && *cursor; cursor++) {
+                    clean = g_ascii_isalnum(*cursor) || *cursor == '+' || *cursor == '-' ||
+                            *cursor == '_';
+                }
+                if (clean) {
+                    if (!filter) {
+                        filter = gtk_file_filter_new();
+                        gtk_file_filter_set_name(filter, "Supported files");
+                    }
+                    char *pattern = g_strdup_printf("*.%s", extension);
+                    gtk_file_filter_add_pattern(filter, pattern);
+                    g_free(pattern);
+                }
+                g_free(text);
+            }
+            g_clear_object(&entry);
+        }
+    }
+    g_clear_object(&filters);
+    return filter;
+}
+
 static void
 handle_dialog(WebKitWebView *view, const char *id, JSCValue *args)
 {
@@ -1397,8 +1559,12 @@ handle_dialog(WebKitWebView *view, const char *id, JSCValue *args)
     }
     g_clear_object(&kind);
 
+    /* The page's title used to be ignored, so every picker was "OpenBox". */
+    char *title = jsc_string_property(args, "title");
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
-        "OpenBox", GTK_WINDOW(main_window), action, "Select", "Cancel");
+        (title && *title) ? title : "OpenBox", GTK_WINDOW(main_window), action,
+        action == GTK_FILE_CHOOSER_ACTION_SAVE ? "Save" : "Select", "Cancel");
+    g_free(title);
 
     JSCValue *start_value = jsc_value_object_get_property(args, "start_path");
     if (start_value && jsc_value_is_string(start_value)) {
@@ -1414,10 +1580,19 @@ handle_dialog(WebKitWebView *view, const char *id, JSCValue *args)
     }
     g_clear_object(&start_value);
 
+    GtkFileFilter *extension_filter = dialog_extension_filter(args);
+    if (extension_filter) {
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), extension_filter);
+    }
     GtkFileFilter *filter = gtk_file_filter_new();
     gtk_file_filter_add_pattern(filter, "*");
     gtk_file_filter_set_name(filter, "All files");
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+
+    if (action == GTK_FILE_CHOOSER_ACTION_SAVE) {
+        /* Without this a save overwrote an existing file with no warning. */
+        gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+    }
 
     gint result = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog));
     char *result_json = NULL;
@@ -1429,6 +1604,10 @@ handle_dialog(WebKitWebView *view, const char *id, JSCValue *args)
         result_json = g_strdup("{\"path\":null,\"cancelled\":true}");
     }
     gtk_native_dialog_destroy(GTK_NATIVE_DIALOG(dialog));
+    /* GtkFileChooserNative is a GObject, not a GtkWidget:
+     * gtk_native_dialog_destroy() hides it but does not drop the caller's
+     * reference, so every dialog leaked one. */
+    g_object_unref(dialog);
     resolve_bridge(view, id, result_json);
     g_free(result_json);
 }
@@ -1970,6 +2149,18 @@ main(int argc, char **argv)
     }
 
     /*
+     * Create the data dir before anything uses it. On a fresh profile the
+     * log file, the single-instance socket and the inotify watch all live
+     * here, and with the directory missing none of them worked: boot errors
+     * vanished (no log), and bind() failed with ENOENT, so the first session
+     * had no single-instance socket at all and every openbox:// deeplink was
+     * dropped. macOS and Windows already create it up front.
+     */
+    if (g_mkdir_with_parents(data_dir, 0700) != 0) {
+        g_printerr("native_host: could not create %s: %s\n", data_dir, g_strerror(errno));
+    }
+
+    /*
      * Capture everything the host prints on failure in the data dir so a
      * file-manager double-click (no terminal) is not silent: the single-
      * instance message, boot errors, and any loader/GTK failures land here.
@@ -2037,9 +2228,12 @@ main(int argc, char **argv)
     gtk_window_set_title(GTK_WINDOW(main_window), "OpenBox Game Launcher");
     apply_application_icon(GTK_WINDOW(main_window));
     gtk_window_set_default_size(GTK_WINDOW(main_window), default_width, default_height);
+    normal_width = default_width;
+    normal_height = default_height;
     if (window_maximized) {
         gtk_window_maximize(GTK_WINDOW(main_window));
     }
+    g_signal_connect(main_window, "configure-event", G_CALLBACK(on_window_configure), NULL);
     WebKitUserContentManager *mgr = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(mgr, "openbox");
 

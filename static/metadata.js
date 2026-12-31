@@ -29,6 +29,9 @@ const reviewState = {
   nextCursor: null,
   classFilter: '',
   loading: false,
+  // FE-95: ticket for in-flight page loads, so a slow response for the previous
+  // class filter cannot paint over the one the user is looking at.
+  loadGen: 0,
   mode: 'review',
   // S43: bumped by every openMatchReview and openMigrationImport, so a superseded
   // preview's poll cannot write its revision over the current one or steal focus.
@@ -166,7 +169,7 @@ function ensureMatchReviewHosts() {
   $('matchReviewBulkExact').onclick = () => bulkAcceptClass('exact_review').catch(error => notify(error.message));
   $('matchReviewBulkLikely').onclick = () => bulkAcceptClass('likely').catch(error => notify(error.message));
   $('matchReviewApply').onclick = () => applyMatchReview().catch(error => notify(error.message));
-  $('matchReviewLoadMore').onclick = () => loadMatchItems({append: true});
+  $('matchReviewLoadMore').onclick = () => loadMatchItems({append: true}).catch(error => notify(error.message));
   const fieldAllow = $('matchReviewFieldAllow');
   fieldAllow.innerHTML = FIELD_ALLOW_OPTIONS.map(name => `<label class="check"><input type="checkbox" data-field-allow="${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('')
     + MEDIA_ALLOW_OPTIONS.map(([name]) => `<label class="check"><input type="checkbox" data-media-allow="${name}" id="matchReviewMedia_${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('');
@@ -255,8 +258,15 @@ function renderClassFilters() {
   }).join('');
   box.querySelectorAll('[data-class-filter]').forEach(button => {
     button.onclick = () => {
-      reviewState.classFilter = button.dataset.classFilter || '';
-      loadMatchItems();
+      const next = button.dataset.classFilter || '';
+      if (next === reviewState.classFilter) return;
+      reviewState.classFilter = next;
+      // FE-95: `.active` was painted once, when the toolbar was built, so the
+      // pressed class never moved off "All classes".
+      box.querySelectorAll('[data-class-filter]').forEach(other => {
+        other.classList.toggle('active', other === button);
+      });
+      loadMatchItems().catch(error => notify(error.message));
     };
   });
 }
@@ -348,27 +358,35 @@ async function waitForPreviewReady(previewId, generation) {
 
 async function loadMatchItems({append = false} = {}) {
   if (!reviewState.previewId) return;
+  // FE-95: fast clicks issued overlapping requests and the slower one won, and a
+  // failed request left `loading` stuck true with no message on screen.
+  const gen = ++reviewState.loadGen;
   reviewState.loading = true;
-  const params = new URLSearchParams({
-    preview_id: reviewState.previewId,
-    limit: '50',
-  });
-  const requestCursor = append ? reviewState.nextCursor : null;
-  if (requestCursor) params.set('cursor', requestCursor);
-  if (reviewState.classFilter) params.set('class', reviewState.classFilter);
-  const page = await api(`/api/v2/metadata/matches/items?${params}`);
-  reviewState.revision = page.revision;
-  reviewState.nextCursor = page.next_cursor || null;
-  const items = Array.isArray(page.items) ? page.items : [];
-  for (const item of items) {
-    if (item?.decision && item.game_id) reviewState.decidedIds.add(item.game_id);
+  try {
+    const params = new URLSearchParams({
+      preview_id: reviewState.previewId,
+      limit: '50',
+    });
+    const requestCursor = append ? reviewState.nextCursor : null;
+    if (requestCursor) params.set('cursor', requestCursor);
+    if (reviewState.classFilter) params.set('class', reviewState.classFilter);
+    const page = await api(`/api/v2/metadata/matches/items?${params}`);
+    if (gen !== reviewState.loadGen) return;
+    reviewState.revision = page.revision;
+    reviewState.nextCursor = page.next_cursor || null;
+    const items = Array.isArray(page.items) ? page.items : [];
+    for (const item of items) {
+      if (item?.decision && item.game_id) reviewState.decidedIds.add(item.game_id);
+    }
+    reviewState.items = append ? [...reviewState.items, ...items] : items;
+    renderMatchList();
+    updateBulkAcceptButtons();
+    const more = $('matchReviewLoadMore');
+    if (more) more.hidden = !reviewState.nextCursor;
+  } finally {
+    // FE-95: a rejected request used to leave `loading` stuck true forever.
+    if (gen === reviewState.loadGen) reviewState.loading = false;
   }
-  reviewState.items = append ? [...reviewState.items, ...items] : items;
-  renderMatchList();
-  updateBulkAcceptButtons();
-  const more = $('matchReviewLoadMore');
-  if (more) more.hidden = !reviewState.nextCursor;
-  reviewState.loading = false;
 }
 
 async function postDecisions(items) {

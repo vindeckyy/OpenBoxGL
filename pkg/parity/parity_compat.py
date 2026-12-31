@@ -68,10 +68,20 @@ def theme_reports(themes_dir: Path, contract: set[str]) -> list[dict[str, Any]]:
     return rows
 
 
+#: Cap on the ``manifest.json`` read out of one backup ZIP. ``ZipFile.read`` is
+#: unbounded, so a crafted entry in ``backups/`` could stream gigabytes into RAM.
+MAX_BACKUP_MANIFEST_BYTES = 1024 * 1024
+
+
 def _archive_row(path: Path) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(path) as package:
-            manifest = json.loads(package.read("manifest.json"))
+            info = package.getinfo("manifest.json")
+            if info.file_size > MAX_BACKUP_MANIFEST_BYTES:
+                raise ValueError("manifest too large")
+            with package.open(info) as stream:
+                raw = stream.read(MAX_BACKUP_MANIFEST_BYTES)
+            manifest = json.loads(raw)
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return {"name": path.name, "format": None, "disposition": "unreadable"}
     declared = manifest.get("format", 1) if isinstance(manifest, dict) else None
@@ -114,8 +124,14 @@ def api_section() -> dict[str, Any]:
 
 
 def sync_section(settings: dict[str, Any]) -> dict[str, Any]:
-    folder = str(settings.get("cloud_folder") or "").strip()
-    return {"configured": bool(folder), "found": bool(folder) and Path(folder).is_dir()}
+    # ``~/Sync`` is what the settings UI stores; testing it verbatim reported
+    # ``found: false`` for every folder outside the server's working directory.
+    raw = str(settings.get("cloud_folder") or "").strip()
+    folder = Path(raw).expanduser() if raw else None
+    return {
+        "configured": bool(raw),
+        "found": bool(folder) and folder.is_dir(),
+    }
 
 
 def plugins_section(directory: Path) -> list[dict[str, Any]]:

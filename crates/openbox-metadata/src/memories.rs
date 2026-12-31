@@ -79,7 +79,10 @@ pub fn normalize_memory_key(value: &str) -> String {
 
 fn safe_component(val: &str) -> String {
     let cleaned = SAFE_COMP_RE.replace_all(val, "_");
-    if cleaned.is_empty() {
+    // `SAFE_COMP_RE` allows `.`, so a `game_id` of `".."` used to resolve
+    // `media/memories/<id>/` straight to `media/` (RH-169). Dot-only components
+    // are never a real id.
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "unknown".to_owned()
     } else {
         cleaned.into_owned()
@@ -517,6 +520,15 @@ impl DedupeIndex {
     }
 }
 
+/// Accept a `YYYY-MM-DDTHH:MM:SS` stamp only when the components are in range.
+///
+/// The stem regexes capture plain digits, so `2099-99-99T99:99:99` used to be
+/// emitted verbatim into the state store. Python parses with `strptime` and
+/// falls back to the file mtime on an invalid date (RH-169).
+fn validated_stamp(raw: String) -> Option<String> {
+    raw.parse::<jiff::civil::DateTime>().ok().map(|_| raw)
+}
+
 fn parse_taken_at(candidate: &MemoryCandidate, mtime_secs: i64) -> String {
     let stem = candidate
         .path
@@ -525,8 +537,8 @@ fn parse_taken_at(candidate: &MemoryCandidate, mtime_secs: i64) -> String {
         .unwrap_or("");
     if let Some(caps) = STEAM_STEM_RE.captures(stem) {
         let s = &caps[1];
-        if s.len() == 14 {
-            return format!(
+        if s.len() == 14
+            && let Some(stamp) = validated_stamp(format!(
                 "{}-{}-{}T{}:{}:{}",
                 &s[0..4],
                 &s[4..6],
@@ -534,14 +546,17 @@ fn parse_taken_at(candidate: &MemoryCandidate, mtime_secs: i64) -> String {
                 &s[8..10],
                 &s[10..12],
                 &s[12..14]
-            );
+            ))
+        {
+            return stamp;
         }
     }
     if let Some(caps) = RETROARCH_STAMP_RE.captures(stem) {
         let d = &caps[1];
         let t = &caps[2];
-        if d.len() == 6 && t.len() == 6 {
-            return format!(
+        if d.len() == 6
+            && t.len() == 6
+            && let Some(stamp) = validated_stamp(format!(
                 "20{}-{}-{}T{}:{}:{}",
                 &d[0..2],
                 &d[2..4],
@@ -549,7 +564,9 @@ fn parse_taken_at(candidate: &MemoryCandidate, mtime_secs: i64) -> String {
                 &t[0..2],
                 &t[2..4],
                 &t[4..6]
-            );
+            ))
+        {
+            return stamp;
         }
     }
     jiff::Timestamp::from_second(mtime_secs)
@@ -656,6 +673,13 @@ pub fn collect_imports(
                 skipped += 1;
                 continue;
             }
+        } else if pending_unassigned + unassigned.len() >= MAX_UNASSIGNED {
+            // Cap *before* the copy below: checking afterwards left the file in
+            // `media/memories/unassigned/`, inserted it into the dedupe index and
+            // charged it against `MAX_IMPORT_BYTES`, leaking orphans and
+            // starving real assignments of byte budget (RH-169).
+            skipped += 1;
+            continue;
         }
         let dest_dir = match &gid_opt {
             Some(gid) => media_root.join(safe_component(gid)),
@@ -713,10 +737,6 @@ pub fn collect_imports(
                 added += 1;
             }
         } else {
-            if pending_unassigned + unassigned.len() >= MAX_UNASSIGNED {
-                skipped += 1;
-                continue;
-            }
             let hint = if !cand.title_id.is_empty() {
                 cand.title_id.clone()
             } else {
@@ -851,4 +871,33 @@ pub fn apply_import_plan(state: &mut Value, plan: &Value) -> Value {
         "unassigned": unassigned_added,
         "failed": failed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RH-169: a dot-only `game_id` used to resolve `media/memories/<id>/` to
+    // `media/` itself.
+    #[test]
+    fn safe_component_rejects_dot_only_values() {
+        assert_eq!(safe_component(".."), "unknown");
+        assert_eq!(safe_component("."), "unknown");
+        assert_eq!(safe_component("..."), "unknown");
+        assert_eq!(safe_component(""), "unknown");
+        // Real ids and traversal attempts still get a usable component.
+        assert_eq!(safe_component("game-1"), "game-1");
+        assert_eq!(safe_component("../../etc"), ".._.._etc");
+    }
+
+    // RH-169: out-of-range component values must fall back to the file mtime
+    // instead of being written into the state store verbatim.
+    #[test]
+    fn taken_at_rejects_impossible_stamps() {
+        assert!(validated_stamp("2026-01-02T03:04:05".to_owned()).is_some());
+        assert!(validated_stamp("2099-99-99T99:99:99".to_owned()).is_none());
+        assert!(validated_stamp("2026-13-01T00:00:00".to_owned()).is_none());
+        assert!(validated_stamp("2026-02-30T00:00:00".to_owned()).is_none());
+        assert!(validated_stamp("2026-01-01T24:00:00".to_owned()).is_none());
+    }
 }

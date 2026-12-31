@@ -527,16 +527,29 @@ pub fn import_xbox360_folder(folder: &str, command: &str) -> Result<Vec<Value>, 
     } else {
         String::new()
     };
+    // A directory symlink loop (`ln -s .. loop`) used to make this walk run forever:
+    // track the canonical directories we have entered and cap the depth as well.
+    const MAX_WALK_DEPTH: usize = 64;
     let mut all_files = Vec::new();
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(real) = fs::canonicalize(&root) {
+        visited_dirs.insert(real);
+    }
+    let mut stack = vec![(root, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.filter_map(Result::ok) {
             let p = entry.path();
             if p.is_dir() {
-                stack.push(p);
+                let real = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if visited_dirs.insert(real) {
+                    stack.push((p, depth + 1));
+                }
             } else if p.is_file() {
                 all_files.push(p);
             }

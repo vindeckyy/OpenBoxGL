@@ -55,6 +55,19 @@ function resolveQueueGames() {
   queueGames = queue.map(id => byId.get(String(id))).filter(Boolean);
 }
 
+// FE-81: a queued game that was deleted, hidden, or filtered out of
+// `AppState.games` drops out of `queueGames`, so the index the server handed
+// back (and the index we kept) can point past the end. Every render path reads
+// the game through here, so the wheel never draws an undefined winner and
+// `#partyPrimary` never stays on "Spinning…".
+function currentGame() {
+  const last = queueGames.length - 1;
+  if (last < 0) return null;
+  const index = Math.trunc(Number(queueIndex));
+  queueIndex = Number.isFinite(index) ? Math.max(0, Math.min(last, index)) : 0;
+  return queueGames[queueIndex];
+}
+
 function openParty() {
   if ($('bigBoxMenu')) $('bigBoxMenu').hidden = true;
   players = clampPlayers(AppState.appSettings.party_players || 2);
@@ -340,7 +353,11 @@ function wheelGradient() {
   const seg = 360 / n;
   const stops = queueGames.map((_, i) =>
     `${WHEEL_COLORS[i % WHEEL_COLORS.length]} ${(i * seg).toFixed(2)}deg ${((i + 1) * seg).toFixed(2)}deg`).join(', ');
-  return `conic-gradient(from -90deg, ${stops})`;
+  // FE-80: `conic-gradient` measures 0deg at 12 o'clock and runs clockwise —
+  // the same origin the slice labels (`rotate(i * seg + seg / 2)`) and
+  // `spinWheel()`'s settle maths use. `from -90deg` rotated the colour bands a
+  // quarter turn off their labels for every wheel.
+  return `conic-gradient(from 0deg, ${stops})`;
 }
 
 function renderWheel() {
@@ -383,7 +400,7 @@ function renderWheel() {
 function renderHub() {
   const hub = $('partyHub');
   if (!hub) return;
-  const game = queueGames[queueIndex];
+  const game = currentGame();
   hub.innerHTML = game ? `<strong>${escapeHtml(game.name)}</strong><small>${escapeHtml(game.platform || '')}</small>` : '';
 }
 
@@ -413,7 +430,7 @@ function setPrimary(label) {
 
 function renderWinner() {
   const el = $('partyWinner');
-  const game = queueGames[queueIndex];
+  const game = currentGame();
   if (!el || !game) return;
   el.innerHTML = `<div class="hero-kicker">${escapeHtml(t('party.winner'))}</div><h3>${escapeHtml(game.name)}</h3>`;
   renderHub();
@@ -422,7 +439,10 @@ function renderWinner() {
 }
 
 function spinWheel() {
-  if (spinning || spun || !queueGames.length) return;
+  if (spinning || spun) return;
+  // FE-81: the index may have drifted past the end while the queue changed;
+  // resolve (and clamp) the winner before the wheel commits to an angle.
+  if (!currentGame()) return;
   spinning = true;
   setPrimary(t('party.spinning'));
   const n = queueGames.length;
@@ -449,7 +469,7 @@ function spinWheel() {
 }
 
 function launchWinner() {
-  const game = queueGames[queueIndex];
+  const game = currentGame();
   if (!game) return;
   launch(game, $('partyPrimary'));
 }
@@ -465,6 +485,16 @@ async function nextRound() {
     queueIndex = Number(result.index) || 0;
     resolveQueueGames();
     spun = false;
+    if (!queueGames.length) {
+      // FE-81: every queued game left the library between rounds. Return to
+      // setup with the reason rather than rendering a wheel with no slices and
+      // a dead primary button.
+      queue = [];
+      renderSetup();
+      const status = $('partyStatus');
+      if (status) status.textContent = t('party.empty');
+      return;
+    }
     renderWheel();
   } catch (error) {
     notify(error.message);

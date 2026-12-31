@@ -227,6 +227,13 @@ fn main() {
             Arc::new(openbox_sync::time_machine::capture_transaction_snapshot),
             Arc::new(openbox_sync::time_machine::record_transaction_hook),
         );
+        // Register plugin metadata providers with the provider registry so
+        // `plugin:<id>` keys reach `search_all` instead of being skipped (RH-168).
+        openbox_plugins::providers::install_metadata_provider_bridge(
+            app.data_dir.join("plugins"),
+            app.root_dir.clone(),
+            app.data_dir.join("metadata").join("launchbox.db"),
+        );
 
         // Bootstrap canonical state (purge dev fixtures + merge emulator profiles from defs)
         let defs_root = app.root_dir.clone();

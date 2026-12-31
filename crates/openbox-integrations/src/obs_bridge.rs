@@ -17,6 +17,8 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 4455;
 pub const DEFAULT_TIMEOUT_SECS: f64 = 5.0;
 pub const MAX_TIMEOUT_SECS: f64 = 30.0;
+/// Cap on buffered `op: 5` events while a request response is pending.
+pub const MAX_BUFFERED_EVENTS: usize = 64;
 pub const RPC_VERSION: u32 = 1;
 /// Explicit opt-in for a deployment that really talks to a remote OBS host.
 pub const ALLOW_REMOTE_ENV: &str = "OPENBOX_ALLOW_REMOTE_OBS";
@@ -193,6 +195,15 @@ pub fn replay_enabled(settings: Option<&Map<String, Value>>) -> bool {
     }
 }
 
+/// A numeric setting, accepting a JSON number or a numeric string (`"4455"`).
+fn numeric_setting(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
 fn first_str<'a>(settings: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     for k in keys {
         if let Some(s) = settings.get(*k).and_then(Value::as_str)
@@ -221,11 +232,16 @@ impl ObsConfig {
         );
         let host = first_str(settings, &["obs_websocket_host", "obs_ws_host", "obs_host"])
             .unwrap_or(DEFAULT_HOST);
+        // Settings reach this crate as user JSON, so `"4455"` is as likely as `4455`;
+        // only accepting numbers silently ignored a string-encoded port.
         let port = ["obs_websocket_port", "obs_ws_port", "obs_port"]
             .iter()
-            .find_map(|k| settings.get(*k).and_then(Value::as_u64))
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|p| *p >= 1)
+            .find_map(|k| settings.get(*k).and_then(numeric_setting))
+            .and_then(|p| {
+                // 4455 and "4455" both mean port 4455; a fractional or out-of-range
+                // value is not a port at all.
+                (p.fract() == 0.0 && (1.0..=65535.0).contains(&p)).then_some(p as u16)
+            })
             .unwrap_or(DEFAULT_PORT);
         let password = first_str(
             settings,
@@ -234,7 +250,7 @@ impl ObsConfig {
         .map(str::to_owned);
         let timeout_secs = ["obs_websocket_timeout", "obs_timeout"]
             .iter()
-            .find_map(|k| settings.get(*k).and_then(Value::as_f64))
+            .find_map(|k| settings.get(*k).and_then(numeric_setting))
             .filter(|t| t.is_finite() && *t > 0.0)
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .min(MAX_TIMEOUT_SECS);
@@ -310,14 +326,25 @@ fn saved_replay_event(msg: &Value) -> Option<Value> {
     }
 }
 
+/// Read one JSON text message from OBS before `deadline`.
+///
+/// The timeout used to be re-armed on every frame, so a peer that answered each `Ping`
+/// with a `Pong` (or streamed `op: 5` events) could keep a capture request alive
+/// forever. The deadline is absolute now: keep-alive frames consume the same budget.
 async fn read_obs_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    dur: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Value, ObsError> {
     loop {
-        let next = timeout(dur, ws.next())
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ObsError::Timeout(
+                "OBS WebSocket operation timed out.".to_owned(),
+            ));
+        }
+        let next = timeout(remaining, ws.next())
             .await
             .map_err(|_| ObsError::Timeout("OBS WebSocket operation timed out.".to_owned()))?;
         match next {
@@ -356,13 +383,16 @@ async fn obs_request_async(
     let dur = Duration::from_secs_f64(cfg.timeout_secs);
     cfg.validate()?;
     let url = cfg.ws_url();
+    // One budget for the handshake: Hello + Identify share it, so a chatty peer cannot
+    // extend the handshake indefinitely.
+    let handshake_deadline = tokio::time::Instant::now() + dur;
     let (mut ws, _) = timeout(dur, tokio_tungstenite::connect_async(&url))
         .await
         .map_err(|_| ObsError::Timeout("OBS WebSocket connection timed out.".to_owned()))?
         .map_err(|e| ObsError::Unavailable(format!("OBS WebSocket is unavailable: {e}")))?;
 
     // 1. Hello (op 0)
-    let hello = read_obs_json(&mut ws, dur).await?;
+    let hello = read_obs_json(&mut ws, handshake_deadline).await?;
     if hello.get("op").and_then(Value::as_u64) != Some(0) {
         return Err(ObsError::Protocol(
             "OBS WebSocket Hello message is invalid.".to_owned(),
@@ -393,7 +423,7 @@ async fn obs_request_async(
         .await
         .map_err(|_| ObsError::Unavailable("OBS WebSocket send failed.".to_owned()))?;
     loop {
-        let msg = read_obs_json(&mut ws, dur).await?;
+        let msg = read_obs_json(&mut ws, handshake_deadline).await?;
         match msg.get("op").and_then(Value::as_u64) {
             Some(2) => break,
             Some(5) => continue,
@@ -427,9 +457,14 @@ async fn obs_request_async(
                 "OBS WebSocket response timed out.".to_owned(),
             ));
         }
-        let msg = read_obs_json(&mut ws, remaining).await?;
+        let msg = read_obs_json(&mut ws, tokio::time::Instant::now() + remaining).await?;
         match msg.get("op").and_then(Value::as_u64) {
             Some(5) => {
+                // A chatty event stream must not grow this buffer without bound while the
+                // request response is pending (Python caps it at 64 as well).
+                if events.len() >= MAX_BUFFERED_EVENTS {
+                    events.remove(0);
+                }
                 events.push(msg);
                 continue;
             }
@@ -483,7 +518,7 @@ async fn obs_request_async(
                 let _ = ws.close(None).await;
                 return Err(ObsError::Timeout("OBS replay event timed out.".to_owned()));
             }
-            let msg = read_obs_json(&mut ws, remaining).await?;
+            let msg = read_obs_json(&mut ws, tokio::time::Instant::now() + remaining).await?;
             if let Some(found) = saved_replay_event(&msg) {
                 let _ = ws.close(None).await;
                 return Ok(found);
@@ -542,6 +577,40 @@ pub fn disarm_replay_buffer(settings: Option<&Map<String, Value>>) -> Option<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_encoded_port_and_timeout_settings_are_honoured() {
+        // RH-144: only JSON numbers were read, so `"4455"` from the settings UI was ignored.
+        let mut settings = Map::new();
+        settings.insert("obs_websocket_port".to_owned(), json!("4455"));
+        settings.insert("obs_websocket_timeout".to_owned(), json!("7.5"));
+        let cfg = ObsConfig::from_settings(&settings).expect("config");
+        assert_eq!(cfg.port, 4455);
+        assert!((cfg.timeout_secs - 7.5).abs() < f64::EPSILON);
+
+        let mut numbers = Map::new();
+        numbers.insert("obs_websocket_port".to_owned(), json!(4460));
+        numbers.insert("obs_websocket_timeout".to_owned(), json!(3));
+        let cfg = ObsConfig::from_settings(&numbers).expect("config");
+        assert_eq!(cfg.port, 4460);
+        assert!((cfg.timeout_secs - 3.0).abs() < f64::EPSILON);
+
+        // A fractional or out-of-range port is not a port.
+        let mut bad = Map::new();
+        bad.insert("obs_websocket_port".to_owned(), json!("4455.5"));
+        assert_eq!(
+            ObsConfig::from_settings(&bad).expect("config").port,
+            DEFAULT_PORT
+        );
+        assert_eq!(numeric_setting(&json!(" 12 ")), Some(12.0));
+        assert_eq!(numeric_setting(&json!("nope")), None);
+    }
+
+    #[test]
+    fn buffered_events_are_capped() {
+        // RH-144: `events` was unbounded while the request response was pending.
+        assert_eq!(MAX_BUFFERED_EVENTS, 64);
+    }
 
     #[test]
     fn endpoint_accepts_loopback_hosts() {

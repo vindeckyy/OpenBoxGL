@@ -222,6 +222,7 @@
     "limit": "Limit",
     "relayout": "Neu anordnen",
     "empty": "Noch keine Verbindungen — führe zuerst eine Metadaten-Synchronisation durch.",
+    "no_kinds": "Wähle mindestens eine Verbindungsart aus.",
     "kind_series": "Serie",
     "kind_developer": "Entwickler",
     "kind_publisher": "Publisher",
@@ -1060,6 +1061,8 @@
     "memories_import_disabled": "Screenshot-Import zuerst aktivieren und Einstellungen speichern",
     "memories_import_running": "Screenshot-Import läuft…",
     "memories_import_done": "{added} Screenshots importiert",
+    "memories_import_failed": "Screenshot-Import fehlgeschlagen",
+    "memories_import_cancelled": "Screenshot-Import abgebrochen",
     "quick_resume_enabled": "Quick Resume — speichert beim Sitzungsende einen Fortsetzungsstand",
     "moments_autocapture": "Momente automatisch aufzeichnen (erster Start, Erfolge, Meilensteine)",
     "state_retention": "Fortsetzungsstände pro Spiel (1–20)",
@@ -1869,6 +1872,7 @@
     },
     "media": {
       "bulk_finished": "Massen-Medien-Download abgeschlossen",
+      "bulk_failed": "Massen-Download von Medien fehlgeschlagen",
       "screenshot_saved": "Screenshot gespeichert in {path}",
       "select_platform_game": "Wähle zuerst ein Spiel mit Plattform",
       "bezels_downloaded": "Rahmen heruntergeladen nach {path}"

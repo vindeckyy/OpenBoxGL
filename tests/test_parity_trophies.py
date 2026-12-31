@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -403,6 +404,25 @@ class TrophyHttpTest(unittest.TestCase):
         by_id = {t["id"]: t for t in case["trophies"]}
         self.assertTrue(by_id["first_launch"]["awarded"])
         self.assertTrue(by_id["first_launch"]["awarded_at"])
+
+    def test_evaluate_goes_through_the_state_transaction(self):
+        # The award write must run inside handlers.insights.transact_state: the
+        # bare update_state_with_result path skipped STATE_LOCK and left the
+        # projection and SQLite read model stale.
+        import handlers.insights as insights_handlers
+
+        calls = []
+        real = insights_handlers.transact_state
+
+        def recording(mutator):
+            calls.append(mutator)
+            return real(mutator)
+
+        with mock.patch.object(insights_handlers, "transact_state", side_effect=recording):
+            status, payload = self.request("POST", "/api/v2/insights/trophies/evaluate", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(calls)
+        self.assertGreaterEqual(len(payload["newly_awarded"]), 1)
 
     def test_fresh_library_empty_case_over_http(self):
         self.openbox.save_state({"games": [], "profiles": {}, "history": [], "settings": {}, "playlists": []})

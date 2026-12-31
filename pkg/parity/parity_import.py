@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend_io import atomic_write_text
-from pkg.platform_compat import IS_MACOS, display_name_for_file
+from pkg.platform_compat import IS_MACOS, display_name_for_file, join_command
 
 
 EXTENSIONS_EXTRA = {
@@ -41,9 +41,17 @@ from pkg.parity.parity_emulator_defs import match_extension  # noqa: E402
 PLATFORM_EMULATORS = _PLATFORM_EMULATORS
 
 
-def _get_bios_hints():
-    """Return BIOS hints with runtime Path.home() calls (not frozen at import)."""
-    home = Path.home()
+def _get_bios_hints(home=None):
+    """Return BIOS hints for *home* (defaults to ``Path.home()``) with live paths.
+
+    *home* is a parameter rather than a ``Path.home()`` call inside the body so a
+    caller with its own home (a fake root in a test, or the ``home`` a route was
+    handed) gets hints that already point there. The module-level ``BIOS_HINTS``
+    still exists for importers that want the defaults, but it is a snapshot: the
+    home it was built from is remembered in ``_BIOS_HINTS_HOME`` and used to
+    rebase it, never re-read from the environment.
+    """
+    home = Path.home() if home is None else Path(home)
     if IS_MACOS:
         # Only folders upstream documents for macOS (ADR 0085). PCSX2 has no verified macOS folder, so it has no hint.
         library = home / "Library" / "Application Support"
@@ -75,7 +83,26 @@ def _get_bios_hints():
     }
 
 
-BIOS_HINTS = _get_bios_hints()
+_BIOS_HINTS_HOME = Path.home()
+BIOS_HINTS = _get_bios_hints(_BIOS_HINTS_HOME)
+
+
+def _rebase_bios_hint(path, home):
+    """Move one frozen hint path onto *home*, or return it unchanged.
+
+    The old substitution was ``str(path).replace(str(Path.home()), str(home))``,
+    which corrupted every hint when ``Path.home()`` was ``"/"`` (root and
+    container environments): the separator matched everywhere inside the path
+    and produced things like ``/tmp/fakehomehome/tmp/fakehome/...``. Rebasing on
+    path components cannot do that, and a hint that is not under the snapshot
+    home is simply left alone instead of being rewritten by substring.
+    """
+    path = Path(path)
+    try:
+        relative = path.relative_to(_BIOS_HINTS_HOME)
+    except ValueError:
+        return path
+    return Path(home) / relative
 
 
 # Underscore is a word character, so \b does not split Shenmue_CD1. A letter
@@ -146,6 +173,73 @@ def _write_m3u_playlist(group, base, m3u_dir):
     return None
 
 
+def _resolved_key(path: Path | str) -> str:
+    """Normalized identity of a scanned/referenced path, never raising.
+
+    ``resolve`` can fail on a broken symlink loop or an unreadable parent; an
+    import must treat that path as "unresolved" rather than abort the scan.
+    """
+    target = path if isinstance(path, Path) else Path(path)
+    try:
+        return str(Path(os.path.normpath(target.resolve() if target.exists() else target)))
+    except (OSError, RuntimeError, ValueError):
+        return str(Path(os.path.normpath(target)))
+
+
+def _sheet_reference(parent: Path, text: str) -> Path | None:
+    """Resolve one M3U/CUE reference against the sheet's folder, or ``None``.
+
+    Relative *and* absolute references are resolved. An absolute one used to be
+    handed back verbatim, while the scan compares resolved paths: on macOS
+    (``/var`` -> ``/private/var``) or a symlinked ROM folder the sheet's target
+    therefore never matched the scanned file, and every disc the sheet named
+    imported a second time.
+
+    A sheet authored on Windows names its targets with ``\\``, which POSIX keeps
+    as a literal character rather than a separator. The translated spelling is
+    used when the literal one names nothing, so a file that really contains a
+    backslash still wins.
+    """
+    raw = text.strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if os.sep == "/" and "\\" in raw:
+        literal = parent / candidate
+        try:
+            exists = literal.exists()
+        except (OSError, ValueError):
+            exists = False
+        if not exists:
+            candidate = Path(raw.replace("\\", "/"))
+    try:
+        # ``parent / absolute`` is ``absolute`` in pathlib, so one expression
+        # covers both shapes and both end up resolved.
+        return (parent / candidate).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return parent / candidate
+
+
+def write_unique_m3u(discs, base, directory):
+    """Write ``<base>.m3u`` into *directory* under a name no other file uses.
+
+    The Setup Center commits multi-disc playlists straight into the generated
+    directory, so a playlist the user already has -- or a second game in the same
+    commit with the same base name -- must not be overwritten: ``Game (2).m3u`` is
+    used instead. Returns the written path.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r'[\\/:*?"<>|]+', " ", str(base or "")).strip(" .") or "playlist"
+    for index in range(1, 1000):
+        name = f"{stem}.m3u" if index == 1 else f"{stem} ({index}).m3u"
+        candidate = directory / name
+        if candidate.exists():
+            continue
+        return generate_m3u(discs, candidate)
+    raise OSError(f"Could not find a free playlist name in {directory}")
+
+
 def parse_m3u(m3u_path: Path | str) -> list[Path]:
     """Safely parse an M3U file, returning referenced paths resolved relative to the M3U."""
     path = Path(m3u_path)
@@ -160,12 +254,9 @@ def parse_m3u(m3u_path: Path | str) -> list[Path]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        try:
-            line_path = Path(line)
-            target = (path.parent / line_path).resolve() if not line_path.is_absolute() else line_path
+        target = _sheet_reference(path.parent, line)
+        if target is not None:
             entries.append(target)
-        except (ValueError, OSError):
-            continue
     return entries
 
 
@@ -184,14 +275,9 @@ def parse_cue(cue_path: Path | str) -> list[Path]:
     # legacy tooling. Matching only BINARY let those sheets' data files
     # through as a second import of the same game.
     for match in re.finditer(r'FILE\s+["\']?([^"\']+)["\']?\s+(\w+)', content, re.I):
-        filename = match.group(1).strip()
-        if filename:
-            try:
-                fn_path = Path(filename)
-                target = (path.parent / fn_path).resolve() if not fn_path.is_absolute() else fn_path
-                entries.append(target)
-            except (ValueError, OSError):
-                continue
+        target = _sheet_reference(path.parent, match.group(1))
+        if target is not None:
+            entries.append(target)
     return entries
 
 
@@ -245,8 +331,15 @@ def _parallel_scandir(
     extensions_set: Iterable[str],
     max_workers: int | None = None,
     progress_callback: Callable | None = None,
+    *,
+    recursive: bool = True,
 ) -> list[Path]:
-    """Parallel multi-core directory crawler using os.scandir and worker pool."""
+    """Parallel multi-core directory crawler using os.scandir and worker pool.
+
+    ``recursive=False`` reads only the top level: the Setup Center asks
+    "Scan subfolders recursively? Yes / Top level only" and sends the answer, so
+    the scanner has to be able to stay put.
+    """
     root = Path(folder).expanduser()
     if not root.is_dir():
         raise ValueError(f"Folder does not exist: {folder}")
@@ -317,7 +410,7 @@ def _parallel_scandir(
                 pass
 
             with cv:
-                if child_dirs:
+                if child_dirs and recursive:
                     dirs_queue.extend(child_dirs)
                     cv.notify_all()
                 active_workers -= 1
@@ -389,11 +482,14 @@ def import_multi_platform(
     *,
     write_m3u: bool = True,
     m3u_dir: Path | None = None,
+    recursive: bool = True,
 ) -> list[dict]:
     folder = Path(folder).expanduser()
     if not folder.is_dir():
         raise ValueError(f"Folder does not exist: {folder}")
-    found = _parallel_scandir(folder, extensions_set, progress_callback=progress_callback)
+    found = _parallel_scandir(
+        folder, extensions_set, progress_callback=progress_callback, recursive=recursive
+    )
 
     # A .m3u or a .cue sheet points at the files it describes, so those
     # targets are imported through their sheet and not again on their own.
@@ -411,16 +507,12 @@ def import_multi_platform(
         else:
             continue
         sheet_targets[path] = refs
-        # parse_m3u and parse_cue resolve relative entries, but hand back an
-        # absolute one verbatim, so a sheet may name its target with ".."
-        # segments that the resolved scan paths no longer match. Normalizing
-        # both sides is what makes the comparison mean the same thing.
+        # Both sides of the comparison go through the same normalizer, so a sheet
+        # that names its target with ".." segments (or a symlinked spelling) still
+        # matches the scanned file and the disc is not imported twice.
         for ref in refs:
-            referenced.add(str(Path(os.path.normpath(ref))))
-    filtered_found = [
-        p for p in found
-        if str(Path(os.path.normpath(p.resolve() if p.exists() else p))) not in referenced
-    ] if referenced else found
+            referenced.add(_resolved_key(ref))
+    filtered_found = [p for p in found if _resolved_key(p) not in referenced] if referenced else found
 
     additions = []
     now = datetime.now().isoformat(timespec="seconds")
@@ -523,12 +615,26 @@ def dedupe_ranked_imports(additions: list[dict]) -> list[dict]:
 
 
 
-def import_scummvm(home=None):
+def import_scummvm(home=None, path=None):
+    """Import ScummVM's configured games.
+
+    *path* is the custom folder (or ``scummvm.ini``) the Setup Center prompts
+    for. It is tried in addition to the default locations, because a portable
+    install keeps its ini anywhere the user likes.
+    """
     home = Path(home or Path.home())
     ini_paths = [
         home / ".config/scummvm/scummvm.ini",
         home / ".var/app/org.scummvm.ScummVM/config/scummvm/scummvm.ini",
     ]
+    if path:
+        custom = Path(path).expanduser()
+        candidates = [custom] if custom.suffix.casefold() == ".ini" else [
+            custom / "scummvm.ini",
+            custom / ".config/scummvm/scummvm.ini",
+        ]
+        # The explicit choice wins: the user picked this folder on purpose.
+        ini_paths = candidates + [item for item in ini_paths if item not in candidates]
     games = []
     for ini_path in ini_paths:
         if not ini_path.is_file():
@@ -545,7 +651,9 @@ def import_scummvm(home=None):
                 "platform": "ScummVM",
                 "genre": "Adventure",
                 "path": path or str(ini_path),
-                "launch": f"scummvm {section}",
+                # `join_command` quotes the target: a section name with a space or a
+                # quote used to split into several arguments (or inject scummvm flags).
+                "launch": join_command(["scummvm", "--", section]),
                 "source": "scummvm",
                 "scummvm_id": section,
                 "added_at": datetime.now().isoformat(timespec="seconds"),
@@ -590,9 +698,18 @@ def _read_sfo_title(param_sfo: Path, fallback: str | None = None) -> str:
 RPCS3_CONFIG_DIRS = (
     Path(".config") / "rpcs3",
     Path(".var") / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3",
+    # rpcs3.net/faq: the macOS build keeps its data (games.yml, dev_hdd0) in
+    # ~/Library/Application Support/rpcs3 -- the same folder ``_get_bios_hints``
+    # already knows about for the firmware.
+    Path("Library") / "Application Support" / "rpcs3",
 )
 RPCS3_GAME_PATH_KEYS = ("path", "Path", "game", "Game")
 _RPCS3_ABSOLUTE_RE = re.compile(r"^(?:/|~|[A-Za-z]:[\\/])")
+# One ``key: value`` pair as the fallback YAML parser hands it back when it
+# flattens a ``- path: /games/ps3`` list item into the string "path: /games/ps3".
+# A mapping needs whitespace after the colon, so a Windows ``C:\games`` stays a
+# scalar, exactly like PyYAML reads it.
+_RPCS3_MAPPING_ITEM_RE = re.compile(r"^([A-Za-z_][\w .-]{0,40}?)\s*:\s+(.+)$")
 
 
 def _rpcs3_looks_like_path(text):
@@ -608,6 +725,14 @@ def _rpcs3_path_value(value):
         return ""
     if _rpcs3_looks_like_path(value):
         return value.strip()
+    if isinstance(value, str):
+        # Without PyYAML (the AppImage and Windows zip run without it) the
+        # fallback parser can be handed ``- path: /games/ps3`` already flattened
+        # to the string "path: /games/ps3". Discarding that string lost the
+        # whole entry, so the ``key: value`` shape is unwrapped here as well.
+        split = _RPCS3_MAPPING_ITEM_RE.match(value.strip())
+        if split is not None and _rpcs3_looks_like_path(split.group(2)):
+            return split.group(2).strip()
     return ""
 
 
@@ -657,6 +782,25 @@ def _rpcs3_yaml_paths(path, payload):
     return paths
 
 
+def _rpcs3_sfo_path(folder, errors):
+    """The ``PARAM.SFO`` of one RPCS3 game folder, or ``None``.
+
+    An installed game (``dev_hdd0/game/<ID>``) keeps its manifest at the top of
+    the folder, but an external *Blu-ray folder* dump -- the JB layout RPCS3 also
+    registers in ``games.yml`` -- keeps it one level down in ``PS3_GAME/``:
+    ``<dump>/PS3_GAME/PARAM.SFO``. Only probing ``<dump>/PARAM.SFO`` rejected
+    every one of those dumps with "no PARAM.SFO found".
+    """
+    for candidate in (folder / "PARAM.SFO", folder / "PS3_GAME" / "PARAM.SFO"):
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError as error:
+            errors.append(f"{candidate}: {error}")
+            return None
+    return None
+
+
 def _rpcs3_game(path, errors):
     """Return ``(real_path, game)`` for one external entry, or ``None``."""
     text = os.path.expandvars(os.path.expanduser(str(path)))
@@ -667,16 +811,13 @@ def _rpcs3_game(path, errors):
         errors.append(f"{expanded}: {error}")
         return None
     if expanded.is_dir():
-        sfo = expanded / "PARAM.SFO"
-        try:
-            has_sfo = sfo.is_file()
-        except OSError as error:
-            errors.append(f"{sfo}: {error}")
-            return None
-        if not has_sfo:
+        sfo = _rpcs3_sfo_path(expanded, errors)
+        if sfo is None:
             errors.append(f"{expanded}: no PARAM.SFO found")
             return None
-        name = _read_sfo_title(sfo)
+        # A JB dump's manifest belongs to PS3_GAME/, so the title's fallback has
+        # to be the dump folder, never "PS3_GAME".
+        name = _read_sfo_title(sfo, fallback=expanded.name)
     elif expanded.is_file() and expanded.suffix.casefold() == ".iso":
         name = expanded.stem
     else:
@@ -692,27 +833,58 @@ def _rpcs3_game(path, errors):
         "platform": "PlayStation 3",
         "genre": "",
         "path": str(expanded),
-        "launch": f"rpcs3 {expanded}",
+        # A PS3 folder under ``~/PS3 Games/`` has a space in it; the unquoted form split
+        # the path into several arguments and never launched.
+        "launch": join_command(["rpcs3", str(expanded)]),
         "source": "rpcs3",
         "added_at": datetime.now().isoformat(timespec="seconds"),
     }
 
 
-def import_rpcs3_hdd(home=None, errors=None):
+def _rpcs3_scan_root(root, errors):
+    """Append every game folder directly under *root* (a dev_hdd0/game or a dump dir)."""
+    found = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError as error:
+        errors.append(f"{root}: {error}")
+        return found
+    for folder in entries:
+        try:
+            if folder.is_dir() and _rpcs3_sfo_path(folder, errors) is not None:
+                found.append(folder)
+        except OSError as error:
+            errors.append(f"{folder}: {error}")
+    return found
+
+
+def import_rpcs3_hdd(home=None, errors=None, path=None):
     """Import installed games, external folders, and ISOs from RPCS3.
 
     The ``dev_hdd0/game`` scan stays the primary source. RPCS3 also records
     games installed outside the virtual HDD (and ISOs) in ``games.yml`` or the
-    ``games:`` list of ``config.yml``, so both are read for the native and
-    Flatpak config directories. An inaccessible entry is reported and skipped;
-    one bad path never aborts the scan.
+    ``games:`` list of ``config.yml``, so both are read for the native, Flatpak,
+    and macOS (``~/Library/Application Support/rpcs3``) config directories. An
+    inaccessible entry is reported and skipped; one bad path never aborts the
+    scan.
     """
     home = Path(home or Path.home())
     errors = errors if errors is not None else []
     candidates = []
+    if path:
+        # The custom folder the Setup Center prompts for: a dump root, a
+        # ``dev_hdd0/game`` stand-in, or one game folder.
+        custom = Path(path).expanduser()
+        if custom.is_dir() and _rpcs3_sfo_path(custom, errors) is not None:
+            candidates.append(custom)
+        elif custom.is_dir():
+            candidates.extend(_rpcs3_scan_root(custom, errors))
+        else:
+            errors.append(f"{custom}: not a PlayStation 3 game folder")
     roots = [
         home / ".config/rpcs3/dev_hdd0/game",
         home / ".var/app/net.rpcs3.RPCS3/config/rpcs3/dev_hdd0/game",
+        home / "Library/Application Support/rpcs3/dev_hdd0/game",
     ]
     for root in roots:
         if not root.is_dir():
@@ -754,9 +926,9 @@ def import_rpcs3_hdd(home=None, errors=None):
     return games
 
 
-def import_vita3k(home=None):
+def import_vita3k(home=None, path=None):
     home = Path(home or Path.home())
-    roots = [
+    roots = ([Path(path).expanduser()] if path else []) + [
         home / ".local/share/Vita3K/Vita3K/ux0/app",
         home / ".config/Vita3K/ux0/app",
         home / ".var/app/org.vita3k.Vita3K/data/Vita3K/Vita3K/ux0/app",
@@ -801,11 +973,11 @@ def import_vita3k(home=None):
 
 
 def detect_dependencies(emulator_name, home=None):
-    home = Path(home or Path.home())
-    hints = BIOS_HINTS.get(emulator_name, [])
+    home = Path.home() if home is None else Path(home)
+    hints = [(label, _rebase_bios_hint(path, home)) for label, path in BIOS_HINTS.get(emulator_name, [])]
     required, missing = [], []
     for label, path in hints:
-        path = Path(str(path).replace(str(Path.home()), str(home)))
+        path = Path(path)
         try:
             found = path.is_file() or (path.is_dir() and any(path.iterdir()))
         except OSError:

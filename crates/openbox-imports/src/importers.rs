@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use openbox_core::ApiError;
 use openbox_platform::{
     IS_MACOS, IS_WINDOWS, epic_manifest_paths, flatpak_app_installed, home_dir, join_command,
-    steam_candidate_roots, steam_install_roots, which,
+    safe_filename_component, steam_candidate_roots, steam_install_roots, which,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -162,18 +162,41 @@ pub fn import_steam(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Value>
                     continue;
                 };
                 let values = vdf_values(&content);
-                let Some(app_id) = values.get("appid").filter(|s| !s.is_empty()) else {
+                // A malformed `.acf` must not smuggle flags into
+                // `steam -applaunch {app_id}` / `steam://rungameid/{app_id}`, so
+                // require pure ASCII digits (1..=10) like the other importers
+                // (RH-157).
+                let Some(app_id) = values
+                    .get("appid")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && s.len() <= 10)
+                    .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+                else {
                     continue;
                 };
                 let Some(name) = values.get("name").filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if !seen.insert(app_id.clone()) {
+                if !seen.insert(app_id.to_owned()) {
                     continue;
                 }
-                let install_dir = library
-                    .join("steamapps/common")
-                    .join(values.get("installdir").map(String::as_str).unwrap_or(""));
+                // An empty or traversing `installdir` used to resolve to
+                // `<library>/steamapps/common` itself — which *is* a directory —
+                // so an incomplete manifest was marked installed with the whole
+                // Steam library as its install path (RH-157).
+                let install_dir = match values.get("installdir").map(|s| s.trim()) {
+                    Some(dir)
+                        if !dir.is_empty()
+                            && !dir.contains('/')
+                            && !dir.contains('\\')
+                            && dir != "."
+                            && dir != ".." =>
+                    {
+                        library.join("steamapps/common").join(dir)
+                    }
+                    _ => PathBuf::new(),
+                };
+                let store_installed = !install_dir.as_os_str().is_empty() && install_dir.is_dir();
                 games.push(json!({
                     "name": name,
                     "platform": "PC",
@@ -183,7 +206,7 @@ pub fn import_steam(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Value>
                     "launch": command,
                     "steam_app_id": app_id,
                     "install_dir": install_dir.to_string_lossy(),
-                    "store_installed": install_dir.is_dir(),
+                    "store_installed": store_installed,
                     "store_catalog": false,
                 }));
             }
@@ -411,11 +434,42 @@ pub fn lutris_command() -> Result<(Vec<String>, Option<String>), ApiError> {
     ))
 }
 
+/// Decode the first JSON array/object in *text*, skipping log noise.
+///
+/// `find('[')` matched a bracketed log prefix such as `[INFO] Starting Lutris`
+/// before the payload, so the slice started mid-log and failed to parse.
+/// Scanning for the first position that actually decodes skips those prefixes
+/// without guessing at the log format.
+fn parse_json_in(text: &str) -> Option<Value> {
+    for (index, ch) in text.char_indices() {
+        if ch != '[' && ch != '{' {
+            continue;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&text[index..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && (value.is_array() || value.is_object())
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Hard cap on how long `lutris --list-games --json` may run, and how much it may print.
+const LUTRIS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LUTRIS_LIST_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn load_lutris_records(
     command: &[String],
     installed_only: bool,
 ) -> Result<Vec<Value>, ApiError> {
-    let mut cmd = Command::new(&command[0]);
+    // `command[0]` used to panic when Lutris was not resolvable.
+    let Some(binary) = command.first().filter(|_| !command.is_empty()) else {
+        return Err(ApiError::not_found(
+            "Lutris or the Lutris Flatpak is required to import Lutris games.",
+        ));
+    };
+    let mut cmd = Command::new(binary);
     for arg in &command[1..] {
         cmd.arg(arg);
     }
@@ -424,21 +478,19 @@ pub fn load_lutris_records(
         cmd.arg("--installed");
     }
     cmd.arg("--json");
-    let output = cmd
-        .output()
-        .map_err(|e| ApiError::bad_request(format!("Could not run Lutris: {e}")))?;
+    // A hung `lutris` used to block the request worker forever: bound both time and the
+    // captured output (Python uses `timeout=30`).
+    let output =
+        openbox_platform::run_command_timeout(cmd, LUTRIS_LIST_TIMEOUT, LUTRIS_LIST_MAX_BYTES)
+            .map_err(|e| ApiError::bad_request(format!("Could not run Lutris: {e}")))?;
     if !output.status.success() {
         return Err(ApiError::bad_request(
             "Lutris returned an invalid game list.",
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let slice = match (text.find('['), text.rfind(']')) {
-        (Some(s), Some(e)) if e > s => &text[s..=e],
-        _ => text.as_str(),
-    };
-    let parsed: Value = serde_json::from_str(slice)
-        .map_err(|_| ApiError::bad_request("Lutris returned an invalid game list."))?;
+    let parsed: Value = parse_json_in(&text)
+        .ok_or_else(|| ApiError::bad_request("Lutris returned an invalid game list."))?;
     match parsed {
         Value::Array(arr) => Ok(arr),
         Value::Object(obj) => obj
@@ -474,6 +526,11 @@ fn lutris_cover_path(home: &Path, slug: &str) -> String {
     if slug.is_empty() {
         return String::new();
     }
+    // `slug` comes straight out of Lutris JSON: `../..` or a separator would have joined
+    // onto `coverart/` and probed files outside it.
+    let Ok(slug) = safe_filename_component(slug, "slug") else {
+        return String::new();
+    };
     for base in [
         home.join(".local/share/lutris/coverart"),
         home.join(".var/app/net.lutris.Lutris/data/lutris/coverart"),
@@ -575,4 +632,149 @@ pub fn import_lutris(home: Option<&Path>) -> Result<Vec<Value>, ApiError> {
         games.push(game);
     }
     Ok(games)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_manifest(steamapps: &Path, file_name: &str, body: &str) {
+        fs::create_dir_all(steamapps).unwrap();
+        fs::write(steamapps.join(file_name), body).unwrap();
+    }
+
+    // RH-157: an `.acf` with an empty `installdir` used to resolve to
+    // `steamapps/common` itself — which is a directory — so the game was marked
+    // installed with the whole Steam library as its install path.
+    #[test]
+    fn steam_manifest_without_installdir_is_not_installed() {
+        let home = tempdir().unwrap();
+        let root = home.path().join(".local/share/Steam");
+        let steamapps = root.join("steamapps");
+        fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        write_manifest(
+            &steamapps,
+            "appmanifest_42.acf",
+            "\"AppState\"\n{\n\"appid\" \"42\"\n\"name\" \"No Install Dir\"\n}\n",
+        );
+        write_manifest(
+            &steamapps,
+            "appmanifest_43.acf",
+            "\"AppState\"\n{\n\"appid\" \"43\"\n\"name\" \"Empty Install Dir\"\n\"installdir\" \"\"\n}\n",
+        );
+
+        let mut errors = Vec::new();
+        let games = import_steam(Some(home.path()), &mut errors);
+        assert_eq!(games.len(), 2, "{games:?}");
+        for game in &games {
+            assert_eq!(game["store_installed"], json!(false), "{game}");
+            assert_eq!(game["install_dir"], json!(""), "{game}");
+        }
+    }
+
+    #[test]
+    fn steam_manifest_installdir_is_joined_and_checked() {
+        let home = tempdir().unwrap();
+        let root = home.path().join(".local/share/Steam");
+        let steamapps = root.join("steamapps");
+        fs::create_dir_all(root.join("steamapps/common/RealGame")).unwrap();
+        write_manifest(
+            &steamapps,
+            "appmanifest_44.acf",
+            "\"AppState\"\n{\n\"appid\" \"44\"\n\"name\" \"Real Game\"\n\"installdir\" \"RealGame\"\n}\n",
+        );
+
+        let games = import_steam(Some(home.path()), &mut Vec::new());
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0]["steam_app_id"], json!("44"));
+        assert_eq!(games[0]["store_installed"], json!(true), "{:?}", games[0]);
+        assert_eq!(
+            games[0]["install_dir"],
+            json!(root.join("steamapps/common/RealGame").to_string_lossy())
+        );
+    }
+
+    // RH-157: a malformed `appid` must not reach `steam -applaunch <id>`.
+    #[test]
+    fn steam_manifest_rejects_non_numeric_app_ids() {
+        let home = tempdir().unwrap();
+        let steamapps = home.path().join(".local/share/Steam/steamapps");
+        fs::create_dir_all(&steamapps).unwrap();
+        for (file, appid) in [
+            ("appmanifest_a.acf", "-applaunch 99"),
+            ("appmanifest_b.acf", "12 34"),
+            ("appmanifest_c.acf", "abc"),
+            ("appmanifest_d.acf", "12345678901234"),
+        ] {
+            write_manifest(
+                &steamapps,
+                file,
+                &format!("\"AppState\"\n{{\n\"appid\" \"{appid}\"\n\"name\" \"Bad\"\n}}\n"),
+            );
+        }
+        let games = import_steam(Some(home.path()), &mut Vec::new());
+        assert!(games.is_empty(), "{games:?}");
+    }
+
+    // RH-157: `installdir` must not escape `steamapps/common`.
+    #[test]
+    fn steam_manifest_rejects_traversing_installdir() {
+        let home = tempdir().unwrap();
+        let steamapps = home.path().join(".local/share/Steam/steamapps");
+        fs::create_dir_all(&steamapps).unwrap();
+        for (file, appid, dir) in [
+            ("appmanifest_e.acf", "51", "../escape"),
+            ("appmanifest_f.acf", "52", ".."),
+            ("appmanifest_g.acf", "53", "."),
+        ] {
+            write_manifest(
+                &steamapps,
+                file,
+                &format!(
+                    "\"AppState\"\n{{\n\"appid\" \"{appid}\"\n\"name\" \"Traversal {appid}\"\n\"installdir\" \"{dir}\"\n}}\n"
+                ),
+            );
+        }
+        // The games still import, but with no trusted install path.
+        let games = import_steam(Some(home.path()), &mut Vec::new());
+        assert_eq!(games.len(), 3, "{games:?}");
+        for game in &games {
+            assert_eq!(game["install_dir"], json!(""), "{game}");
+            assert_eq!(game["store_installed"], json!(false), "{game}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lutris_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_lutris_command_is_an_error_not_a_panic() {
+        // RH-151: `command[0]` panicked when Lutris could not be resolved.
+        let err = load_lutris_records(&[], false).expect_err("must be an error");
+        assert_eq!(err.status, 404);
+    }
+
+    #[test]
+    fn log_prefixes_before_the_json_payload_are_skipped() {
+        let parsed = parse_json_in("[WARNING] Starting Lutris\n[{\"id\": 1, \"name\": \"Game\"}]")
+            .expect("payload");
+        assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+        assert!(parse_json_in("[WARNING] no payload here").is_none());
+    }
+
+    #[test]
+    fn a_lutris_slug_cannot_escape_the_coverart_directory() {
+        // RH-151: the untrusted `slug` was joined straight onto `coverart/`.
+        let home = tempfile::tempdir().expect("home");
+        let coverart = home.path().join(".local/share/lutris/coverart");
+        fs::create_dir_all(&coverart).expect("dirs");
+        fs::write(coverart.join("real.png"), b"PNG").expect("cover");
+        assert!(lutris_cover_path(home.path(), "real").ends_with("real.png"));
+        assert_eq!(lutris_cover_path(home.path(), "../secrets"), "");
+        assert_eq!(lutris_cover_path(home.path(), ".."), "");
+        assert_eq!(lutris_cover_path(home.path(), "a/b"), "");
+    }
 }

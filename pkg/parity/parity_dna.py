@@ -532,6 +532,23 @@ def _validate_lexicon() -> None:
 _validate_lexicon()
 
 
+def concept_keys(terms: list[str]) -> list[str]:
+    """Candidate concept keys: the unigrams plus adjacent bigrams/trigrams joined by ``-``.
+
+    ``_WORD_RE`` splits on ``-``, so a hyphenated ``CONCEPTS`` key such as
+    ``"open-world"`` or ``"souls-like"`` can never arrive from :func:`tokenize`
+    as one token. Without rejoining adjacent tokens every hyphenated key in the
+    lexicon is unreachable.
+    """
+    keys = list(terms)
+    for width in (2, 3):
+        if len(terms) < width:
+            break
+        for start in range(len(terms) - width + 1):
+            keys.append("-".join(terms[start : start + width]))
+    return keys
+
+
 def expand_concepts(terms: list[str], locale: str = "en") -> tuple[dict[str, float], list[str]]:
     """Expand query terms through the concept lexicon (query-side, OR-ed).
 
@@ -541,14 +558,20 @@ def expand_concepts(terms: list[str], locale: str = "en") -> tuple[dict[str, flo
     overlay = CONCEPT_OVERLAYS.get((locale or "en")[:2].lower(), {})
     extra: dict[str, float] = {}
     chips: list[str] = []
-    for term in terms:
+    for term in concept_keys(terms):
         expansions = CONCEPTS.get(term) or overlay.get(term)
         if not expansions:
             continue
         for expansion in expansions:
             if expansion == term:
                 continue
-            extra[expansion] = max(extra.get(expansion, 0.0), CONCEPT_WEIGHT)
+            # Expansion targets are frequently hyphenated too ("slow-paced",
+            # "survival-horror"). The index only holds ``tokenize`` output, so a
+            # weight keyed on the raw hyphenated target lands on a term with no
+            # posting list. Split it the way the index was built.
+            pieces = tokenize(expansion, locale) or [expansion]
+            for piece in pieces:
+                extra[piece] = max(extra.get(piece, 0.0), CONCEPT_WEIGHT)
         chips.append(f"{term} → {expansions[1] if len(expansions) > 1 else expansions[0]}")
     return extra, chips
 
@@ -873,7 +896,16 @@ def similarity_search(
         cosine[doc_id] = max(0.0, _sparse_cosine(anchor_nonzero, _cached_hashed(index, doc_id, entry)))
     max_cosine = max(cosine.values())
     max_bm25 = max(bm25.values())
-    blended = [(doc_id, 0.5 * (cosine[doc_id] / max_cosine) + 0.5 * (bm25[doc_id] / max_bm25)) for doc_id in candidates]
+    # Both denominators are 0.0 when no candidate shares a term with the anchor;
+    # Rust already guards this and returned [], Python raised ZeroDivisionError.
+    blended = [
+        (
+            doc_id,
+            0.5 * (cosine[doc_id] / max_cosine if max_cosine > 0.0 else 0.0)
+            + 0.5 * (bm25[doc_id] / max_bm25 if max_bm25 > 0.0 else 0.0),
+        )
+        for doc_id in candidates
+    ]
     blended = [(doc_id, score) for doc_id, score in blended if score > 0.0]
     blended.sort(key=lambda item: (-item[1], item[0]))
     return blended
@@ -962,7 +994,9 @@ def _ttb_chip(game: dict[str, Any]) -> "str | None":
         hours = float(game.get("time_to_beat_hours") or 0)
     except (TypeError, ValueError):
         return None
-    if hours <= 0:
+    # "nan"/"inf" pass ``hours <= 0`` (every comparison with NaN is false) and
+    # rendered "~nanh to beat" / "~infh to beat".
+    if not math.isfinite(hours) or hours <= 0:
         return None
     if hours < 1:
         return f"~{int(hours * 60)}m to beat"
@@ -1099,12 +1133,22 @@ def parse_dna_query(
 
     by_id = {doc_id_for(game): game for game in games if isinstance(game, dict)}
     replay = "replay" in tokenize(text, locale)
-    results = []
-    for doc_id, score in scored[: max(1, limit)]:
+    # ``taste_boost`` scales a score by up to 2.1875x, so it has to happen
+    # *before* the ``limit`` slice: truncating first dropped highly rated games
+    # ranked just past ``limit`` before they ever received their boost, and left
+    # the emitted list out of score order.
+    ranked = []
+    for doc_id, score in scored:
         game = by_id.get(doc_id)
         if game is None:
             continue
         boosted, taste_chips = taste_boost(game, score, replay=replay)
+        ranked.append((doc_id, boosted, taste_chips))
+    ranked.sort(key=lambda row: (-row[1], row[0]))
+
+    results = []
+    for doc_id, boosted, taste_chips in ranked[: max(1, limit)]:
+        game = by_id[doc_id]
         chips = list(why.get(doc_id, [])) + taste_chips
         ttb_chip = _ttb_chip(game)
         if ttb_chip:

@@ -263,6 +263,10 @@ async function postDecisions(items) {
   });
 }
 
+// parity_launch_doctor.py rejects more than 200 identities per request, so a
+// library larger than that used to fail the whole readiness step.
+const PREFLIGHT_BATCH_LIMIT = 200;
+
 async function runPreflightBatch(candidates) {
   const items = candidates.map(item => {
     const emulator = state.emulatorChoices.get(item.candidate_id) || {};
@@ -273,18 +277,43 @@ async function runPreflightBatch(candidates) {
         candidate_id: item.candidate_id,
         preview_id: state.previewId,
         path,
-        platform: item.detected_platform,
+        // FE-90: Step 4 lets the user disambiguate the platform of a shared disc
+        // image. The preflight ignored that pick and checked `detected_platform`,
+        // so the readiness row described a different platform than the import.
+        platform: state.decisions.get(item.candidate_id)?.platform || item.detected_platform,
         emulator_id: emulator.emulator_id ?? item.selected_emulator_id ?? null,
         adapter_id: emulator.adapter_id ?? item.selected_adapter_id ?? null,
         archive_member: null,
       },
     };
   });
-  state.preflight = await api('/api/v2/launch/preflight/batch', {
-    method: 'POST',
-    body: JSON.stringify({items, fail_on_blocked: false}),
-  });
-  return state.preflight;
+  const merged = { totals: { ready: 0, warning: 0, blocked: 0 }, by_platform: [], results: [] };
+  if (!items.length) {
+    state.preflight = merged;
+    return merged;
+  }
+  const platforms = new Map();
+  for (let start = 0; start < items.length; start += PREFLIGHT_BATCH_LIMIT) {
+    const chunk = await api('/api/v2/launch/preflight/batch', {
+      method: 'POST',
+      body: JSON.stringify({ items: items.slice(start, start + PREFLIGHT_BATCH_LIMIT), fail_on_blocked: false }),
+    });
+    for (const [key, value] of Object.entries(chunk?.totals || {})) {
+      merged.totals[key] = (Number(merged.totals[key]) || 0) + (Number(value) || 0);
+    }
+    // Rust answers `by_platform` as an object and Python as an array; the
+    // normalizer accepts both, and the merged answer is always an array.
+    for (const row of byPlatformRows(chunk)) {
+      const entry = platforms.get(row.platform) || { platform: row.platform, ready: 0, total: 0 };
+      entry.ready += row.ready;
+      entry.total += row.total;
+      platforms.set(row.platform, entry);
+    }
+    merged.results.push(...(Array.isArray(chunk?.results) ? chunk.results : []));
+  }
+  merged.by_platform = [...platforms.values()];
+  state.preflight = merged;
+  return merged;
 }
 
 function selectedImportCandidates() {
@@ -407,8 +436,11 @@ function renderPreview() {
     ? `<p class="setup-progress-copy">Found ${doc.scanned_entries} games${counts.ambiguities ? ` — ${counts.ambiguities} need your pick` : ''}${counts.unsupported ? ` · ${counts.unsupported} unsupported` : ''}</p>`
     : '';
   const rows = state.previewItems.map(item => {
-    const chips = (item.emulator_choices || []).filter(c => c.flatpak_app_id).map(choice => `
-      <button type="button" class="setup-install-chip" data-install-chip="${escapeHtml(choice.flatpak_app_id)}" data-candidate-id="${escapeHtml(item.candidate_id)}" data-adapter-id="${escapeHtml(choice.adapter_id)}" data-emulator-id="${escapeHtml(choice.emulator_id)}">Install ${escapeHtml(choice.label || choice.adapter_id)} →</button>
+    const chips = (item.emulator_choices || [])
+      .map((choice, index) => ({ choice, index }))
+      .filter(({ choice }) => choice.flatpak_app_id)
+      .map(({ choice, index }) => `
+      <button type="button" class="setup-install-chip" data-install-chip="${escapeHtml(choice.flatpak_app_id)}" data-candidate-id="${escapeHtml(item.candidate_id)}" data-choice-index="${index}" data-adapter-id="${escapeHtml(choice.adapter_id)}" data-emulator-id="${escapeHtml(choice.emulator_id)}">Install ${escapeHtml(choice.label || choice.adapter_id)} →</button>
     `).join('');
     return renderPreviewRow(item) + (chips ? `<div class="setup-preview-chips">${chips}</div>` : '');
   }).join('');
@@ -498,8 +530,10 @@ function renderReadiness() {
     }).join('');
     const flatpakChoice = (item?.emulator_choices || []).find(c => c.flatpak_app_id);
     const installSelected = state.emulatorChoices.get(result.candidate_id)?.launch_setup === 'install_flatpak';
+    // FE-90: the chip was bound to `adapter:N`, so "Install <emulator>" only ever
+    // selected an adapter — the Flatpak install behind `install_flatpak` never ran.
     const recommendChips = (item?.emulator_choices || []).map((choice, index) => `
-      <button type="button" class="setup-emulator-chip" data-emulator-chip="${escapeHtml(choice.adapter_id)}" data-candidate-id="${escapeHtml(result.candidate_id || '')}" data-choice-index="${index}">Install ${escapeHtml(choice.label || choice.adapter_id)}</button>
+      <button type="button" class="setup-emulator-chip" data-emulator-chip="${escapeHtml(choice.adapter_id)}" data-candidate-id="${escapeHtml(result.candidate_id || '')}" data-choice-index="${index}" data-launch-setup="${choice.flatpak_app_id ? 'install_flatpak' : 'adapter'}">Install ${escapeHtml(choice.label || choice.adapter_id)}</button>
     `).join('');
     return `
       <article class="setup-readiness-row" data-candidate-id="${escapeHtml(result.candidate_id || '')}" data-preflight-status="${escapeHtml(result.status || '')}">
@@ -694,10 +728,16 @@ function bindPanelEvents() {
     select.onchange = () => applyEmulatorChoice(select.dataset.candidateId, select.value);
   });
   document.querySelectorAll('[data-install-chip]').forEach(btn => {
-    btn.onclick = () => applyEmulatorChoice(btn.dataset.candidateId, `adapter:${[...(state.previewItems.find(i => i.candidate_id === btn.dataset.candidateId)?.emulator_choices || [])].findIndex(c => c.adapter_id === btn.dataset.adapterId)}`);
+    // FE-90: this chip is only rendered for a Flatpak-capable choice, but the
+    // handler selected the adapter — the install it promises never ran.
+    btn.onclick = () => applyEmulatorChoice(btn.dataset.candidateId, 'install_flatpak', Number(btn.dataset.choiceIndex));
   });
   document.querySelectorAll('[data-emulator-chip]').forEach(btn => {
-    btn.onclick = () => applyEmulatorChoice(btn.dataset.candidateId, `adapter:${btn.dataset.choiceIndex}`);
+    // FE-90: same for the readiness chips — a Flatpak-capable choice installs.
+    btn.onclick = () => {
+      const index = Number(btn.dataset.choiceIndex);
+      applyEmulatorChoice(btn.dataset.candidateId, btn.dataset.launchSetup === 'install_flatpak' ? 'install_flatpak' : `adapter:${index}`, index);
+    };
   });
   const metadataSync = $('setupMetadataSync');
   if (metadataSync) metadataSync.onchange = () => { state.options.metadata_sync = metadataSync.checked; };
@@ -801,7 +841,7 @@ async function addSource(type) {
   pushSource({type, id: type, label: def.label});
 }
 
-async function applyEmulatorChoice(candidateId, value) {
+async function applyEmulatorChoice(candidateId, value, choiceIndex = null) {
   const item = state.previewItems.find(row => row.candidate_id === candidateId);
   if (!item) return;
   if (!value) {
@@ -813,7 +853,11 @@ async function applyEmulatorChoice(candidateId, value) {
   } else if (value === 'incomplete') {
     state.emulatorChoices.set(candidateId, {emulator_id: null, adapter_id: null, launch_setup: 'incomplete'});
   } else if (value === 'install_flatpak') {
-    const choice = (item.emulator_choices || []).find(c => c.flatpak_app_id);
+    // FE-90: a chip names the choice it stands for; falling back to the first
+    // Flatpak-capable one installed the wrong emulator when a candidate had two.
+    const choices = item.emulator_choices || [];
+    const choice = (Number.isInteger(choiceIndex) ? choices[choiceIndex] : null)
+      || choices.find(c => c.flatpak_app_id);
     state.emulatorChoices.set(candidateId, {
       emulator_id: choice?.emulator_id ?? null,
       adapter_id: choice?.adapter_id ?? null,
@@ -838,22 +882,33 @@ async function applyEmulatorChoice(candidateId, value) {
   // on to commit a choice the user had effectively discarded -- or kept showing
   // a decision that had already been recorded. A failed commit must leave the
   // local choice visible and tell the user, not vanish.
-  try {
-    await postDecisions([{
-      candidate_id: candidateId,
-      action: state.decisions.get(candidateId)?.action || item.intended_action || 'import',
-      emulator_id: state.emulatorChoices.get(candidateId)?.emulator_id ?? null,
-      adapter_id: state.emulatorChoices.get(candidateId)?.adapter_id ?? null,
-      launch_setup: state.emulatorChoices.get(candidateId)?.launch_setup ?? null,
-    }]);
-  } catch (error) {
-    state.emulatorChoices.delete(candidateId);
-    notify('warning', t('notify.setup.emulator_choice_failed', {message: error.message}));
-    renderPanel();
-    return;
+  const action = state.decisions.get(candidateId)?.action || item.intended_action || 'import';
+  // FE-90: `review` is a client-side holding state, not a server decision — the
+  // endpoint answered 400 for it, so picking an emulator on an ambiguous row
+  // rolled the choice back. Keep the choice and commit it once the user resolves
+  // the ambiguity.
+  if (action !== 'review') {
+    try {
+      await postDecisions([{
+        candidate_id: candidateId,
+        action,
+        emulator_id: state.emulatorChoices.get(candidateId)?.emulator_id ?? null,
+        adapter_id: state.emulatorChoices.get(candidateId)?.adapter_id ?? null,
+        launch_setup: state.emulatorChoices.get(candidateId)?.launch_setup ?? null,
+      }]);
+    } catch (error) {
+      state.emulatorChoices.delete(candidateId);
+      notify('warning', t('notify.setup.emulator_choice_failed', {message: error.message}));
+      renderPanel();
+      return;
+    }
   }
   try {
-    await runPreflightBatch(selectedImportCandidates());
+    const batch = selectedImportCandidates();
+    // A candidate still under review is not part of the import yet, but its
+    // readiness row should still answer the emulator the user just picked.
+    if (!batch.includes(item)) batch.push(item);
+    await runPreflightBatch(batch);
   } catch (error) {
     notify('warning', t('notify.setup.preflight_failed', {message: error.message}));
   }

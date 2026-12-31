@@ -101,6 +101,47 @@ class ClipRouteTests(unittest.TestCase):
                 clips.capture_clip(Handler(), {"game_id": "g1"})
         self.assertEqual(raised.exception.code, "CLIP_UNAVAILABLE")
 
+    def test_a_failed_write_does_not_orphan_the_copied_clip(self):
+        handler = Handler()
+        fresh = self.media / "fresh.mp4"
+        fresh.write_bytes(b"fresh")
+
+        with mock.patch.object(clips, "load_state_view", return_value=self.state), mock.patch.object(
+            clips, "replay_enabled", return_value=True
+        ), mock.patch.object(
+            clips, "save_replay_buffer", return_value={"responseData": {"savedFilename": "/tmp/replay.mp4"}}
+        ), mock.patch.object(
+            clips, "_copy_clip", return_value=str(fresh)
+        ), mock.patch.object(
+            clips, "transact_state", side_effect=OSError("state store is read-only")
+        ), mock.patch.object(clips, "bump_media_epoch"):
+            with self.assertRaises(OSError):
+                clips.capture_clip(handler, {"game_id": "g1"})
+        self.assertFalse(fresh.exists(), "the copy must not survive a failed write")
+
+    def test_a_recorded_clip_is_never_deleted_after_a_post_commit_failure(self):
+        handler = Handler()
+        recorded = self.media / "recorded.mp4"
+        recorded.write_bytes(b"recorded")
+        self.state["games"][0]["clips"] = [{"path": str(recorded), "clip_id": "clip-1"}]
+
+        def commit_then_fail(callback):
+            callback(self.state)
+            raise OSError("cache invalidation failed")
+
+        with mock.patch.object(clips, "load_state_view", return_value=self.state), mock.patch.object(
+            clips, "replay_enabled", return_value=True
+        ), mock.patch.object(
+            clips, "save_replay_buffer", return_value={"responseData": {"savedFilename": "/tmp/replay.mp4"}}
+        ), mock.patch.object(
+            clips, "_copy_clip", return_value=str(recorded)
+        ), mock.patch.object(
+            clips, "transact_state", side_effect=commit_then_fail
+        ), mock.patch.object(clips, "bump_media_epoch"):
+            with self.assertRaises(OSError):
+                clips.capture_clip(handler, {"game_id": "g1"})
+        self.assertTrue(recorded.exists(), "a committed clip keeps its file")
+
     def test_list_and_reel_routes_return_bounded_public_data(self):
         self.state["games"][0]["clips"] = [{
             "path": str(self.clip_path),

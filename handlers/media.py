@@ -744,8 +744,12 @@ class MediaHandlers:
                 source = entries if isinstance(entries, list) else []
             else:
                 source = game_from_query(state, query).get(MEMORIES_FIELD) or []
+            # Index the same projection GET /api/v2/memories returns. The raw
+            # list keeps entries the projection drops (a deleted file, a
+            # non-dict row), so `index` addressed a different picture.
+            public = self._memories_public(source if isinstance(source, list) else [])
             index = int(query["index"][0])
-            entry = source[index]
+            entry = public[index]
             media = approved_media_path(entry.get("path"), must_exist=True)
             self._serve_media(media)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, FileNotFoundError):

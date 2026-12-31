@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
+use jiff::fmt::temporal::DateTimeParser;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
@@ -168,6 +169,11 @@ fn parse_ascii_4(b: &[u8]) -> Option<i64> {
     Some(hi * 100 + lo)
 }
 
+fn temporal_parser() -> &'static DateTimeParser {
+    static PARSER: DateTimeParser = DateTimeParser::new();
+    &PARSER
+}
+
 fn parse_date_ordinal(value: Option<&Value>) -> Option<i64> {
     let raw = value.and_then(Value::as_str)?.trim();
     if raw.is_empty() {
@@ -193,7 +199,14 @@ fn parse_date_ordinal(value: Option<&Value>) -> Option<i64> {
         }
     }
 
-    let d: Date = if let Ok(ts) = raw.parse::<Timestamp>() {
+    // Keep the wall clock the stamp itself declares. Converting an offset-aware
+    // value to UTC first would move e.g. `2026-01-01T22:30:00-05:00` into
+    // 2026-01-02 and shift co-play day buckets across midnight (RH-160).
+    // `parse_datetime` rejects a `Z` offset by design, so that case falls
+    // through to the `Timestamp` branch (which is already UTC).
+    let d: Date = if let Ok(dt) = temporal_parser().parse_datetime(raw) {
+        dt.date()
+    } else if let Ok(ts) = raw.parse::<Timestamp>() {
         jiff::tz::TimeZone::UTC.to_datetime(ts).date()
     } else if let Ok(dt) = raw.replace(' ', "T").parse::<DateTime>() {
         dt.date()
@@ -535,4 +548,24 @@ pub fn build_graph(
 ) -> Value {
     let graph = build_graph_typed(games, history, kinds, limit);
     serde_json::to_value(graph).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // RH-160: co-play day buckets must follow the stamp's own wall clock, not
+    // UTC, or an evening session in a negative offset lands on the next day.
+    #[test]
+    fn offset_dates_keep_their_local_day() {
+        let late = parse_date_ordinal(Some(&json!("2026-01-01T22:30:00-05:00"))).expect("ordinal");
+        let midnight =
+            parse_date_ordinal(Some(&json!("2026-01-02T00:00:00-05:00"))).expect("ordinal");
+        assert_eq!(late + 1, midnight);
+        assert_eq!(
+            late,
+            parse_date_ordinal(Some(&json!("2026-01-01"))).expect("plain date")
+        );
+    }
 }

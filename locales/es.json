@@ -222,6 +222,7 @@
     "limit": "Límite",
     "relayout": "Reorganizar",
     "empty": "Aún no hay conexiones — ejecuta una sincronización de metadatos primero.",
+    "no_kinds": "Elige al menos un tipo de conexión.",
     "kind_series": "Saga",
     "kind_developer": "Desarrollador",
     "kind_publisher": "Distribuidor",
@@ -1060,6 +1061,8 @@
     "memories_import_disabled": "Activa la importación de capturas y guarda los ajustes primero",
     "memories_import_running": "Importación de capturas en curso…",
     "memories_import_done": "{added} capturas importadas",
+    "memories_import_failed": "La importación de capturas falló",
+    "memories_import_cancelled": "Importación de capturas cancelada",
     "quick_resume_enabled": "Reanudación rápida: captura un estado al terminar la sesión",
     "moments_autocapture": "Capturar momentos automáticamente (primer arranque, logros, hitos)",
     "state_retention": "Estados de reanudación conservados por juego (1–20)",
@@ -1869,6 +1872,7 @@
     },
     "media": {
       "bulk_finished": "Descarga masiva de medios terminada",
+      "bulk_failed": "La descarga masiva de medios falló",
       "screenshot_saved": "Captura guardada en {path}",
       "select_platform_game": "Primero selecciona un juego con plataforma",
       "bezels_downloaded": "Marcos descargados en {path}"

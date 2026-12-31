@@ -27,7 +27,15 @@ MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
 
 
 class GameyfinError(ValueError):
-    pass
+    """A Gameyfin request failed.
+
+    ``status`` is the HTTP status when the failure came from one, so callers can
+    tell "the session is closed" (401/403) from a 500, a timeout or bad JSON.
+    """
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class GameyfinPasswordRequired(GameyfinError):
@@ -137,6 +145,59 @@ def _atomic_download(response, target):
         temporary.unlink(missing_ok=True)
 
 
+_RFC6266_EXTENDED_RE = re.compile(r"filename\*\s*=\s*(?P<value>[^;]+)", re.I)
+_RFC6266_PLAIN_RE = re.compile(r'filename\s*=\s*"?(?P<value>[^";]*)"?', re.I)
+
+
+def _error_detail(error):
+    """Bounded text of an HTTP error body, for a message.
+
+    ``error.read()`` pulled the whole body into memory before slicing it, and the
+    slice was the only thing keeping it small.
+    """
+    try:
+        raw = error.read(4096)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    return bytes(raw).decode("utf-8", errors="replace")[:400]
+
+
+def _download_filename(disposition, game_id):
+    """Pick a safe local filename from a ``Content-Disposition`` header.
+
+    ``filename*`` (RFC 6266) wins over the plain ``filename``, which it was
+    ignored in favour of. The decoded value is then reduced to a bare name and
+    validated: ``Path("..").name`` is still ``".."``, so the old
+    ``Path(filename).name`` accepted a traversal segment and only failed later,
+    in ``os.replace``, after downloading up to 4 GB. Backslashes, control
+    characters, separator segments and empty names all fall back instead.
+    """
+    fallback = f"gameyfin-{game_id}.bin"
+    raw = ""
+    extended = _RFC6266_EXTENDED_RE.search(disposition or "")
+    if extended:
+        value = extended.group("value").strip().strip('"')
+        # `filename*=UTF-8''name`: charset and language are optional.
+        parts = value.split("'", 2)
+        if len(parts) == 3:
+            value = parts[2]
+        raw = urllib.parse.unquote(value)
+    else:
+        plain = _RFC6266_PLAIN_RE.search(disposition or "")
+        if plain:
+            # Decoded too: `filename="%2e%2e"` is the traversal spelling that used
+            # to survive `Path(...).name` as "..".
+            raw = urllib.parse.unquote(plain.group("value"))
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or name in {".", ".."} or len(name) > 255:
+        return fallback
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in name):
+        return fallback
+    return name
+
+
 def normalize_base_url(url):
     value = str(url or "").strip().rstrip("/")
     if not value:
@@ -144,6 +205,11 @@ def normalize_base_url(url):
     if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
         value = "https://" + value
     scheme, host, _port = _origin(value)
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.query or parsed.fragment:
+        # Every request is `base_url + "/path"`, so a query or fragment on the base
+        # URL produced a malformed URL rather than the request the user meant.
+        raise GameyfinError("Gameyfin URL may not contain a query or fragment.")
     if scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"} and os.environ.get("OPENBOX_ALLOW_HTTP_GAMEYFIN") != "1":
         raise GameyfinError("Gameyfin must use HTTPS unless HTTP is explicitly allowed for this deployment.")
     return value
@@ -156,6 +222,18 @@ def _storefront_enabled(value):
     return bool(value)
 
 
+def _auto_import_flag(value):
+    """Read ``storefront_auto_import["gameyfin"]`` from any stored shape.
+
+    The setting is written by several paths and can be ``None`` or a plain string
+    on an old profile; ``.get`` on those raised ``AttributeError`` and took the
+    whole settings read down with it.
+    """
+    if not isinstance(value, dict):
+        return False
+    return _storefront_enabled(value.get("gameyfin"))
+
+
 def gameyfin_settings(settings):
     settings = settings or {}
     return {
@@ -164,7 +242,7 @@ def gameyfin_settings(settings):
         "password": str(settings.get("gameyfin_password", "")),
         "install_dir": str(settings.get("gameyfin_install_dir", "")).strip(),
         "provider": str(settings.get("gameyfin_provider", "")).strip() or DEFAULT_PROVIDER,
-        "auto_import": _storefront_enabled(settings.get("storefront_auto_import", {}).get("gameyfin")),
+        "auto_import": _auto_import_flag(settings.get("storefront_auto_import")),
     }
 
 
@@ -257,8 +335,10 @@ class GameyfinClient:
         try:
             response = self.opener.open(request, timeout=60)
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:400]
-            raise GameyfinError(f"Gameyfin request failed ({error.code}): {detail or error.reason}") from error
+            detail = _error_detail(error)
+            raise GameyfinError(
+                f"Gameyfin request failed ({error.code}): {detail or error.reason}", status=error.code
+            ) from error
         except urllib.error.URLError as error:
             raise GameyfinError(f"Could not reach Gameyfin: {error.reason}") from error
         final_url = response.geturl() if callable(getattr(response, "geturl", None)) else url
@@ -271,11 +351,16 @@ class GameyfinClient:
             return response
         with response:
             content_type = response.headers.get("Content-Type", "")
-            payload = read_limited(response, 16 * 1024 * 1024)
+            try:
+                payload = read_limited(response, 16 * 1024 * 1024)
+            except ValueError as error:
+                # `read_limited` reports an oversized body as ValueError, which used
+                # to escape every `except GameyfinError` around the client.
+                raise GameyfinError(str(error)) from error
         if "json" in content_type or payload[:1] in (b"{", b"["):
             try:
                 return json.loads(payload.decode() or "null")
-            except json.JSONDecodeError as error:
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise GameyfinError("Gameyfin returned invalid JSON.") from error
         return payload.decode(errors="replace")
 
@@ -308,10 +393,12 @@ class GameyfinClient:
         path = f"/connect/{endpoint}/{method}"
         try:
             return self.request("POST", path, data=payload if payload is not None else {})
-        except GameyfinError:
-            if self.username and not self._logged_in:
+        except GameyfinError as error:
+            # Retry once after a forced login, and only when the *session* is what
+            # failed: an anonymous client has nothing to log in with, and retrying
+            # a 500, a timeout or invalid JSON just repeated the failing request.
+            if not self.username or error.status not in {401, 403}:
                 raise
-            # Retry once after forced login when anonymous access is closed.
             self._logged_in = False
             self.login()
             return self.request("POST", path, data=payload if payload is not None else {})
@@ -348,18 +435,17 @@ class GameyfinClient:
         try:
             response = self.opener.open(request, timeout=60)
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:400]
-            raise GameyfinError(f"Gameyfin request failed ({error.code}): {detail or error.reason}") from error
+            detail = _error_detail(error)
+            raise GameyfinError(
+                f"Gameyfin request failed ({error.code}): {detail or error.reason}", status=error.code
+            ) from error
         except urllib.error.URLError as error:
             raise GameyfinError(f"Could not reach Gameyfin: {error.reason}") from error
         final_url = response.geturl() if callable(getattr(response, "geturl", None)) else url
         if not _same_origin(self.base_url, final_url):
             response.close()
             raise GameyfinError("Gameyfin download came from an unexpected origin.")
-        disposition = response.headers.get("Content-Disposition", "")
-        match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disposition, re.I)
-        filename = urllib.parse.unquote(match.group(1)) if match else f"gameyfin-{game_id}.bin"
-        filename = Path(filename).name or f"gameyfin-{game_id}.bin"
+        filename = _download_filename(response.headers.get("Content-Disposition", ""), game_id)
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=True)
         target = destination / filename
@@ -432,7 +518,10 @@ def game_from_gameyfin(record, install_root, provider=""):
     platforms = record.get("platforms") or []
     platform = platform_from_gameyfin(platforms)
     folder = _contained_install_path(root, root / f"{_slug(title)[:120].strip('-') or 'game'}-{game_id}")
-    installed = folder.exists() and any(folder.iterdir()) if folder.is_dir() else folder.is_file()
+    try:
+        installed = folder.exists() and any(folder.iterdir()) if folder.is_dir() else folder.is_file()
+    except OSError as error:
+        raise GameyfinError(f"Could not inspect Gameyfin install folder: {folder}") from error
     path = str(folder)
     cover = ""
     cover_info = record.get("cover") or {}
@@ -528,13 +617,13 @@ def install_gameyfin_game(settings, game_id, client=None):
     entry = game_from_gameyfin(record, install_root, provider)
     destination = _contained_install_path(install_root, entry["install_dir"])
     previous = _contained_install_path(install_root, destination.with_name(f".{destination.name}.openbox-previous"))
+    # `mkdtemp` already created the directory with 0o700. Deleting it and
+    # re-creating it with `mkdir` under the default umask weakened those
+    # permissions and left a window where another process could claim the name.
     staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.openbox-", dir=install_root))
     _contained_install_path(install_root, staging)
-    if staging.exists():
-        shutil.rmtree(staging) if staging.is_dir() else staging.unlink()
     if previous.exists():
         shutil.rmtree(previous) if previous.is_dir() else previous.unlink()
-    staging.mkdir(parents=True, exist_ok=True)
     try:
         downloaded = client.download_game(game_id, provider, staging)
         downloaded = Path(downloaded).expanduser()

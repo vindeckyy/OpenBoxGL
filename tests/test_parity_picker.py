@@ -264,5 +264,43 @@ class ParityPickerTests(unittest.TestCase):
         self.assertNotEqual(picks[0]["reason_key"], "picker.reason.rated_backlog")
 
 
+from pkg.parity import parity_picker as picker  # noqa: E402
+
+
+class RegressionTests(unittest.TestCase):
+    """RH-172 regressions."""
+
+    def test_missing_local_rom_with_omitted_store_flag_is_excluded(self):
+        game = {"game_id": "rom", "name": "Cart Only", "path_exists": False,
+                "play_count": 0, "platform": "SNES"}
+        self.assertFalse(picker._path_usable(game))
+        criteria = {"mood": "any", "minutes": 0, "players": 1,
+                    "familiarity": "any", "limit": 5}
+        picked = picker.pick_games([game], [], criteria)
+        self.assertEqual(picked, [])
+
+        installed = dict(game, store_installed=True)
+        self.assertTrue(picker._path_usable(installed))
+
+    def test_retro_ignores_iso_release_dates_and_undated_games(self):
+        self.assertIsNone(picker._game_year({"year": None}))
+        self.assertIsNone(picker._game_year({"year": "not a year"}))
+        self.assertEqual(picker._game_year({"year": "2024-05-01"}), 2024)
+        self.assertEqual(picker._game_year({"year": 1994}), 1994)
+
+        games = [
+            {"game_id": "modern", "name": "Modern", "path_exists": True,
+             "play_count": 0, "year": "2024-05-01", "genre": "Platformer"},
+            {"game_id": "undated", "name": "Undated", "path_exists": True,
+             "play_count": 0, "genre": "Platformer"},
+            {"game_id": "retro", "name": "Retro", "path_exists": True,
+             "play_count": 0, "year": 1994, "genre": "Platformer"},
+        ]
+        criteria = {"mood": "retro", "minutes": 0, "players": 1,
+                    "familiarity": "any", "limit": 5}
+        picked = picker.pick_games(games, [], criteria)
+        self.assertEqual([g["game_id"] for g in picked], ["retro"])
+
+
 if __name__ == "__main__":
     unittest.main()

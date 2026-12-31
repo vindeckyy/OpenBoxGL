@@ -404,11 +404,23 @@ fn metadata_sha_path(destination: &Path) -> PathBuf {
         .join(METADATA_SHA_FILE)
 }
 
-fn expected_metadata_sha(checksum_file: &Path) -> String {
-    let pinned = DATABASE_SHA256.trim().to_ascii_lowercase();
-    if !pinned.is_empty() {
-        return pinned;
-    }
+/// Explicitly pinned digest for the metadata archive, when a build pins one.
+///
+/// This is deliberately *not* the digest of the previous download.
+/// `DATABASE_URL` points at LaunchBox's rolling archive, which they rebuild
+/// daily, so trusting the first download's digest turned `cache/metadata.sha256`
+/// into a permanent failure pin: every later sync re-downloaded ~100 MB three
+/// times and then reported "Metadata database checksum mismatch" until the user
+/// deleted the file by hand (RH-163).
+fn pinned_metadata_sha() -> String {
+    DATABASE_SHA256.trim().to_ascii_lowercase()
+}
+
+/// Digest of the archive the local database was last built from.
+///
+/// Informational only — it records what was synced and is never enforced as an
+/// invariant, because the upstream file legitimately changes (RH-163).
+fn last_synced_sha(checksum_file: &Path) -> String {
     fs::read_to_string(checksum_file)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default()
@@ -422,7 +434,10 @@ where
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let checksum_file = metadata_sha_path(destination);
-    let expected = expected_metadata_sha(&checksum_file);
+    // Only an explicit pin is an integrity requirement; the recorded digest of
+    // the previous sync is not (RH-163).
+    let pinned = pinned_metadata_sha();
+    let last_synced = last_synced_sha(&checksum_file);
     let mut last_checksum = String::new();
 
     for attempt in 0..MAX_SYNC_ATTEMPTS {
@@ -447,7 +462,7 @@ where
             }
         };
         progress("verify", size, size);
-        if !expected.is_empty() && digest != expected {
+        if !pinned.is_empty() && digest != pinned {
             let _ = fs::remove_file(&archive);
             last_checksum = digest;
             if attempt + 1 < MAX_SYNC_ATTEMPTS {
@@ -457,7 +472,7 @@ where
             }
             return Err("Metadata database checksum mismatch".to_owned());
         }
-        if expected.is_empty() {
+        if digest != last_synced {
             let _ = atomic_write_text(&checksum_file, &format!("{digest}\n"), 0o600);
         }
         progress("build", 0, size);
@@ -500,6 +515,13 @@ fn search_games_with_conn(
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let query = normalized(title);
+    // `normalized` keeps only ASCII `[a-z0-9]`, so a non-ASCII or
+    // punctuation-only title (`"マリオ"`, `"+++"`) normalizes to `""`. Running
+    // that through the query below would issue `LIKE '%%'` and return arbitrary
+    // rows from the whole database (RH-164).
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
     let like_q = format!("%{query}%");
     let lbdb_platform = platform_alias(platform);
     let mut stmt = conn
@@ -815,7 +837,17 @@ fn classify_game_match_with_conn(
     let platform = game.get("platform").and_then(Value::as_str).unwrap_or("");
     let game_id = game.get("game_id").and_then(Value::as_str).unwrap_or("");
     let rejected: HashSet<&str> = rejected_ids.iter().map(String::as_str).collect();
-    if title.is_empty() {
+    let query = normalized(title);
+    // A non-ASCII or punctuation-only title (`"マリオ"`, `"+++"`) survives
+    // `title.is_empty()` but normalizes to `""`, which would query
+    // `WHERE normalized = ''` and auto-match unrelated rows against each other
+    // (RH-164).
+    if title.is_empty() || query.is_empty() {
+        let reason = if title.is_empty() {
+            "empty title"
+        } else {
+            "title has no matchable characters"
+        };
         return Ok((
             "unmatched".to_owned(),
             Some(json!({
@@ -825,7 +857,7 @@ fn classify_game_match_with_conn(
                     "title_similarity": 0.0,
                     "token_overlap": 0.0,
                     "platform_exact": false,
-                    "reasons": ["empty title"],
+                    "reasons": [reason],
                 },
                 "current": current_snapshot(game),
                 "proposed": Value::Null,
@@ -835,7 +867,6 @@ fn classify_game_match_with_conn(
         ));
     }
 
-    let query = normalized(title);
     let mut stmt = conn
         .prepare("SELECT database_id, name, platform, normalized FROM games WHERE normalized = ?1")
         .map_err(|e| e.to_string())?;
@@ -1392,12 +1423,20 @@ where
             *counts.entry("already_matched".to_owned()).or_insert(0) += 1;
             continue;
         }
+        // Accept numeric ids too: `commit_staged_auto_matches` above compares
+        // both `Value::String` and `Value::Number`, so filtering on `as_str`
+        // alone let a rejected integer id through, staged it as an "auto" match
+        // and then had it dropped as `skipped_stale` at commit time (RH-165).
         let rejected: Vec<String> = game
             .get("rejected_launchbox_ids")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1750,7 +1789,6 @@ pub fn find_archive_manual(game: &Map<String, Value>, media_root: &Path) -> Opti
     if candidates.is_empty() {
         return None;
     }
-    candidates.truncate(8);
     candidates.sort_by(|a, b| {
         let rank = |p: &Path| {
             let name = p
@@ -1778,6 +1816,10 @@ pub fn find_archive_manual(game: &Map<String, Value>, media_root: &Path) -> Opti
         };
         rank(a).cmp(&rank(b))
     });
+    // Truncate *after* ranking: `collect_manual_files` walks `read_dir` in
+    // arbitrary order, so cutting to 8 first dropped `manual.pdf` whenever an
+    // archive shipped more than 8 text/PDF files (RH-166).
+    candidates.truncate(8);
     let chosen = &candidates[0];
     let suffix = chosen
         .extension()
@@ -2479,5 +2521,71 @@ mod tests {
         assert_eq!(res2["accepted"], json!(1));
         assert_eq!(res2["revision"], json!(3));
         assert_eq!(res2["undecided_counts"]["likely"], json!(0));
+    }
+
+    // RH-164: a title that normalizes to "" must not run `LIKE '%%'` over the
+    // whole database or auto-match unrelated rows.
+    #[test]
+    fn titles_without_matchable_characters_match_nothing() {
+        let dir = tempdir().unwrap();
+        let db = make_test_db(
+            dir.path(),
+            "<Game><DatabaseID>1</DatabaseID><Name>Super Mario World</Name>\
+             <Platform>Nintendo GameCube</Platform></Game>\
+             <Game><DatabaseID>2</DatabaseID><Name>+++</Name>\
+             <Platform>Nintendo GameCube</Platform></Game>",
+        );
+        // A non-ASCII title normalizes to "" and must return no rows.
+        let rows = search_games(&db, "マリオ", "Nintendo GameCube", 20).unwrap();
+        assert!(rows.is_empty(), "expected no rows, got {rows:?}");
+
+        let game = json!({"game_id": "g1", "name": "マリオ", "platform": "Nintendo GameCube"});
+        let (class, item, auto_id) =
+            classify_game_match_with_conn(&open_db(&db).unwrap(), &game, &[]).unwrap();
+        assert_eq!(class, "unmatched");
+        assert!(auto_id.is_none(), "must not auto-match: {auto_id:?}");
+        let reasons = item.unwrap()["score"]["reasons"].clone();
+        assert!(
+            reasons
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("matchable")),
+            "expected the matchable-characters reason, got {reasons}"
+        );
+
+        // A title with matchable characters still works.
+        let rows = search_games(&db, "Super Mario World", "Nintendo GameCube", 20).unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    // RH-165: `rejected_launchbox_ids` may hold JSON integers; the preview must
+    // skip them the same way `commit_staged_auto_matches` does.
+    #[test]
+    fn rejected_ids_accept_numbers_and_strings() {
+        let dir = tempdir().unwrap();
+        let db = make_test_db(
+            dir.path(),
+            "<Game><DatabaseID>7</DatabaseID><Name>Solo Game</Name>\
+             <Platform>Nintendo GameCube</Platform></Game>",
+        );
+        let conn = open_db(&db).unwrap();
+        let id = conn
+            .query_row("SELECT database_id FROM games LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let game = json!({"game_id": "g1", "name": "Solo Game", "platform": "Nintendo GameCube"});
+
+        // Not rejected -> auto match.
+        let (class, _, auto_id) = classify_game_match_with_conn(&conn, &game, &[]).unwrap();
+        assert_eq!(class, "auto");
+        assert_eq!(auto_id, Some(id.to_string()));
+
+        // Rejected as a string -> no auto match.
+        let (class, _, auto_id) =
+            classify_game_match_with_conn(&conn, &game, &[id.to_string()]).unwrap();
+        assert_eq!(class, "unmatched");
+        assert!(auto_id.is_none());
     }
 }

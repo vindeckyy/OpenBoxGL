@@ -374,5 +374,57 @@ class TestFaugus(unittest.TestCase):
                     os.environ["OPENBOX_DATA_DIR"] = prev
                 _reset_openbox_modules()
 
+    def test_faugus_import_names_survive_a_concurrent_write(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            prev = os.environ.get("OPENBOX_DATA_DIR")
+            os.environ["OPENBOX_DATA_DIR"] = tmp
+            try:
+                _reset_openbox_modules()
+                import handlers.faugus as faugus_handler
+                from openbox import save_state, load_state
+                from web_app import Handler
+
+                save_state({
+                    "games": [{"game_id": "faugus:game-1", "name": "Existing Game", "faugus_id": "game-1", "source": "Faugus"}],
+                    "profiles": {},
+                    "history": [],
+                    "settings": {},
+                    "playlists": [],
+                })
+                handler = object.__new__(Handler)
+                responses = []
+                handler.send_json = lambda status, payload: responses.append((status, payload))
+
+                candidates = [
+                    {"name": "Existing Game", "faugus_id": "game-1", "path": "/tmp/g1.exe"},
+                    {"name": "New Game A", "faugus_id": "game-2", "path": "/tmp/g2.exe"},
+                ]
+                real_merge = faugus_handler.merge_imported_games
+
+                def merge_after_another_writer(imported, identity_fn):
+                    # Someone else's import lands between our pre-count and the
+                    # merge, which is what made the positional slice return the
+                    # wrong names.
+                    state = load_state()
+                    state["games"].insert(0, {"game_id": "other", "name": "Someone Else"})
+                    save_state(state)
+                    return real_merge(imported, identity_fn)
+
+                with mock.patch("handlers.faugus.scan_faugus_games", return_value=candidates), \
+                     mock.patch.object(faugus_handler, "merge_imported_games", side_effect=merge_after_another_writer):
+                    handler._api_post_api_faugus_import({})
+                self.assertEqual(responses[-1][0], 200)
+                body = responses[-1][1]
+                self.assertEqual(body["added"], 1)
+                self.assertEqual(body["imported"], ["New Game A"])
+            finally:
+                if prev is None:
+                    os.environ.pop("OPENBOX_DATA_DIR", None)
+                else:
+                    os.environ["OPENBOX_DATA_DIR"] = prev
+                _reset_openbox_modules()
+
 if __name__ == "__main__":
     unittest.main()

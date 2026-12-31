@@ -611,7 +611,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_install_success_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.install_emulator", return_value={"Wii": "dolphin"}), \
              mock.patch("handlers.emulators.transact_state", side_effect=lambda fn: fn({"profiles": {}})):
             h._api_post_api_emulators_install({"app_id": "app_new"})
@@ -623,7 +623,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_install_error_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.install_emulator", side_effect=RuntimeError("Install failed")):
             h._api_post_api_emulators_install({"app_id": "app_err"})
         self.assertEqual(h.status, 202)
@@ -641,7 +641,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_install_all_success_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.install_all_emulators", return_value={"installed": ["emu1"]}):
             h._api_post_api_emulators_install_all({})
         self.assertEqual(h.status, 202)
@@ -651,7 +651,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_install_all_error_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.install_all_emulators", side_effect=OSError("network error")):
             h._api_post_api_emulators_install_all({})
         self.assertEqual(h.status, 202)
@@ -674,7 +674,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_update_success_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.update_emulator", return_value={"updated": True}):
             h._api_post_api_emulators_update({"app_id": "app1"})
         self.assertEqual(h.status, 202)
@@ -684,7 +684,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_update_error_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.update_emulator", side_effect=ValueError("update failed")):
             h._api_post_api_emulators_update({"app_id": "app1"})
         self.assertEqual(h.status, 202)
@@ -701,7 +701,7 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_update_all_success_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.update_all_emulators", return_value={"updated": ["app1"]}):
             h._api_post_api_emulators_update_all({})
         self.assertEqual(h.status, 202)
@@ -711,12 +711,69 @@ class TestEmulatorsHandlers(unittest.TestCase):
 
     def test_post_update_all_error_worker(self):
         h = DummyEmulatorHandler()
-        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn: fn()), \
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
              mock.patch("handlers.emulators.update_all_emulators", side_effect=ValueError("fail")):
             h._api_post_api_emulators_update_all({})
         self.assertEqual(h.status, 202)
         with PROCESS_LOCK:
             self.assertEqual(INSTALLS["__update_all__"]["state"], "error")
+
+    def test_submit_failure_releases_the_install_claim(self):
+        h = DummyEmulatorHandler()
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=RuntimeError("queue is full")):
+            with self.assertRaises(RuntimeError):
+                h._api_post_api_emulators_install({"app_id": "app_fail"})
+        with PROCESS_LOCK:
+            # The claim must not survive a submit that never queued a worker:
+            # otherwise every retry answered 200 "installing" forever.
+            self.assertNotIn("app_fail", INSTALLS)
+        h.status = None
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
+             mock.patch("handlers.emulators.install_emulator", return_value={"Wii": "dolphin"}), \
+             mock.patch("handlers.emulators.transact_state", side_effect=lambda fn: fn({"profiles": {}})):
+            h._api_post_api_emulators_install({"app_id": "app_fail"})
+        self.assertEqual(h.status, 202)
+        with PROCESS_LOCK:
+            self.assertEqual(INSTALLS["app_fail"]["state"], "done")
+
+    def test_reused_job_releases_the_install_claim(self):
+        h = DummyEmulatorHandler()
+        with PROCESS_LOCK:
+            INSTALLS["app_reuse"] = {"state": "done", "profiles": {}}
+
+        def reuse(name, worker, *, on_unscheduled=None, **_kw):
+            on_unscheduled()
+            return {"job_id": "existing", "name": name, "state": "running"}
+
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=reuse):
+            h._api_post_api_emulators_install({"app_id": "app_reuse"})
+        self.assertEqual(h.status, 202)
+        with PROCESS_LOCK:
+            # submit() reused a running job, so our worker never runs and the
+            # reservation must fall back to the previous terminal state.
+            self.assertEqual(INSTALLS["app_reuse"]["state"], "done")
+
+    def test_update_worker_settles_unexpected_errors(self):
+        h = DummyEmulatorHandler()
+        with mock.patch("handlers.emulators.JOB_MANAGER.submit", side_effect=lambda name, fn, **kw: fn()), \
+             mock.patch("handlers.emulators.update_emulator", side_effect=RuntimeError("flatpak exploded")):
+            h._api_post_api_emulators_update({"app_id": "app_boom"})
+        self.assertEqual(h.status, 202)
+        with PROCESS_LOCK:
+            self.assertEqual(INSTALLS["update:app_boom"]["state"], "error")
+            self.assertIn("flatpak exploded", INSTALLS["update:app_boom"]["error"])
+
+    def test_get_emulators_returns_a_snapshot(self):
+        h = DummyEmulatorHandler()
+        with PROCESS_LOCK:
+            INSTALLS["__all__"] = {"state": "installing"}
+            INSTALLS["__update_all__"] = {"state": "updating"}
+        with mock.patch("handlers.emulators.emulator_status", return_value=[]):
+            h._api_get_api_emulators(mock.Mock())
+        with PROCESS_LOCK:
+            INSTALLS["__all__"]["state"] = "done"
+        self.assertEqual(h.payload["install_all"], {"state": "installing"})
+        self.assertEqual(h.payload["update_all"], {"state": "updating"})
 
     def test_post_open_emulator(self):
         h = DummyEmulatorHandler()

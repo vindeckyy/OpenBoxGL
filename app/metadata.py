@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -294,10 +295,24 @@ def _metadata_sha_path(destination: Path) -> Path:
     return destination.parent / METADATA_SHA_FILE
 
 
-def _expected_metadata_sha(checksum_file: Path) -> str:
-    pinned = str(DATABASE_SHA256 or "").strip().casefold()
-    if pinned:
-        return pinned
+def _pinned_metadata_sha() -> str:
+    """Explicit build/configured pin for the metadata archive, or ``""``.
+
+    Deliberately *not* the digest of the previous download: ``DATABASE_URL`` is
+    LaunchBox's rolling archive, which they rebuild daily. Trusting the first
+    download's digest turned the recorded file into a permanent failure pin -
+    every later sync re-downloaded the whole archive and then reported a
+    checksum mismatch until the user asked for a reset (RH-163).
+    """
+    return str(DATABASE_SHA256 or "").strip().casefold()
+
+
+def _last_synced_sha(checksum_file: Path) -> str:
+    """Digest of the archive the local database was last built from.
+
+    Informational only - it records what was synced and is never enforced as an
+    invariant, because the upstream file legitimately changes (RH-163).
+    """
     try:
         return Path(checksum_file).read_text(encoding="utf-8").strip().casefold()
     except OSError:
@@ -305,13 +320,13 @@ def _expected_metadata_sha(checksum_file: Path) -> str:
 
 
 def reset_metadata_checksum(destination=None, *, checksum_path=None) -> bool:
-    """Forget a trust-on-first-use metadata digest; return True when one was removed.
+    """Forget the recorded last-synced metadata digest; True when one was removed.
 
-    The digest recorded by the first successful sync gates every later one. When
-    the published database is rebuilt upstream its digest changes, and without a
-    way to forget the old value every subsequent sync failed with "checksum
-    mismatch" forever. The pinned ``DATABASE_SHA256`` is *not* affected: it comes
-    from the build, so a reset can never weaken a pinned install.
+    The record is informational since RH-163 (only an explicit ``DATABASE_SHA256``
+    pin gates a sync), so this is now just a way to clear the bookkeeping - for
+    example after switching to a mirrored database. The pinned
+    ``DATABASE_SHA256`` is *not* affected: it comes from the build, so a reset
+    can never weaken a pinned install.
     """
     if checksum_path is not None:
         checksum_file = Path(checksum_path)
@@ -339,19 +354,21 @@ def sync_database(
 ):
     """Download, verify, and atomically build the LaunchBox metadata database.
 
-    ``DATABASE_SHA256`` (or a previously recorded digest) gates the build. A
-    mismatch deletes the temporary archive and retries the whole download up to
-    two more times with 2 s/8 s backoff before raising. When no digest is known
-    the first verified download records it (trust on first use). ``reset_checksum``
-    forgets a recorded (not pinned) digest first, which is the recovery path once
-    the published database has been rebuilt with a new digest.
+    Only an explicit ``DATABASE_SHA256`` pin gates the build. A mismatch deletes
+    the temporary archive and retries the whole download up to two more times
+    with 2 s/8 s backoff before raising. The digest of the last successful sync
+    is recorded next to the database and diffed so an unchanged feed is
+    detectable, but it is never enforced: the published archive is rebuilt
+    upstream, so pinning it would fail every later sync (RH-163).
+    ``reset_checksum`` still forgets a recorded digest on request.
     """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     checksum_file = Path(checksum_path) if checksum_path else _metadata_sha_path(destination)
     if reset_checksum:
         reset_metadata_checksum(destination, checksum_path=checksum_file)
-    expected = _expected_metadata_sha(checksum_file)
+    pinned = _pinned_metadata_sha()
+    last_synced = _last_synced_sha(checksum_file)
     # ``download_file`` only runs its SSRF guard when it is handed the default
     # opener. The hashing wrapper below is a custom opener, so the guard has to
     # be applied here or the metadata download -- a 2 GB fetch from a URL the
@@ -392,18 +409,18 @@ def sync_database(
             digest = response.digest.hexdigest() if response is not None else ""
             size = archive.stat().st_size
             _notify_progress(progress, "verify", size, size)
-            if expected and digest != expected:
+            if pinned and digest != pinned:
                 last_checksum = digest
                 if attempt < _MAX_SYNC_ATTEMPTS - 1:
                     sleep(_SYNC_BACKOFF[min(attempt, len(_SYNC_BACKOFF) - 1)])
                     continue
-                # The recorded digest is trust-on-first-use: a database rebuilt
-                # upstream never matches it again, so name the recovery path.
+                # Only an explicit pin can fail here; a digest recorded by an
+                # earlier sync never can (RH-163).
                 raise ValueError(
                     "Metadata database checksum mismatch. The published database may have "
                     "been rebuilt; retry with a checksum reset to accept the new digest."
                 )
-            if not expected:
+            if digest != last_synced:
                 atomic_write_text(checksum_file, digest + "\n", mode=0o600)
             _notify_progress(progress, "build", 0, size)
             build_database(archive, destination)
@@ -421,6 +438,12 @@ def sync_database(
 def search_games(database_path, title, platform="", limit=20):
     database = get_db_connection(database_path)
     query = normalized(title)
+    # ``normalized`` keeps only ASCII [a-z0-9], so a non-ASCII or
+    # punctuation-only title ("マリオ", "+++") becomes "". Running that through the
+    # query below issued LIKE '%%' and returned arbitrary rows from the whole
+    # database (RH-164).
+    if not query:
+        return []
     lbdb_platform = PLATFORM_ALIASES.get(platform, platform)
     rows = database.execute(
         """SELECT * FROM games
@@ -627,6 +650,23 @@ def classify_game_match(database_path, game, *, rejected_ids=None):
 
     query = normalized(title)
     database = get_db_connection(database_path)
+    # A non-ASCII or punctuation-only title survives the empty-title guard above
+    # but normalizes to "": `WHERE normalized = ''` then auto-matched unrelated
+    # rows against each other (RH-164).
+    if not query:
+        return "unmatched", {
+            "game_id": str(game.get("game_id")),
+            "class": "unmatched",
+            "score": {
+                "title_similarity": 0.0,
+                "token_overlap": 0.0,
+                "platform_exact": False,
+                "reasons": ["title has no matchable characters"],
+            },
+            "current": _current_snapshot(game),
+            "proposed": None,
+            "alternatives": [],
+        }, None
     exact_rows = [
         dict(row)
         for row in database.execute(
@@ -700,6 +740,62 @@ DEFAULT_MATCH_ITEMS_LIMIT = 50
 MAX_MATCH_ITEMS_LIMIT = 200
 MAX_REJECTED_IDS = 20
 MATCH_COMMIT_BATCH_SIZE = 250
+# The operation record is rewritten whole on every progress report, so the
+# resume checkpoint is only flushed this often rather than once per game.
+MATCH_CHECKPOINT_SECONDS = 5.0
+MATCH_COUNT_KEYS = (
+    "auto_applied",
+    "exact_review",
+    "likely",
+    "possible",
+    "unmatched",
+    "already_matched",
+    "skipped_stale",
+)
+# Serializes the read-modify-write of a preview file between request threads.
+_MATCH_PREVIEW_RMW_LOCK = threading.RLock()
+
+
+def _report_match_checkpoint(cancel_event, game_id):
+    """Store the resume point on the running job.
+
+    ``cancel_event`` is a JobContext in production, which can write through to
+    the operation record that a resume reads back, and a bare Event in tests.
+    Progress reporting is best effort: it must never fail the job.
+    """
+    report = getattr(cancel_event, "progress", None)
+    if not callable(report):
+        return
+    try:
+        report(checkpoint={"last_game_id": str(game_id)})
+    except Exception:  # pragma: no cover - defensive, depends on the operation store
+        logging.getLogger("openbox.metadata").warning(
+            "Match preview checkpoint could not be stored", exc_info=True
+        )
+
+
+def resumed_match_counts(preview):
+    """Counts for a job that may be continuing an earlier run.
+
+    The preview persists ``items`` and ``auto_applied`` between runs, so the
+    item buckets are recomputed from them instead of being reset to zero when a
+    checkpoint resumes mid-library. ``already_matched`` and ``skipped_stale``
+    only ever lived in the counter, so they are carried over as-is.
+    """
+    items = preview.get("items") if isinstance(preview.get("items"), dict) else {}
+    auto_applied = preview.get("auto_applied") if isinstance(preview.get("auto_applied"), list) else []
+    counts = dict.fromkeys(MATCH_COUNT_KEYS, 0)
+    prior = preview.get("counts") if isinstance(preview.get("counts"), dict) else {}
+    for key in ("already_matched", "skipped_stale"):
+        try:
+            counts[key] = max(0, int(prior.get(key) or 0))
+        except (TypeError, ValueError):
+            counts[key] = 0
+    for item in items.values():
+        if isinstance(item, dict) and item.get("class") in counts:
+            counts[item["class"]] += 1
+    counts["auto_applied"] = len(auto_applied)
+    return counts
 
 
 def commit_staged_auto_matches(state, batch):
@@ -959,24 +1055,17 @@ def run_match_preview_job(
                 start_index = index + 1
                 break
 
-    counts = {
-        "auto_applied": 0,
-        "exact_review": 0,
-        "likely": 0,
-        "possible": 0,
-        "unmatched": 0,
-        "already_matched": 0,
-        "skipped_stale": 0,
-        "processed": start_index,
-        "pending": max(0, total_targets - start_index),
-        "total": total_targets,
-    }
+    counts = resumed_match_counts(preview)
+    counts["processed"] = start_index
+    counts["pending"] = max(0, total_targets - start_index)
+    counts["total"] = total_targets
     items = dict(preview.get("items") or {})
     auto_applied = list(preview.get("auto_applied") or [])
     effective_batch = max(1, int(batch_size or MATCH_COMMIT_BATCH_SIZE))
     staged = []
     processed = start_index
     cancelled = False
+    last_checkpoint = time.monotonic()
 
     def flush_staged():
         if not staged:
@@ -1019,8 +1108,11 @@ def run_match_preview_job(
         elif item:
             items[game_id] = item
             counts[item["class"]] += 1
-        if cancel_event is not None:
-            checkpoint = {"last_game_id": game_id}
+        if cancel_event is not None and time.monotonic() - last_checkpoint >= MATCH_CHECKPOINT_SECONDS:
+            # A local assignment used to stand here and went nowhere, so a
+            # resume always started from the first game.
+            last_checkpoint = time.monotonic()
+            _report_match_checkpoint(cancel_event, game_id)
 
     if not cancelled:
         flush_staged()
@@ -1044,6 +1136,19 @@ def run_match_preview_job(
 
 
 def apply_match_decisions(preview_id, decision_items, *, revision=None, data_dir=None):
+    """Record review decisions against a preview.
+
+    Serialized with :data:`_MATCH_PREVIEW_RMW_LOCK`: two concurrent batches each
+    loaded revision N and wrote revision N+1, so the loser's decisions vanished
+    even though both callers were told they succeeded.
+    """
+    with _MATCH_PREVIEW_RMW_LOCK:
+        return _apply_match_decisions_locked(
+            preview_id, decision_items, revision=revision, data_dir=data_dir,
+        )
+
+
+def _apply_match_decisions_locked(preview_id, decision_items, *, revision=None, data_dir=None):
     preview = load_match_preview(preview_id, data_dir=data_dir)
     cur_rev = int(preview.get("revision") or 1)
     if revision is not None and int(revision) != cur_rev:
@@ -1266,7 +1371,10 @@ def find_archive_manual(game, media_root, opener=urlopen):
             return (1, 0, -path.stat().st_mtime)
         return (2, len(path.name), -path.stat().st_mtime)
 
-    chosen = min(candidates[:8], key=rank)
+    # Rank everything, then slice: ``rglob`` order is arbitrary, so cutting to 8
+    # first dropped ``manual.pdf`` whenever an archive shipped more than 8
+    # text/PDF files (RH-166).
+    chosen = min(sorted(candidates, key=rank)[:8], key=rank)
     destination = Path(media_root) / f"manual{chosen.suffix.casefold()}"
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(chosen, destination)

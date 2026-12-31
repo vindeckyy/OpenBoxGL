@@ -719,5 +719,23 @@ class OffsetTimestampTest(unittest.TestCase):
         self.assertFalse(self._matches("played recently", ""))
 
 
+class NonFiniteFilterTests(unittest.TestCase):
+    """RH-162: non-finite rating filters must not degrade to match-all."""
+
+    def _kinds(self, query):
+        parsed = parity_query.parse_query(query)
+        return [c.get("kind") for c in parsed.get("clauses") or []]
+
+    def test_rating_and_myrating_reject_non_finite_values(self):
+        for text in ("rating:nan", "rating:inf", "myrating:nan", "myrating:inf"):
+            kinds = self._kinds(text)
+            self.assertNotIn("rating_min", kinds, text)
+            self.assertNotIn("user_rating_min", kinds, text)
+
+    def test_finite_values_still_parse(self):
+        self.assertIn("rating_min", self._kinds("rating:4"))
+        self.assertIn("user_rating_min", self._kinds("myrating:4"))
+
+
 if __name__ == "__main__":
     unittest.main()

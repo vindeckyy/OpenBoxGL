@@ -3,7 +3,7 @@
 import datetime
 from urllib.parse import parse_qs
 
-from openbox import DATA, load_state, update_state_with_result
+from openbox import DATA, load_state
 from pkg.parity import parity_radio
 from pkg.parity.parity_insights import compute_heatmap, mastery_summary, summarize, wrapped_summary
 from pkg.parity.parity_trophies import record_new_awards, trophy_case, unrecorded_awards
@@ -192,7 +192,10 @@ class InsightsHandlers:
             case = trophy_case(state)
             self.send_json(200, {"newly_awarded": [], "earned": case["earned"], "total": case["total"]})
             return
-        committed, newly = update_state_with_result(record_new_awards)
+        # transact_state, not update_state_with_result: the bare store update
+        # skipped STATE_LOCK and left the projection, discovery cache, and
+        # SQLite read model stale after an award was persisted.
+        committed, newly = transact_state(record_new_awards)
         if newly:
             from pkg.state.sse import broadcast_event
 

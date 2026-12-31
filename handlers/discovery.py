@@ -262,13 +262,19 @@ class DiscoveryHandlers:
         else:
             stale = not parity_dna.signature_matches(index, signature)
             index, changed = reconcile_index(index, games, locale, signature)
-            if changed:
+            persisted = True
+            if changed or stale:
+                # Save on a signature-only drift too: reconcile stamps the new
+                # signature onto the index even when no document changed, so
+                # skipping the write kept every later status call "stale".
                 try:
                     parity_dna.save_index_atomic(index)
                 except OSError:
-                    pass
+                    persisted = False
             indexed = int(index.get("doc_count") or 0)
-            state_name = "stale" if stale else "ready"
+            # Report the index as it is *after* reconciling: this answered
+            # "stale" on the very response that repaired it.
+            state_name = "ready" if persisted and parity_dna.signature_matches(index, signature) else "stale"
         total = len(games)
         with_description = sum(1 for g in games if str(g.get("description") or "").strip())
         self.send_json(

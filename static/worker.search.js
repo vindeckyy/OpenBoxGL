@@ -8,8 +8,17 @@
 // Shared trigram helpers (mirrors static/util.js + static/state.js indexTerms)
 const SEARCH_INDEX_MAX_TERM = 32;
 
+// FE-97: `alternate_names` arrives either as an array or as one string.
+// `Array.isArray(x) ? x : []` dropped the string form from every haystack, so a
+// game with `alternate_names: "Zelda no Densetsu"` never matched that name.
+function alternateNamesOf(game) {
+  const raw = game && game.alternate_names;
+  if (Array.isArray(raw)) return raw.filter(v => v !== undefined && v !== null && v !== '');
+  return raw === undefined || raw === null || raw === '' ? [] : [raw];
+}
+
 function indexValues(game) {
-  return [game.name, game.sort_title, ...(Array.isArray(game.alternate_names) ? game.alternate_names : [game.alternate_names])]
+  return [game.name, game.sort_title, ...alternateNamesOf(game)]
     .filter(v => v !== undefined && v !== null && v !== '')
     .map(v => String(v).toLowerCase());
 }
@@ -60,10 +69,15 @@ function expandTrigrams(query) {
 }
 
 // Build an in-worker search index (mirrors state.js buildSearchIndex)
-let _workerIndex = { games: null, title: new Map(), all: [] };
+let _workerIndex = { games: null, refresh: null, title: new Map(), all: [] };
 
-function buildWorkerIndex(games) {
-  if (_workerIndex.games === games) return _workerIndex;
+function buildWorkerIndex(games, refresh = null) {
+  // FE-97: `games` is a structured clone on every message, so
+  // `_workerIndex.games === games` was never true and the whole term index was
+  // rebuilt on every keystroke. The library's refresh counter travels with the
+  // payload and is the cache key; without one, fall back to identity.
+  if (refresh !== null && _workerIndex.refresh === refresh) return _workerIndex;
+  if (refresh === null && _workerIndex.games === games) return _workerIndex;
   const title = new Map();
   games.forEach(game => {
     for (const term of indexTerms(indexValues(game))) {
@@ -72,16 +86,16 @@ function buildWorkerIndex(games) {
       bucket.push(game);
     }
   });
-  _workerIndex = { games, title, all: games };
+  _workerIndex = { games, refresh, title, all: games };
   return _workerIndex;
 }
 
-function workerIndexedCandidates(query, games) {
+function workerIndexedCandidates(query, games, refresh = null) {
   if (!query || /[:"]/.test(query)) return null;
   // minimal token parse: split on space, check for key:value
   const tokens = String(query).trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length || tokens.some(t => t.includes(':') || t.startsWith('-') || !/^[a-z0-9]+$/.test(t) || t.length < 2 || t.length > 9)) return null;
-  const idx = buildWorkerIndex(games);
+  const idx = buildWorkerIndex(games, refresh);
   let ids = null;
   for (const tok of tokens) {
     const key = tok.slice(0, SEARCH_INDEX_MAX_TERM);
@@ -95,16 +109,20 @@ function workerIndexedCandidates(query, games) {
 }
 
 // Main search entry used by both worker and fallback (ensures identical results)
-function searchGames(games, query) {
+function searchGames(games, query, refresh = null) {
   if (!query || !String(query).trim()) return games.slice();
   // Try indexed fast path first
-  const candidates = workerIndexedCandidates(query, games);
-  const source = candidates || games;
+  const candidates = workerIndexedCandidates(query, games, refresh);
+  // FE-97: `[]` is truthy, so a token the index did not hold produced an empty
+  // candidate list and the search returned nothing — while the UI-thread fallback
+  // scanned every game and found the trigram match. An empty answer from the index
+  // is no answer: scan instead.
+  const source = candidates && candidates.length ? candidates : games;
   // Fallback to full scan using trigram + substring (mirrors advancedQueryMatches)
   const q = String(query).trim().toLowerCase();
   const qTrigrams = trigramsOf(q);
   return source.filter(game => {
-    const hay = [game.name, game.sort_title, ...(Array.isArray(game.alternate_names) ? game.alternate_names : [])].filter(Boolean).join(' ').toLowerCase();
+    const hay = [game.name, game.sort_title, ...alternateNamesOf(game)].filter(Boolean).join(' ').toLowerCase();
     if (hay.includes(q)) return true;
     // trigram fuzzy: at least half trigrams match
     if (qTrigrams.size >= 3) {
@@ -169,11 +187,12 @@ function handleWorkerMessage(e) {
     } else if (data.type === 'search') {
       const games = Array.isArray(data.games) ? data.games : [];
       const query = String(data.query || '');
-      const results = searchGames(games, query);
+      const refresh = Number.isFinite(Number(data.refresh)) ? Number(data.refresh) : null;
+      const results = searchGames(games, query, refresh);
       self.postMessage({ id, type: 'search', results, count: results.length });
     } else if (data.type === 'warm') {
       const games = Array.isArray(data.games) ? data.games : [];
-      buildWorkerIndex(games);
+      buildWorkerIndex(games, Number.isFinite(Number(data.refresh)) ? Number(data.refresh) : null);
       self.postMessage({ id, type: 'warm', ok: true });
     } else if (data.type === 'facets') {
       // The main thread sends the platform values only when they changed;
@@ -188,7 +207,9 @@ function handleWorkerMessage(e) {
       self.postMessage({ id, error: 'unknown type' });
     }
   } catch (err) {
-    self.postMessage({ id, error: String(err && err.message || err) });
+    // FE-97: keep the type and generation so the UI thread can retire the right
+    // request (and clear its busy state) instead of ignoring the error.
+    self.postMessage({ id, type: data.type, generation: data.generation, error: String(err && err.message || err) });
   }
 }
 
@@ -200,5 +221,5 @@ if (typeof self !== 'undefined') {
 
 // Export for main-thread fallback testing (when imported as module)
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { trigramsOf, expandTrigrams, searchGames, buildWorkerIndex, workerIndexedCandidates, indexTerms, indexValues, facetCounts, facetCountsFromPlatforms };
+  module.exports = { trigramsOf, expandTrigrams, searchGames, buildWorkerIndex, workerIndexedCandidates, indexTerms, indexValues, alternateNamesOf, facetCounts, facetCountsFromPlatforms };
 }

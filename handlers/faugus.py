@@ -41,18 +41,26 @@ class FaugusHandlers:
                 "source_identity": cand.get("source_identity", ""),
             }
             games.append(game)
+        def faugus_key(game):
+            """Identity shared by a scanned candidate and the row it becomes."""
+            return str(game.get("faugus_id") or game.get("source_identity") or game.get("path") or "")
+
         state_before = load_state()
-        before_count = len(state_before.get("games", [])) if isinstance(state_before, dict) else 0
-        added, found = merge_imported_games(
-            games,
-            lambda g: ("faugus", str(g.get("faugus_id") or g.get("source_identity") or g.get("path", ""))),
-        )
+        before_games = state_before.get("games", []) if isinstance(state_before, dict) else []
+        before_ids = {str(game.get("game_id") or "") for game in before_games if isinstance(game, dict)}
+        added, found = merge_imported_games(games, lambda g: ("faugus", faugus_key(g)))
         clear_file_probe_cache()
         state_after = load_state()
         after_games = state_after.get("games", []) if isinstance(state_after, dict) else []
-        added_games = after_games[before_count:before_count + added]
-        if added_games or not added:
-            added_names = [g.get("name", "") for g in added_games if isinstance(g, dict)]
-        else:
-            added_names = [g.get("name", "") for g in games[:added] if isinstance(g, dict)]
+        # Names by identity, never by position: `after_games[before_count:...]`
+        # described whatever happened to sit at the end of the list when another
+        # import or delete landed between the two reads.
+        wanted = {faugus_key(game) for game in games if faugus_key(game)}
+        added_names = [
+            str(game.get("name") or "")
+            for game in after_games
+            if isinstance(game, dict)
+            and str(game.get("game_id") or "") not in before_ids
+            and faugus_key(game) in wanted
+        ]
         self.send_json(200, {"added": added, "found": found, "imported": added_names, "count": added})

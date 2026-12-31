@@ -1008,7 +1008,12 @@ function releaseBigBoxBack() {
         document.querySelector('[data-coverflow-strip]')?.addEventListener('click', event => {
           const button = event.target.closest('[data-coverflow]');
           if (!button) return;
-          AppState.bigBoxIndex = Number(button.dataset.coverflow);
+          const index = Number(button.dataset.coverflow);
+          // FE-86: re-rendering the card the user is already on rebuilt the 3D
+          // cover from scratch, so a rotated model snapped back to 0° the moment
+          // it was clicked (and a rotation drag ends with exactly that click).
+          if (index === AppState.bigBoxIndex) return;
+          AppState.bigBoxIndex = index;
           AppState.selectedId = AppState.bigBoxGames[AppState.bigBoxIndex].id;
           renderBigBox();
         });

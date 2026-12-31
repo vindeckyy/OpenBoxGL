@@ -226,12 +226,21 @@ fn max_players(game: &Value) -> i64 {
         .max(1)
 }
 
-fn path_usable(game: &Value) -> bool {
-    !(game.get("path_exists") == Some(&Value::Bool(false))
-        && !game
-            .get("store_installed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+/// A game is launchable when its local path exists, or a storefront still
+/// reports it installed. An omitted `store_installed` flag is **not** an
+/// opt-in: a standard local ROM entry (`path_exists: false` with no
+/// `store_installed` key) is unlaunchable and must be excluded everywhere
+/// (RH-172).
+pub(crate) fn path_usable_fields(
+    path_exists: Option<&Value>,
+    store_installed: Option<&Value>,
+) -> bool {
+    !(path_exists == Some(&Value::Bool(false))
+        && !store_installed.and_then(Value::as_bool).unwrap_or(false))
+}
+
+pub(crate) fn path_usable(game: &Value) -> bool {
+    path_usable_fields(game.get("path_exists"), game.get("store_installed"))
 }
 
 fn avg_session_seconds(game: &Value) -> Option<f64> {

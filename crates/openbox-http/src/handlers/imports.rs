@@ -750,7 +750,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         "/api/v2/import/scummvm" => {
-            let imp = import_scummvm(None);
+            let imp = import_scummvm(None, None);
             match merge_imported_games(&ctx.app, imp, |g| {
                 vec!["scummvm".into(), id_text(g, "scummvm_id")]
             }) {
@@ -767,7 +767,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         }
         "/api/v2/import/rpcs3" => {
             let mut errs = Vec::new();
-            let imp = import_rpcs3_hdd(None, &mut errs);
+            let imp = import_rpcs3_hdd(None, &mut errs, None);
             match merge_imported_games(&ctx.app, imp, |g| {
                 vec![
                     "rpcs3".into(),
@@ -789,7 +789,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         "/api/v2/import/vita3k" => {
-            let imp = import_vita3k(None);
+            let imp = import_vita3k(None, None);
             match merge_imported_games(&ctx.app, imp, |g| {
                 vec![
                     "vita3k".into(),

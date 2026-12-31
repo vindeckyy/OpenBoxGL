@@ -13,6 +13,7 @@ use openbox_platform::{expand_user, which};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 pub const REEL_FORMAT: &str = "openbox-reel-v1";
 pub const DEFAULT_IMAGE_SECONDS: f64 = 3.0;
@@ -314,6 +315,50 @@ fn is_image_entry(entry: &Map<String, Value>) -> bool {
         .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&format!(".{}", ext.to_lowercase()).as_str()))
 }
 
+/// A `src`/`href` for a local media file inside a generated reel page.
+///
+/// The page is written next to the media (or into `data_dir/reels`), so an absolute
+/// filesystem path is both wrong for a browser -- `src="C:\\Users\\..."` parses as an
+/// unknown `c:` scheme on Windows -- and a needless disclosure of the home directory.
+fn media_href(path: &str, page_dir: &Path) -> String {
+    let target = Path::new(path);
+    let relative = target
+        .strip_prefix(page_dir)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| relative_to(target, page_dir));
+    relative.to_string_lossy().replace('\\', "/")
+}
+
+/// Lexical relative path from `base` to `target` (no filesystem access, so it works for
+/// media that has not been written yet and across Windows drive letters).
+fn relative_to(target: &Path, base: &Path) -> PathBuf {
+    use std::path::Component;
+    let target_parts: Vec<Component> = target.components().collect();
+    let base_parts: Vec<Component> = base.components().collect();
+    let shared = target_parts
+        .iter()
+        .zip(base_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == 0 && target.is_absolute() {
+        // No common prefix (e.g. a different Windows drive): keep the path verbatim so
+        // the browser falls back to the file itself instead of a bogus `../` chain.
+        return target.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for _ in shared..base_parts.len() {
+        out.push("..");
+    }
+    for part in &target_parts[shared..] {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -348,7 +393,9 @@ pub fn render_html_reel(manifest: &Value, output_path: &Path) -> Result<String, 
             else {
                 continue;
             };
-            let encoded = utf8_percent_encode(path, HREF_ENCODE_SET).to_string();
+            let page_dir = dest.parent().unwrap_or(Path::new("."));
+            let relative = media_href(path, page_dir);
+            let encoded = utf8_percent_encode(&relative, HREF_ENCODE_SET).to_string();
             let href = html_escape(&encoded);
             let label = html_escape(
                 obj.get("title")
@@ -384,6 +431,17 @@ pub fn render_html_reel(manifest: &Value, output_path: &Path) -> Result<String, 
     );
     atomic_write_text(&dest, &doc, 0o644).map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().into_owned())
+}
+
+/// `f64::clamp(NaN, ..)` returns NaN, and `Duration::from_secs_f64(NaN)` panics: a `NaN`,
+/// infinite, or non-positive timeout has to be replaced *before* clamping.
+fn effective_ffmpeg_timeout(timeout_secs: f64) -> f64 {
+    let requested = if timeout_secs.is_finite() && timeout_secs > 0.0 {
+        timeout_secs
+    } else {
+        DEFAULT_FFMPEG_TIMEOUT
+    };
+    requested.clamp(1.0, MAX_FFMPEG_TIMEOUT)
 }
 
 fn build_ffmpeg_args(manifest: &Value, output: &Path) -> Option<Vec<String>> {
@@ -488,10 +546,11 @@ pub fn render_reel(
     if let Some(ref bin) = ffmpeg_bin
         && let Some(parent) = output.parent()
     {
-        let tmp_name = format!(".{}.tmp.mp4", slug(subject));
-        let tmp_output = parent.join(tmp_name);
+        let cap = effective_ffmpeg_timeout(timeout_secs);
+        // A deterministic `.{slug}.tmp.mp4` collided: two concurrent renders of the same
+        // subject wrote (and renamed) the same staging file.
+        let tmp_output = parent.join(format!(".{}.{}.tmp.mp4", slug(subject), Uuid::new_v4()));
         if let Some(args) = build_ffmpeg_args(manifest, &tmp_output) {
-            let cap = timeout_secs.clamp(1.0, MAX_FFMPEG_TIMEOUT);
             match Command::new(bin)
                 .args(&args)
                 .stdin(Stdio::null())
@@ -572,4 +631,70 @@ pub fn create_reel(
 ) -> Result<Value, String> {
     let manifest = build_reel_manifest(game, year, None);
     render_reel(&manifest, output_root, DEFAULT_FFMPEG_TIMEOUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_non_finite_timeout_never_reaches_duration_from_secs_f64() {
+        // RH-143: `Duration::from_secs_f64(NaN)` panics, aborting the process in release.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            let cap = effective_ffmpeg_timeout(bad);
+            assert!(cap.is_finite() && cap >= 1.0, "{bad} -> {cap}");
+            let _ = Duration::from_secs_f64(cap);
+        }
+        assert_eq!(effective_ffmpeg_timeout(30.0), 30.0);
+        assert_eq!(effective_ffmpeg_timeout(10_000.0), MAX_FFMPEG_TIMEOUT);
+        assert_eq!(effective_ffmpeg_timeout(f64::NAN), DEFAULT_FFMPEG_TIMEOUT);
+    }
+
+    #[test]
+    fn html_reel_media_hrefs_are_relative_to_the_page() {
+        // RH-143: absolute paths in `src` became an unknown `c:` scheme on Windows and
+        // leaked the home directory everywhere.
+        let page = Path::new("/home/player/OpenBox/reels");
+        assert_eq!(
+            media_href("/home/player/OpenBox/reels/clip.mp4", page),
+            "clip.mp4"
+        );
+        assert_eq!(
+            media_href("/home/player/games/cover.png", page),
+            "../../games/cover.png"
+        );
+        // Windows drive paths only parse as absolute on Windows; on a POSIX host the same
+        // string is a relative path, so the expectation is platform-specific.
+        #[cfg(windows)]
+        assert_eq!(
+            media_href(
+                r"C:\Users\player\clips\moment.mp4",
+                Path::new(r"C:\Users\player\reels")
+            ),
+            "../clips/moment.mp4"
+        );
+        assert_eq!(
+            relative_to(Path::new("/a"), Path::new("/a")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn the_reel_html_document_uses_relative_sources() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let media = dir.path().join("moment.mp4");
+        std::fs::write(&media, b"MP4").expect("write");
+        let manifest = json!({
+            "title": "Reel",
+            "inputs": [{"path": media.to_string_lossy(), "kind": "moment"}],
+        });
+        let out = dir.path().join("reel.html");
+        render_html_reel(&manifest, &out).expect("render");
+        let html = std::fs::read_to_string(&out).expect("read");
+        assert!(html.contains("src=\"moment.mp4\""), "{html}");
+        assert!(
+            !html.contains(&dir.path().to_string_lossy().to_string()),
+            "{html}"
+        );
+    }
 }

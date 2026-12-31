@@ -165,18 +165,25 @@ class LaunchHandlers:
         if not key:
             raise BadRequest("group is required.")
         data_dir = str(openbox.DATA.parent)
+        # Cheap rejection outside the lock so an obviously stale request does not
+        # queue behind a scan.
         report = audit.load_audit(data_dir)
-        state = load_state()
-        games = state.get("games", []) or []
-        if report is None or int(report.get("game_count", -1)) != len(games):
+        if report is None or int(report.get("game_count", -1)) != len(load_state().get("games", []) or []):
             raise BadRequest("The library changed since the last check. Check every game first.")
-        group = next((item for item in report.get("groups", []) if item.get("key") == key), None)
-        if group is None:
-            raise BadRequest("That group is no longer in the check. Check every game first.")
-        ids = [str(member.get("game_id") or "") for member in group.get("games", [])]
         with _AUDIT_FILE_LOCK:
-            # Read the report under the lock, so a refresh that finished meanwhile is not lost.
+            # Re-read and re-validate everything under the lock, so a refresh that
+            # finished meanwhile is not lost: a full scan can land between the
+            # check above and this write, and merging into a report (or a group)
+            # that no longer matches the library stored the wrong totals.
             report = audit.load_audit(data_dir)
+            state = load_state()
+            games = state.get("games", []) or []
+            if report is None or int(report.get("game_count", -1)) != len(games):
+                raise BadRequest("The library changed since the last check. Check every game first.")
+            group = next((item for item in report.get("groups", []) if item.get("key") == key), None)
+            if group is None:
+                raise BadRequest("That group is no longer in the check. Check every game first.")
+            ids = [str(member.get("game_id") or "") for member in group.get("games", [])]
             refreshed = audit.refresh_report(report, games, state.get("profiles", {}) or {}, data_dir, game_ids=ids)
             audit.store_audit(data_dir, refreshed)
         self.send_json(200, {

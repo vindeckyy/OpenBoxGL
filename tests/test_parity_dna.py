@@ -501,5 +501,37 @@ class LatencyTests(unittest.TestCase):
             self.assertEqual(loaded["df"], index["df"])
 
 
+class RegressionTests(unittest.TestCase):
+    """RH-158 / RH-159 regressions."""
+
+    def test_hyphenated_concepts_are_reachable(self):
+        # `tokenize` splits on "-", so a hyphenated CONCEPTS key can only match
+        # as an adjacent bigram.
+        terms = dna.tokenize("open world", "en")
+        self.assertEqual(terms, ["open", "world"])
+        extra, chips = dna.expand_concepts(terms, "en")
+        self.assertTrue(any(chip.startswith("open-world") for chip in chips), chips)
+        self.assertTrue(extra)
+        # Expansion targets are hyphenated too, and must land on index tokens.
+        self.assertTrue(all("-" not in term for term in extra), list(extra))
+
+    def test_taste_boost_applies_before_limit(self):
+        games = [
+            {"game_id": f"g{i}", "name": f"Cozy Farm {i}",
+             "description": "cozy farming valley", "user_rating": 0}
+            for i in range(6)
+        ]
+        games.append({"game_id": "loved", "name": "Cozy Farm Loved",
+                      "description": "cozy farming valley", "user_rating": 5,
+                      "progress": "Unplayed", "time_to_beat_hours": "nan"})
+        index = dna.rebuild_index(games, "en", None)
+        result = dna.parse_dna_query("cozy farming", games, index, "en", 1)
+        self.assertEqual([r["game_id"] for r in result["results"]], ["loved"])
+        self.assertFalse(any("nan" in chip for chip in result["results"][0]["why"]))
+        wider = dna.parse_dna_query("cozy farming", games, index, "en", 10)
+        scores = [r["score"] for r in wider["results"]]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

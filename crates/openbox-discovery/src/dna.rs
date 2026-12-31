@@ -1186,14 +1186,34 @@ fn overlay_concept(locale: &str, term: &str) -> Option<&'static [&'static str]> 
     CONCEPTS.get(target).copied()
 }
 
+/// Candidate concept keys for a tokenised query: the unigrams, plus adjacent
+/// bigrams and trigrams joined back up with `-`.
+///
+/// `WORD_RE` splits on `-`, so a hyphenated `CONCEPTS` key such as
+/// `"open-world"` or `"souls-like"` can never arrive from `tokenize` as a single
+/// token. Without rejoining adjacent tokens, every hyphenated key in the lexicon
+/// is unreachable (RH-159).
+fn concept_keys(terms: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = terms.to_vec();
+    for width in 2..=3 {
+        if terms.len() < width {
+            break;
+        }
+        for window in terms.windows(width) {
+            keys.push(window.join("-"));
+        }
+    }
+    keys
+}
+
 pub fn expand_concepts(terms: &[String], locale: &str) -> (HashMap<String, f64>, Vec<String>) {
     let mut extra: HashMap<String, f64> = HashMap::new();
     let mut chips: Vec<String> = Vec::new();
-    for term in terms {
+    for term in concept_keys(terms) {
         let Some(expansions) = CONCEPTS
             .get(term.as_str())
             .copied()
-            .or_else(|| overlay_concept(locale, term))
+            .or_else(|| overlay_concept(locale, &term))
         else {
             continue;
         };
@@ -1201,9 +1221,20 @@ pub fn expand_concepts(terms: &[String], locale: &str) -> (HashMap<String, f64>,
             if exp == term.as_str() {
                 continue;
             }
-            let cur = extra.entry(exp.to_owned()).or_insert(0.0);
-            if CONCEPT_WEIGHT > *cur {
-                *cur = CONCEPT_WEIGHT;
+            // Expansion targets are frequently hyphenated too (`"slow-paced"`,
+            // `"survival-horror"`, `"hack-and-slash"`). The index only ever
+            // holds `tokenize` output, so a weight keyed on the raw hyphenated
+            // target lands on a term with no posting list. Split it the same
+            // way the index was built (RH-159).
+            let mut pieces = tokenize(exp, locale);
+            if pieces.is_empty() {
+                pieces.push(exp.to_owned());
+            }
+            for piece in pieces {
+                let cur = extra.entry(piece).or_insert(0.0);
+                if CONCEPT_WEIGHT > *cur {
+                    *cur = CONCEPT_WEIGHT;
+                }
             }
         }
         let target = if expansions.len() > 1 {
@@ -1841,7 +1872,9 @@ fn ttb_chip(game: &Value) -> Option<String> {
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
         .unwrap_or(0.0);
-    if hours <= 0.0 {
+    // `"NaN"` slips past `hours <= 0.0` (every comparison with NaN is false)
+    // and renders `"~NaNh to beat"`; `"inf"` renders `"~infh to beat"` (RH-158).
+    if !hours.is_finite() || hours <= 0.0 {
         return None;
     }
     if hours < 1.0 {
@@ -2065,12 +2098,25 @@ pub fn parse_dna_query(
         .map(|g| (doc_id_for(g), g))
         .collect();
     let replay = tokenize(text, locale).iter().any(|t| t == "replay");
+    // `taste_boost` scales a score by up to 2.1875x, so it has to happen
+    // *before* the `limit` slice: truncating first dropped highly rated games
+    // that were ranked just past `limit` before they ever received their boost,
+    // and left the emitted list out of score order (RH-158).
+    let mut ranked: Vec<(String, f64, Vec<String>)> = scored
+        .into_iter()
+        .filter_map(|(doc_id, score)| {
+            let &game = by_id.get(&doc_id)?;
+            let (boosted, taste_chips) = taste_boost(game, score, replay);
+            Some((doc_id, boosted, taste_chips))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
     let mut results = Vec::new();
-    for (doc_id, score) in scored.into_iter().take(limit.max(1)) {
+    for (doc_id, boosted, taste_chips) in ranked.into_iter().take(limit.max(1)) {
         let Some(&game) = by_id.get(&doc_id) else {
             continue;
         };
-        let (boosted, taste_chips) = taste_boost(game, score, replay);
         let mut chips = why.remove(&doc_id).unwrap_or_default();
         chips.extend(taste_chips);
         if let Some(tc) = ttb_chip(game) {

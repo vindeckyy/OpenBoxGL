@@ -12,7 +12,55 @@ use serde_json::{Value, json};
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("valid word regex"));
 
-type DiscoverySig = (usize, Vec<(String, String, bool)>, usize);
+/// Fields every discovery list reads. A change to any of them changes the lists.
+const DISCOVERY_FIELDS: &[&str] = &[
+    "game_id",
+    "name",
+    "sort_title",
+    "rating",
+    "favorite",
+    "hidden",
+    "play_count",
+    "playtime_seconds",
+    "last_played",
+    "progress",
+    "has_achievements",
+    "achievement_sources",
+    "ra_progress_pct",
+    "added_at",
+    "genre",
+    "series",
+    "collection",
+    "developer",
+    "platform",
+    "publisher",
+];
+
+type DiscoverySig = (usize, Vec<String>, usize);
+
+/// Everything the lists read, for every game, plus the limit.
+///
+/// Sampling three games (first, middle, last) on three fields was cheap but
+/// wrong: a change to `hidden`, `play_count`, `playtime_seconds`, `last_played`,
+/// `progress`, `has_achievements`, `added_at`, ... -- or to any game that was not
+/// one of the three probes -- left a stale result cached for the whole TTL. Only
+/// an explicit `clear_discovery_cache()` could recover.
+fn discovery_signature(games: &[Value], limit: usize) -> DiscoverySig {
+    let rows: Vec<String> = games
+        .iter()
+        .map(|game| {
+            let mut parts = Vec::with_capacity(DISCOVERY_FIELDS.len());
+            for field in DISCOVERY_FIELDS {
+                parts.push(match game.get(*field) {
+                    None => String::new(),
+                    Some(value) => value.to_string(),
+                });
+            }
+            parts.join("\u{1f}")
+        })
+        .collect();
+    (games.len(), rows, limit)
+}
 
 struct DiscoveryCache {
     at: Option<Instant>,
@@ -54,11 +102,16 @@ fn val_str(v: Option<&Value>) -> String {
 }
 
 fn number(v: Option<&Value>) -> f64 {
-    match v {
+    // `"NaN"`/`"inf"` parse successfully as `f64`, but they poison every
+    // comparison downstream (`partial_cmp` becomes non-transitive, which is
+    // undefined behaviour for `sort_by` and trips Rust's `driftsort` panic
+    // guard). Treat them like a missing value (RH-161).
+    let parsed = match v {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
         Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,
-    }
+    };
+    if parsed.is_finite() { parsed } else { 0.0 }
 }
 
 pub fn item_rating(game: &Value) -> f64 {
@@ -100,19 +153,7 @@ fn now_iso_seconds() -> String {
 }
 
 pub fn discovery_lists(games: &[Value], limit: usize) -> Value {
-    let mut sample = Vec::new();
-    if !games.is_empty() {
-        let indices = [0, games.len() / 2, games.len() - 1];
-        for idx in indices {
-            let g = &games[idx];
-            sample.push((
-                val_str(g.get("game_id")),
-                val_str(g.get("rating")),
-                g.get("favorite").and_then(Value::as_bool).unwrap_or(false),
-            ));
-        }
-    }
-    let sig: DiscoverySig = (games.len(), sample, limit);
+    let sig = discovery_signature(games, limit);
     let now = Instant::now();
     {
         let cache = DISCOVERY_CACHE.lock();
@@ -174,11 +215,9 @@ fn discovery_lists_uncached(games: &[Value], limit: usize) -> Value {
         .copied()
         .filter(|(_, g)| item_rating(g) >= 4.0)
         .collect();
-    highly_rated.sort_by(|a, b| {
-        item_rating(b.1)
-            .partial_cmp(&item_rating(a.1))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // `total_cmp` is a total order even if a rating slipped through as a
+    // non-finite float, so this can never trip the sort panic guard (RH-161).
+    highly_rated.sort_by(|a, b| item_rating(b.1).total_cmp(&item_rating(a.1)));
 
     let mut continue_playing: Vec<(usize, &Value)> = visible
         .iter()
@@ -196,9 +235,10 @@ fn discovery_lists_uncached(games: &[Value], limit: usize) -> Value {
         .filter(|(_, g)| has_any_achievements(g))
         .collect();
     achievements.sort_by(|a, b| {
+        // `total_cmp` keeps the comparator a total order for any float input
+        // (RH-161); the name tie-break keeps the result deterministic.
         number(b.1.get("ra_progress_pct"))
-            .partial_cmp(&number(a.1.get("ra_progress_pct")))
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&number(a.1.get("ra_progress_pct")))
             .then_with(|| {
                 val_str(a.1.get("name"))
                     .to_lowercase()
@@ -291,4 +331,42 @@ pub fn related_with_reasons(games: &[Value], selected: usize, limit: usize) -> V
         .take(limit)
         .map(|(_, _, id, reasons, score)| json!({"id": id, "score": score, "reasons": reasons}))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_invalidates_on_a_field_the_old_sample_ignored() {
+        // PP-166: the signature sampled three games on (game_id, rating, favorite),
+        // so hiding a non-sampled game served a stale list for the whole TTL.
+        clear_discovery_cache();
+        let mut games: Vec<Value> = (0..5)
+            .map(|index| {
+                json!({
+                    "game_id": index.to_string(),
+                    "name": format!("Game {index}"),
+                    "rating": 5,
+                    "favorite": false,
+                    "added_at": format!("2024-01-0{}T00:00:00", index + 1),
+                })
+            })
+            .collect();
+        let first = discovery_lists(&games, 12);
+        games[2]["hidden"] = json!(true);
+        let second = discovery_lists(&games, 12);
+        assert_ne!(first["recently_added"], second["recently_added"]);
+        clear_discovery_cache();
+    }
+
+    #[test]
+    fn an_unchanged_library_reuses_the_cached_lists() {
+        clear_discovery_cache();
+        let games = vec![json!({"game_id": "1", "name": "One", "rating": 5})];
+        let first = discovery_lists(&games, 12);
+        let second = discovery_lists(&games, 12);
+        assert_eq!(first["recently_added"], second["recently_added"]);
+        clear_discovery_cache();
+    }
 }

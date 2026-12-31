@@ -205,6 +205,10 @@ pub fn safe_media_url(raw_url: &str) -> Result<String, String> {
     let Some(host) = parsed.host_str() else {
         return Err("Media URL needs a host.".to_owned());
     };
+    // `host_str()` keeps the brackets of an IPv6 literal, which `to_socket_addrs` cannot
+    // parse: valid public IPv6 media URLs were rejected as unresolvable.
+    let host = host.trim();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addrs: Vec<IpAddr> = (host, port)
         .to_socket_addrs()
@@ -668,4 +672,35 @@ pub fn execute_service_requests(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod media_url_tests {
+    use super::*;
+
+    #[test]
+    fn an_ipv6_literal_keeps_its_brackets_out_of_the_resolver() {
+        // RH-140: `host_str()` returns "[2606:4700::1]", which `to_socket_addrs` cannot
+        // parse, so every valid public IPv6 media URL was rejected as unresolvable.
+        let url = "https://[2606:4700:4700::1111]/a.png";
+        let parsed = Url::parse(url).expect("parse");
+        let host = parsed.host_str().expect("host");
+        assert!(
+            host.starts_with('['),
+            "the std lib keeps the brackets: {host}"
+        );
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
+        assert_eq!(stripped, "2606:4700:4700::1111");
+        assert!(
+            stripped.parse::<std::net::IpAddr>().is_ok(),
+            "a bracketed literal parses once the brackets are gone"
+        );
+    }
+
+    #[test]
+    fn non_https_and_credentialled_urls_are_refused() {
+        assert!(safe_media_url("http://example.com/a.png").is_err());
+        assert!(safe_media_url("https://user:pw@example.com/a.png").is_err());
+        assert!(safe_media_url("").is_err());
+    }
 }

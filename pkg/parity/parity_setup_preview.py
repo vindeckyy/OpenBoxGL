@@ -20,13 +20,24 @@ from api_errors import (
     PreviewStale,
     UnresolvedCandidates,
 )
-from backend_io import atomic_write_bytes, atomic_write_text
+from backend_io import atomic_write_text
 from openbox import EXTENSIONS, PLATFORM_BY_EXTENSION, load_state
 from pkg.platform_compat import flatpak_app_installed
-from pkg.parity.parity_emulator_defs import _registry, detect_adapter_prefix, find_adapter, platform_options_for_extension
-from pkg.parity.parity_identity import cross_source_identity, normalize_path_identity, source_identities
+from pkg.parity.parity_emulator_defs import (
+    _registry,
+    adapter_executable,
+    detect_adapter_prefix,
+    find_adapter,
+    platform_options_for_extension,
+)
+from pkg.parity.parity_identity import (
+    cross_source_identity,
+    normalize_path_identity,
+    source_family,
+    source_identities,
+)
 from pkg.parity.parity_import import generated_m3u_dir, import_multi_platform
-from pkg.parity.parity_import_policy import exclusion_set, filter_imported
+from pkg.parity.parity_import_policy import add_exclusion, exclusion_set, is_excluded
 from pkg.platform_compat import contained_path, resolve_native_executable, safe_identifier
 from pkg.state.imports import _index_existing_games, _merge_imported_game
 from pkg.state.operations import ACTIVE_STATES, get_operation_service
@@ -44,7 +55,10 @@ SETUP_JOB_TYPES = frozenset({"setup.scan", "setup.revalidate", "setup.commit"})
 
 def _data_path(data_dir: Path | None = None) -> Path:
     if data_dir is not None:
-        return data_dir / "library.json" if data_dir.is_dir() else data_dir
+        # A suffix, not `is_dir()`: a directory that does not exist yet (a fresh
+        # profile, or a test's temp dir) is still a directory, and calling it a
+        # file put `previews/` in its *parent*, outside `data_dir`.
+        return data_dir if data_dir.suffix == ".json" else data_dir / "library.json"
     from openbox import DATA
 
     return DATA
@@ -166,7 +180,11 @@ def _adapter_installed(adapter: dict | None, which=None) -> bool:
         return False
     which = which or shutil.which
     if detect_adapter_prefix(adapter, which=which):
-        native = adapter.get("native_exe") or ""
+        # `adapter_executable` is the binary for *this* host: the defs carry
+        # `native_exe_windows` (`pcsx2-qt.exe`) and `native_exe_macos`
+        # (`DuckStation.app`), so the Linux name never resolved on those platforms
+        # and every installed Windows/macOS emulator was reported as a warning.
+        native = adapter_executable(adapter) or ""
         if native and resolve_native_executable(native, which=which):
             return True
         for pattern in adapter.get("executable_patterns", []):
@@ -420,9 +438,18 @@ def _decode_cursor(cursor: str, *, preview_id: str, revision: int) -> int:
         payload = json.loads(base64.urlsafe_b64decode(cursor + padding).decode())
     except (ValueError, json.JSONDecodeError) as error:
         raise PreviewStale("Cursor is invalid or stale.") from error
-    if payload.get("preview_id") != preview_id or int(payload.get("revision") or 0) != revision:
+    # Valid base64 JSON is not necessarily a cursor: `MTIz` decodes to `123`, and
+    # `.get` on that raised AttributeError (a 500) instead of a stale cursor.
+    if not isinstance(payload, dict):
+        raise PreviewStale("Cursor is invalid or stale.")
+    try:
+        payload_revision = int(payload.get("revision") or 0)
+        payload_offset = int(payload.get("offset") or 0)
+    except (TypeError, ValueError) as error:
+        raise PreviewStale("Cursor is invalid or stale.") from error
+    if payload.get("preview_id") != preview_id or payload_revision != revision:
         raise PreviewStale("Cursor is bound to a different preview revision.")
-    return max(0, int(payload.get("offset") or 0))
+    return max(0, payload_offset)
 
 
 def list_preview_items(
@@ -472,7 +499,12 @@ def _scan_folder_source(source: dict) -> tuple[list[dict], str]:
     folder = str(source.get("path") or "").strip()
     if not folder:
         raise BadRequest("Folder path is required for folder sources.")
-    games = import_multi_platform(folder, EXTENSIONS, PLATFORM_BY_EXTENSION, write_m3u=False)
+    # `static/setup.js` asks "Scan subfolders recursively? Yes / Top level only"
+    # and sends the answer; ignoring it scanned recursively either way.
+    games = import_multi_platform(
+        folder, EXTENSIONS, PLATFORM_BY_EXTENSION, write_m3u=False,
+        recursive=bool(source.get("recursive", True)),
+    )
     fingerprint = folder_fingerprint(folder)
     label = source.get("id") or Path(folder).name
     wrapped = []
@@ -540,6 +572,8 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
     scanned: list[dict] = []
     fingerprints: dict[str, str] = {}
     for index, source in enumerate(sources):
+        if not isinstance(source, dict):
+            raise BadRequest(f"Source {index} must be an object.")
         source_type = str(source.get("type") or "").strip()
         key = f"{index}:{source_type}:{source.get('id') or source.get('path') or ''}"
         if source_type == "folder":
@@ -565,15 +599,35 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
         elif source_type == "scummvm":
             from pkg.parity.parity_import import import_scummvm
 
-            games, fingerprint = _scan_list_source(source, import_scummvm, source_type="scummvm", label="ScummVM")
+            # `static/setup.js` prompts for a custom folder for these three, and
+            # the answer was dropped: the scan always used the default home.
+            custom = str(source.get("path") or "").strip()
+            games, fingerprint = _scan_list_source(
+                source,
+                lambda: import_scummvm(path=custom) if custom else import_scummvm(),
+                source_type="scummvm",
+                label="ScummVM",
+            )
         elif source_type == "rpcs3":
             from pkg.parity.parity_import import import_rpcs3_hdd
 
-            games, fingerprint = _scan_list_source(source, import_rpcs3_hdd, source_type="rpcs3", label="RPCS3")
+            custom = str(source.get("path") or "").strip()
+            games, fingerprint = _scan_list_source(
+                source,
+                lambda: import_rpcs3_hdd(path=custom) if custom else import_rpcs3_hdd(),
+                source_type="rpcs3",
+                label="RPCS3",
+            )
         elif source_type == "vita3k":
             from pkg.parity.parity_import import import_vita3k
 
-            games, fingerprint = _scan_list_source(source, import_vita3k, source_type="vita3k", label="Vita3K")
+            custom = str(source.get("path") or "").strip()
+            games, fingerprint = _scan_list_source(
+                source,
+                lambda: import_vita3k(path=custom) if custom else import_vita3k(),
+                source_type="vita3k",
+                label="Vita3K",
+            )
         elif source_type == "xbox360":
             from pkg.parity.parity_premium import import_xbox360_folder
 
@@ -659,11 +713,14 @@ _GUESSED_DISC_PLATFORMS = {"Disc image", "Imported"}
 
 def classify_candidates(raw_games: list[dict], *, state: dict | None = None) -> list[dict]:
     state = state or load_state()
-    filtered = filter_imported(raw_games, state)
+    # The candidates are *not* pre-filtered with `filter_imported`: that removed the
+    # blocked games before the `"exclusions"` branch below could see them, so the group
+    # and its count were always empty. `commit_preview` still skips
+    # `intended_action == "exclude"`.
     exact, cross = _index_existing_games(state.get("games", []))
     blocked = exclusion_set(state)
     items = []
-    for game in filtered:
+    for game in raw_games:
         if len(items) >= MAX_ENTRIES:
             raise PreviewEntryLimitExceeded(
                 f"Preview cannot exceed {MAX_ENTRIES} entries.",
@@ -690,19 +747,17 @@ def classify_candidates(raw_games: list[dict], *, state: dict | None = None) -> 
         target = next((exact[key] for key in source_keys if key in exact), None)
         title_identity = cross_source_identity(game)
         if target is None and title_identity and title_identity in cross:
-            target = cross[title_identity]
-        if any(
-            isinstance(item, tuple) and item in blocked
-            for item in (
-                ("steam", str(game.get("steam_app_id") or "")),
-                ("heroic", str(game.get("source") or ""), str(game.get("heroic_app_id") or "")),
-                ("lutris", str(game.get("lutris_id") or "")),
-                ("gameyfin", str(game.get("gameyfin_id") or "")),
-                ("gog", str(game.get("gog_id") or "")),
-                ("ea", str(game.get("ea_id") or "")),
-                ("ubisoft", str(game.get("ubisoft_id") or "")),
-            )
-        ):
+            # A title match across *different* stores is a real alternate copy. On
+            # the same store it is a different game (Steam `Prey` 2006 vs 2017), so
+            # merging would destroy one of them -- `pkg/state/imports.py` checks
+            # `source_family` for exactly this reason.
+            candidate_target = cross[title_identity]
+            if source_family(candidate_target) != source_family(game):
+                target = candidate_target
+        # The same predicate `filter_imported` uses: comparing a raw key against the
+        # case-folded exclusion set meant a Heroic exclusion with an upper-case store
+        # label never matched.
+        if is_excluded(game, blocked):
             group = "exclusions"
             intended_action = "exclude"
         elif target is not None:
@@ -801,7 +856,7 @@ def create_preview_record(
         "state": "ready",
         "scanned_entries": len(items or []),
         "counts": _count_groups(items or []),
-        "library_signature": library_signature(),
+        "library_signature": library_signature(_data_path(data_dir)),
         "job_id": None,
         "sources": [
             {
@@ -836,7 +891,7 @@ def run_scan_job(preview_id: str, *, data_dir: Path | None = None, cancel_event=
         preview["items"] = items
         preview["scanned_entries"] = len(items)
         preview["counts"] = _count_groups(items)
-        preview["library_signature"] = library_signature()
+        preview["library_signature"] = library_signature(_data_path(data_dir))
         preview["state"] = "ready"
         preview.pop("_request_sources", None)
         save_preview(preview, data_dir=data_dir)
@@ -854,6 +909,8 @@ def apply_decisions(preview_id: str, decisions: list[dict], *, data_dir: Path | 
     items_by_id = {item["candidate_id"]: item for item in preview.get("items") or []}
     accepted = 0
     for decision in decisions:
+        if not isinstance(decision, dict):
+            raise BadRequest("Each decision must be an object.")
         candidate_id = str(decision.get("candidate_id") or "").strip()
         item = items_by_id.get(candidate_id)
         if item is None:
@@ -892,13 +949,17 @@ def apply_decisions(preview_id: str, decisions: list[dict], *, data_dir: Path | 
         item["launch_setup"] = launch_setup
         preview.setdefault("decisions", {})[candidate_id] = dict(decision)
         accepted += 1
+    # Resolving an ambiguity moves the item into "additions", so the stored counts
+    # have to be recomputed: they stayed non-zero and the UI kept showing
+    # "N need your pick" for items the user had just decided.
+    preview["counts"] = _count_groups(preview.get("items") or [])
     save_preview(preview, data_dir=data_dir)
-    return {"accepted": accepted}
+    return {"accepted": accepted, "counts": dict(preview["counts"])}
 
 
 def revalidate_preview_record(preview_id: str, *, data_dir: Path | None = None) -> dict:
     preview = load_preview(preview_id, data_dir=data_dir)
-    current_signature = library_signature()
+    current_signature = library_signature(_data_path(data_dir))
     if current_signature != preview.get("library_signature"):
         raise PreviewLibraryChanged("Library changed since preview was created.")
     sources = preview.get("sources") or []
@@ -917,6 +978,32 @@ def _unresolved_items(preview: dict) -> list[dict]:
         if item.get("group") == "ambiguities" and item.get("intended_action") == "review":
             unresolved.append(item)
     return unresolved
+
+
+def _exclusion_entries(game: dict, source: dict) -> list[tuple[str, str, str]]:
+    """The `import_exclusions` entries an excluded candidate should record.
+
+    A preview decision of "exclude" used to be counted and then forgotten, so the
+    next scan offered the same game again. Store ids are recorded in the shape
+    `exclusion_set` matches; anything else records its source/id pair.
+    """
+    entries: list[tuple[str, str, str]] = []
+    steam_id = str(game.get("steam_app_id") or "").strip()
+    if steam_id:
+        entries.append(("steam", steam_id, ""))
+    heroic_id = str(game.get("heroic_app_id") or "").strip()
+    if heroic_id:
+        entries.append(("heroic", heroic_id, str(game.get("source") or "")))
+    for field, name in (("lutris_id", "lutris"), ("gameyfin_id", "gameyfin"), ("gog_id", "gog"), ("ea_id", "ea"), ("ubisoft_id", "ubisoft")):
+        value = str(game.get(field) or "").strip()
+        if value:
+            entries.append((name, value, ""))
+    if not entries:
+        source_key = str(source.get("type") or "").strip().casefold()
+        external_id = str(source.get("id") or "").strip() or str(game.get("path") or "").strip()
+        if source_key and external_id:
+            entries.append((source_key, external_id, ""))
+    return entries
 
 
 def _apply_emulator_choice(item: dict, choice: dict | None) -> None:
@@ -947,14 +1034,17 @@ def commit_preview(
     token = f"{preview_id}:{revision}"
     if token in preview.get("commit_tokens", {}):
         return preview["commit_tokens"][token]
-    choices_by_id = {entry["candidate_id"]: entry for entry in (emulator_choices or []) if entry.get("candidate_id")}
+    choices_by_id = {
+        entry["candidate_id"]: entry
+        for entry in (emulator_choices or [])
+        if isinstance(entry, dict) and entry.get("candidate_id")
+    }
     for item in preview.get("items") or []:
         _apply_emulator_choice(item, choices_by_id.get(item["candidate_id"]) or preview.get("decisions", {}).get(item["candidate_id"]))
     import_batch_id = str(import_batch_id or uuid.uuid4().hex)
     generated_dir = generated_m3u_dir()
-    staging_dir = generated_dir / ".staging" / preview_id
-    staging_dir.mkdir(parents=True, exist_ok=True)
     counts = {"added": 0, "merged": 0, "skipped": 0, "excluded": 0, "failed": 0}
+    from pkg.parity.parity_import import _disc_base, write_unique_m3u
     from openbox import update_state
 
     def mutate(state):
@@ -964,6 +1054,10 @@ def commit_preview(
             action = item.get("intended_action")
             game = dict(item.get("_game") or {})
             if action in {"skip", "exclude"}:
+                if action == "exclude":
+                    # Counted only, before: the game came back on the next scan.
+                    for source_key, external_id, heroic_source in _exclusion_entries(game, item.get("source") or {}):
+                        add_exclusion(state, source_key, external_id, heroic_source=heroic_source)
                 counts["skipped" if action == "skip" else "excluded"] += 1
                 continue
             if action not in {"import", "merge"}:
@@ -975,7 +1069,9 @@ def commit_preview(
                     game["emulator_id"] = item.get("selected_emulator_id")
                 if item.get("selected_adapter_id"):
                     game["emulator_adapter_id"] = item.get("selected_adapter_id")
-            elif launch_setup in {"keep_custom", "incomplete", None}:
+            elif launch_setup in {"keep_custom", "incomplete"}:
+                # Only an explicit choice strips the adapter. `None` means the user
+                # left it alone, and the importer's own adapter was being wiped.
                 game.pop("emulator_id", None)
                 game.pop("emulator_adapter_id", None)
             elif launch_setup == "install_flatpak":
@@ -985,27 +1081,32 @@ def commit_preview(
                     game["emulator_adapter_id"] = item.get("selected_adapter_id")
             discs = list(game.get("discs") or [])
             if discs:
-                base = Path(discs[0]).stem
-                m3u = staging_dir / f"{base}.m3u"
-                from pkg.parity.parity_import import generate_m3u
-
+                # Named from the disc set, not from "Disc 1": `Path(...).stem` kept
+                # "Game (Disc 1)" as the playlist name. The playlist is written
+                # here, inside the transaction and before the row is appended, so
+                # the library never points at a file from a staging dir that the
+                # promote step might fail to move, and `write_unique_m3u` never
+                # overwrites an existing playlist or collides with another game in
+                # this same commit.
+                base = _disc_base(discs[0])
                 try:
-                    generate_m3u([Path(d) for d in discs], m3u)
+                    written = write_unique_m3u([Path(d) for d in discs], base, generated_dir)
                 except OSError:
-                    # Unwritable staging dir must not abort the commit; the
-                    # game keeps its first disc as the launch path.
-                    game["path"] = str(game.get("path") or discs[0])
-                else:
-                    # The staged playlist is promoted into generated_dir and
-                    # the staging dir removed after the transaction, so the
-                    # row must point at the promoted file, not the staged one.
-                    game["path"] = str(generated_dir / m3u.name)
+                    written = None
+                if written is not None:
+                    game["path"] = str(written)
             game["import_batch_id"] = import_batch_id
             game["added_at"] = timestamp
             target = None
             if action == "merge":
                 game_id = str((item.get("existing_game_target") or {}).get("game_id") or "")
-                target = next((g for g in state["games"] if str(g.get("game_id")) == game_id), None)
+                if game_id:
+                    target = next((g for g in state["games"] if str(g.get("game_id")) == game_id), None)
+                if target is None:
+                    # A merge whose target is gone must not fall through to `add`:
+                    # that silently created the duplicate the user asked to avoid.
+                    counts["failed"] += 1
+                    continue
             if target is not None:
                 _merge_imported_game(target, game, add_launcher=True)
                 counts["merged"] += 1
@@ -1023,12 +1124,9 @@ def commit_preview(
             counts["added"] += 1
 
     update_state(mutate)
-    if staging_dir.exists():
-        generated_dir.mkdir(parents=True, exist_ok=True)
-        for path in staging_dir.glob("*.m3u"):
-            target = generated_dir / path.name
-            atomic_write_bytes(target, path.read_bytes())
-        shutil.rmtree(staging_dir, ignore_errors=True)
+    # Nothing is staged any more: a leftover staging dir from an older version of
+    # this function is cleaned up so a failed commit cannot leave one behind.
+    shutil.rmtree(generated_dir / ".staging" / preview_id, ignore_errors=True)
     result = {"import_batch_id": import_batch_id, **counts}
     preview.setdefault("commit_tokens", {})[token] = result
     save_preview(preview, data_dir=data_dir)

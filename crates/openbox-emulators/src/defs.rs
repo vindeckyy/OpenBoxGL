@@ -276,9 +276,58 @@ fn parse_yaml_scalar(raw: &str) -> Value {
     Value::String(unquote_yaml(trimmed))
 }
 
+/// `key: value` -> `(key, value)` when *text* is a block mapping, else `None`.
+///
+/// A YAML block mapping needs whitespace (or end of input) after the colon, so
+/// `C:\games\ps3` stays one scalar while `path: /games/ps3` splits — the same
+/// rule PyYAML follows. Without it a `- path: /games/ps3` list item comes back
+/// as the string `"path: /games/ps3"` and every consumer drops the entry.
+fn split_yaml_block_mapping(text: &str) -> Option<(String, String)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            escaped = false;
+        } else if ch == ':' {
+            let next = text[idx + ch.len_utf8()..].chars().next();
+            if next.is_none_or(|c| c == ' ' || c == '\t') {
+                let key = unquote_yaml(text[..idx].trim());
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key, text[idx + ch.len_utf8()..].trim().to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// One `- ...` list item: a `key: value` mapping, or a plain scalar.
+fn parse_yaml_list_item(raw: &str) -> Value {
+    match split_yaml_block_mapping(raw) {
+        Some((key, value)) => {
+            let mut map = Map::new();
+            map.insert(key, parse_yaml_scalar(&value));
+            Value::Object(map)
+        }
+        None => parse_yaml_scalar(raw),
+    }
+}
+
 /// Pure-Rust YAML subset parser handling all OpenBox `emulator_defs/*.yaml` constructs
-/// (top-level scalars, inline lists/maps, indented `- item` lists, and one-level nested maps
-/// including lists inside nested map keys like `state.template` / `state.glob`).
+/// (top-level scalars, inline lists/maps, indented `- item` lists — including one-line
+/// `- key: value` mappings — and one-level nested maps including lists inside nested map
+/// keys like `state.template` / `state.glob`).
 pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
     let mut data: Map<String, Value> = Map::new();
     let mut current_key: Option<String> = None;
@@ -296,14 +345,18 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
             .count();
         if indent == 0 {
             current_subkey = None;
-            if let Some(k) = trimmed.strip_suffix(':') {
+            // Split on the first unquoted `:` *before* deciding whether this is a block
+            // key: `label: RetroArch:` is a scalar whose value happens to end with a
+            // colon, and `strip_suffix(':')` used to swallow it as a nested block key.
+            if let Some((k, v)) = split_unquoted_once(trimmed, ':') {
                 let key = unquote_yaml(k.trim());
-                data.insert(key.clone(), Value::Null);
-                current_key = Some(key);
-            } else if let Some((k, v)) = split_unquoted_once(trimmed, ':') {
-                let key = unquote_yaml(k.trim());
-                data.insert(key, parse_yaml_scalar(v));
-                current_key = None;
+                if v.trim().is_empty() {
+                    data.insert(key.clone(), Value::Null);
+                    current_key = Some(key);
+                } else {
+                    data.insert(key, parse_yaml_scalar(v));
+                    current_key = None;
+                }
             }
             continue;
         }
@@ -311,7 +364,7 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
             continue;
         };
         if let Some(item_raw) = trimmed.strip_prefix("- ") {
-            let item = parse_yaml_scalar(item_raw);
+            let item = parse_yaml_list_item(item_raw);
             if let Some(ref sub) = current_subkey {
                 if let Some(Value::Object(map)) = data.get_mut(top) {
                     match map.get_mut(sub) {
@@ -778,11 +831,14 @@ pub fn load_registry(root_dir: &Path, data_dir: Option<&Path>, health: bool) -> 
                     .as_deref()
                     .map(|p| declared_path_ok(Path::new(p), a.firmware_sha1.as_deref()))
                     .unwrap_or(true);
-                let core_ok = a
-                    .core_path
-                    .as_deref()
-                    .map(|p| Path::new(p).is_file())
-                    .unwrap_or(true);
+                // A declared core path is only one of the places RetroArch
+                // loads a core from, so a missing literal must not report an
+                // installed core as broken; no declared core means nothing to
+                // verify (dolphin, pcsx2, and the Windows {EmulatorDir} defs).
+                let core_ok = match a.core_path.as_deref().map(str::trim) {
+                    None | Some("") => true,
+                    Some(_) => retroarch_core_file(&a).is_some_and(|p| p.is_file()),
+                };
                 map.insert("bios_ok".into(), Value::Bool(bios_ok));
                 map.insert("firmware_ok".into(), Value::Bool(fw_ok));
                 map.insert("core_ok".into(), Value::Bool(core_ok));
@@ -987,6 +1043,110 @@ pub fn retroarch_flatpak_core_dir(home: Option<&Path>) -> PathBuf {
         .join("config")
         .join("retroarch")
         .join("cores")
+}
+
+/// Every directory RetroArch may keep its libretro cores in on this host.
+///
+/// The system core directory is not the same everywhere: Fedora and the other
+/// 64-bit RPM distributions use `/usr/lib64/libretro`, and a Flatpak or
+/// per-user RetroArch keeps its cores under the user's config. Checking only
+/// the Debian/Arch path reported an installed core as missing (IN-25).
+pub fn retroarch_core_dirs() -> Vec<PathBuf> {
+    retroarch_core_dirs_for(home_dir().as_deref())
+}
+
+fn retroarch_core_dirs_for(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if IS_WINDOWS {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("RetroArch").join("cores"));
+        }
+        if let Some(program_files) = std::env::var_os("PROGRAMFILES") {
+            dirs.push(PathBuf::from(program_files).join("RetroArch").join("cores"));
+        }
+        return dirs;
+    }
+    if IS_MACOS {
+        if let Some(home) = home {
+            dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("RetroArch")
+                    .join("cores"),
+            );
+        }
+        dirs.push(PathBuf::from(
+            "/Applications/RetroArch.app/Contents/Resources/cores",
+        ));
+        return dirs;
+    }
+    for base in [
+        "/usr/lib/libretro",
+        "/usr/lib64/libretro",
+        "/usr/local/lib/libretro",
+        "/usr/local/lib64/libretro",
+    ] {
+        dirs.push(PathBuf::from(base));
+    }
+    if let Some(home) = home {
+        dirs.push(home.join(".config").join("retroarch").join("cores"));
+        dirs.push(
+            home.join(".var")
+                .join("app")
+                .join(RETROARCH_FLATPAK_APP_ID)
+                .join("config")
+                .join("retroarch")
+                .join("cores"),
+        );
+    }
+    dirs
+}
+
+/// The core file this adapter loads when it declares one, else `None`.
+///
+/// A definition's `core_path` names the location for the platform that
+/// generated it. When that exact file is absent the same core name is looked
+/// for in the platform's RetroArch core directories, so one Linux literal in a
+/// definition no longer hides a core that is installed elsewhere.
+pub fn retroarch_core_file(adapter: &Adapter) -> Option<PathBuf> {
+    retroarch_core_file_in(adapter, home_dir().as_deref())
+}
+
+/// `retroarch_core_file` with the home directory passed in, so a test can
+/// point the per-user core folders at a scratch tree.
+pub fn retroarch_core_file_in(adapter: &Adapter, home: Option<&Path>) -> Option<PathBuf> {
+    let declared = adapter
+        .core_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(path) = declared
+        && Path::new(path).is_file()
+    {
+        return Some(PathBuf::from(path));
+    }
+    let name = match declared {
+        Some(path) => Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        None => {
+            let choice = core_choice(Some(adapter.retroarch_core.as_str()));
+            if choice.is_empty() {
+                None
+            } else {
+                Some(libretro_core_filename(&choice))
+            }
+        }
+    };
+    if let Some(name) = name {
+        for folder in retroarch_core_dirs_for(home) {
+            let candidate = folder.join(&name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    declared.map(PathBuf::from)
 }
 
 pub fn flatpak_core_path(core: &str, prefix: &[String]) -> String {
@@ -1428,6 +1588,13 @@ fn launch_emulator_id(game: &Value, args: &[String]) -> String {
             return c.to_owned();
         }
     }
+    // `flatpak run org.libretro.RetroArch ...` runs an emulator too: identify it from the
+    // Flatpak app ID, otherwise managed emulator settings are silently skipped.
+    if let Some(app_id) = crate::settings::flatpak_app_id_from_argv(args)
+        && let Ok(c) = canonical_emulator_id(app_id)
+    {
+        return c.to_owned();
+    }
     let exe = Path::new(args.first().map(String::as_str).unwrap_or(""))
         .file_name()
         .and_then(|n| n.to_str())
@@ -1656,6 +1823,56 @@ mod tests {
         assert!(declared_path_ok(&file, None));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_core_in_another_platform_directory_is_not_missing() {
+        // IN-25: retroarch-nes used to hardcode /usr/lib/libretro, so a core
+        // installed in the user's RetroArch config (Flatpak, per-user, or a
+        // distribution with /usr/lib64) was reported as missing.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path();
+        let cores = home.join(".config").join("retroarch").join("cores");
+        fs::create_dir_all(&cores).expect("cores dir");
+        let name = libretro_core_filename("fceumm_libretro.so");
+        fs::write(cores.join(&name), b"core").expect("core file");
+
+        let adapter = Adapter {
+            adapter_id: "retroarch-nes".into(),
+            retroarch_core: "fceumm_libretro.so".into(),
+            core_path: Some(format!("/nonexistent/{name}")),
+            ..Adapter::default()
+        };
+        assert_eq!(
+            retroarch_core_file_in(&adapter, Some(home)),
+            Some(cores.join(&name))
+        );
+
+        // The declared path still wins when it exists.
+        let declared = home.join(&name);
+        fs::write(&declared, b"core").expect("declared core");
+        let with_literal = Adapter {
+            core_path: Some(declared.to_string_lossy().into_owned()),
+            ..adapter.clone()
+        };
+        assert_eq!(
+            retroarch_core_file_in(&with_literal, Some(home)),
+            Some(declared)
+        );
+
+        // A core that exists nowhere is still reported as the missing path.
+        fs::remove_file(cores.join(&name)).expect("remove core");
+        assert_eq!(
+            retroarch_core_file_in(&adapter, Some(home)),
+            Some(PathBuf::from(format!("/nonexistent/{name}")))
+        );
+        // No declared core path means nothing to verify.
+        let no_core = Adapter {
+            core_path: None,
+            ..adapter.clone()
+        };
+        assert_eq!(retroarch_core_file_in(&no_core, Some(home)), None);
+    }
+
     #[test]
     fn the_bundled_pico8_definition_does_not_claim_png() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1675,6 +1892,76 @@ mod tests {
         assert!(
             rpcs3.firmware_sha1.is_none(),
             "dev_flash is a directory: a pinned file SHA-1 can never be satisfied"
+        );
+    }
+
+    #[test]
+    fn a_scalar_value_ending_with_a_colon_stays_a_scalar() {
+        // RH-137: `strip_suffix(':')` ran before the split, so `label: RetroArch:` was
+        // read as a nested block key named "label: RetroArch" with a null value.
+        let data = parse_yaml_def(
+            "label: RetroArch:\nversion: 1\nstate:\n  kind: retroarch\n  template:\n    - \"-L {retroarch_core}\"\n",
+        )
+        .expect("parse");
+        assert_eq!(data.get("label"), Some(&json!("RetroArch:")));
+        assert_eq!(data.get("version"), Some(&json!(1)));
+        assert_eq!(
+            data.get("state").and_then(|s| s.get("kind")),
+            Some(&json!("retroarch"))
+        );
+        assert!(
+            data.get("state")
+                .and_then(|s| s.get("template"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 1),
+            "nested list must still parse: {data:?}"
+        );
+        // A block key still becomes a nested map.
+        let nested = parse_yaml_def("input:\n  keyboard: 1\n").expect("parse");
+        assert_eq!(
+            nested.get("input").and_then(|v| v.get("keyboard")),
+            Some(&json!(1))
+        );
+    }
+
+    #[test]
+    fn a_flatpak_wrapped_launch_still_identifies_its_emulator() {
+        // RH-137: `["flatpak", "run", <app-id>, ...]` reports "flatpak" as argv[0], so
+        // managed emulator settings were skipped entirely.
+        let game = json!({});
+        let retroarch = vec![
+            "flatpak".to_owned(),
+            "run".to_owned(),
+            "org.libretro.RetroArch".to_owned(),
+            "-L".to_owned(),
+            "snes9x_libretro.so".to_owned(),
+            "/roms/game.sfc".to_owned(),
+        ];
+        assert_eq!(launch_emulator_id(&game, &retroarch), "retroarch");
+        let mame = vec![
+            "/usr/bin/flatpak".to_owned(),
+            "run".to_owned(),
+            "--arch=x86_64".to_owned(),
+            "org.mamedev.MAME".to_owned(),
+            "mk2.zip".to_owned(),
+        ];
+        assert_eq!(launch_emulator_id(&game, &mame), "mame");
+        // An explicit field still wins.
+        assert_eq!(
+            launch_emulator_id(&json!({"emulator_id": "mame"}), &retroarch),
+            "mame"
+        );
+        // Unknown Flatpak apps stay unidentified instead of guessing.
+        assert_eq!(
+            launch_emulator_id(
+                &game,
+                &[
+                    "flatpak".to_owned(),
+                    "run".to_owned(),
+                    "net.example.App".to_owned()
+                ]
+            ),
+            ""
         );
     }
 }

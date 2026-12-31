@@ -293,16 +293,38 @@ def mame_highscore_path(home=None):
     return candidates[0]
 
 
+def _highscore_rom_name(game):
+    """The ROM name a game's high-score files are keyed by, or ``""``.
+
+    ``game.get("path", "")`` returns ``None`` for a stored ``"path": null``, and
+    ``Path(None)`` raised TypeError. A name carrying a separator, ``..`` or a glob
+    metacharacter is not a file stem and must never reach ``glob``: a leading `/`
+    made ``root.glob(...)`` raise NotImplementedError ("Non-relative patterns are
+    unsupported"), and `..` would look outside the MAME folder.
+    """
+    rom_name = str(game.get("rom_name") or "").strip()
+    if not rom_name:
+        rom_name = Path(str(game.get("path") or "")).stem
+    rom = rom_name.strip()
+    if not rom or rom in {".", ".."} or any(char in rom for char in "*?[]"):
+        return ""
+    if "/" in rom or "\\" in rom or "\0" in rom:
+        return ""
+    return rom
+
+
 def read_local_highscores(game, home=None):
-    rom = str(game.get("rom_name") or Path(game.get("path", "")).stem).strip()
-    if not rom or any(char in rom for char in "*?[]"):
+    rom = _highscore_rom_name(game)
+    if not rom:
         return []
     root = mame_highscore_path(home)
     scores = []
     root_resolved = root.resolve()
     for path in root.glob(glob.escape(rom) + "*"):
         try:
-            if path.is_symlink():
+            if path.is_symlink() or not path.is_file():
+                # Only regular files: a subdirectory whose name starts with the
+                # ROM name was listed as a score and then copied/read as one.
                 continue
             if root_resolved not in path.resolve().parents and path.resolve() != root_resolved:
                 continue
@@ -311,6 +333,22 @@ def read_local_highscores(game, home=None):
         except OSError:
             pass
     return scores
+
+
+def _obs_recording_sections(parser):
+    """``(section, key)`` pairs in the order the profile's Output Mode needs.
+
+    OBS writes the recording path to ``AdvOut/RecFilePath`` in Advanced mode and
+    to ``SimpleOutput/FilePath`` otherwise. Reading ``SimpleOutput`` first always
+    returned the stale Simple path for an Advanced profile.
+    """
+    try:
+        mode = parser.get("Output", "Mode", fallback="").strip().casefold()
+    except configparser.Error:
+        mode = ""
+    if mode == "advanced":
+        return (("AdvOut", "RecFilePath"), ("SimpleOutput", "FilePath"))
+    return (("SimpleOutput", "FilePath"), ("AdvOut", "RecFilePath"))
 
 
 def obs_recording_directory(home=None):
@@ -322,24 +360,34 @@ def obs_recording_directory(home=None):
     for profiles in profile_roots:
         if not profiles.is_dir():
             continue
-        for profile in sorted(profiles.iterdir(), reverse=True):
+        try:
+            entries = sorted(profiles.iterdir(), reverse=True)
+        except OSError:
+            continue
+        for profile in entries:
             ini = profile / "basic.ini"
-            if not ini.is_file():
-                continue
-            parser = configparser.ConfigParser()
             try:
-                parser.read(ini)
-            except configparser.Error:
+                if not ini.is_file():
+                    continue
+                # `interpolation=None`: OBS writes `%` tokens into FilePath
+                # (`/tmp/%CCYY-recordings`), and configparser's default
+                # interpolation raised InterpolationSyntaxError out of the whole
+                # settings read. `utf-8-sig`/`errors="replace"` handle the BOM and
+                # stray bytes a Windows profile carries.
+                parser = configparser.ConfigParser(interpolation=None, strict=False)
+                with ini.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                    parser.read_file(handle)
+            except (configparser.Error, OSError, UnicodeDecodeError):
                 continue
-            for section in ("SimpleOutput", "AdvOut"):
-                if parser.has_option(section, "FilePath"):
-                    path = parser.get(section, "FilePath").strip()
-                    if path:
-                        return Path(path).expanduser()
-                if parser.has_option(section, "RecFilePath"):
-                    path = parser.get(section, "RecFilePath").strip()
-                    if path:
-                        return Path(path).expanduser()
+            for section, key in _obs_recording_sections(parser):
+                try:
+                    if not parser.has_option(section, key):
+                        continue
+                    path = parser.get(section, key).strip()
+                except configparser.Error:
+                    continue
+                if path:
+                    return Path(path).expanduser()
     return home / "Videos"
 
 
@@ -367,7 +415,10 @@ def find_latest_recording(directory, since=None):
 def obs_recording_status(home=None):
     directory = obs_recording_directory(home)
     latest = find_latest_recording(directory)
-    running = bool(shutil.which("obs") and _pgrep("obs"))
+    # The `obs` executable is not on PATH for a Flatpak install (which
+    # `obs_recording_directory` explicitly supports), so gating on it reported
+    # `running: false` forever. The process is called `obs` either way.
+    running = _pgrep("obs")
     return {
         "running": running,
         "recording": running and bool(find_latest_recording(directory, since=_recording_start_margin())),
@@ -389,8 +440,29 @@ def _pgrep(name):
         return False
 
 
+RECORDING_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".flv", ".webm"})
+
+
 def attach_recording(game, video_path):
-    path = Path(video_path).expanduser()
+    """Attach a recording to *game*.
+
+    ``/api/v2/obs/attach`` is reachable over HTTP, so this is the only gate
+    between a caller and ``library.json``: any existing file (``/etc/passwd``,
+    an SSH key, a symlink to either) used to be accepted, which also made the
+    error message a local file-existence oracle.
+    """
+    text = str(video_path or "").strip()
+    if not text or "\0" in text:
+        raise ValueError("Recording path is empty or invalid.")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Recording path must be absolute.")
+    if user_symlink_component(path) is not None:
+        raise ValueError("Recording path may not contain a symlink.")
+    if path.suffix.casefold() not in RECORDING_EXTENSIONS:
+        raise ValueError(
+            "Recording must be a video file (.mp4, .mkv, .mov, .flv or .webm)."
+        )
     if not path.is_file():
         raise FileNotFoundError("Recording file not found.")
     game["video_recording"] = str(path)
@@ -421,19 +493,30 @@ def export_highscores(game, export_dir, home=None):
             continue
         destination = export / score["file"]
         shutil.copy2(source, destination)
-        copied.append(str(destination))
+        # Record the bundle-relative name: an absolute path in the manifest made the
+        # bundle un-restorable as soon as it was moved to another folder or machine.
+        copied.append(score["file"])
     manifest = export / "highscores.json"
     atomic_write_text(manifest, json.dumps({
         "format": 1,
         "exported_at": datetime.now().isoformat(timespec="seconds"),
         "game": game.get("name"),
-        "rom": game.get("rom_name") or Path(game.get("path", "")).stem,
+        "rom": _highscore_rom_name(game),
         "files": copied,
     }, indent=2) + "\n")
     return {"files": copied, "manifest": str(manifest)}
 
 
 HISCORE_EXTENSIONS = frozenset({".hi"})
+
+
+def _inside_bundle(path: Path, root: Path) -> bool:
+    """Whether *path* resolves inside *root* (the import bundle)."""
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def _hiscore_import_folder(import_dir) -> Path:
@@ -482,7 +565,9 @@ def import_highscores(game, import_dir, home=None):
     # set. Validate *before* creating the target directory, so a refused
     # restore does not touch the filesystem at all.
     rom = safe_filename_component(
-        game.get("rom_name") or Path(game.get("path", "")).stem or "game",
+        # `game.get("path", "")` is None for a stored `"path": null`, and
+        # `Path(None)` raised TypeError before the name ever reached the validator.
+        _highscore_rom_name(game) or "game",
         field="rom_name",
     )
     target = mame_highscore_path(home)
@@ -495,10 +580,13 @@ def import_highscores(game, import_dir, home=None):
             source = (folder / source).resolve()
         else:
             source = source.resolve()
-        try:
-            source.relative_to(folder_resolved)
-        except ValueError:
-            continue
+        if not _inside_bundle(source, folder_resolved):
+            # Manifests written by older builds hold the exporter's absolute path. Fall
+            # back to the file name inside the bundle so a moved bundle still imports.
+            fallback = (folder / source.name).resolve()
+            if not _inside_bundle(fallback, folder_resolved):
+                continue
+            source = fallback
         if not source.is_file():
             continue
         destination = contained_path(

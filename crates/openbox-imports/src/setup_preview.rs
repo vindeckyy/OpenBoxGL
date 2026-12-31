@@ -11,9 +11,10 @@ use base64::Engine as _;
 use openbox_core::{ApiError, KNOWN_SETTINGS};
 use openbox_emulators::faugus::scan_faugus_games;
 use openbox_emulators::{
-    Adapter, detect_adapter_prefix, find_adapter, load_adapters, platform_options_for_extension,
+    Adapter, adapter_executable, detect_adapter_prefix, find_adapter, load_adapters,
+    platform_options_for_extension,
 };
-use openbox_io::{atomic_write_bytes, atomic_write_text};
+use openbox_io::atomic_write_text;
 use openbox_platform::{
     contained_path, default_data_dir, expand_user, flatpak_app_installed,
     resolve_native_executable, safe_identifier, which,
@@ -27,14 +28,19 @@ use sha2::{Digest, Sha256};
 use crate::arcade_import::import_arcade;
 
 use crate::bulk_edit::import_xbox360_folder;
-use crate::exclusions::{exclusion_set, filter_imported};
+use crate::exclusions::exclusion_set;
 use crate::folder_import::{
-    generate_m3u, import_multi_platform, import_rpcs3_hdd, import_scummvm, import_vita3k,
-    platform_by_extension,
+    disc_base, import_multi_platform, import_rpcs3_hdd, import_scummvm, import_vita3k,
+    platform_by_extension, write_unique_m3u,
 };
-use crate::identity::{cross_source_identity, normalize_path_identity, source_identities};
+use crate::identity::{
+    cross_source_identity, normalize_path_identity, source_family, source_identities,
+};
 use crate::importers::{import_heroic, import_lutris, import_steam};
 use crate::state_imports::merge_imported_game;
+
+/// Cap on the `manifest.json` read out of one backup ZIP.
+pub const MAX_BACKUP_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 pub const MAX_PREVIEWS: usize = 10;
 pub const PREVIEW_TTL_HOURS: i64 = 24;
@@ -170,14 +176,29 @@ pub fn emulator_choices_for_platform(platform: &str, adapters: &[Adapter]) -> Ve
         .collect()
 }
 
+/// The custom folder a source's Setup Center prompt supplied, if any.
+///
+/// `static/setup.js` asks for one for ScummVM, RPCS3 and Vita3K and sends it as
+/// `path`; the scan used to ignore it and always read the default home.
+fn custom_path(source: &Value) -> Option<PathBuf> {
+    source
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
 fn adapter_installed(adapter: &Adapter) -> bool {
     if detect_adapter_prefix(adapter).is_empty() {
         return false;
     }
-    if let Some(ref native) = adapter.native_exe
-        && !native.is_empty()
-        && resolve_native_executable(native).is_some()
-    {
+    // `adapter_executable` is the binary for *this* host: the defs carry
+    // `native_exe_windows` (`pcsx2-qt.exe`) and `native_exe_macos`
+    // (`DuckStation.app`), so the Linux name never resolved on those platforms and
+    // every installed Windows/macOS emulator was reported as a warning.
+    let native = adapter_executable(adapter);
+    if !native.is_empty() && resolve_native_executable(&native).is_some() {
         return true;
     }
     for pat in &adapter.executable_patterns {
@@ -676,7 +697,17 @@ fn scan_sources(
                         "Folder path is required for folder sources.",
                     ));
                 }
-                let games = import_multi_platform(folder, &adapters, false, None, &app.data_dir)?;
+                let games = import_multi_platform(
+                    folder,
+                    &adapters,
+                    false,
+                    None,
+                    &app.data_dir,
+                    source
+                        .get("recursive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                )?;
                 let fp = folder_fingerprint(folder);
                 let label = source
                     .get("id")
@@ -750,12 +781,12 @@ fn scan_sources(
                     "heroic" => import_heroic(None).unwrap_or_default(),
                     "lutris" => import_lutris(None).unwrap_or_default(),
                     "faugus" => scan_faugus_games(None),
-                    "scummvm" => import_scummvm(None),
+                    "scummvm" => import_scummvm(None, custom_path(source).as_deref()),
                     "rpcs3" => {
                         let mut e = Vec::new();
-                        import_rpcs3_hdd(None, &mut e)
+                        import_rpcs3_hdd(None, &mut e, custom_path(source).as_deref())
                     }
-                    "vita3k" => import_vita3k(None),
+                    "vita3k" => import_vita3k(None, custom_path(source).as_deref()),
                     _ => Vec::new(),
                 };
                 let mut hasher = Sha256::new();
@@ -852,7 +883,10 @@ fn classify_candidates(
     state: &Value,
 ) -> Result<Vec<Value>, ApiError> {
     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
-    let filtered = filter_imported(raw_games, state);
+    // Do *not* pre-filter with `filter_imported`: that removed the blocked games before the
+    // `"exclusions"` branch below could see them, so the group and its count were dead.
+    // `commit_preview` still skips `intended_action == "exclude"`.
+    let candidates = raw_games;
     let existing_games = state
         .get("games")
         .and_then(Value::as_array)
@@ -870,7 +904,7 @@ fn classify_candidates(
     }
     let blocked = exclusion_set(state);
     let mut items = Vec::new();
-    for mut game in filtered {
+    for mut game in candidates {
         if items.len() >= MAX_ENTRIES {
             return Err(ApiError::preview_entry_limit_exceeded(format!(
                 "Preview cannot exceed {MAX_ENTRIES} entries."
@@ -919,9 +953,16 @@ fn classify_candidates(
         let target = source_keys
             .iter()
             .find_map(|k| exact.get(k).copied())
-            .or_else(|| cross_source_identity(&game).and_then(|ti| cross.get(&ti).copied()));
-        let is_blocked =
-            crate::exclusions::exclusion_key(&game).is_some_and(|k| blocked.contains(&k));
+            // A title match across *different* stores is a real alternate copy. On
+            // the same store it is a different game (Steam `Prey` 2006 vs 2017), so
+            // merging would destroy one of them -- `state_imports.rs` checks
+            // `source_family` for exactly this reason.
+            .or_else(|| {
+                cross_source_identity(&game)
+                    .and_then(|ti| cross.get(&ti).copied())
+                    .filter(|t| source_family(t) != source_family(&game))
+            });
+        let is_blocked = crate::exclusions::is_excluded(&game, &blocked);
         if is_blocked {
             group = "exclusions";
             intended_action = "exclude";
@@ -1172,6 +1213,12 @@ pub fn apply_decisions(
         }
     }
     preview["decisions"] = Value::Object(decision_map);
+    // Resolving a platform ambiguity moves an item to `"additions"`, so the stored counts
+    // have to be recomputed -- otherwise the UI kept showing "N need your pick".
+    if let Some(items) = preview.get("items").and_then(Value::as_array) {
+        let counts = count_groups(items);
+        preview["counts"] = counts;
+    }
     save_preview(app, &preview)?;
     Ok(json!({"accepted": accepted}))
 }
@@ -1245,8 +1292,6 @@ pub fn commit_preview(
         .unwrap_or_default();
 
     let generated_dir = app.data_dir.join("generated");
-    let staging_dir = generated_dir.join(".staging").join(preview_id);
-    let _ = fs::create_dir_all(&staging_dir);
 
     let items = preview
         .get("items")
@@ -1329,10 +1374,14 @@ pub fn commit_preview(
                                 m.insert("emulator_adapter_id".into(), Value::String(a.to_owned()));
                             }
                         }
-                        _ => {
+                        // Only an explicit choice strips the adapter. `None` means the
+                        // user left it alone, and the importer's own adapter was being
+                        // wiped by the catch-all arm.
+                        Some("keep_custom" | "incomplete") => {
                             m.remove("emulator_id");
                             m.remove("emulator_adapter_id");
                         }
+                        _ => {}
                     }
                     if let Some(discs) = m.get("discs").and_then(Value::as_array)
                         && !discs.is_empty()
@@ -1343,17 +1392,19 @@ pub fn commit_preview(
                             .map(PathBuf::from)
                             .collect();
                         if let Some(first) = disc_paths.first() {
-                            let base = first.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
-                            let staged = staging_dir.join(format!("{base}.m3u"));
-                            if generate_m3u(&disc_paths, &staged).is_ok() {
+                            // Named from the disc set, not from "Disc 1": `file_stem`
+                            // kept "Game (Disc 1)" as the playlist name. The playlist
+                            // is written here, before the row, so the library never
+                            // points at a staging file a later promote step might fail
+                            // to move, and `write_unique_m3u` never overwrites an
+                            // existing playlist or collides with this commit's own.
+                            let base = disc_base(first);
+                            if let Some(written) =
+                                write_unique_m3u(&disc_paths, &base, &generated_dir)
+                            {
                                 m.insert(
                                     "path".into(),
-                                    Value::String(
-                                        generated_dir
-                                            .join(format!("{base}.m3u"))
-                                            .to_string_lossy()
-                                            .into_owned(),
-                                    ),
+                                    Value::String(written.to_string_lossy().into_owned()),
                                 );
                             }
                         }
@@ -1364,18 +1415,31 @@ pub fn commit_preview(
                     );
                     m.insert("added_at".into(), Value::String(timestamp.clone()));
                 }
-                if action == "merge"
-                    && let Some(gid) = item
+                if action == "merge" {
+                    let gid = item
                         .get("existing_game_target")
                         .and_then(|t| t.get("game_id"))
                         .and_then(Value::as_str)
-                    && let Some(target) = games
-                        .iter_mut()
-                        .find(|g| g.get("game_id").and_then(Value::as_str) == Some(gid))
-                {
-                    merge_imported_game(target, &game, true, &data_dir);
-                    merged += 1;
-                    continue;
+                        .filter(|g| !g.is_empty());
+                    let target = gid.and_then(|gid| {
+                        games
+                            .iter_mut()
+                            .find(|g| g.get("game_id").and_then(Value::as_str) == Some(gid))
+                    });
+                    match target {
+                        Some(target) => {
+                            merge_imported_game(target, &game, true, &data_dir);
+                            merged += 1;
+                            continue;
+                        }
+                        None => {
+                            // A merge whose target is gone must not fall through to
+                            // `add`: that silently created the duplicate the user
+                            // asked to avoid.
+                            failed += 1;
+                            continue;
+                        }
+                    }
                 }
                 let keys = source_identities(&game);
                 if keys.iter().any(|k| exact.contains_key(k)) {
@@ -1393,21 +1457,9 @@ pub fn commit_preview(
         })
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    if staging_dir.is_dir() {
-        let _ = fs::create_dir_all(&generated_dir);
-        if let Ok(rd) = fs::read_dir(&staging_dir) {
-            for entry in rd.filter_map(Result::ok) {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "m3u")
-                    && let Ok(bytes) = fs::read(&p)
-                    && let Some(name) = p.file_name()
-                {
-                    let _ = atomic_write_bytes(&generated_dir.join(name), &bytes, 0o600);
-                }
-            }
-        }
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
+    // Nothing is staged any more (playlists are written before their row), so any
+    // staging directory left by an older commit is cleaned up here.
+    let _ = fs::remove_dir_all(generated_dir.join(".staging").join(preview_id));
 
     let result = json!({
         "import_batch_id": import_batch_id,
@@ -1477,9 +1529,17 @@ fn backup_rows(backups_dir: &Path) -> Vec<Value> {
                 .to_owned();
             let manifest: Option<Value> = File::open(&path).ok().and_then(|f| {
                 let mut archive = zip::ZipArchive::new(f).ok()?;
-                let mut entry = archive.by_name("manifest.json").ok()?;
+                let entry = archive.by_name("manifest.json").ok()?;
+                if entry.size() > MAX_BACKUP_MANIFEST_BYTES {
+                    return None;
+                }
+                // `read_to_string` is unbounded: a crafted entry in `backups/` could
+                // claim a small header size and then stream gigabytes into RAM.
                 let mut text = String::new();
-                entry.read_to_string(&mut text).ok()?;
+                entry
+                    .take(MAX_BACKUP_MANIFEST_BYTES)
+                    .read_to_string(&mut text)
+                    .ok()?;
                 serde_json::from_str(&text).ok()
             });
             match manifest.and_then(|m| m.as_object().cloned()) {
@@ -1498,10 +1558,40 @@ fn backup_rows(backups_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// `true` when the plugin id is *not* in `plugins-state.json`'s `disabled` list.
+fn plugin_enabled_map(plugins_dir: &Path) -> HashSet<String> {
+    let state = read_json_obj(&plugins_dir.join("state.json"));
+    state
+        .get("disabled")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn plugins_section_light(plugins_dir: &Path) -> Vec<Value> {
     if !plugins_dir.is_dir() {
         return Vec::new();
     }
+    // `enabled` used to be a hard-coded `false` and `sandbox` a hard-coded `"unknown"`,
+    // so the report claimed every installed plugin was off.
+    let disabled = plugin_enabled_map(plugins_dir);
+    // `openbox-sync` depends on this crate (and `openbox-plugins` depends on
+    // `openbox-sync`), so the light sandbox probe is repeated here rather than pulling in
+    // the plugin host. It mirrors `openbox_plugins::host::sandbox_status` without the
+    // bubblewrap smoke test the full check performs.
+    let sandbox = if std::env::var("OPENBOX_UNSANDBOXED_PLUGINS").as_deref() == Ok("1") {
+        "disabled"
+    } else if which("bwrap").is_none() {
+        "unavailable"
+    } else {
+        "ready"
+    };
     let mut dirs: Vec<PathBuf> = fs::read_dir(plugins_dir)
         .ok()
         .into_iter()
@@ -1543,13 +1633,46 @@ fn plugins_section_light(plugins_dir: &Path) -> Vec<Value> {
             "name": manifest.get("name").and_then(Value::as_str).unwrap_or(&id),
             "api_version": api_version,
             "valid": valid,
-            "enabled": false,
-            "sandbox": "unknown",
+            "enabled": !disabled.contains(
+                manifest.get("id").and_then(Value::as_str).unwrap_or(&id)
+            ),
+            "sandbox": sandbox,
             "disposition": disp,
             "error": err,
         }));
     }
     rows
+}
+
+/// Snapshot count and byte total from the Save Vault index.
+///
+/// `openbox-imports` cannot depend on `openbox-sync`, so the same read-only summary is
+/// computed here instead of hard-coding zeros. Both callers of `compat_build_report`
+/// therefore see real numbers, not just the HTTP handler that patched them in.
+fn vault_summary_readonly(data_dir: &Path) -> Value {
+    let index_path = data_dir.join("save-vault").join("index.json");
+    let Some(raw) = fs::read_to_string(&index_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return json!({"snapshots": 0, "bytes": 0});
+    };
+    let Some(rows) = raw.get("snapshots").and_then(Value::as_array) else {
+        return json!({"snapshots": 0, "bytes": 0});
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for row in rows {
+        if row
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            count += 1;
+            bytes = bytes.saturating_add(row.get("bytes").and_then(Value::as_u64).unwrap_or(0));
+        }
+    }
+    json!({"snapshots": count, "bytes": bytes})
 }
 
 pub fn compat_build_report(data_dir: &Path, root_dir: &Path) -> Value {
@@ -1616,11 +1739,21 @@ pub fn compat_build_report(data_dir: &Path, root_dir: &Path) -> Value {
         .cloned()
         .collect();
     unknown_keys.sort();
-    let cloud_folder = settings
+    let cloud_folder_raw = settings
         .get("cloud_folder")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_owned();
+    // `~/Sync` is what the settings UI stores; testing it verbatim reported
+    // `found: false` for every folder outside the server's working directory.
+    let cloud_folder = if cloud_folder_raw.is_empty() {
+        String::new()
+    } else {
+        expand_user(Path::new(&cloud_folder_raw))
+            .to_string_lossy()
+            .into_owned()
+    };
 
     let vault_root = data_dir.join("save-vault");
     let vault_games = if vault_root.is_dir() {
@@ -1634,6 +1767,7 @@ pub fn compat_build_report(data_dir: &Path, root_dir: &Path) -> Value {
     } else {
         0
     };
+    let vault = vault_summary_readonly(data_dir);
     let deals_enabled = settings
         .get("deals_enabled")
         .and_then(Value::as_bool)
@@ -1668,12 +1802,12 @@ pub fn compat_build_report(data_dir: &Path, root_dir: &Path) -> Value {
         },
         "sync": {
             "configured": !cloud_folder.is_empty(),
-            "found": !cloud_folder.is_empty() && Path::new(cloud_folder).is_dir(),
+            "found": !cloud_folder.is_empty() && Path::new(&cloud_folder).is_dir(),
         },
         "save_vault": {
             "games": vault_games,
-            "snapshots": 0,
-            "bytes": 0,
+            "snapshots": vault["snapshots"].clone(),
+            "bytes": vault["bytes"].clone(),
         },
         "deals": {
             "enabled": deals_enabled,

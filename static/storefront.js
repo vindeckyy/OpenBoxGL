@@ -92,6 +92,8 @@ import { renderPluginSettings } from './plugin_form.js';
           renderPluginSettings(host, item.settings_schema || {}, item.settings_values || {}, {
             pluginName: item.name,
             idPrefix: item.plugin_id,
+            // FE-96: rendered inside `#storefrontDialog`, not the Settings dialog.
+            settingsField: false,
             saveLabel: t('plugins.settings_save'),
             onSave: async (values, container) => {
               try {

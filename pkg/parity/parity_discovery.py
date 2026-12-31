@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import re
 
@@ -23,14 +24,42 @@ def clear_discovery_cache():
         _DISCOVERY_CACHE.update({"at": 0.0, "signature": None, "result": None})
 
 
+# Fields every discovery list reads. A change to any of them changes the lists.
+_DISCOVERY_FIELDS = (
+    "game_id", "name", "sort_title", "rating", "favorite", "hidden", "play_count",
+    "playtime_seconds", "last_played", "progress", "has_achievements",
+    "achievement_sources", "ra_progress_pct", "added_at", "genre", "series",
+    "collection", "developer", "platform", "publisher",
+)
+
+
+def _discovery_signature(games, limit):
+    """Everything the lists read, for every game, plus the limit.
+
+    Sampling three games (first, middle, last) on three fields was cheap but
+    wrong: a change to `hidden`, `play_count`, `playtime_seconds`, `last_played`,
+    `progress`, `has_achievements`, `added_at`, ... -- or to any game that was not
+    one of the three probes -- left a stale result cached for the whole TTL. Only
+    an explicit `clear_discovery_cache()` could recover, and nothing in a direct
+    call or a test does that.
+    """
+    rows = []
+    for game in games:
+        if not isinstance(game, dict):
+            rows.append(("",))
+            continue
+        row = []
+        for field in _DISCOVERY_FIELDS:
+            value = game.get(field)
+            # `achievement_sources` is a nested dict; its repr is stable enough for
+            # a change token and avoids unhashable values in the signature tuple.
+            row.append(repr(value) if isinstance(value, (dict, list, set)) else value)
+        rows.append(tuple(row))
+    return (len(games), tuple(rows), limit)
+
+
 def discovery_lists(games, limit=12):
-    # Sample first, middle, last games to detect content changes without hashing all games
-    sample = []
-    if games:
-        for idx in [0, len(games) // 2, -1]:
-            game = games[idx]
-            sample.append((game.get("game_id", ""), game.get("rating", ""), game.get("favorite", False)))
-    signature = (len(games), tuple(sample), limit)
+    signature = _discovery_signature(games, limit)
     now = time.monotonic()
     with _DISCOVERY_LOCK:
         if _DISCOVERY_CACHE["signature"] == signature and now - _DISCOVERY_CACHE["at"] < _DISCOVERY_TTL:
@@ -96,20 +125,27 @@ def _discovery_lists_uncached(games, limit=12):
 
 
 def _number(value):
+    # "nan"/"inf" convert successfully but poison every float comparison
+    # downstream (``sorted`` stops being a total order and ``NaN`` is emitted as
+    # invalid JSON). Treat them like a missing value.
     try:
-        return float(value or 0)
+        parsed = float(value or 0)
     except (TypeError, ValueError):
         return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
 
 
 def item_rating(game):
-    try:
-        return float(game.get("rating") or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    return _number(game.get("rating"))
 
 
 def related_with_reasons(games, selected, limit=8):
+    if selected < 0:
+        # A negative index is valid in Python but never equals the `enumerate`
+        # index below, so the selected game used to be its own #1 related match.
+        selected += len(games)
+        if selected < 0:
+            raise IndexError("selected is out of range")
     base = games[selected]
     base_genres = set(_WORD_RE.findall(str(base.get("genre", "")).lower()))
     ranked = []

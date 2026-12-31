@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -74,6 +75,37 @@ class LaunchBoxHttpTests(unittest.TestCase):
         status, body = self.post("/api/v2/import/launchbox/preview", payload, token="wrong")
         self.assertEqual(status, 403)
         self.assertEqual(body["error"], "Unauthorized")
+
+    def test_import_sources_expand_tilde_paths(self):
+        from api_errors import BadRequest
+        from handlers import imports as imports_handlers
+
+        home = Path(self.tmp.name) / "home"
+        launchbox = home / "LaunchBox" / "Metadata.xml"
+        launchbox.parent.mkdir(parents=True, exist_ok=True)
+        launchbox.write_text(self.xml.read_text(encoding="utf-8"), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            # "~/LaunchBox/Metadata.xml" used to be reported as missing because
+            # the tilde was never expanded.
+            self.assertEqual(
+                imports_handlers._existing_source_path("~/LaunchBox/Metadata.xml", "LaunchBox XML"),
+                str(launchbox),
+            )
+            with self.assertRaises(BadRequest):
+                imports_handlers._existing_source_path("~/LaunchBox/missing.xml", "LaunchBox XML")
+
+        # Both preview routes must go through the expanding helper.
+        calls = []
+        real = imports_handlers._existing_source_path
+
+        def recording(raw, label):
+            calls.append(label)
+            return real(raw, label)
+
+        with mock.patch.object(imports_handlers, "_existing_source_path", side_effect=recording):
+            status, _ = self.post("/api/v2/import/launchbox/preview", {"xml_path": str(self.xml), "options": {}})
+            self.assertEqual(status, 200)
+        self.assertEqual(calls, ["LaunchBox XML"])
 
     def test_apply_ignores_tampered_client_operations(self):
         status, preview = self.post("/api/v2/import/launchbox/preview", {

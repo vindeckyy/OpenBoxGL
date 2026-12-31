@@ -173,6 +173,25 @@ class ParseTests(unittest.TestCase):
         self.assertFalse(result["parsed"])
         self.assertIn("timed out", result["message"])
 
+    def test_a_rom_name_that_looks_like_an_option_is_refused(self):
+        # RH-138: hi2txt takes the ROM name positionally, so a leading "-" injected flags.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "game.hi"
+            path.write_bytes(b"x")
+            runner = Runner()
+            result = hs.parse(
+                path, "-h", run=runner, which=lambda _name: "hi2txt"
+            )
+        self.assertFalse(result["parsed"])
+        self.assertIn("Invalid ROM name", result["message"])
+        self.assertEqual(runner.calls, [], "hi2txt must never run for an option")
+
+    def test_valid_rom_names(self):
+        for good in ("pacman", "mk2", "_lead", "dk-jr", "a.b"):
+            self.assertTrue(hs._valid_rom_name(good), good)
+        for bad in ("-h", "--xml=/tmp/x", "", ".hidden", "has space", "a" * 65):
+            self.assertFalse(hs._valid_rom_name(bad), bad)
+
     def test_missing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             result = hs.parse(Path(directory) / "none.hi")

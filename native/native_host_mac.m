@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,6 +38,9 @@ extern char **environ;
 #define API_TIMEOUT_SECONDS 30
 #define MAX_NATIVE_VALUE_BYTES 4096
 #define MAX_IPC_MESSAGE_BYTES 8192
+/* Single-instance IPC runs on the main queue, so a stalled peer may not block
+ * it for longer than this. */
+#define IPC_SOCKET_TIMEOUT_MS 500
 #define NATIVE_HOST_VERSION "1.13.1"
 #define DEFAULT_WINDOW_WIDTH 1280
 #define DEFAULT_WINDOW_HEIGHT 780
@@ -315,6 +319,7 @@ static NSString *BridgeScript(void)
 - (BOOL)bootServer;
 - (void)stopServer;
 - (BOOL)acquireSingleInstance;
+- (void)releaseSingleInstance;
 - (BOOL)parseUri:(NSString *)uri;
 - (void)dispatchUri:(NSString *)uri;
 /* The parsed request, rendered back into a URI (nil when there is none). The
@@ -573,6 +578,10 @@ static NSString *BridgeScript(void)
         }
         pid_t reaped = waitpid(_server_pid, &child_status, WNOHANG);
         if (reaped == _server_pid || (reaped < 0 && errno == ECHILD)) {
+            /* Reaped here (or already gone): clear the pid so the stopServer
+             * below cannot signal a stale process group, whose number the
+             * kernel is free to hand to an unrelated process. */
+            _server_pid = 0;
             child_exited = YES;
             break;
         }
@@ -697,6 +706,11 @@ static NSString *BridgeScript(void)
     if (descriptor < 0) {
         return YES;
     }
+    /* A running owner that stops reading must not hang this launch. */
+    struct timeval send_timeout;
+    send_timeout.tv_sec = IPC_SOCKET_TIMEOUT_MS / 1000;
+    send_timeout.tv_usec = (IPC_SOCKET_TIMEOUT_MS % 1000) * 1000;
+    setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
     if (connect(descriptor, (struct sockaddr *)&address, sizeof(address)) == 0) {
         NSString *message = _native_request_kind == NativeRequestNone
             ? @"focus\n"
@@ -737,10 +751,24 @@ static NSString *BridgeScript(void)
         if (client < 0) {
             return;
         }
+        /*
+         * This runs on the main queue, and an accepted socket inherits no
+         * timeout: a local process that connects and then stalls without a
+         * newline used to block the read loop and freeze the whole UI. The
+         * receive timeout ends that read with EAGAIN instead.
+         */
+        struct timeval timeout;
+        timeout.tv_sec = IPC_SOCKET_TIMEOUT_MS / 1000;
+        timeout.tv_usec = (IPC_SOCKET_TIMEOUT_MS % 1000) * 1000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         char buffer[MAX_IPC_MESSAGE_BYTES];
         size_t length = 0;
         while (length < sizeof(buffer) - 1) {
             ssize_t count = read(client, buffer + length, sizeof(buffer) - 1 - length);
+            if (count < 0 && errno == EINTR) {
+                /* A signal is not the end of the message. */
+                continue;
+            }
             if (count <= 0) {
                 break;
             }
@@ -765,6 +793,30 @@ static NSString *BridgeScript(void)
     dispatch_resume(source);
     /* The source keeps the descriptor alive for the life of the app. */
     objc_setAssociatedObject(self, @selector(acceptSingleInstanceConnections), source, OBJC_ASSOCIATION_RETAIN);
+}
+
+/*
+ * Closing the descriptor alone leaves openbox.sock on disk, so the next
+ * launch found a socket nobody was listening on. Stop the watcher, drop the
+ * listener and unlink the name as part of the normal quit path.
+ */
+- (void)releaseSingleInstance
+{
+    dispatch_source_t source = objc_getAssociatedObject(
+        self, @selector(acceptSingleInstanceConnections));
+    if (source != nil) {
+        dispatch_source_cancel(source);
+        objc_setAssociatedObject(self, @selector(acceptSingleInstanceConnections), nil,
+                                 OBJC_ASSOCIATION_RETAIN);
+    }
+    if (_server_socket >= 0) {
+        close(_server_socket);
+        _server_socket = -1;
+    }
+    NSString *socket_path = [[self dataDirectory] stringByAppendingPathComponent:@"openbox.sock"];
+    if (socket_path != nil) {
+        unlink(socket_path.fileSystemRepresentation);
+    }
 }
 
 #pragma mark Requests
@@ -1722,6 +1774,7 @@ static NSString *native_launch_body(NSString *value)
         _stopping = YES;
         [self saveGeometry];
         [self stopServer];
+        [self releaseSingleInstance];
     }
     return NSTerminateNow;
 }
@@ -2160,6 +2213,9 @@ int main(int argc, const char *argv[])
             return 0;
         }
         if (![host bootServer]) {
+            /* The socket is live but no app delegate will ever quit: release it
+             * here so a failed boot does not leave openbox.sock behind. */
+            [host releaseSingleInstance];
             return 1;
         }
         /* NSApp is nil until the shared application exists; without this the
@@ -2169,8 +2225,10 @@ int main(int argc, const char *argv[])
         [NSApp run];
         /* The run loop can end without the teardown path (a session that
          * has no window server, for example). The child must never outlive
-         * the host, so it is stopped here as well. */
+         * the host, so it is stopped here as well, and the socket is unlinked
+         * so the next launch does not find a dead listener. */
         [host stopServer];
+        [host releaseSingleInstance];
         return 0;
     }
 }
