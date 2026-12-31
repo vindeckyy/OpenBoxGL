@@ -377,19 +377,45 @@ pub(crate) fn clean_plugin_path(raw: &str, has_launch: bool) -> Result<String, S
     Ok(text.to_owned())
 }
 
+/// Collapse `.` and `..` components without following symlinks, so a symlinked
+/// system binary (e.g. Ubuntu's `/usr/bin/cat -> /usr/lib/cargo/bin/coreutils/cat`)
+/// is still recognized as residing in `/usr/bin`.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_uri_opener(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    URI_OPENERS.contains(&stem)
+}
+
 /// Resolve the program a launch command starts: bare names through `PATH`, paths
-/// through the symlink-aware resolver, so the allowlist cannot be bypassed by
-/// relative components or links.
-fn launch_program(first: &str) -> (String, Option<PathBuf>) {
+/// through both lexical normalization and the symlink-aware resolver, so the
+/// allowlist cannot be bypassed by relative components or links (including
+/// distro symlinked coreutils).
+fn launch_program(first: &str) -> (String, Option<PathBuf>, Option<PathBuf>) {
     let path = Path::new(first);
     if path.is_absolute() || first.contains('/') || first.contains('\\') {
+        let lexical = lexical_normalize(path);
         let resolved = openbox_platform::resolve_non_strict(path);
         let name = resolved
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_lowercase();
-        (name, Some(resolved))
+        (name, Some(lexical), Some(resolved))
     } else {
         let resolved = which(first).map(|p| openbox_platform::resolve_non_strict(&p));
         let name = resolved
@@ -398,7 +424,7 @@ fn launch_program(first: &str) -> (String, Option<PathBuf>) {
             .and_then(|n| n.to_str())
             .map(str::to_lowercase)
             .unwrap_or_else(|| first.to_lowercase());
-        (name, resolved)
+        (name, None, resolved)
     }
 }
 
@@ -411,23 +437,28 @@ pub fn clean_launch(command: &str) -> Result<String, String> {
     let Some(first) = parts.first() else {
         return Ok(String::new());
     };
-    let (name, resolved) = launch_program(first);
+    let (name, lexical, resolved) = launch_program(first);
     if is_interpreter_name(first) || is_interpreter_name(&name) {
         return Err("Plugin launch command cannot start a shell or interpreter.".to_owned());
     }
-    if let Some(ref path) = resolved {
-        if let Some(parent) = path.parent() {
+    for candidate in [lexical.as_ref(), resolved.as_ref()].into_iter().flatten() {
+        let cname = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if let Some(parent) = candidate.parent() {
             let p = parent
                 .to_string_lossy()
                 .replace('\\', "/")
                 .to_ascii_lowercase();
             let in_system = SYSTEM_BIN_DIRS.contains(&p.as_str());
-            let allowed = SYSTEM_LAUNCH_ALLOW.contains(&name.as_str()) || name == "flatpak";
+            let allowed = SYSTEM_LAUNCH_ALLOW.contains(&cname.as_str()) || cname == "flatpak";
             if in_system && !allowed {
                 return Err("Plugin launch command cannot run a system binary.".to_owned());
             }
         }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        if let Some(ext) = candidate.extension().and_then(|e| e.to_str())
             && SCRIPT_EXTENSIONS.contains(&ext.to_lowercase().as_str())
         {
             return Err("Plugin launch command cannot execute a script.".to_owned());
@@ -436,7 +467,7 @@ pub fn clean_launch(command: &str) -> Result<String, String> {
     if name == "flatpak" {
         clean_flatpak_launch(&parts)?;
     }
-    if URI_OPENERS.contains(&name.as_str()) {
+    if is_uri_opener(first) || is_uri_opener(&name) {
         // Require exactly one approved URI argument so `-a /bin/sh` or extra
         // local file arguments cannot hitchhike on `open`/`xdg-open` (RH-05 / NEW-RHD-03).
         if parts.len() != 2 || parts[1].starts_with('-') {

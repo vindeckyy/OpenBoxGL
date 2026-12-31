@@ -257,6 +257,7 @@ class SteamBridgeGridArtTests(unittest.TestCase):
 
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "tests Linux ~/.local/share/Steam + ~/.steam/steam dedup")
 class SteamRootTests(unittest.TestCase):
     """RH-195: a symlinked `~/.steam/steam` must not duplicate Steam roots."""
 

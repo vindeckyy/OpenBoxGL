@@ -443,7 +443,7 @@ try {
       let offset = 0;
       for (let index = elements.length - 1; index >= 0; index--) {
         const el = elements[index];
-        el.style.bottom = `${offset}px`;
+        el.style.bottom = `calc(var(--space-md) + ${offset}px)`;
         offset += el.offsetHeight + TOAST_GAP;
       }
     }

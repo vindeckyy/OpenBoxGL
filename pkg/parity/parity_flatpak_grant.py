@@ -11,6 +11,7 @@ The caller confirms the command in the UI first; this module does not prompt.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,7 @@ GRANT_TIMEOUT_SECONDS = 30
 # upgrade this one from read-only, so both are refused before the command is
 # built. `:` stays legal on Windows, where it only appears as a drive letter.
 GRANT_DELIMITERS = (";", "\r", "\n", "\x00")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def unsafe_grant_delimiter(folder: str) -> str:
@@ -33,7 +35,8 @@ def unsafe_grant_delimiter(folder: str) -> str:
     for char in GRANT_DELIMITERS:
         if char in folder:
             return char
-    if ":" in folder and not IS_WINDOWS:
+    rest = folder[2:] if (IS_WINDOWS and _WINDOWS_DRIVE_RE.match(folder)) else folder
+    if ":" in rest:
         return ":"
     return ""
 

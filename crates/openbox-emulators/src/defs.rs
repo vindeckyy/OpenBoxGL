@@ -1876,7 +1876,14 @@ mod tests {
         // distribution with /usr/lib64) was reported as missing.
         let dir = tempfile::tempdir().expect("temp dir");
         let home = dir.path();
-        let cores = home.join(".config").join("retroarch").join("cores");
+        let cores = if cfg!(target_os = "macos") {
+            home.join("Library")
+                .join("Application Support")
+                .join("RetroArch")
+                .join("cores")
+        } else {
+            home.join(".config").join("retroarch").join("cores")
+        };
         fs::create_dir_all(&cores).expect("cores dir");
         let name = libretro_core_filename("fceumm_libretro.so");
         fs::write(cores.join(&name), b"core").expect("core file");

@@ -289,7 +289,7 @@ class TestLaunchExtra(unittest.TestCase):
                     "index": 0,
                 })
             open_path.assert_called_once()
-            self.assertEqual(str(open_path.call_args[0][0]), str(doc))
+            self.assertEqual(str(open_path.call_args[0][0]), str(doc.resolve()))
 
     def test_unknown_kind_raises(self):
         from unittest import mock
@@ -302,12 +302,15 @@ class TestLaunchExtra(unittest.TestCase):
                 handler.launch_extra({"id": 0, "kind": "bad", "index": 0})
 
     def test_missing_extra_file_raises(self):
+        import tempfile
+        from pathlib import Path
         from unittest import mock
 
         from handlers.sessions import SessionHandlers
 
+        missing = str(Path(tempfile.gettempdir()) / "openbox-missing" / "file.bin")
         handler = SessionHandlers()
-        state = {"games": [{"name": "Test", "applications": [{"path": "/missing/file.bin"}]}]}
+        state = {"games": [{"name": "Test", "applications": [{"path": missing}]}]}
         with mock.patch("handlers.sessions.load_state", return_value=state):
             with self.assertRaises(FileNotFoundError):
                 handler.launch_extra({"id": 0, "kind": "applications", "index": 0})

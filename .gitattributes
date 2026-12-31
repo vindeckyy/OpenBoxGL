@@ -1,0 +1,5 @@
+# Pinned SHA-256 verification hashes raw file bytes; enforce LF so Windows
+# checkouts match the committed hashes (test_plugins.py, test_macos_release.py).
+plugins/catalog.json text eol=lf
+scripts/verify_release.py text eol=lf
+scripts/install-macos.sh text eol=lf

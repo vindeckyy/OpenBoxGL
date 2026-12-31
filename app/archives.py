@@ -271,7 +271,8 @@ def _validate_7z_member_record(record):
         raise ValueError(f"Unsafe archive path: {current_path}")
     candidate = Path(current_path.replace("\\", "/"))
     if (
-        candidate.is_absolute()
+        current_path.startswith(("/", "\\"))
+        or candidate.is_absolute()
         or PureWindowsPath(current_path).drive
         or ".." in candidate.parts
     ):

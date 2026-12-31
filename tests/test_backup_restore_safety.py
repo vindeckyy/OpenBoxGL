@@ -168,7 +168,15 @@ class ArchiveEntryNameTests(unittest.TestCase):
         self.assertFalse((self.root / "plugins" / "plugins-state.json").exists())
 
     def test_a_backslash_member_is_refused(self):
-        archive = _write_archive(self.base / "backup.zip", {"media\\cover.png": b"bytes"})
+        # ZipInfo.__init__ normalizes `os.sep` to `/` on Windows, so overwrite
+        # `filename` afterwards to emit the literal backslash a hostile POSIX
+        # archive carries.
+        archive = self.base / "backup.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("manifest.json", json.dumps({"items": ["media"], "created": "2024-01-01T00:00:00+00:00"}))
+            info = zipfile.ZipInfo("media/cover.png")
+            info.filename = "media\\cover.png"
+            package.writestr(info, b"bytes")
         with self.assertRaises(ValueError) as ctx:
             backup.restore_backup(archive, self.root, force=True)
         self.assertIn("unsafe path", str(ctx.exception))

@@ -11,7 +11,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::saves::{expand_user_path, libc_o_nofollow, set_mode};
+#[cfg(unix)]
+use crate::saves::libc_o_nofollow;
+use crate::saves::{expand_user_path, set_mode};
 
 pub const SYNC_METADATA_KEY: &str = "library_sync";
 pub const SYNC_FORMAT: i64 = 3;

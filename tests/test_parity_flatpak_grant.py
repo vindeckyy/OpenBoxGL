@@ -67,7 +67,8 @@ class GrantGuardTests(unittest.TestCase):
 
     def test_a_folder_name_flatpak_reads_as_a_delimiter_is_refused(self):
         """`;` appends a second grant and `:` upgrades `:ro` to `:rw` in `filesystems=`."""
-        for name in ("roms;host", "roms:rw", "roms\nhost"):
+        names = ("roms;host",) if sys.platform == "win32" else ("roms;host", "roms:rw", "roms\nhost")
+        for name in names:
             with self.subTest(name=name):
                 folder = self.home / name
                 folder.mkdir()

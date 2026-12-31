@@ -89,8 +89,8 @@ const failures = [];
     games: AppState.bigBoxGames.map(g => g.platform),
   }));
   const hybridSwitched = await page.evaluate(async (t) => {
-    await fetch('/api/v2/settings', {method: 'POST', headers: {'X-OpenBox-Token': t, 'Content-Type': 'application/json'}, body: JSON.stringify({...AppState.appSettings, bigbox_mode: 'hybrid'})});
-    return true;
+    const res = await fetch('/api/v2/settings', {method: 'POST', headers: {'X-OpenBox-Token': t, 'Content-Type': 'application/json'}, body: JSON.stringify({bigbox_mode: 'hybrid'})});
+    return res.ok;
   }, process.env.TOKEN);
   await page.goto(`http://127.0.0.1:${process.env.PORT}/?token=${process.env.TOKEN}`, {waitUntil: 'domcontentloaded', timeout: 20000});
   await new Promise(r => setTimeout(r, 1500));
@@ -106,7 +106,7 @@ const failures = [];
   });
   console.log('bigbox hybrid platform:', JSON.stringify({platformBefore, hybridSwitched, platformAfter}));
   await page.evaluate(async (t) => {
-    await fetch('/api/v2/settings', {method: 'POST', headers: {'X-OpenBox-Token': t, 'Content-Type': 'application/json'}, body: JSON.stringify({...AppState.appSettings, bigbox_mode: 'stage'})});
+    await fetch('/api/v2/settings', {method: 'POST', headers: {'X-OpenBox-Token': t, 'Content-Type': 'application/json'}, body: JSON.stringify({bigbox_mode: 'stage'})});
   }, process.env.TOKEN);
 
   // 4. IGDB search platform parameter forwarding & API route mapping
@@ -860,9 +860,11 @@ const failures = [];
     // ignores mousedowns while a SELECT is focused, so move focus first.
     nested.querySelector('button')?.focus();
     const rect = nested.getBoundingClientRect();
-    document.dispatchEvent(new MouseEvent('mousedown', {
-      bubbles: true, cancelable: true, clientX: rect.left - 50, clientY: rect.top - 50,
-    }));
+    const outEvt = {bubbles: true, cancelable: true, clientX: rect.left - 50, clientY: rect.top - 50};
+    // FE-06 requires the press to start on ::backdrop (pointerdown retargeted to
+    // the dialog element) so a drag-selection ending outside does not close it.
+    nested.dispatchEvent(new PointerEvent('pointerdown', outEvt));
+    nested.dispatchEvent(new MouseEvent('mousedown', outEvt));
     await new Promise(r => setTimeout(r, 400));
     const out = {
       nestedClosed: !nested.open,
@@ -915,7 +917,9 @@ const failures = [];
     // Fake gamepad: the unified loop polls navigator.getGamepads() every frame.
     const pad = {id: 'smoke-pad', connected: true, axes: [0, 0, 0, 0],
       buttons: Array.from({length: 17}, () => ({pressed: false}))};
+    const origHasFocus = document.hasFocus;
     Object.defineProperty(navigator, 'getGamepads', {value: () => [pad], configurable: true});
+    document.hasFocus = () => true;
     const press = async index => {
       pad.buttons[index].pressed = true;
       await new Promise(r => setTimeout(r, 150));
@@ -945,6 +949,7 @@ const failures = [];
       result.dismissed = document.getElementById('bigBoxPause').hidden;
       result.bigBoxAlive = !document.getElementById('bigBox').hidden;
     } finally {
+      document.hasFocus = origHasFocus;
       delete navigator.getGamepads;
       AppState.runningGames = [];
       bigboxMod.closeBigBox();
@@ -3235,7 +3240,7 @@ const failures = [];
   (!matchReview.reopenWorks) && failures.push("matchReview.reopenWorks");
   (!matchReview.applyPayload || matchReview.applyPayload.replace_existing !== true) && failures.push("match review apply payload sets replace_existing");
   (!Array.isArray(matchReview.applyPayload.field_allow_list) || !matchReview.applyPayload.field_allow_list.includes('title')) && failures.push("Array.isArray(matchReview.applyPayload.field_allow_list) && matchReview.applyPayload.field_allow_list.includes('title')");
-  (!Array.isArray(matchReview.applyPayload.media_allow_list) || !matchReview.applyPayload.media_allow_list.includes('cover')) && failures.push("Array.isArray(matchReview.applyPayload.media_allow_list) && matchReview.applyPayload.media_allow_list.includes('cover')");
+  ('media_allow_list' in (matchReview.applyPayload || {})) && failures.push("match review apply payload must omit deprecated media_allow_list (FE-35)");
   (!matchReview.matchReviewCssVarsOnly) && failures.push("matchReview.matchReviewCssVarsOnly");
   (!activityUi.exportedOpenActivity) && failures.push("activityUi.exportedOpenActivity");
   (!activityUi.exportedPartition) && failures.push("activityUi.exportedPartition");

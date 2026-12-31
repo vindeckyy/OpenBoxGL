@@ -96,7 +96,9 @@ def main():
                     raise AssertionError("expected ValueError for failed signal")
                 except ValueError:
                     pass
-            control_game_session(session["launch_id"], "stop")
+            # A windowless python.exe has no WM_CLOSE handler on Windows, and
+            # graceful stop never escalates to /F (RC-20).
+            control_game_session(session["launch_id"], "kill" if is_windows else "stop")
             assert _until(lambda: not RUNNING, 15)
             assert not RUNNING
 

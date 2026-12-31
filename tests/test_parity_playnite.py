@@ -389,7 +389,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            with mock.patch("builtins.print") as printer:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("builtins.print") as printer:
                 self.assertEqual(dispatch_uri("openbox://search/quake", data_dir), 0)
                 self.assertEqual(dispatch_uri("openbox://bigbox", data_dir), 0)
                 self.assertEqual(dispatch_uri("openbox://settings/audio", data_dir), 0)
@@ -445,6 +446,7 @@ class DeeplinkTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(printer.call_args[0][0], "openbox://settings")
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell launcher script")
     def test_shipped_keyboard_launcher_calls_the_v2_surface(self):
         """scripts/openbox-launcher.sh talked to retired /api/launcher/menu and /api/launch.
 

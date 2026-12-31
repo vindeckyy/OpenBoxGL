@@ -311,11 +311,10 @@ pub fn import_whdload(folder: &str, errors: &mut Vec<String>) -> Result<Vec<Valu
     Ok(games)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod walk_tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_directory_symlink_loop_does_not_walk_forever() {
         // RH-142: `fs::metadata(..).is_dir()` follows symlinks and nothing tracked visited

@@ -150,6 +150,8 @@ class SqliteReadModel:
         self._pending_signature: tuple[int, int, int] | None = None
         self._pending_since: float | None = None
         self._timer: threading.Timer | None = None
+        self._rebuild_thread: threading.Thread | None = None
+        self._closed = False
         self._state_provider = None
         # The thread the last background rebuild ran on, so a caller can tell
         # the rebuild happened off its own thread.
@@ -382,6 +384,8 @@ class SqliteReadModel:
             return False
         now = time.monotonic()
         with self._lock:
+            if self._closed:
+                return False
             self._pending_state = state
             self._pending_signature = signature
             if self._pending_since is None:
@@ -403,12 +407,23 @@ class SqliteReadModel:
     def _run_pending_rebuild(self) -> None:
         self._rebuild_thread_name = threading.current_thread().name
         with self._lock:
+            if self._closed:
+                return
+            self._rebuild_thread = threading.current_thread()
             state = self._pending_state
             signature = self._pending_signature
             self._pending_state = None
             self._pending_signature = None
             self._pending_since = None
             self._timer = None
+        try:
+            self._execute_pending_rebuild(state, signature)
+        finally:
+            with self._lock:
+                if self._rebuild_thread is threading.current_thread():
+                    self._rebuild_thread = None
+
+    def _execute_pending_rebuild(self, state, signature) -> None:
         if state is None:
             provider = self._state_provider
             if provider is None:
@@ -420,12 +435,17 @@ class SqliteReadModel:
                 return
         if not isinstance(state, dict):
             return
+        with self._lock:
+            if self._closed:
+                return
         try:
             self.ensure_fresh(state, signature)
         except Exception:
             LOGGER.exception("The background read-model rebuild failed")
             return
         with self._lock:
+            if self._closed:
+                return
             sig_matches = signature is not None and self._signature == signature
         if not sig_matches:
             return
@@ -557,13 +577,18 @@ class SqliteReadModel:
             return conn.execute("SELECT COUNT(*) FROM games").fetchone()[0]
 
     def close(self) -> None:
-        """Close the database connection."""
+        """Close the database connection after joining any in-flight rebuild."""
         with self._lock:
+            self._closed = True
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
             self._pending_state = None
             self._pending_signature = None
+            rebuild_thread = self._rebuild_thread
+        if rebuild_thread is not None and rebuild_thread is not threading.current_thread():
+            rebuild_thread.join(timeout=5.0)
+        with self._lock:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None

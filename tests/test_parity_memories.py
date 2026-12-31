@@ -1530,7 +1530,7 @@ class RetroarchConfigTests(unittest.TestCase):
                 (kind, path) for kind, path in memories._discover_candidates(home)
                 if kind == "retroarch"
             ]
-            self.assertTrue(any(str(path).endswith("retroarch/screenshots") for _k, path in kinds))
+            self.assertTrue(any(path.as_posix().endswith("retroarch/screenshots") for _k, path in kinds))
 
 
 class ImportPlanApplyCapsTests(unittest.TestCase):

@@ -101,7 +101,7 @@ class SymlinkRefusalTests(unittest.TestCase):
         self.assertFalse(destination.exists())
 
     def test_a_restore_destination_is_written_to_the_verified_path(self):
-        root = Path(self._tmp.name) / "restore"
+        root = Path(self._tmp.name).resolve() / "restore"
         root.mkdir()
         info = mock.Mock(filename="roots/0/slot1.sav")
         raw = root / "slot1.sav"

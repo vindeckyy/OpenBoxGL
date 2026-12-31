@@ -231,10 +231,11 @@ def test_retroarch_core_token_yields_a_core_path():
         RETROARCH_CORE_TOKEN,
         RETROARCH_SYSTEM_CORE_DIR,
         core_path_from_startup_args,
+        libretro_core_filename,
         load_adapters,
     )
 
-    expected = RETROARCH_SYSTEM_CORE_DIR + "snes9x_libretro.so"
+    expected = RETROARCH_SYSTEM_CORE_DIR + libretro_core_filename("snes9x_libretro.so")
     assert core_path_from_startup_args(["-L", RETROARCH_CORE_TOKEN, "{path}"], "snes9x_libretro.so") == expected
     assert core_path_from_startup_args(["-L", "/opt/cores/x_libretro.so", "{path}"], "") == "/opt/cores/x_libretro.so"
     # A definition with no core load at all keeps no core path.
@@ -246,7 +247,7 @@ def test_retroarch_core_token_yields_a_core_path():
     assert retroarch, "no bundled RetroArch adapters found"
     for adapter in retroarch:
         assert adapter["core_path"], f"{adapter['adapter_id']} has no core_path"
-        assert adapter["core_path"].endswith(".so") or adapter["core_path"].endswith(".dylib"), adapter["core_path"]
+        assert adapter["core_path"].endswith((".so", ".dylib", ".dll")), adapter["core_path"]
 
 
 def test_a_missing_retroarch_core_reports_core_ok_false():
@@ -300,7 +301,12 @@ def test_a_core_in_another_platform_directory_is_not_missing():
 
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
-        cores = home / ".config" / "retroarch" / "cores"
+        if sys.platform == "darwin":
+            cores = home / "Library" / "Application Support" / "RetroArch" / "cores"
+        elif sys.platform == "win32":
+            cores = home / "AppData" / "Roaming" / "RetroArch" / "cores"
+        else:
+            cores = home / ".config" / "retroarch" / "cores"
         cores.mkdir(parents=True)
         core_name = Path(adapters["retroarch-snes"]["core_path"]).name
         (cores / core_name).write_bytes(b"core")

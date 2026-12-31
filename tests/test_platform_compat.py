@@ -301,7 +301,9 @@ class ProcessProbeTests(unittest.TestCase):
         child = _spawn_child("import time; time.sleep(30)")
         try:
             self.assertTrue(pc.process_alive(child.pid))
-            self.assertTrue(pc.terminate_process(child.pid))
+            # A windowless python.exe has no WM_CLOSE target, so Windows
+            # graceful taskkill refuses it by design (RC-20); force terminates.
+            self.assertTrue(pc.terminate_process(child.pid, force=pc.IS_WINDOWS))
             self.assertTrue(_wait_dead(child))
         finally:
             child.kill()
@@ -313,7 +315,7 @@ class ProcessProbeTests(unittest.TestCase):
     def test_terminate_process_tree_kills_a_live_child(self):
         child = _spawn_child("import time; time.sleep(30)")
         try:
-            self.assertTrue(pc.terminate_process_tree(child.pid))
+            self.assertTrue(pc.terminate_process_tree(child.pid, force=pc.IS_WINDOWS))
             self.assertTrue(_wait_dead(child))
         finally:
             child.kill()
@@ -323,7 +325,7 @@ class ProcessProbeTests(unittest.TestCase):
         """A stale/foreign pgid must not stop the tree termination."""
         child = _spawn_child("import time; time.sleep(30)")
         try:
-            self.assertTrue(pc.terminate_process_tree(child.pid, pgid=999999999))
+            self.assertTrue(pc.terminate_process_tree(child.pid, force=pc.IS_WINDOWS, pgid=999999999))
             self.assertTrue(_wait_dead(child))
         finally:
             child.kill()

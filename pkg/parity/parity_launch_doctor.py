@@ -253,9 +253,9 @@ def _resolve_quietly(path):
 def _flatpak_fs_entry_roots(entry, home):
     """Map one ``filesystems=`` entry to the host roots it covers."""
     if entry == "host":
-        return [Path("/")]
+        return [_resolve_quietly(Path("/"))]
     if entry in FLATPAK_FS_FIXED_ROOTS:
-        return [Path(root) for root in FLATPAK_FS_FIXED_ROOTS[entry]]
+        return [_resolve_quietly(Path(root)) for root in FLATPAK_FS_FIXED_ROOTS[entry]]
     if entry == "home":
         return [home]
     if entry in FLATPAK_FS_XDG_DIRS:

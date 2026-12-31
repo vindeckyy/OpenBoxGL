@@ -131,6 +131,16 @@ def _split_unquoted_once(text, delimiter):
             quote = char
             escaped = False
         elif char == delimiter:
+            # A Windows drive prefix (`C:\` or `C:/`) is part of the key, never
+            # a YAML mapping separator.
+            if (
+                delimiter == ":"
+                and index == 1
+                and text[0].isascii()
+                and text[0].isalpha()
+                and text[2:3] in ("\\", "/")
+            ):
+                continue
             return text[:index], text[index + 1:]
     return None
 
@@ -539,7 +549,7 @@ def core_path_from_startup_args(startup_args, retroarch_core=None):
             if not core:
                 continue
             return RETROARCH_SYSTEM_CORE_DIR + libretro_core_filename(core)
-        if candidate.startswith("/"):
+        if candidate.startswith("/") or candidate.startswith("{EmulatorDir}"):
             return candidate
     return None
 

@@ -79,6 +79,11 @@ mod tests {
     // path has to be derived from the token or health reports every adapter green.
     #[test]
     fn retroarch_core_token_resolves_to_a_real_core_path() {
+        let expected = format!(
+            "{}{}",
+            openbox_platform::libretro_system_core_dir(),
+            openbox_platform::libretro_core_filename("snes9x_libretro.so")
+        );
         assert_eq!(
             core_path_from_startup_args(
                 &[
@@ -89,13 +94,7 @@ mod tests {
                 "snes9x_libretro.so"
             )
             .as_deref(),
-            Some(
-                format!(
-                    "{}snes9x_libretro.so",
-                    openbox_platform::libretro_system_core_dir()
-                )
-                .as_str()
-            )
+            Some(expected.as_str())
         );
         assert_eq!(
             core_path_from_startup_args(

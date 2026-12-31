@@ -159,11 +159,11 @@ class TestIdentity(unittest.TestCase):
 
     def test_a_root_path_keeps_its_separator(self):
         """PP-254: `"/"` normalized to `""`, the same identity as "no path"."""
-        import os
+        from pathlib import Path
         root = normalize_path_identity("/")
-        self.assertEqual(root, "/")
+        self.assertEqual(root, str(Path("/").resolve()))
         self.assertNotEqual(root, "")
-        self.assertEqual(normalize_path_identity("/tmp/"), os.sep + "tmp")
+        self.assertEqual(normalize_path_identity("/tmp/"), str(Path("/tmp").resolve()))
 
     def test_blank_source_identity_is_backfilled(self):
         """PP-254: present-but-empty was treated as already identified."""

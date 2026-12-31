@@ -334,7 +334,8 @@ class ScreenshotCommandTests(unittest.TestCase):
                 return mock.Mock(returncode=0)
             def only_spectacle(name):
                 return "/usr/bin/spectacle" if name == "spectacle" else None
-            with mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
+            with mock.patch("pkg.parity.parity_integrations.macos_screenshot_command", return_value=None), \
+                 mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
                  mock.patch("pkg.parity.parity_integrations.subprocess.run", side_effect=fake_run):
                 capture_screenshot(str(dest), window_hint="RetroArch")
             self.assertEqual(
@@ -343,7 +344,8 @@ class ScreenshotCommandTests(unittest.TestCase):
             )
             commands.clear()
             dest.unlink()
-            with mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
+            with mock.patch("pkg.parity.parity_integrations.macos_screenshot_command", return_value=None), \
+                 mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
                  mock.patch("pkg.parity.parity_integrations.subprocess.run", side_effect=fake_run):
                 capture_screenshot(str(dest))
             self.assertEqual(

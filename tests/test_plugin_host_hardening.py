@@ -61,6 +61,7 @@ class SandboxProbeTests(unittest.TestCase):
         self.assertIn(Path(sys.executable).resolve().as_posix(), calls[0], calls[0])
         self.assertNotIn("/usr/bin/true", calls[0], "probing /usr/bin/true misses NixOS hosts")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bubblewrap masking prefixes are Linux-specific")
     def test_an_interpreter_under_a_masked_path_is_bound_back(self):
         with tempfile.TemporaryDirectory() as directory:
             interpreter = Path(directory) / "home" / "user" / ".pyenv" / "bin" / "python3"

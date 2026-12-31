@@ -1091,7 +1091,7 @@ def _write_recording_native_launcher(directory: Path) -> Path:
     launcher = directory / "openbox-native.ps1"
     launcher.write_text(
         "$target = $env:OPENBOX_TEST_ARGV_FILE\n"
-        "Set-Content -LiteralPath $target -Value ($args -join \"`n\")\n"
+        "Set-Content -LiteralPath $target -NoNewline -Value ($args -join \"`n\")\n"
         "exit 0\n",
         encoding="utf-8",
     )
@@ -1200,7 +1200,7 @@ def test_macos_cli_shim_resolves_through_a_symlink():
         _write_stub(bundle / "Contents" / "MacOS" / "openbox-server", "server")
         _write_stub(bundle / "Contents" / "MacOS" / "OpenBox", "gui")
 
-        expected_root = f"root:{share}"
+        expected_root = f"root:{share.resolve()}"
 
         # The installer's link is absolute, in a directory three levels deep.
         absolute_link = root / "local" / "bin" / "openbox"

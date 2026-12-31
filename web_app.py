@@ -451,6 +451,26 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
         if length < 0:
             raise ValueError("Content-Length must not be negative.")
         if length > self.MAX_BODY:
+            # Drain a bounded amount of an over-cap body before replying 400 so
+            # the client reads the error instead of hitting EPIPE/ECONNRESET
+            # from a close with unread bytes in the receive buffer.
+            self.close_connection = True
+            drain = min(length, 1024 * 1024)
+            conn = getattr(self, "connection", None)
+            prev_timeout = conn.gettimeout() if conn is not None else None
+            try:
+                if conn is not None:
+                    conn.settimeout(0.5)
+                while drain > 0:
+                    chunk = self.rfile.read(min(drain, 65536))
+                    if not chunk:
+                        break
+                    drain -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                if conn is not None:
+                    conn.settimeout(prev_timeout)
             raise ValueError("Request is too large.")
         raw = self.rfile.read(length)
         if len(raw) != length:
@@ -825,7 +845,10 @@ def _health_rescan_tick():
         from pkg.parity.parity_library_health import rescan_due
         if RUNNING:
             return  # never contend with an active game session
-        settings = load_state().get("settings", {})
+        state = load_state()
+        if not (state.get("games") or []):
+            return  # nothing to scan on a fresh empty library
+        settings = state.get("settings", {})
         if not rescan_due(settings):
             return
         _queue_scheduled_scans()

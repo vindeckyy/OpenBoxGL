@@ -746,7 +746,7 @@ mod migration_rollback_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod delete_platform_tests {
     use super::*;
     use serde_json::json;

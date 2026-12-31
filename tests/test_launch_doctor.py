@@ -492,11 +492,12 @@ class LaunchDoctorCoverageTests(unittest.TestCase):
         core.write_bytes(b"core")
         self.assertIsNone(doctor._retroarch_core_missing({"startup_args": ["-L", str(core)]}))
         self.assertEqual(doctor._retroarch_core_missing({"startup_args": ["-L", "/no/such/core.so"]}), "/no/such/core.so")
-        with mock.patch("pkg.parity.parity_launch_doctor.IS_LINUX", True):
+        with mock.patch("pkg.parity.parity_launch_doctor.IS_LINUX", True), \
+             mock.patch("pkg.parity.parity_launch_doctor.Path.home", return_value=self.data_dir / "home"):
             # ``home`` grants the home directory only, so a temp-dir ROM stays denied;
             # the plural ``filesystems=`` key is what flatpak actually prints.
             self.assertFalse(doctor._flatpak_fs_allowed("org.test.App", str(self.data_dir / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[Context]\nfilesystems=home;"})()))
-            self.assertTrue(doctor._flatpak_fs_allowed("org.test.App", str(Path.home() / "roms" / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[Context]\nfilesystems=home;"})()))
+            self.assertTrue(doctor._flatpak_fs_allowed("org.test.App", str(self.data_dir / "home" / "roms" / "game.nes"), lambda _: "/usr/bin/flatpak", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[Context]\nfilesystems=home;"})()))
             self.assertFalse(doctor._flatpak_fs_allowed(
                 "org.test.App",
                 "/srv/outside/game.nes",

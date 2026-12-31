@@ -114,6 +114,7 @@ class LibraryEventSnapshotTests(unittest.TestCase):
 
 
 class LegacyImportTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "tests POSIX ~/.local/share/launchbox-linux XDG migration and 0600 mode")
     def test_legacy_library_import_is_atomic_and_owner_only(self):
         # A non-atomic copy left a truncated library.json behind a name that
         # then exists, so the import was never retried and every load failed.

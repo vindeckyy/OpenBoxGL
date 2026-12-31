@@ -99,7 +99,7 @@ def _installed_browser(finder, *, allow_firefox):
     for name in browser_application_commands():
         if not allow_firefox and KIOSK_FIREFOX_MARKER in name.casefold():
             continue
-        if os.sep in name or Path(name).is_absolute():
+        if os.sep in name or name.startswith("/") or Path(name).is_absolute():
             if Path(name).is_file():
                 return [name]
             continue

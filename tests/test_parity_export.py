@@ -160,7 +160,7 @@ class ApprovedExportFileTest(unittest.TestCase):
         self.path = write_export(self.data_dir, [], fmt="json")
 
     def test_accepts_real_export(self):
-        self.assertEqual(approved_export_file(self.data_dir, self.path.name), self.path)
+        self.assertEqual(approved_export_file(self.data_dir, self.path.name), self.path.resolve())
 
     def test_rejects_bad_names(self):
         self.assertIsNone(approved_export_file(self.data_dir, ""))

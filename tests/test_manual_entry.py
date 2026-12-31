@@ -114,7 +114,7 @@ class ManualEntryTest(unittest.TestCase):
             if game.get("game_id") == created_id
         )
         self.assertTrue(entry.get("added_at"), "shelf entries need added_at")
-        self.assertEqual(entry.get("cover"), str(cover))
+        self.assertEqual(entry.get("cover"), str(cover.resolve()))
 
         # An arbitrary filesystem path is refused, never stored verbatim.
         openbox.STATE_STORE.save({"games": [], "settings": {}, "profiles": {}})

@@ -376,7 +376,11 @@ def ffmpeg_available(which=None):
 
 
 def _href(path, base):
-    relative = os.path.relpath(str(path), str(base.parent)).replace(os.sep, "/")
+    try:
+        relative = os.path.relpath(str(path), str(base.parent)).replace(os.sep, "/")
+    except ValueError:
+        # Windows raises when the media and the reel sit on different drives.
+        return Path(path).resolve().as_uri()
     return quote(relative, safe="/$:;,@-_.+!*'()~")
 
 

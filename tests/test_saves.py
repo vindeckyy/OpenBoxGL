@@ -346,8 +346,9 @@ def test_backup_hashes_the_bytes_it_archives():
 
         with mock.patch.object(saves.os, "open", counting_open):
             archive = backup_saves(game, root / "backups")
-        self_opens = [path for path in opened if path == str(save_file)]
-        assert self_opens == [str(save_file)], f"the save file must be read once, saw {self_opens}"
+        expected = str(save_file.resolve())
+        self_opens = [path for path in opened if path == expected]
+        assert self_opens == [expected], f"the save file must be read once, saw {self_opens}"
         with zipfile.ZipFile(archive) as package:
             manifest = json.loads(package.read("manifest.json"))
             entry = manifest["entries"][0]

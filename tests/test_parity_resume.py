@@ -2146,7 +2146,7 @@ class ResumePp265Tests(unittest.TestCase):
         self.addCleanup(lambda: outside.unlink(missing_ok=True))
 
         self.assertEqual(
-            parity_resume._approved_thumbnail_source(str(media), self.data_parent), media
+            parity_resume._approved_thumbnail_source(str(media), self.data_parent), media.resolve()
         )
         self.assertIsNone(
             parity_resume._approved_thumbnail_source(str(outside), self.data_parent)

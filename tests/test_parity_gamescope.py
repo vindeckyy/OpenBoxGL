@@ -73,25 +73,45 @@ class UrlAndBrowserTests(unittest.TestCase):
         def which(name):
             return "/usr/bin/google-chrome" if name == "google-chrome" else None
 
-        self.assertEqual(resolve_kiosk_browser(which=which), ["/usr/bin/google-chrome"])
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            self.assertEqual(resolve_kiosk_browser(which=which), ["/usr/bin/google-chrome"])
 
     def test_resolve_kiosk_browser_none(self):
-        self.assertIsNone(resolve_kiosk_browser(which=lambda name: None))
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            self.assertIsNone(resolve_kiosk_browser(which=lambda name: None))
 
     def test_resolve_app_window_browser_uses_chromium_family(self):
         def which(name):
             return "/usr/bin/brave-browser" if name == "brave-browser" else None
 
-        self.assertEqual(resolve_app_window_browser(which=which), ["/usr/bin/brave-browser"])
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            self.assertEqual(resolve_app_window_browser(which=which), ["/usr/bin/brave-browser"])
 
     def test_resolve_app_window_browser_firefox_fallback(self):
         def which(name):
             return "/usr/bin/firefox" if name == "firefox" else None
 
-        self.assertEqual(resolve_app_window_browser(which=which), ["/usr/bin/firefox"])
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            self.assertEqual(resolve_app_window_browser(which=which), ["/usr/bin/firefox"])
 
     def test_resolve_app_window_browser_none(self):
-        self.assertIsNone(resolve_app_window_browser(which=lambda name: None))
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            self.assertIsNone(resolve_app_window_browser(which=lambda name: None))
 
     def test_an_injected_finder_does_not_hide_platform_browser_paths(self):
         """`browser_application_commands()` carries the macOS/Windows absolute paths."""
@@ -287,14 +307,18 @@ class UrlAndBrowserTests(unittest.TestCase):
             calls.append(args)
             return mock.Mock(pid=77)
 
-        result = open_ui(
-            "http://127.0.0.1:1/?token=t",
-            guest=False,
-            native_window=True,
-            popen=fake_popen,
-            browser_open=lambda url: self.fail("webbrowser should not run"),
-            which=fake_which,
-        )
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            result = open_ui(
+                "http://127.0.0.1:1/?token=t",
+                guest=False,
+                native_window=True,
+                popen=fake_popen,
+                browser_open=lambda url: self.fail("webbrowser should not run"),
+                which=fake_which,
+            )
         self.assertEqual(result["mode"], "app")
         self.assertNotIn("deeplink", result["url"])
         self.assertTrue(any("--app=http://127.0.0.1:1/?token=t" == str(part) for part in calls[0]))
@@ -311,14 +335,18 @@ class UrlAndBrowserTests(unittest.TestCase):
             calls.append(args)
             return mock.Mock(pid=1)
 
-        result = open_ui(
-            "http://127.0.0.1:1/?token=t",
-            guest=False,
-            native_window=True,
-            popen=fake_popen,
-            browser_open=lambda url: self.fail("webbrowser should not run"),
-            which=fake_which,
-        )
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            result = open_ui(
+                "http://127.0.0.1:1/?token=t",
+                guest=False,
+                native_window=True,
+                popen=fake_popen,
+                browser_open=lambda url: self.fail("webbrowser should not run"),
+                which=fake_which,
+            )
         opener, mode = desktop_opener()
         self.assertEqual(result["mode"], mode)
         self.assertEqual(calls[0], opener + ["http://127.0.0.1:1/?token=t"])
@@ -333,14 +361,18 @@ class UrlAndBrowserTests(unittest.TestCase):
             calls.append(args)
             return mock.Mock(pid=9)
 
-        result = open_ui(
-            "http://127.0.0.1:1/?token=t",
-            guest=False,
-            native_window=True,
-            popen=fake_popen,
-            browser_open=lambda url: self.fail("webbrowser should not run"),
-            which=fake_which,
-        )
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands",
+            return_value=["google-chrome", "chromium", "brave-browser", "firefox"],
+        ):
+            result = open_ui(
+                "http://127.0.0.1:1/?token=t",
+                guest=False,
+                native_window=True,
+                popen=fake_popen,
+                browser_open=lambda url: self.fail("webbrowser should not run"),
+                which=fake_which,
+            )
         self.assertEqual(result["mode"], "app")
         self.assertEqual(calls[0][0], "/usr/bin/firefox")
         self.assertIn("--new-window", calls[0])

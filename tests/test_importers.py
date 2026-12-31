@@ -721,6 +721,7 @@ class MacOSImportNameTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with mock.patch.object(importers, "IS_WINDOWS", True), \
+                 mock.patch.object(importers, "IS_MACOS", False), \
                  mock.patch.object(importers, "heroic_bases", return_value=[base]), \
                  mock.patch.object(importers, "_import_heroic_windows", return_value=[{"name": "x"}]) as windows:
                 games = importers.import_heroic(root)

@@ -217,13 +217,12 @@ pub fn get_prefix_for_game(game: &Value) -> String {
     String::new()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     /// RH-183: depth 1 refuses symlinked children; depth 2 let a symlinked grandchild
     /// pull a prefix from outside the scan root into the list.
-    #[cfg(unix)]
     #[test]
     fn list_wine_prefixes_ignores_symlinked_grandchildren() {
         use std::os::unix::fs::symlink;

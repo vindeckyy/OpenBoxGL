@@ -321,7 +321,7 @@ class WindowsStorefrontNameTests(unittest.TestCase):
         registry = {}
         for root, path in winstore.UBISOFT_REGISTRY:
             registry.setdefault(root, {})[path] = {
-                "42": {"InstallDir": "/"},
+                "42": {"InstallDir": str(Path("/").resolve())},
             }
         games = winstore.import_ubisoft(
             registry=lambda root, path: registry.get(root, {}).get(path, {}),

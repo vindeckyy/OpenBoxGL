@@ -84,12 +84,12 @@ class LaunchBoxHttpTests(unittest.TestCase):
         launchbox = home / "LaunchBox" / "Metadata.xml"
         launchbox.parent.mkdir(parents=True, exist_ok=True)
         launchbox.write_text(self.xml.read_text(encoding="utf-8"), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
             # "~/LaunchBox/Metadata.xml" used to be reported as missing because
             # the tilde was never expanded.
             self.assertEqual(
-                imports_handlers._existing_source_path("~/LaunchBox/Metadata.xml", "LaunchBox XML"),
-                str(launchbox),
+                Path(imports_handlers._existing_source_path("~/LaunchBox/Metadata.xml", "LaunchBox XML")).resolve(),
+                launchbox.resolve(),
             )
             with self.assertRaises(BadRequest):
                 imports_handlers._existing_source_path("~/LaunchBox/missing.xml", "LaunchBox XML")

@@ -903,7 +903,9 @@
     /* popover sets overflow:auto on a zero-height box; keep the absolutely
        positioned toast children visible instead of clipping every one (FE-05). */
     .toasts { position:fixed; inset:auto; margin:0; border:0; padding:0; width:max-content; max-width:min(360px, calc(100vw - var(--space-md) * 2)); right:var(--space-md); bottom:var(--space-md); height:0; overflow:visible; pointer-events:none; }
-    .toast { position:absolute; right:0; bottom:0; overflow:visible; width:max-content; max-width:min(360px, calc(100vw - var(--space-md) * 2)); padding:var(--space-sm) var(--space-md); border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--surface-card); color:var(--text); box-shadow:var(--elevation-toast); opacity:0; transform:translateY(8px); pointer-events:auto; transition:opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); line-height:var(--leading-normal); }
+    /* position:fixed keeps re-showing the top-layer popover above a newly
+       opened <dialog> (FE-05) from emitting a layout shift for the stack. */
+    .toast { position:fixed; right:var(--space-md); bottom:var(--space-md); overflow:visible; width:max-content; max-width:min(360px, calc(100vw - var(--space-md) * 2)); padding:var(--space-sm) var(--space-md); border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--surface-card); color:var(--text); box-shadow:var(--elevation-toast); opacity:0; transform:translateY(8px); pointer-events:auto; transition:opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out); line-height:var(--leading-normal); }
     .toast.show { opacity:1; transform:none; }
     .toast.leaving { opacity:0; transform:translateY(8px); }
     .toast-text { display:block; }

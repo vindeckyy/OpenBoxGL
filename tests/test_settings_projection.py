@@ -81,7 +81,7 @@ def test_save_then_reopen_keeps_every_form_value():
             "badge_visibility": ["user_rating", "manual"],
         })
         reopened = project(stored)
-        assert reopened["library_root"] == tmp
+        assert reopened["library_root"] == str(Path(tmp).resolve())
         assert reopened["path_mode"] == "portable"
         assert reopened["gamescope_custom_presets"] == presets
         assert reopened["backlog_progress_suggest"] is False

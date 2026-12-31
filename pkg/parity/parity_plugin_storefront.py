@@ -290,6 +290,13 @@ def _clean_entry(raw, manifest, capability):
     return entry
 
 
+def _uri_opener_match(name: str) -> bool:
+    stem = name.casefold()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    return stem in _URI_OPENERS
+
+
 def _clean_launch(command: str) -> str:
     """Refuse a plugin launch command that would exec a shell or system tool.
 
@@ -305,7 +312,9 @@ def _clean_launch(command: str) -> str:
         return ""
     first = parts[0]
     executable = Path(first)
+    lexical = None
     if executable.is_absolute() or "/" in first or "\\" in first:
+        lexical = Path(os.path.normpath(first))
         resolved = executable.resolve(strict=False)
         name = resolved.name.casefold()
     else:
@@ -314,15 +323,18 @@ def _clean_launch(command: str) -> str:
         name = resolved.name.casefold() if resolved is not None else first.casefold()
     if _is_interpreter_name(first) or _is_interpreter_name(name):
         raise ValueError("Plugin launch command cannot start a shell or interpreter.")
-    if resolved is not None:
-        parent = resolved.parent.as_posix().replace("\\", "/").casefold()
-        if parent in _SYSTEM_BIN_DIRS and name not in _SYSTEM_LAUNCH_ALLOW and name != "flatpak":
+    for candidate in (lexical, resolved):
+        if candidate is None:
+            continue
+        parent = candidate.parent.as_posix().replace("\\", "/").casefold()
+        cname = candidate.name.casefold()
+        if parent in _SYSTEM_BIN_DIRS and cname not in _SYSTEM_LAUNCH_ALLOW and cname != "flatpak":
             raise ValueError("Plugin launch command cannot run a system binary.")
-        if resolved.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
+        if candidate.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
             raise ValueError("Plugin launch command cannot execute a script.")
     if name == "flatpak":
         _clean_flatpak_launch(parts)
-    if name in _URI_OPENERS:
+    if _uri_opener_match(first) or _uri_opener_match(name):
         # Require exactly one approved URI argument so `-a /bin/sh` or trailing
         # local file paths cannot hitchhike on `open`/`xdg-open` (PP-14).
         if len(parts) != 2 or parts[1].startswith("-"):
