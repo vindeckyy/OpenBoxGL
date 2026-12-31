@@ -137,8 +137,7 @@ function renderResults(payload) {
   const results = payload.results || [];
   if (payload.building) return renderBuilding(payload);
   if (!results.length) {
-    const coverage = payload.coverage_pct ?? 0;
-    if (coverage <= 0) {
+    if (payload.coverage_pct === 0) {
       showPanel(`<div class="dna-state"><p>${escapeHtml(t('dna.empty_coverage'))}</p>` +
         `<button type="button" class="icon-button" id="dnaOpenMetadata">${escapeHtml(t('dna.open_metadata'))}</button>` +
         `<p class="dna-privacy">${escapeHtml(t('dna.privacy_note'))}</p></div>`);
@@ -190,7 +189,7 @@ async function renderBuilding(payload) {
       const pct = job && job.total ? Math.round(100 * (job.processed || 0) / job.total) : null;
       const label = $('dnaResults')?.querySelector('.dna-state p');
       if (label && pct !== null) label.textContent = t('dna.building', { pct });
-      if (!job || ['done', 'error', 'cancelled'].includes(job.state)) {
+      if (!job || ['done', 'partial', 'error', 'cancelled', 'interrupted'].includes(job.state)) {
         stopBuildPoll();
         const q = ($('sidebarSearch')?.value || '').trim();
         if (q && dnaSearchMode() === 'smart') runSmartSearch(q);

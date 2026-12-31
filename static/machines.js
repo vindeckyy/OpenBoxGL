@@ -6,7 +6,7 @@ export const JOB_TERMINAL = new Set(['done', 'partial', 'error', 'cancelled', 'i
 export const JOB_ATTENTION = new Set(['partial', 'error', 'interrupted']);
 
 // Legacy facade jobs (INSTALLS / METADATA_JOB / MATCH_JOB / MEDIA_JOB).
-export const FACADE_ACTIVE = new Set(['installing', 'updating', 'downloading', 'running']);
+export const FACADE_ACTIVE = new Set(['queued', 'installing', 'updating', 'downloading', 'running']);
 
 // Storefront sweep per source.
 export const STOREFRONT_PENDING = new Set(['pending', 'running']);

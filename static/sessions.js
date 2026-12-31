@@ -234,9 +234,7 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
     }
     async function openSessions() {
       try {
-        const result = await api(`/api/running?after=${AppState.lastSessionEvent}`);
-        AppState.runningGames = result.running;
-        AppState.lastSessionEvent = result.last_event;
+        await pollSessions();
         renderSessions();
         if (!$('sessionsDialog').open) $('sessionsDialog').showModal();
       } catch(error) { notify(error.message); }
@@ -298,7 +296,7 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
     }
     function resolveSaveHistoryTarget(gameOrId) {
       if (gameOrId && typeof gameOrId === 'object') {
-        const gid = String(gameOrId.game_id || '').trim();
+        const gid = String(gameOrId.game_id || gameOrId.gameId || '').trim();
         const found = gid
           ? AppState.games.find(item => String(item.game_id || '') === gid)
           : AppState.games.find(item => item.id === gameOrId.id);
@@ -365,6 +363,7 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
       // next open bound to the previous copy. Removing synchronously also cut the
       // exit animation and the focus restore short.
       const finish = () => disposeDialog(dialog);
+      dialog.addEventListener('close', () => dialog.remove(), { once: true });
       dialog.querySelector('[data-close]').onclick = finish;
       dialog.querySelector('[data-all]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = true; });
       dialog.querySelector('[data-none]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = false; });
@@ -445,6 +444,7 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
       document.body.appendChild(dialog);
       // FE-117: same leak as the restore sheet above.
       const finish = () => disposeDialog(dialog);
+      dialog.addEventListener('close', () => dialog.remove(), { once: true });
       dialog.querySelectorAll('[data-close]').forEach(button => button.onclick = finish);
       const vaultPane = dialog.querySelector('#saveVaultPane');
       const backupsPane = dialog.querySelector('#saveBackupsPane');

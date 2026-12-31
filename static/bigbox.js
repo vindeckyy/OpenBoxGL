@@ -5,7 +5,7 @@ import { createPointerNavigator } from './pointer_nav.js';
 import { readBattery, batteryLabel } from './battery.js';
 import { configureThemeSounds, startThemeMusic, stopThemeMusic, playThemeSound } from './sfx.js';
 import { refresh, getDerivedContinueShelf, launchResumeCheckpoint, launchBookmarkSnapshot, isRestrictedContext, isHistoryTrackingEnabled, shelfSourceLabel } from './library.js';
-import { launch, openSessions } from './sessions.js';
+import { launch, openSessions, pollSessions } from './sessions.js';
 import { openReader } from './reader.js';
 import { loadAchievements, renderAchievementTabs } from './metadata.js';
 import { openDialog } from './dialogs.js';
@@ -1078,14 +1078,12 @@ function releaseBigBoxBack() {
       if (hadFocus && $('bigBox') && !$('bigBox').hidden) $('bigBox').focus();
       AppState.bigBoxLastInput = performance.now();
     }
-    // FE-26: one reader for the session list, shared by the pause panel's
-    // controls, so a Pause/Resume/Exit is always followed by the server's own
-    // answer instead of the pre-action copy of AppState.runningGames.
+    // FE-26 / NEW-FE-01: delegate to pollSessions so stopped events, recaps,
+    // and post-session refreshes are never silently swallowed by advancing
+    // AppState.lastSessionEvent without handling result.events.
     async function refreshRunningGames() {
       try {
-        const result = await api(`/api/running?after=${AppState.lastSessionEvent}`);
-        AppState.runningGames = result.running || [];
-        AppState.lastSessionEvent = result.last_event ?? AppState.lastSessionEvent;
+        await pollSessions();
       } catch { /* keep the last known list; the panel reopens with it */ }
     }
     function bigBoxPauseOpen() {

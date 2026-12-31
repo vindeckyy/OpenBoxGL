@@ -134,7 +134,7 @@ async function openItineraryDialog() {
   // ::backdrop press do not leave the element behind.
   const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
-  dialog.addEventListener('cancel', cleanup, { once: true });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); cleanup(); }, { once: true });
   document.body.appendChild(dialog);
   openDialog(dialog);
 

@@ -100,9 +100,10 @@ import { openDialog, closeDialog } from './dialogs.js';
           $('pickerResultEmpty').hidden = false;
           return;
         }
-        const fresh = result.picks.filter(item => String(item.id) !== String(lastPickId));
+        const pickKey = item => String(item.game_id || item.id || '');
+        const fresh = result.picks.filter(item => pickKey(item) !== String(lastPickId));
         const chosen = fresh.length ? fresh[Math.floor(Math.random() * Math.min(fresh.length, 3))] : result.picks[0];
-        lastPickId = chosen.id;
+        lastPickId = pickKey(chosen);
         showPick(chosen);
       } catch(error) {
         if (request !== pickSeq) return;
@@ -112,7 +113,11 @@ import { openDialog, closeDialog } from './dialogs.js';
     }
 
     function showPick(pick) {
-      const game = AppState.games.find(g => String(g.id) === String(pick.id)) || pick;
+      const findPickGame = item => AppState.games.find(g =>
+        (item.game_id && String(g.game_id || '') === String(item.game_id))
+        || (item.id != null && String(g.id) === String(item.id))
+      );
+      const game = findPickGame(pick) || pick;
       const cover = game.has_cover ? `<img src="${escapeHtml(media(game, 'cover'))}" alt="" loading="lazy" decoding="async">` : '';
       const reason = t(pick.reason_key, pick.reason_params || { name: pick.name });
       const placeholder = `<div class="cover-title">${escapeHtml(pick.name)}</div>`;
@@ -122,7 +127,7 @@ import { openDialog, closeDialog } from './dialogs.js';
       $('pickerResultCard').innerHTML = `<div class="cover picker-cover">${cover || placeholder}</div><div class="picker-meta"><h3>${escapeHtml(pick.name)}</h3><p class="description">${escapeHtml(reason)}</p><div class="picker-actions"><button type="button" class="primary" id="pickerLaunch">${escapeHtml(t('picker.launch'))}</button><button type="button" class="icon-button" id="pickerAnother">${escapeHtml(t('picker.again'))}</button><button type="button" class="icon-button" id="pickerDetails">${escapeHtml(t('picker.details'))}</button></div></div>`;
       $('pickerLaunch').onclick = () => { launch(game, $('pickerLaunch')); };
       $('pickerAnother').onclick = () => doPick(false);
-      $('pickerDetails').onclick = () => { const found = AppState.games.find(g => String(g.id) === String(pick.id)); if (found) { selectGame(found.id); render(); } closePicker(); };
+      $('pickerDetails').onclick = () => { const found = findPickGame(pick); if (found) { selectGame(found.id); render(); } closePicker(); };
       $('pickerResult').hidden = false;
       $('pickerResultEmpty').hidden = true;
     }

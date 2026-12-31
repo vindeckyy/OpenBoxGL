@@ -58,7 +58,7 @@ function openTrailAllDialog(sortInit = 'closest') {
   // focus restore still run, and reopening cannot leave a second copy behind).
   const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
-  dialog.addEventListener('cancel', cleanup, { once: true });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); cleanup(); }, { once: true });
   document.body.appendChild(dialog);
   openDialog(dialog);
 

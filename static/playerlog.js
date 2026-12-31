@@ -37,7 +37,7 @@ function showOpenedCapsuleDialog(cap) {
   // behind for the next open to collide with.
   const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
-  dialog.addEventListener('cancel', cleanup, { once: true });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); cleanup(); }, { once: true });
   document.body.appendChild(dialog);
   openDialog(dialog);
 }
@@ -81,7 +81,7 @@ function openSealCapsuleDialog({ gameId = '', gameName = '', onCreated = null } 
   `;
   const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
-  dialog.addEventListener('cancel', cleanup, { once: true });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); cleanup(); }, { once: true });
   dialog.querySelector('#sealCapsuleForm')?.addEventListener('submit', async event => {
     event.preventDefault();
     const form = event.currentTarget;

@@ -471,7 +471,7 @@ export function initHealthSse() {
   subscribe('job.finished', async event => {
     let payload;
     try { payload = JSON.parse(event.data); } catch { return; }
-    if (payload?.name !== 'library-health-scan') return;
+    if (payload?.type !== 'library.health_scan' && payload?.name !== 'library-health-scan') return;
     try {
       const before = _lastScore;
       const snapshot = await fetchHealthSnapshot();

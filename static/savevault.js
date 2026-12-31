@@ -17,7 +17,7 @@ function formatBytes(bytes) {
 
 function resolveVaultTarget(gameOrId) {
   if (gameOrId && typeof gameOrId === 'object') {
-    const gid = String(gameOrId.game_id || '').trim();
+    const gid = String(gameOrId.game_id || gameOrId.gameId || '').trim();
     const matched = gid
       ? AppState.games.find(item => String(item.game_id || '') === gid)
       : AppState.games.find(item => item.id === gameOrId.id);

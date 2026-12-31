@@ -71,7 +71,7 @@ function renderEvents(result) {
     rows.forEach(event => {
       const name = event.name || event.game_id || event.sync_key || t('common.none');
       const changes = event.changes || {};
-      const fields = Object.keys(changes);
+      const fields = Object.keys(changes).filter(key => key !== 'game_id');
       html += `
         <article class="timeline-entry tm-event" data-event-id="${escapeHtml(event.event_id)}">
           <div class="timeline-meta">

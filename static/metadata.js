@@ -4,6 +4,7 @@ import { refresh, renderDetails } from './library.js';
 import { confirmAction, promptChoice, openDialog, closeDialog } from './dialogs.js';
 import { t } from './i18n.js';
 import { mountGameTrailCard } from './trail.js';
+import { waitForJob } from './setup.js';
 
 const MATCH_FIELDS = ['title', 'platform', 'year', 'developer', 'publisher', 'genre', 'esrb', 'description', 'media_categories'];
 const REVIEW_CLASSES = ['exact_review', 'likely', 'possible', 'unmatched'];
@@ -171,8 +172,7 @@ function ensureMatchReviewHosts() {
   $('matchReviewApply').onclick = () => applyMatchReview().catch(error => notify(error.message));
   $('matchReviewLoadMore').onclick = () => loadMatchItems({append: true}).catch(error => notify(error.message));
   const fieldAllow = $('matchReviewFieldAllow');
-  fieldAllow.innerHTML = FIELD_ALLOW_OPTIONS.map(name => `<label class="check"><input type="checkbox" data-field-allow="${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('')
-    + MEDIA_ALLOW_OPTIONS.map(([name]) => `<label class="check"><input type="checkbox" data-media-allow="${name}" id="matchReviewMedia_${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('');
+  fieldAllow.innerHTML = FIELD_ALLOW_OPTIONS.map(name => `<label class="check"><input type="checkbox" data-field-allow="${name}"> ${escapeHtml(name.replace('_', ' '))}</label>`).join('');
   updateMatchLibraryLabels();
   updateBulkAcceptButtons();
 }
@@ -280,7 +280,8 @@ function bindMatchRowActions() {
       if (!gameId || !action) return;
       try {
         if (action === 'accept') {
-          await postDecisions([{game_id: gameId, action: 'accept', database_id: button.dataset.databaseId || null}]);
+          const decisionAction = row.dataset.class === 'possible' ? 'choose' : 'accept';
+          await postDecisions([{game_id: gameId, action: decisionAction, database_id: button.dataset.databaseId || null}]);
         } else if (action === 'skip') {
           await postDecisions([{game_id: gameId, action: 'skip', database_id: null}]);
         } else if (action === 'never') {
@@ -469,11 +470,9 @@ async function bulkAcceptClass(matchClass) {
 function collectApplyOptions() {
   const replaceExisting = Boolean($('matchReviewReplaceExisting')?.checked);
   const fieldAllow = [...document.querySelectorAll('[data-field-allow]:checked')].map(node => node.dataset.fieldAllow);
-  const mediaAllow = [...document.querySelectorAll('[data-media-allow]:checked')].map(node => node.dataset.mediaAllow);
   return {
     replace_existing: replaceExisting,
     field_allow_list: fieldAllow.length ? fieldAllow : null,
-    media_allow_list: mediaAllow.length ? mediaAllow : null,
   };
 }
 
@@ -484,13 +483,13 @@ async function applyMatchReview() {
     const ok = await confirmAction({
       title: 'Replace existing metadata',
       target: 'Accepted match decisions',
-      consequence: 'Checked fields and media will overwrite existing library values.',
+      consequence: 'Checked fields will overwrite existing library values.',
       retained: 'A safety backup is created before replacement begins.',
       recovery: 'Restore from library backups if needed.',
       confirmLabel: 'Replace with backup',
     });
     if (!ok) return;
-    if (!options.field_allow_list?.length && !options.media_allow_list?.length) {
+    if (!options.field_allow_list?.length) {
       notify(t('notify.metadata.select_field'));
       return;
     }
@@ -502,7 +501,6 @@ async function applyMatchReview() {
       revision: reviewState.revision,
       game_ids: null,
       field_allow_list: options.field_allow_list,
-      media_allow_list: options.media_allow_list,
       replace_existing: options.replace_existing,
     }),
   });
@@ -677,13 +675,15 @@ function mergeSteamgridResults(results) {
   box.insertAdjacentHTML('beforeend', results.map(item => `<div class="metadata-result" data-provider="steamgrid"><div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(t('metadata.steamgrid_provider'))}${item.year ? ` · ${escapeHtml(item.year)}` : ''}</small></div><div class="extras"><button type="button" class="icon-button" data-choose-sgdb="${Number(item.id) || ''}">${escapeHtml(t('metadata.choose_thumbnails'))}</button><button type="button" class="primary" data-apply-sgdb="${Number(item.id) || ''}">${escapeHtml(t('common.apply'))}</button></div></div>`).join(''));
   box.querySelectorAll('[data-choose-sgdb]').forEach(button => button.onclick = () => chooseSteamgridArt(button.dataset.chooseSgdb));
   box.querySelectorAll('[data-apply-sgdb]').forEach(button => button.onclick = async () => {
-    const checked = STEAMGRID_KINDS.filter(kind => $(`matchReviewMedia_${kind}`)?.checked);
+    const checked = STEAMGRID_KINDS.filter(kind => document.querySelector(`[data-metadata-media="${kind}"]:checked`) || $(`matchReviewMedia_${kind}`)?.checked);
     try {
-      await api('/api/v2/steamgrid/apply', {method:'POST', body:JSON.stringify({
+      const res = await api('/api/v2/steamgrid/apply', {method:'POST', body:JSON.stringify({
         id: AppState.games.find(item => item.id === AppState.metadataGameId)?.game_id,
         steamgrid_id: Number(button.dataset.applySgdb),
         media: checked.length ? checked : STEAMGRID_KINDS,
+        replace_existing: Boolean($('metadataOverwrite')?.checked),
       })});
+      if (res?.job_id) await waitForJob(res.job_id);
       closeDialog($('metadataDialog'));
       await refresh();
       notify(t('metadata.steamgrid_applied'));
@@ -954,10 +954,11 @@ async function applyExactLaunchBoxArt(databaseId, kind, url) {
 async function applyExactSteamgridArt(steamgridId, kind, url) {
   if (!kind || !url) return;
   notify(t('metadata.artwork_applying'));
-  await api('/api/v2/steamgrid/apply', {method:'POST', body:JSON.stringify({
+  const res = await api('/api/v2/steamgrid/apply', {method:'POST', body:JSON.stringify({
     id: AppState.games.find(item => item.id === AppState.metadataGameId)?.game_id,
-    steamgrid_id: Number(steamgridId), media: [kind], media_urls: {[kind]: url},
+    steamgrid_id: Number(steamgridId), media: [kind], media_urls: {[kind]: url}, replace_existing: true,
   })});
+  if (res?.job_id) await waitForJob(res.job_id);
   await refresh();
   notify(t('metadata.artwork_applied'));
 }
@@ -965,11 +966,12 @@ async function applyExactSteamgridArt(steamgridId, kind, url) {
 async function applyExactScreenscraperArt(scraperId, kind, url) {
   if (!kind || !url) return;
   notify(t('metadata.artwork_applying'));
-  await api('/api/v2/screenscraper/apply', {method:'POST', body:JSON.stringify({
+  const res = await api('/api/v2/screenscraper/apply', {method:'POST', body:JSON.stringify({
     id: AppState.games.find(item => item.id === AppState.metadataGameId)?.game_id,
-    scraper_id: Number(scraperId), media: [kind], media_urls: {[kind]: url},
+    scraper_id: Number(scraperId), media: [kind], media_urls: {[kind]: url}, replace_existing: true,
     fields: ['description', 'year', 'genre', 'developer', 'publisher'],
   })});
+  if (res?.job_id) await waitForJob(res.job_id);
   await refresh();
   notify(t('metadata.artwork_applied'));
 }

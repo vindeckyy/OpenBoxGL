@@ -1,7 +1,7 @@
 /* Command palette (T4): deterministic game search plus real application actions. */
 import { $, escapeHtml } from './util.js';
 import { AppState, api, notify } from './state.js';
-import { closeDialog } from './dialogs.js';
+import { openDialog, closeDialog } from './dialogs.js';
 import { launch } from './sessions.js';
 import { t } from './i18n.js';
 import { searchWithFallback } from './library.js';
@@ -174,22 +174,30 @@ function choose(index) {
     counts[key] = (counts[key] || 0) + 1;
     localStorage.setItem(RECENT_KEY, JSON.stringify(counts));
   } catch {}
-  closePalette();
-  if (row.type === 'game') {
-    AppState.selectedId = row.value.id;
-    document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: row.value.game_id || row.value.id } }));
-    launch(row.value).catch(() => {});
-    return;
+  const runAction = () => {
+    if (row.type === 'game') {
+      AppState.selectedId = row.value.id;
+      document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId: row.value.game_id || row.value.id } }));
+      launch(row.value).catch(() => {});
+      return;
+    }
+    if (row.type === 'help') return;
+    if (row.type === 'plugin-command') {
+      const command = row.value;
+      api('/api/v2/plugins/command',{method:'POST',body:JSON.stringify({plugin_id:command.plugin_id,command:command.id})})
+        .then(result => { notify(result.notification || t('plugins.cmd_done')); })
+        .catch(error => { notify(error.message); });
+      return;
+    }
+    document.dispatchEvent(new CustomEvent(`app:palette-${row.value.event}`));
+  };
+  if (paletteDialog?.open) {
+    paletteDialog.addEventListener('close', runAction, { once: true });
+    closePalette();
+  } else {
+    closePalette();
+    runAction();
   }
-  if (row.type === 'help') return;
-  if (row.type === 'plugin-command') {
-    const command = row.value;
-    api('/api/v2/plugins/command',{method:'POST',body:JSON.stringify({plugin_id:command.plugin_id,command:command.id})})
-      .then(result => { notify(result.notification || t('plugins.cmd_done')); })
-      .catch(error => { notify(error.message); });
-    return;
-  }
-  document.dispatchEvent(new CustomEvent(`app:palette-${row.value.event}`));
 }
 
 function openPalette() {
@@ -201,13 +209,13 @@ function openPalette() {
   paletteInput.value = '';
   selectedIndex = 0;
   renderResults();
-  if (!paletteDialog.open) paletteDialog.showModal();
+  if (!paletteDialog.open) openDialog(paletteDialog, previousFocus);
   paletteInput.focus();
 }
 
 function closePalette() {
-  if (paletteDialog?.open) paletteDialog.close();
-  previousFocus?.focus?.();
+  if (paletteDialog?.open) closeDialog(paletteDialog);
+  else previousFocus?.focus?.();
   previousFocus = null;
 }
 

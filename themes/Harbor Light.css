@@ -143,7 +143,7 @@
   --green: #0e8058;
   --hero-gradient-end: #f4f7fb;
   --hero-scrim: #0d0b0815;
-  --hero-subhead: #0b7ea8;
+  --hero-subhead: #08678A;
   --icon-text: #152033;
   --label-muted: #5f6d83;
   --launch-shadow: #0b7ea840;
@@ -157,8 +157,8 @@
   --overlay-backdrop: #050403d9;
   --overlay-backdrop-soft: #05070bcc;
   --overlay-backdrop-strong: #05070bd9;
-  --overlay-screensaver-mid: #05070b1f;
-  --overlay-screensaver-start: #05070bcf;
+  --overlay-screensaver-mid: #eef2f640;
+  --overlay-screensaver-start: #eef2f6e6;
   --panel: #ffffff;
   --platform-dot: #b8c5d6;
   --platform-text: #152033;
@@ -187,7 +187,7 @@
   --surface-deep: #f5f8fc;
   --surface-field: #ffffff;
   --surface-hover: #e8f4f9;
-  --surface-sheet: #171513dd;
+  --surface-sheet: #f4f7fbee;
   --overlay-insight-cell-0: #eef2f6;
   --overlay-insight-cell-1: #cfe8f5;
   --overlay-insight-cell-2: #8fc9e6;

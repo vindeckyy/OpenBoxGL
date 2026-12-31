@@ -200,9 +200,20 @@ window.addEventListener('DOMContentLoaded', () => {
           text,
         }))
         : [];
-      game.applications = String(game.applications || '').split('\n').filter(Boolean).map(line => { const [name,path,command=''] = line.split('|').map(value => value.trim()); return {name,path,command}; });
-      game.versions = String(game.versions || '').split('\n').filter(Boolean).map(line => { const [name,path,command=''] = line.split('|').map(value => value.trim()); return {name,path,command}; });
-      game.documents = String(game.documents || '').split('\n').filter(Boolean).map(line => { const [name,path] = line.split('|').map(value => value.trim()); return {name,path}; });
+      const parseExtra = (line, withCommand) => {
+        if (!line.includes('|')) {
+          const path = line.trim();
+          const base = path.split(/[\\/]/).pop() || path;
+          const dot = base.lastIndexOf('.');
+          const name = dot > 0 ? base.slice(0, dot) : base;
+          return withCommand ? { name, path, command: '' } : { name, path };
+        }
+        const [name, path, command = ''] = line.split('|').map(value => value.trim());
+        return withCommand ? { name, path, command } : { name, path };
+      };
+      game.applications = String(game.applications || '').split('\n').filter(Boolean).map(line => parseExtra(line, true));
+      game.versions = String(game.versions || '').split('\n').filter(Boolean).map(line => parseExtra(line, true));
+      game.documents = String(game.documents || '').split('\n').filter(Boolean).map(line => parseExtra(line, false));
       game.save_paths = String(game.save_paths || '').split('\n').map(value => value.trim()).filter(Boolean);
       game.screenshots = String(game.screenshots || '').split('\n').map(value => value.trim()).filter(Boolean);
       game.custom_fields = Object.fromEntries([...document.querySelectorAll('[data-custom-field]')].map(input => [input.dataset.customField, input.value.trim()]).filter(([, value]) => value));
@@ -761,6 +772,7 @@ window.addEventListener('DOMContentLoaded', () => {
       // `settings?.font_family` was always undefined and every page load used the
       // system stack until Settings was opened and the family re-picked.
       applyFontFamily(AppState.appSettings);
+      initI18n();
       if (AppState.startupErrors.length) {
         $('startupErrorText').textContent = AppState.startupErrors.join(' ');
         $('startupErrorBanner').hidden = false;

@@ -2359,9 +2359,10 @@ function markFilterAria() {
     }
     function renderDetails() {
       const game = AppState.games.find(item => item.id === AppState.selectedId);
-      // FE-67: rebuilding the pane invalidates any high score fetch still in
-      // flight for the previous game.
+      // FE-67 / FE-63: rebuilding the pane invalidates any in-flight high score
+      // or platform documents fetch for the previous selection.
       highscoreGen += 1;
+      platformDetailsGen += 1;
       applyMoodForGame(game).catch(() => {});
       if (!game && (AppState.platform !== 'all' || AppState.platformCategory !== 'all' || AppState.activePlaylist)) {
         if (AppState.activePlaylist) renderCollectionDetails(AppState.activePlaylist, visibleGames(), 'Playlist');
@@ -2667,7 +2668,7 @@ function markFilterAria() {
         let fixBtn = '';
         if (kind === 'flatpak_install') {
           const app = payload.app_id || payload.flatpak_app_id || '';
-          fixBtn = `<button type="button" class="primary" data-fix="flatpak" data-app="${escapeHtml(app)}" style="background:var(--brand);border:1px solid var(--focus);color:var(--white)">Install ${escapeHtml(app || 'emulator')}</button>`;
+          fixBtn = `<button type="button" class="primary" data-fix="flatpak" data-app="${escapeHtml(app)}" style="background:var(--brand);border:1px solid var(--focus);color:var(--on-active)">Install ${escapeHtml(app || 'emulator')}</button>`;
         } else if (kind === 'reveal_bios_path') {
           const p = payload.path || payload.name || '';
           fixBtn = `<button type="button" class="icon-button" data-fix="reveal" data-path="${escapeHtml(p)}" style="border:1px solid var(--focus);color:var(--focus)">Show BIOS folder</button>`;
@@ -3068,10 +3069,10 @@ function markFilterAria() {
       let documents = [];
       try {
         const result = await api(`/api/platform/documents?platform=${encodeURIComponent(platformName)}`);
-        if (gen !== platformDetailsGen) return;
+        if (gen !== platformDetailsGen || AppState.selectedId !== null || AppState.platform !== platformName) return;
         documents = result.documents || [];
       } catch(error) {
-        if (gen !== platformDetailsGen) return;
+        if (gen !== platformDetailsGen || AppState.selectedId !== null || AppState.platform !== platformName) return;
         documents = AppState.appSettings.platform_documents?.[platformName] || [];
       }
       // FE-69: a freshly picked video needs a URL the browser has not cached yet,

@@ -83,7 +83,7 @@ async function openDealsDialog() {
   // leave the element (and its ids) in the document behind the closed dialog.
   const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
-  dialog.addEventListener('cancel', cleanup, { once: true });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); cleanup(); }, { once: true });
   document.body.appendChild(dialog);
   openDialog(dialog);
 
@@ -271,7 +271,7 @@ async function openDealsDialog() {
             </form>`;
           const closeSub = () => disposeDialog(entryDialog);
           entryDialog.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', closeSub));
-          entryDialog.addEventListener('cancel', closeSub, { once: true });
+          entryDialog.addEventListener('cancel', event => { event.preventDefault(); closeSub(); }, { once: true });
           entryDialog.querySelector('#dealEntryForm')?.addEventListener('submit', async ev => {
             ev.preventDefault();
             const f = ev.currentTarget;

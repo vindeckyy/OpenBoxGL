@@ -39,7 +39,19 @@ export function setupDetailsPopup() {
   back.className = 'icon-button details-popup-back';
   // FE-139: the popup's only control was an English label in every locale.
   back.textContent = t('details.back');
+  const persistGeometry = () => {
+    clearTimeout(geometryTimer);
+    try {
+      localStorage.setItem(GEOMETRY_KEY, JSON.stringify({
+        width: window.outerWidth,
+        height: window.outerHeight,
+        left: window.screenX,
+        top: window.screenY,
+      }));
+    } catch { /* storage can be unavailable */ }
+  };
   back.onclick = () => {
+    persistGeometry();
     if (window.opener && !window.opener.closed) window.opener.focus();
     window.close();
   };
@@ -48,22 +60,13 @@ export function setupDetailsPopup() {
   let geometryTimer = 0;
   const saveGeometry = () => {
     clearTimeout(geometryTimer);
-    geometryTimer = setTimeout(() => {
-      try {
-        localStorage.setItem(GEOMETRY_KEY, JSON.stringify({
-          width: window.outerWidth,
-          height: window.outerHeight,
-          left: window.screenX,
-          top: window.screenY,
-        }));
-      } catch { /* storage can be unavailable */ }
-    }, 250);
+    geometryTimer = setTimeout(persistGeometry, 250);
   };
   window.addEventListener('resize', saveGeometry);
   // Window moves do not emit resize. A pointerup after dragging the native
   // title bar and pagehide are the reliable moments to remember geometry.
   window.addEventListener('pointerup', saveGeometry);
-  window.addEventListener('pagehide', saveGeometry);
+  window.addEventListener('pagehide', persistGeometry);
   return detailTarget;
 }
 

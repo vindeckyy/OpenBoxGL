@@ -3,7 +3,7 @@ import { AppState, api, notify, token, nativeCaps, selectedIds, playlistFor, app
 import { refresh, render, renderGrid, openRepairWizard, openDuplicatesDialog } from './library.js';
 import { applyLibraryMusic, syncPointerNavigator } from './bigbox.js';
 import { confirmAction, promptInput, closeDialog, openDialog } from './dialogs.js';
-import { openSetupCenter, markSetupDismissed, setupDismissedPersisted } from './setup.js';
+import { openSetupCenter, markSetupDismissed, setupDismissedPersisted, waitForJob } from './setup.js';
 import { t } from './i18n.js';
 import { FACADE_ACTIVE } from './machines.js';
 import { emulatorFieldLabel, readEmulatorSettingsValues } from './emulators.js';
@@ -1092,11 +1092,12 @@ import { initCompatReport } from './compat.js';
       const flatpak = nativeCaps.features?.flatpak === true;
       $('emulatorCatalog').innerHTML = `<div class="extras"><button type="button" class="primary" id="installAllEmulators"${flatpak ? '' : ' hidden'}>Install all available emulators</button><button type="button" class="icon-button" id="updateAllEmulators">Update installed emulators</button></div>` + emulators.map(emulator => {
         const state = emulator.job.state || (emulator.installed ? 'installed' : 'available');
-        const label = state === 'installing' ? 'Installing...' : emulator.installed ? 'Add profiles' : state === 'error' ? 'Retry' : 'Install';
+        const active = FACADE_ACTIVE.has(state);
+        const label = active ? 'Installing...' : emulator.installed ? 'Add profiles' : state === 'error' ? 'Retry' : 'Install';
         const openButton = emulator.installed ? `<button type="button" class="icon-button" data-open-emulator="${escapeHtml(emulator.app_id)}">Open</button>` : '';
         const settingsButton = emulator.installed && EMULATOR_SETTINGS_IDS[emulator.app_id] ? `<button type="button" class="icon-button" data-emulator-settings="${escapeHtml(emulator.app_id)}">Settings</button>` : '';
         const updateButton = emulator.installed && emulator.mode === 'flatpak' ? `<button type="button" class="icon-button" data-update-emulator="${escapeHtml(emulator.app_id)}">Update</button>` : '';
-        const installButton = `<button type="button" class="icon-button" ${state === 'installing' || (!emulator.installed && !emulator.can_install) ? 'disabled' : ''}${!flatpak && !emulator.installed ? ' hidden' : ''} data-emulator="${escapeHtml(emulator.app_id)}" data-installed="${emulator.installed}">${label}</button>`;
+        const installButton = `<button type="button" class="icon-button" ${active || (!emulator.installed && !emulator.can_install) ? 'disabled' : ''}${!flatpak && !emulator.installed ? ' hidden' : ''} data-emulator="${escapeHtml(emulator.app_id)}" data-installed="${emulator.installed}">${label}</button>`;
         return `<div class="emulator-item" title="${escapeHtml(emulator.job.error || '')}"><div><strong>${escapeHtml(emulator.name)}</strong><small>${escapeHtml(emulator.platforms.join(' · '))} · ${escapeHtml(state)}${emulator.version ? ` · v${escapeHtml(emulator.version)}` : ''}${emulator.update_available ? ` · update ${escapeHtml(emulator.latest_version || 'available')}` : ''}${emulator.skip_update_check ? ' · update checks off' : ''}</small></div><div class="emulator-actions">${openButton}${settingsButton}${updateButton}${installButton}</div></div>`;
       }).join('');
       $('installAllEmulators').onclick = async () => {
@@ -1110,7 +1111,7 @@ import { initCompatReport } from './compat.js';
         try {
           await api('/api/emulators/update-all',{method:'POST',body:'{}'});
           notify(t('notify.settings.updating_installed'));
-          watchInstallAll();
+          watchInstallAll('update_all');
         } catch(error) { notify(error.message); }
       };
       document.querySelectorAll('[data-update-emulator]').forEach(button => button.onclick = async () => {
@@ -1149,16 +1150,18 @@ import { initCompatReport } from './compat.js';
         } else if (emulator?.job.state === 'error') notify(emulator.job.error);
       } catch(error) { notify(error.message); }
     }
-    async function watchInstallAll() {
+    async function watchInstallAll(key = 'install_all') {
       try {
         const result = await api('/api/emulators');
         renderEmulators(result.emulators);
-        if (FACADE_ACTIVE.has(result.install_all?.state)) return setTimeout(watchInstallAll, 2000);
-        if (result.install_all?.state === 'done') {
+        const snap = result[key];
+        if (FACADE_ACTIVE.has(snap?.state)) return setTimeout(() => watchInstallAll(key), 2000);
+        if (snap?.state === 'done') {
           const profiles = await api('/api/profiles');
           $('profilesText').value = Object.entries(profiles.profiles).sort().map(([platform,command]) => `${platform} = ${command}`).join('\n');
-          notify(t('notify.settings.emulators_installed', {count: result.install_all.installed?.length || 0}));
-        } else if (result.install_all?.state === 'error') notify(result.install_all.error || 'Install all failed');
+          const count = (key === 'update_all' ? snap.updated?.length : snap.installed?.length) || 0;
+          notify(t('notify.settings.emulators_installed', {count}));
+        } else if (snap?.state === 'error') notify(snap.error || (key === 'update_all' ? 'Update all failed' : 'Install all failed'));
       } catch(error) { notify(error.message); }
     }
     let perfDraft = {};
@@ -1194,8 +1197,12 @@ import { initCompatReport } from './compat.js';
           // rule bans -- it survived only because the old gate was an `or`.
           const wait = motionMs('--dur-base') + 50;
           const done = () => setTimeout(() => root.classList.remove('theme-switching'), wait);
-          link.addEventListener('load', done, { once: true });
-          setTimeout(() => root.classList.remove('theme-switching'), wait + 1500);
+          if (href) {
+            link.addEventListener('load', done, { once: true });
+            setTimeout(() => root.classList.remove('theme-switching'), wait + 1500);
+          } else {
+            done();
+          }
         }
         if (href) link.href = href;
         else link.removeAttribute('href');
@@ -1582,7 +1589,7 @@ import { initCompatReport } from './compat.js';
       return rules;
     }
     async function savePreset() {
-      const name = await promptInput('Filter preset name', AppState.activeFilterPreset || AppState.activePlaylist);
+      const name = await promptInput({ title: 'Save filter preset', label: 'Filter preset name', defaultValue: AppState.activeFilterPreset || AppState.activePlaylist });
       if (!name?.trim()) return;
       const bigbox_quick = await confirmAction({
         title: 'Pin to Big Box',
@@ -1598,7 +1605,7 @@ import { initCompatReport } from './compat.js';
       } catch(error) { notify(error.message); }
     }
     async function saveFilter() {
-      const name = await promptInput('Playlist name', AppState.activePlaylist);
+      const name = await promptInput({ title: 'Save playlist', label: 'Playlist name', defaultValue: AppState.activePlaylist });
       if (!name?.trim()) return;
       const rules = currentFilterRules();
       try {
@@ -1619,9 +1626,9 @@ import { initCompatReport } from './compat.js';
       } catch(error) { notify(error.message); return false; }
     }
     async function createManualPlaylist(seedId = null) {
-      const name = await promptInput('Manual playlist name');
+      const name = await promptInput({ title: 'New manual playlist', label: 'Manual playlist name' });
       if (!name?.trim()) return;
-      const parent = await promptInput('Parent playlist, optional', '') || '';
+      const parent = await promptInput({ title: 'Parent playlist', label: 'Parent playlist (optional)', defaultValue: '' }) || '';
       await saveManualPlaylist(name, seedId === null ? [] : [seedId], parent);
     }
     async function addGamesToPlaylist(name, ids) {
@@ -1645,9 +1652,9 @@ import { initCompatReport } from './compat.js';
       document.querySelectorAll('[data-edit-playlist]').forEach(button => button.onclick = async () => {
         const item = playlistFor(button.dataset.editPlaylist);
         if (!item) return;
-        const notes = await promptInput('Playlist notes', item.notes || '');
+        const notes = await promptInput({ title: 'Edit playlist notes', label: 'Playlist notes', defaultValue: item.notes || '' });
         if (notes === null) return;
-        if (item.type === 'manual') updateManualPlaylist(item, item.members || []);
+        if (item.type === 'manual') updateManualPlaylist({ ...item, notes }, item.members || []);
         else api('/api/playlists',{method:'POST',body:JSON.stringify({...item,notes})}).then(refresh).then(openPlaylists).catch(error => notify(error.message));
       });
       document.querySelectorAll('[data-playlist-index]').forEach(button => button.onclick = () => {
@@ -1775,7 +1782,14 @@ import { initCompatReport } from './compat.js';
         });
         if (!ok) return;
         try {
-            const result = await api('/api/v2/backup/restore',{method:'POST',body:JSON.stringify({path})});
+            let result = await api('/api/v2/backup/restore',{method:'POST',body:JSON.stringify({path})});
+            if (result.job_id) {
+              const job = await waitForJob(result.job_id);
+              if (job?.state === 'error' || job?.state === 'cancelled' || job?.state === 'interrupted') {
+                throw new Error(job.error || job.message || `Backup restore ${job.state}.`);
+              }
+              result = job?.result || result;
+            }
             clearBackupPreview();
             await refresh();
             openBackups();
@@ -1787,13 +1801,24 @@ import { initCompatReport } from './compat.js';
       try {
         clearBackupPreview();
         const result = await api('/api/backups');
-        $('backupList').innerHTML = result.backups.length ? result.backups.map(item => `<div class="backup-item"><div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.created || 'Unknown date')} · ${formatBytes(item.size)} · ${(item.items || []).join(', ') || 'Unknown contents'}</small></div><button type="button" class="icon-button" data-restore-backup="${escapeHtml(item.path)}" ${item.invalid ? 'disabled' : ''}>${escapeHtml(t('backup.preview_changes'))}</button></div>`).join('') : '<p class="description">No backups have been created yet.</p>';
+        $('backupList').innerHTML = result.backups.length ? result.backups.map(item => `<div class="backup-item"><div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.created || 'Unknown date')} · ${formatBytes(item.size)} · ${escapeHtml((Array.isArray(item.items) ? item.items : []).join(', ') || 'Unknown contents')}</small></div><button type="button" class="icon-button" data-restore-backup="${escapeHtml(item.path)}" ${item.invalid ? 'disabled' : ''}>${escapeHtml(t('backup.preview_changes'))}</button></div>`).join('') : '<p class="description">No backups have been created yet.</p>';
         document.querySelectorAll('[data-restore-backup]').forEach(button => button.onclick = () => previewBackupRestore(button.dataset.restoreBackup));
         if (!$('backupDialog').open) $('backupDialog').showModal();
       } catch(error) { notify(error.message); }
     }
     async function createNamedBackup() {
-      try { const result = await api('/api/backup/create',{method:'POST',body:JSON.stringify({items:['library','settings','media','plugins','themes'],keep:7})}); notify(t('notify.settings.backup_saved', {name: result.name})); openBackups(); } catch(error) { notify(error.message); }
+      try {
+        let result = await api('/api/backup/create',{method:'POST',body:JSON.stringify({items:['library','settings','media','plugins','themes'],keep:7})});
+        if (result.job_id) {
+          const job = await waitForJob(result.job_id);
+          if (job?.state === 'error' || job?.state === 'cancelled' || job?.state === 'interrupted') {
+            throw new Error(job.error || job.message || `Backup ${job.state}.`);
+          }
+          result = job?.result || result;
+        }
+        notify(t('notify.settings.backup_saved', {name: result.name || ''}));
+        openBackups();
+      } catch(error) { notify(error.message); }
     }
     async function deletePlaylist(name) {
       const ok = await confirmAction({
@@ -1810,8 +1835,15 @@ import { initCompatReport } from './compat.js';
     }
     async function backup() {
       try {
-        const result = await api('/api/backup/create',{method:'POST',body:JSON.stringify({items:['library','settings','media','plugins','themes'],keep:7})});
-        notify(t('notify.settings.backup_saved', {name: result.name}));
+        let result = await api('/api/backup/create',{method:'POST',body:JSON.stringify({items:['library','settings','media','plugins','themes'],keep:7})});
+        if (result.job_id) {
+          const job = await waitForJob(result.job_id);
+          if (job?.state === 'error' || job?.state === 'cancelled' || job?.state === 'interrupted') {
+            throw new Error(job.error || job.message || `Backup ${job.state}.`);
+          }
+          result = job?.result || result;
+        }
+        notify(t('notify.settings.backup_saved', {name: result.name || ''}));
       } catch(error) { notify(error.message); }
     }
     function bulkAction() {
@@ -2181,8 +2213,15 @@ import { initCompatReport } from './compat.js';
     $('syncCloud').onclick = async () => {
       try {
         AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(collectSettings())});
-        const result = await api('/api/cloud/sync',{method:'POST',body:'{}'});
-        $('cloudStatus').textContent = `${AppState.appSettings.cloud_sync_beta ? 'Statistics sync (beta)' : 'Statistics sync'} · Synced ${result.games} games, merged ${result.merged} remote changes`;
+        let result = await api('/api/cloud/sync',{method:'POST',body:'{}'});
+        if (result.job_id) {
+          const job = await waitForJob(result.job_id);
+          if (job?.state === 'error' || job?.state === 'cancelled' || job?.state === 'interrupted') {
+            throw new Error(job.error || job.message || `Cloud sync ${job.state}.`);
+          }
+          result = job?.result || result;
+        }
+        $('cloudStatus').textContent = `${AppState.appSettings.cloud_sync_beta ? 'Statistics sync (beta)' : 'Statistics sync'} · Synced ${result.games ?? 0} games, merged ${result.merged ?? 0} remote changes`;
         await refresh();
       } catch(error) {
         $('cloudStatus').textContent = `${AppState.appSettings.cloud_sync_beta ? 'Statistics sync (beta)' : 'Statistics sync'} · Sync failed: ${error.message}`;
@@ -2207,8 +2246,15 @@ import { initCompatReport } from './compat.js';
       if (!ok) return;
       try {
         $('installUpdate').disabled = true;
-        const result = await api('/api/update/install',{method:'POST',body:'{}'});
-        $('updateStatus').textContent = `OpenBox ${result.installed} installed. Restart OpenBox to use it. Backup: ${result.backup}`;
+        let result = await api('/api/update/install',{method:'POST',body:'{}'});
+        if (result.job_id) {
+          const job = await waitForJob(result.job_id);
+          if (job?.state === 'error' || job?.state === 'cancelled' || job?.state === 'interrupted') {
+            throw new Error(job.error || job.message || `Update ${job.state}.`);
+          }
+          result = job?.result || result;
+        }
+        $('updateStatus').textContent = `OpenBox ${result.installed || AppState.pendingUpdate.latest || ''} installed. Restart OpenBox to use it.${result.backup ? ` Backup: ${result.backup}` : ''}`;
         $('installUpdate').hidden = true;
       } catch(error) { $('updateStatus').textContent = error.message; }
       finally { $('installUpdate').disabled = false; }

@@ -372,12 +372,10 @@ function onJobSse(event) {
   try { payload = JSON.parse(event.data); } catch { return; }
   if (!payload?.job_id) return;
   mergeJobPatch(payload.job_id, payload);
+  // Refresh the snapshot on terminal events so capability flags and timestamps
+  // stay authoritative without duplicating summary text into job.message (FE-56).
   if (event.type === 'job.finished') {
-    const job = jobsById.get(payload.job_id);
-    if (job) {
-      const line = jobSummaryLine({...job, ...payload});
-      if (line) job.message = line;
-    }
+    refreshJobsSnapshot().catch(() => {});
   }
 }
 

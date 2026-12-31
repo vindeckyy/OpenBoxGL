@@ -148,7 +148,7 @@ async function publishHousehold() {
   } catch (error) {
     // FE-114: the status line stayed on "Publishing…" forever, so a failed sync
     // looked like one still in progress.
-    statusText(error.message || t('household.sync_failed'));
+    statusText(error.message || t('household.sync_failed', { message: String(error || t('common.error')) }));
     notify(error.message);
   }
 }
@@ -165,7 +165,7 @@ async function pullHousehold() {
     }));
   } catch (error) {
     // FE-114: same stuck "Pulling…" line as publish above.
-    statusText(error.message || t('household.sync_failed'));
+    statusText(error.message || t('household.sync_failed', { message: String(error || t('common.error')) }));
     notify(error.message);
   }
 }

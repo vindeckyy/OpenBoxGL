@@ -353,9 +353,15 @@ function renderClipItems(items, game, error = null) {
   if (error && !items.length) return renderGalleryState('moments.clips_error');
   if (!items.length) return renderGalleryState('moments.clips_empty', 'moments.clips_empty_hint');
   return items.map((item, index) => {
+    const rawIndex = Number.isInteger(item.index) ? item.index : index;
     const title = item.title || (item.fallback ? t('moments.screenshot_fallback') : t('moments.replay_clip'));
     const source = item.fallback ? t('moments.screenshot_fallback') : t('moments.replay_clip');
-    return `<article class="moment-card clip-card"><div class="moment-thumb"><video controls preload="metadata" src="${escapeHtml(clipUrl(game, item, index))}"></video></div><div class="moment-card-body"><div class="moment-card-head"><strong>${escapeHtml(title)}</strong><time datetime="${escapeHtml(item.created_at || '')}">${escapeHtml(formatDate(item.created_at))}</time></div><span class="moment-trigger">${escapeHtml(source)}</span></div></article>`;
+    const isImage = Boolean(item.fallback) || /\.(png|jpe?g|webp)$/i.test(String(item.path || ''));
+    const url = clipUrl(game, item, rawIndex);
+    const thumb = isImage
+      ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(title)}" loading="lazy" decoding="async">`
+      : `<video controls preload="metadata" src="${escapeHtml(url)}"></video>`;
+    return `<article class="moment-card clip-card"><div class="moment-thumb">${thumb}</div><div class="moment-card-body"><div class="moment-card-head"><strong>${escapeHtml(title)}</strong><time datetime="${escapeHtml(item.created_at || '')}">${escapeHtml(formatDate(item.created_at))}</time></div><span class="moment-trigger">${escapeHtml(source)}</span></div></article>`;
   }).join('');
 }
 
@@ -363,7 +369,8 @@ function renderMemoryItems(items, game, error = null) {
   if (error) return renderGalleryState('moments.memory_error', 'moments.memory_error_hint');
   if (!items.length) return renderGalleryState('moments.memory_empty', 'moments.memory_empty_hint');
   return items.map((item, index) => {
-    const image = memoryMediaUrl(game, index);
+    const rawIndex = Number.isInteger(item.index) ? item.index : index;
+    const image = memoryMediaUrl(game, rawIndex);
     const date = item?.taken_at || item?.imported_at || '';
     return `<article class="moment-card memory-card"><div class="moment-thumb">${image ? `<img data-memory-media src="${escapeHtml(image)}" alt="${escapeHtml(t('moments.memory_alt'))}" loading="lazy" decoding="async">` : `<span>${escapeHtml(t('moments.memory_media_error'))}</span>`}</div><div class="moment-card-body"><div class="moment-card-head"><strong>${escapeHtml(t('moments.memory_item'))}</strong><time datetime="${escapeHtml(date)}">${escapeHtml(formatDate(date))}</time></div></div></article>`;
   }).join('');

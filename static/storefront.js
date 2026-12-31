@@ -15,7 +15,7 @@ import { renderPluginSettings } from './plugin_form.js';
         $('discoveryContent').innerHTML = Object.entries(labels).map(([key,label]) => {
           const ids = result[key] || [];
           const items = ids.map(id => AppState.games.find(game => game.id === id)).filter(Boolean);
-          return `<div class="discovery-section"><h3>${label}</h3><div class="discovery-row">${items.length ? items.map(game => `<button class="related-game" data-discovery="${game.id}">${escapeHtml(game.name)}</button>`).join('') : '<span class="description">No matches yet.</span>'}</div></div>`;
+          return `<div class="discovery-section"><h3>${escapeHtml(label)}</h3><div class="discovery-row">${items.length ? items.map(game => `<button class="related-game" data-discovery="${game.id}">${escapeHtml(game.name)}</button>`).join('') : '<span class="description">No matches yet.</span>'}</div></div>`;
         }).join('');
         document.querySelectorAll('[data-discovery]').forEach(button => button.onclick = () => { AppState.selectedId = Number(button.dataset.discovery); $('discoveryDialog').close(); render(); });
         $('discoveryDialog').showModal();
@@ -159,8 +159,12 @@ import { renderPluginSettings } from './plugin_form.js';
       $('storefrontDialog').showModal();
     }
     async function saveStorefrontSettings() {
-      AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(collectStorefrontSettings())});
-      notify(t('notify.storefront.settings_saved'));
+      try {
+        AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(collectStorefrontSettings())});
+        notify(t('notify.storefront.settings_saved'));
+      } catch (error) {
+        notify(error.message);
+      }
     }
     function collectStorefrontSettings() {
       const autoImport = { ...(AppState.appSettings.storefront_auto_import || {}) };

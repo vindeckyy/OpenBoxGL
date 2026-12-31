@@ -67,22 +67,34 @@ HTMLDialogElement.prototype.close = function (returnValue) {
 //   3. autofocus              -- the native attribute, for hand-written markup
 // and only then, as a last resort, the first control that is not a close button.
 function primaryControl(dialog) {
-  const explicit = dialog.querySelector('[data-dialog-primary]');
-  if (explicit) return explicit;
-  const primary = dialog.querySelector('.primary');
-  if (primary) return primary;
-  const native = dialog.querySelector('[autofocus]');
-  if (native) return native;
-  return dialog.querySelector(
-    'button:not([data-dialog-close]):not(.icon-button), input, select, textarea, [tabindex]:not([tabindex="-1"])'
-  );
+  const isFocusable = el =>
+    el instanceof HTMLElement
+    && !el.disabled
+    && !el.hidden
+    && !el.closest('[hidden]')
+    && el.offsetParent !== null;
+  for (const selector of [
+    '[data-dialog-primary]',
+    '.primary',
+    '[autofocus]',
+    'button:not([data-dialog-close]):not(.icon-button), input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  ]) {
+    for (const el of dialog.querySelectorAll(selector)) {
+      if (selector.startsWith('button:') && el.closest('.dialog-head')) continue;
+      if (isFocusable(el)) return el;
+    }
+  }
+  return null;
 }
 
 function openDialog(dialog, trigger = lastDialogTrigger || document.activeElement) {
-  const opener = trigger instanceof HTMLElement ? trigger : null;
-  if (opener) dialogTriggers.set(dialog, opener);
+  const alreadyOpen = Boolean(dialog.open && !dialog.classList.contains('closing'));
+  if (!alreadyOpen) {
+    const opener = trigger instanceof HTMLElement ? trigger : null;
+    if (opener) dialogTriggers.set(dialog, opener);
+  }
   if (!dialog.showModal) { dialog.setAttribute('open', ''); return; }
-  dialog.showModal();
+  if (!alreadyOpen) dialog.showModal();
   const first = primaryControl(dialog);
   if (first) first.focus();
 }
@@ -565,7 +577,14 @@ async function bindGameEditorBrowse() {
       if (!path) return;
       if (kind === 'multi') {
         const current = field.value.trim();
-        field.value = current ? `${current}\n${path}` : path;
+        let entry = path;
+        if (['applications', 'versions', 'documents'].includes(fieldName) && !path.includes('|')) {
+          const base = path.split(/[\\/]/).pop() || path;
+          const dot = base.lastIndexOf('.');
+          const stem = dot > 0 ? base.slice(0, dot) : base;
+          entry = `${stem} | ${path}`;
+        }
+        field.value = current ? `${current}\n${entry}` : entry;
       } else field.value = path;
     });
   });
@@ -620,6 +639,11 @@ function wireDialogFocus(dialog) {
     if (!heading.id) heading.id = `${dialog.id}Title`;
     dialog.setAttribute('aria-labelledby', heading.id);
   }
+  dialog.addEventListener('cancel', event => {
+    if (!dialog.open || event.defaultPrevented) return;
+    event.preventDefault();
+    closeDialog(dialog);
+  });
   dialog.addEventListener('close', () => {
     if (dialog.id === 'readerDialog') {
       resetReaderFrame();

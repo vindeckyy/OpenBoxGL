@@ -163,13 +163,33 @@ async function pickEmulatorForPlatform(platform, items) {
       // vanish; now they are named once, at the end.
       const settings = AppState.appSettings.storefront_auto_import || {};
       const enabled = value => typeof value === 'boolean' ? value : Boolean(value?.enabled);
+      const optsBody = value => {
+        if (!value || typeof value !== 'object') return '{}';
+        const out = {};
+        if (value.platform) out.platform = value.platform;
+        if (value.include_uninstalled) out.include_uninstalled = true;
+        return JSON.stringify(out);
+      };
       const failed = [];
-      const attempt = (label, request) => request.catch(() => { failed.push(label); });
-      if (enabled(settings.steam)) await attempt('Steam', api('/api/import/steam',{method:'POST',body:'{}'}));
-      if (enabled(settings.heroic)) await attempt('Heroic', api('/api/import/heroic',{method:'POST',body:'{}'}));
-      if (enabled(settings.epic)) await attempt('Epic', api('/api/import/epic',{method:'POST',body:'{}'}));
-      if (enabled(settings.lutris)) await attempt('Lutris', api('/api/import/lutris',{method:'POST',body:'{}'}));
-      if (enabled(settings.gameyfin)) await attempt('Gameyfin', api('/api/storefront/import',{method:'POST',body:JSON.stringify({source:'gameyfin'})}));
+      let anyOk = false;
+      const attempt = (label, request) => request.then(() => { anyOk = true; }).catch(() => { failed.push(label); });
+      if (enabled(settings.steam)) await attempt('Steam', api('/api/import/steam',{method:'POST',body:optsBody(settings.steam)}));
+      if (enabled(settings.heroic)) await attempt('Heroic', api('/api/import/heroic',{method:'POST',body:optsBody(settings.heroic)}));
+      if (enabled(settings.epic)) await attempt('Epic', api('/api/import/epic',{method:'POST',body:optsBody(settings.epic)}));
+      if (enabled(settings.lutris)) await attempt('Lutris', api('/api/import/lutris',{method:'POST',body:optsBody(settings.lutris)}));
+      if (enabled(settings.gog)) await attempt('GOG', api('/api/import/gog',{method:'POST',body:optsBody(settings.gog)}));
+      if (enabled(settings.ea)) await attempt('EA', api('/api/import/ea',{method:'POST',body:optsBody(settings.ea)}));
+      if (enabled(settings.ubisoft)) await attempt('Ubisoft', api('/api/import/ubisoft',{method:'POST',body:optsBody(settings.ubisoft)}));
+      if (enabled(settings.gameyfin)) {
+        const gf = typeof settings.gameyfin === 'object' ? { ...settings.gameyfin, source: 'gameyfin' } : { source: 'gameyfin' };
+        await attempt('Gameyfin', api('/api/storefront/import',{method:'POST',body:JSON.stringify(gf)}));
+      }
+      for (const [key, val] of Object.entries(settings)) {
+        if (!key.startsWith('plugin:') || !enabled(val)) continue;
+        const body = typeof val === 'object' ? { ...val, source: key } : { source: key };
+        await attempt(key, api('/api/storefront/import',{method:'POST',body:JSON.stringify(body)}));
+      }
+      if (anyOk) await refresh();
       if (failed.length) notify(t('notify.imports.auto_failed', {sources: failed.join(', ')}));
     }
 

@@ -157,6 +157,14 @@ function renderStepList() {
   }
 }
 
+function jobFailure(job) {
+  if (!job) return '';
+  if (job.state === 'error' || job.state === 'cancelled' || job.state === 'interrupted') {
+    return job.error || job.message || `Job ${job.state}.`;
+  }
+  return '';
+}
+
 async function waitForJob(jobId, {timeoutMs = 120000} = {}) {
   if (!jobId) return null;
   const deadline = Date.now() + timeoutMs;
@@ -529,7 +537,10 @@ function renderReadiness() {
       return `<option value="adapter:${index}"${isSelected ? ' selected' : ''}>Use ${escapeHtml(choice.label || choice.adapter_id || 'adapter')}</option>`;
     }).join('');
     const flatpakChoice = (item?.emulator_choices || []).find(c => c.flatpak_app_id);
-    const installSelected = state.emulatorChoices.get(result.candidate_id)?.launch_setup === 'install_flatpak';
+    const chosenSetup = state.emulatorChoices.get(result.candidate_id)?.launch_setup;
+    const installSelected = chosenSetup === 'install_flatpak' || chosenSetup === 'installed';
+    const keepCustomSelected = chosenSetup === 'keep_custom';
+    const incompleteSelected = chosenSetup === 'incomplete';
     // FE-90: the chip was bound to `adapter:N`, so "Install <emulator>" only ever
     // selected an adapter — the Flatpak install behind `install_flatpak` never ran.
     const recommendChips = (item?.emulator_choices || []).map((choice, index) => `
@@ -548,8 +559,8 @@ function renderReadiness() {
             <option value="">—</option>
             ${choiceOptions}
             ${flatpakChoice ? `<option value="install_flatpak"${installSelected ? ' selected' : ''}>Install Flatpak (${escapeHtml(flatpakChoice.flatpak_app_id || '')})</option>` : ''}
-            <option value="keep_custom">Keep custom launch</option>
-            <option value="incomplete">Import incomplete (not launch-ready)</option>
+            <option value="keep_custom"${keepCustomSelected ? ' selected' : ''}>Keep custom launch</option>
+            <option value="incomplete"${incompleteSelected ? ' selected' : ''}>Import incomplete (not launch-ready)</option>
           </select>
         </label>
       </article>
@@ -923,7 +934,11 @@ async function installFlatpakIfNeeded(candidateId) {
       method: 'POST',
       body: JSON.stringify({app_id: choice.flatpak_app_id}),
     });
-    if (result.job_id) await waitForJob(result.job_id);
+    if (result.job_id) {
+      const job = await waitForJob(result.job_id);
+      const failure = jobFailure(job);
+      if (failure) throw new Error(failure);
+    }
     // Only now is `install_flatpak` a claim about the machine rather than an
     // intention. S46: a failed install warned but left the flag in place, so
     // `postDecisions` committed `launch_setup:'install_flatpak'` for an emulator
@@ -962,7 +977,15 @@ async function startPreviewScan() {
   state.previewId = accepted.preview_id;
   state.revision = accepted.revision;
   state.runningJobId = accepted.job_id || '';
-  if (accepted.job_id) await waitForJob(accepted.job_id);
+  if (accepted.job_id) {
+    const job = await waitForJob(accepted.job_id);
+    const failure = jobFailure(job);
+    if (failure) {
+      state.busy = false;
+      state.runningJobId = '';
+      throw new Error(failure);
+    }
+  }
   await loadPreviewDocument();
   await loadPreviewItems();
   state.busy = false;
@@ -1000,7 +1023,11 @@ async function revalidatePreview() {
       method: 'POST',
       body: JSON.stringify({preview_id: state.previewId}),
     });
-    if (accepted.job_id) await waitForJob(accepted.job_id);
+    if (accepted.job_id) {
+      const job = await waitForJob(accepted.job_id);
+      const failure = jobFailure(job);
+      if (failure) throw new Error(failure);
+    }
     await loadPreviewDocument();
     if (!state.previewDoc?.revalidated) throw new Error('Preview was not revalidated.');
   } catch (error) {
@@ -1037,6 +1064,8 @@ async function commitPreview() {
     if (accepted.job_id) {
       state.runningJobId = accepted.job_id;
       const job = await waitForJob(accepted.job_id);
+      const failure = jobFailure(job);
+      if (failure) throw new Error(failure);
       state.commitCounts = job?.result || {};
     }
     await runFinishPipeline();
@@ -1060,7 +1089,11 @@ async function runFinishPipeline() {
   if (state.options.metadata_sync) {
     try {
       const sync = await api('/api/metadata/sync', {method: 'POST', body: '{}'});
-      if (sync.job_id) await waitForJob(sync.job_id);
+      if (sync.job_id) {
+        const job = await waitForJob(sync.job_id);
+        const failure = jobFailure(job);
+        if (failure) throw new Error(failure);
+      }
     } catch (error) {
       notify('warning', t('notify.setup.metadata_sync_failed', {message: error.message}));
     }
@@ -1180,6 +1213,7 @@ async function continueStep() {
         return;
       }
       await revalidatePreview();
+      if (state.stale) return;
       await commitPreview();
       if (state._openMatchReview) {
         openMatchReview({import_batch_id: state.importBatchId});
