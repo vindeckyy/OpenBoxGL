@@ -241,7 +241,7 @@ class WebAppTicksAndHooksTests(unittest.TestCase):
         server.serve_forever.side_effect = KeyboardInterrupt
         with mock.patch.object(web_app, "handle_cli", return_value=None), \
              mock.patch.object(web_app, "update_state"), \
-             mock.patch.object(web_app, "load_state", return_value={"settings": {}}), \
+             mock.patch.object(web_app, "load_state", return_value={"settings": {}, "games": [{"id": "g1"}]}), \
              mock.patch.object(web_app, "reconcile_sessions_on_startup", return_value=([], [])), \
              mock.patch.object(web_app, "ensure_stock_themes"), \
              mock.patch.object(web_app, "threading"), \

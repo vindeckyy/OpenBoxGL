@@ -771,8 +771,14 @@ mod tests {
         )
         .unwrap();
         let backup = PathBuf::from(record["backup"].as_str().unwrap());
-        let batch = cache.join(UNDO_DIRECTORY).join("b1");
-        assert!(backup.starts_with(&batch));
+        assert!(
+            !backup.as_os_str().is_empty(),
+            "snapshot must record a backup"
+        );
+        // contained_path canonicalizes the batch root (macOS tempdirs live
+        // under the /var -> /private/var symlink), so compare canonical forms.
+        let batch = fs::canonicalize(cache.join(UNDO_DIRECTORY).join("b1")).unwrap();
+        assert!(backup.starts_with(&batch), "{backup:?} not under {batch:?}");
         assert!(!cache.join("escaped-cover.png").exists());
     }
 

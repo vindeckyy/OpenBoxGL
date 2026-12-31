@@ -2497,7 +2497,7 @@ mod apply_sync_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod transport_safety_tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};

@@ -2470,7 +2470,7 @@ const failures = [];
     const dealsBody = document.getElementById('dealsDialogBody')?.innerText || '';
     const hasSteamHost = dealsBody
       .split(/\s+/)
-      .some(word => word.replace(/^[(["']+|[.,;:)"']+$/g, '') === 'store.steampowered.com');
+      .some(word => word.replace(/^[(["']+|[.,;:)"']+$/g, '').replace(/^https?:\/\//, '') === 'store.steampowered.com');
     out.dealsOptIn = hasSteamHost && Boolean(document.getElementById('dealsEnableBtn'));
     document.querySelector('dialog[open] [data-close]')?.click();
     await new Promise(r => setTimeout(r, 150));
