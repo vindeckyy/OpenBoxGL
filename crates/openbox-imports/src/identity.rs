@@ -36,7 +36,7 @@ static NON_ALNUM_RE: LazyLock<Regex> =
 /// different roots into an empty/invalid identity (PP-254).
 fn strip_trailing_separators(folded: &str) -> String {
     let sep = std::path::MAIN_SEPARATOR;
-    let trimmed = folded.trim_end_matches(sep);
+    let trimmed = folded.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return folded.chars().take(1).collect();
     }

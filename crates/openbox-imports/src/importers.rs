@@ -705,8 +705,7 @@ mod tests {
         assert_eq!(
             games[0]["install_dir"],
             json!(
-                root.join("steamapps")
-                    .join("common")
+                root.join("steamapps/common")
                     .join("RealGame")
                     .to_string_lossy()
             )
