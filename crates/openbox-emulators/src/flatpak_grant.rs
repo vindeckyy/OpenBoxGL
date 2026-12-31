@@ -13,6 +13,30 @@ use crate::defs::Adapter;
 
 pub const GRANT_TIMEOUT_SECONDS: u64 = 30;
 
+/// The one timeout every grant runs under, so the published budget and the
+/// subprocess cannot drift apart again (RH-136).
+pub fn grant_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(GRANT_TIMEOUT_SECONDS)
+}
+
+/// Flatpak keeps every grant in one semicolon-delimited `filesystems=` INI value
+/// and reads `:` as the permission separator (`:ro`/`:rw`/`:create`). A folder
+/// whose name carries either delimiter can therefore append a second grant or
+/// upgrade this one from read-only, so both are refused before the command is
+/// built. `:` stays legal on Windows, where it only appears as a drive letter.
+pub const GRANT_DELIMITERS: [char; 4] = [';', '\r', '\n', '\0'];
+
+/// The character in `folder` Flatpak would misread as a delimiter, if any.
+pub fn unsafe_grant_delimiter(folder: &str) -> Option<char> {
+    if let Some(ch) = folder.chars().find(|c| GRANT_DELIMITERS.contains(c)) {
+        return Some(ch);
+    }
+    if !cfg!(windows) && folder.contains(':') {
+        return Some(':');
+    }
+    None
+}
+
 pub fn known_flatpak_ids(adapters: &[Adapter]) -> HashSet<String> {
     adapters
         .iter()
@@ -50,7 +74,14 @@ pub fn validate_grant(
     if !resolved.is_dir() {
         return Err(ApiError::bad_request("That folder does not exist."));
     }
-    Ok((app.to_owned(), resolved.to_string_lossy().into_owned()))
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    if unsafe_grant_delimiter(&resolved_text).is_some() {
+        return Err(ApiError::bad_request(
+            "That folder's name contains a character Flatpak reads as part of the grant \
+             (`;`, `:` or a line break); rename it first.",
+        ));
+    }
+    Ok((app.to_owned(), resolved_text))
 }
 
 pub fn grant_command(app: &str, folder: &str, undo: bool) -> Vec<String> {
@@ -88,11 +119,8 @@ pub fn apply_grant(
     let cmd = grant_command(&app, &path, undo);
     let mut proc = Command::new(&cmd[0]);
     proc.args(&cmd[1..]);
-    let output =
-        openbox_platform::run_command_timeout(proc, std::time::Duration::from_secs(15), 256 * 1024)
-            .map_err(|e| {
-                ApiError::bad_request(format!("flatpak did not finish the change: {e}"))
-            })?;
+    let output = openbox_platform::run_command_timeout(proc, grant_timeout(), 256 * 1024)
+        .map_err(|e| ApiError::bad_request(format!("flatpak did not finish the change: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -115,4 +143,54 @@ pub fn apply_grant(
         "path": path,
         "command": cmd.join(" "),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_command_is_read_only_for_a_plain_path() {
+        let cmd = grant_command("org.libretro.RetroArch", "/home/u/Games", false);
+        assert_eq!(
+            cmd,
+            vec![
+                "flatpak",
+                "override",
+                "--user",
+                "--filesystem=/home/u/Games:ro",
+                "org.libretro.RetroArch",
+            ]
+        );
+        assert_eq!(
+            grant_command("org.libretro.RetroArch", "/home/u/Games", true),
+            vec![
+                "flatpak",
+                "override",
+                "--user",
+                "--nofilesystem=/home/u/Games",
+                "org.libretro.RetroArch",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_grant_runs_under_the_published_timeout() {
+        // RH-136: `apply_grant` used to hardcode 15s while the documented budget
+        // (and Python) allow 30s, so a slow `flatpak override` was killed early.
+        assert_eq!(grant_timeout().as_secs(), GRANT_TIMEOUT_SECONDS);
+        assert_eq!(grant_timeout().as_secs(), 30);
+    }
+
+    #[test]
+    fn a_delimiter_in_the_folder_name_is_reported() {
+        // `;` appends a second grant to the `filesystems=` INI value.
+        assert_eq!(unsafe_grant_delimiter("/home/u/roms;host"), Some(';'));
+        // `:` upgrades the request from `:ro` to `:rw`.
+        assert_eq!(unsafe_grant_delimiter("/home/u/roms:rw"), Some(':'));
+        assert_eq!(unsafe_grant_delimiter("/home/u/roms\nhost"), Some('\n'));
+        assert_eq!(unsafe_grant_delimiter("/home/u/roms\rhost"), Some('\r'));
+        assert_eq!(unsafe_grant_delimiter("/home/u/roms\0host"), Some('\0'));
+        assert_eq!(unsafe_grant_delimiter("/home/u/Games"), None);
+    }
 }

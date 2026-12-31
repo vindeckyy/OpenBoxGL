@@ -31,6 +31,24 @@ FAUGUS_GAMES_DIRS = [
     "~/.local/share/faugus-launcher/prefixes",
 ]
 
+# A Faugus *game* config names something to run or the prefix to run it in. The
+# launcher's own `config.json`/`settings.json` name none of these, and treating
+# them as games put phantom entries (named after the file stem) in the library.
+FAUGUS_GAME_FIELDS = (
+    "exe", "path", "executable",
+    "prefix", "WINEPREFIX", "wine_prefix",
+    "game_id", "GAMEID",
+)
+
+
+def _has_game_field(data) -> bool:
+    """Whether a Faugus JSON describes a game rather than launcher configuration."""
+    for key in FAUGUS_GAME_FIELDS:
+        value = data.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return True
+    return False
+
 
 def find_faugus_data_dirs():
     """Return existing Faugus data directories."""
@@ -125,6 +143,8 @@ def scan_faugus_games(data_dirs=None):
                         continue
                     data = _load_faugus_json(cfg)
                     if not isinstance(data, dict):
+                        continue
+                    if not _has_game_field(data):
                         continue
                     # Faugus configs vary: try common keys
                     name = str(data.get("name") or data.get("title") or data.get("game_name") or cfg.stem).strip()

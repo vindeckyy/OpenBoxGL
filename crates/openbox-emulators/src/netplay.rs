@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use openbox_io::build_public_http_client;
+use openbox_io::{build_public_http_client, read_bounded_body};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -162,12 +162,11 @@ pub async fn lobby() -> Value {
     if !resp.status().is_success() {
         return json!({"available": false, "error": LOBBY_ERROR});
     }
-    let Ok(bytes) = resp.bytes().await else {
+    // Stream with the cap applied as the body arrives: `resp.bytes()` buffered an
+    // unbounded response before the size check ran (RH-128).
+    let Ok(bytes) = read_bounded_body(resp, LOBBY_MAX_BYTES).await else {
         return json!({"available": false, "error": LOBBY_ERROR});
     };
-    if bytes.len() > LOBBY_MAX_BYTES {
-        return json!({"available": false, "error": LOBBY_ERROR});
-    }
     let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
         return json!({"available": false, "error": LOBBY_ERROR});
     };

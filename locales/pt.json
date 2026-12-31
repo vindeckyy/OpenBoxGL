@@ -1662,7 +1662,10 @@
     "issue_missing_file": "Ficheiro de arte em falta",
     "issue_low_res": "Resolução baixa",
     "issue_wrong_aspect": "Proporção incorreta",
-    "issue_duplicate": "Arte duplicada"
+    "issue_duplicate": "Arte duplicada",
+    "interrupted": "A tarefa de capas foi interrompida.",
+    "partial": "A correção de capas terminou parcialmente: {count} aplicadas.",
+    "partial_one": "A correção de capas terminou parcialmente: {count} aplicada."
   },
   "repair": {
     "title": "Reparar arquivos ausentes",
@@ -1947,7 +1950,10 @@
       "access_removed": "Acesso à pasta removido",
       "core_set": "Este jogo agora usa {core}.",
       "core_default": "Este jogo voltou a usar o núcleo padrão.",
-      "resume_slot_saved": "Slot de estado salvo"
+      "resume_slot_saved": "Slot de estado salvo",
+      "emulator_installed": "{app} foi instalado.",
+      "emulator_install_failed": "Não foi possível instalar {app}.",
+      "emulator_install_timeout": "{app} ainda está a instalar. Vê o progresso nos perfis de emulador."
     },
     "metadata": {
       "decision_saved": "Decisão salva",

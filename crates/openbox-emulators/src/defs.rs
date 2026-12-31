@@ -37,7 +37,7 @@ pub struct StateConfig {
     pub glob: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Adapter {
     pub adapter_id: String,
     pub emulator_id: String,

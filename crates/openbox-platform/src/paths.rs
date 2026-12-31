@@ -63,6 +63,14 @@ pub fn safe_filename_component(value: &str, field: &str) -> Result<String, Unsaf
             "{field} must not contain a path separator"
         )));
     }
+    if text.contains(':') {
+        // A colon moves the write without containing a separator: Windows reads
+        // `name.txt:stream` as an NTFS alternate data stream and `C:name.txt`
+        // as a drive-relative path.
+        return Err(UnsafeIdentifier(format!(
+            "{field} must not contain a colon"
+        )));
+    }
     if text == "." || text == ".." || text.starts_with("..") {
         return Err(UnsafeIdentifier(format!(
             "{field} must not be a relative path component"
@@ -376,6 +384,20 @@ fn is_macos_system_link(component: &Path) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
+/// True for a symlink and, on Windows, for an NTFS directory junction.
+///
+/// `FileType::is_symlink()` is false for a junction, which redirects a write
+/// exactly like a symlink. `fs::read_link` resolves both reparse tags (Rust
+/// supports symlinks and mount points), so a successful read marks the
+/// component as a link the user could have made. OneDrive placeholders and
+/// other non-link reparse points are not readable this way and stay allowed.
+fn is_link_component(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    IS_WINDOWS && fs::read_link(path).is_ok()
+}
+
 /// Return the first symlink component in `path` that a user could have created (ignoring macOS `/var`, `/tmp`, `/etc`).
 pub fn user_symlink_component(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -394,7 +416,7 @@ pub fn user_symlink_component(path: &Path) -> Option<PathBuf> {
         let Ok(meta) = fs::symlink_metadata(&current) else {
             continue;
         };
-        if !meta.file_type().is_symlink() {
+        if !is_link_component(&current, &meta) {
             continue;
         }
         if idx == 1 && is_macos_system_link(&current) {

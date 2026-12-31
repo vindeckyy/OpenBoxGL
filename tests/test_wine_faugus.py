@@ -217,6 +217,48 @@ class TestFaugus(unittest.TestCase):
             games = scan_faugus_games(data_dirs=[str(prefix)])
             self.assertEqual([game["faugus_id"] for game in games], ["single-game"])
 
+    def test_launcher_config_json_is_not_a_game(self):
+        """`config.json`/`settings.json` name no game and must stay out of the library."""
+        import tempfile
+        import json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(
+                json.dumps({"theme": "dark", "language": "en"}), encoding="utf-8"
+            )
+            (root / "settings.json").write_text(
+                json.dumps({"last_folder": "/tmp"}), encoding="utf-8"
+            )
+            (root / "real-game.json").write_text(
+                json.dumps({"name": "Real Game", "exe": "/tmp/real.exe"}), encoding="utf-8"
+            )
+            games = scan_faugus_games(data_dirs=[tmp])
+        self.assertEqual([game["faugus_id"] for game in games], ["real-game"])
+
+    def test_lutris_runners_are_not_prefix_roots(self):
+        """A runner directory is not a Wine prefix; only the Proton list reads it."""
+        from pkg.parity import parity_wine
+
+        self.assertNotIn("~/.local/share/lutris/runners/wine", parity_wine.DEFAULT_PREFIX_ROOTS)
+        self.assertIn("~/.local/share/lutris/runners/wine", parity_wine.DEFAULT_PROTON_ROOTS)
+
+    def test_a_directory_named_like_a_runner_is_not_a_runner(self):
+        """`wine-notes/` has no wine binary, so it must not appear as a Proton build."""
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wine-notes").mkdir()
+            real = root / "Proton 9.0"
+            (real / "dist" / "bin").mkdir(parents=True)
+            (real / "dist" / "bin" / "wine").write_bytes(b"")
+            with mock.patch.object(wine_module, "IS_LINUX", True), mock.patch(
+                "shutil.which", return_value=None
+            ):
+                names = [item["name"] for item in list_proton_versions(search_roots=[tmp])]
+        self.assertEqual(names, ["Proton 9.0"])
+
 
     def test_faugus_import_handler_deduplicates(self):
         import tempfile

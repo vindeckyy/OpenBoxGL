@@ -5,6 +5,7 @@ System symlinks that macOS installs (/var, /tmp, /etc) are not user symlinks; th
 exception is covered in ``test_platform_compat.py``. These tests use links made here.
 """
 
+import io
 import os
 import sys
 import tempfile
@@ -84,6 +85,32 @@ class SymlinkRefusalTests(unittest.TestCase):
         with mock.patch("handlers.library.user_symlink_component", side_effect=OSError("denied")):
             with self.assertRaisesRegex(ValueError, "Could not inspect game path"):
                 handler.save_game({"game": {"name": "Plain", "path": str(self.real / "game.bin")}})
+
+    def test_a_restore_destination_that_becomes_a_symlink_after_mkdir_is_refused(self):
+        # The post-mkdir re-check used to inspect the *resolved* destination,
+        # whose last component is never a symlink, so a link planted in between
+        # was followed. The check now looks at the unresolved path.
+        root = Path(self._tmp.name) / "restore"
+        root.mkdir()
+        info = mock.Mock(filename="roots/0/slot1.sav")
+        destination = root / "slot1.sav"
+        package = mock.MagicMock()
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            saves._write_save_restores(package, [(info, self.link / "slot1.sav", root, self.link / "slot1.sav")])
+        package.open.assert_not_called()
+        self.assertFalse(destination.exists())
+
+    def test_a_restore_destination_is_written_to_the_verified_path(self):
+        root = Path(self._tmp.name) / "restore"
+        root.mkdir()
+        info = mock.Mock(filename="roots/0/slot1.sav")
+        raw = root / "slot1.sav"
+        package = mock.MagicMock()
+        package.open.return_value = io.BytesIO(b"restored save")
+        with mock.patch.object(saves, "atomic_copy_stream") as copy:
+            saves._write_save_restores(package, [(info, raw, root, raw)])
+        copy.assert_called_once()
+        self.assertEqual(copy.call_args.args[1], raw.resolve())
 
 
 if __name__ == "__main__":

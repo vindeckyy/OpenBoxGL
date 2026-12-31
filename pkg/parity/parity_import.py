@@ -555,11 +555,20 @@ def import_scummvm(home=None):
     return games
 
 
-def _read_sfo_title(param_sfo: Path):
+def _read_sfo_title(param_sfo: Path, fallback: str | None = None) -> str:
+    """The ``TITLE`` in a PSP/PS3/Vita ``PARAM.SFO``, or *fallback*.
+
+    The default fallback is the containing folder's name, which is right for
+    RPCS3 (``<game>/PARAM.SFO``) but wrong for Vita3K: its manifest lives at
+    ``<game>/sce_sys/param.sfo``, so the parent is literally ``"sce_sys"`` --
+    a title no one wants, and one that also hid the real folder name from the
+    title resolver. Callers pass the game folder explicitly.
+    """
+    fallback = param_sfo.parent.name if fallback is None else fallback
     try:
         data = param_sfo.read_bytes()
         if data[0:4] != b"\x00PSF":
-            return param_sfo.parent.name
+            return fallback
         key_table, data_table, entry_count = struct.unpack_from("<III", data, 8)
         for index in range(entry_count):
             key_offset, data_fmt, data_len, data_max, data_offset = struct.unpack_from(
@@ -568,10 +577,14 @@ def _read_sfo_title(param_sfo: Path):
             key = data[key_table + key_offset:].split(b"\x00", 1)[0].decode("utf-8", "ignore")
             if key == "TITLE" and data_fmt in {0x0204, 0x0402}:
                 raw = data[data_table + data_offset:data_table + data_offset + data_len]
-                return raw.split(b"\x00", 1)[0].decode("utf-8", "ignore") or param_sfo.parent.name
+                # PS3/Vita SFOs embed newlines to wrap a long title; a game name
+                # is one line, and the line breaks reached the library verbatim.
+                text = raw.split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                cleaned = text.replace("\r", " ").replace("\n", " ").strip()
+                return cleaned or fallback
     except (OSError, struct.error, ValueError):
         pass
-    return param_sfo.parent.name
+    return fallback
 
 
 RPCS3_CONFIG_DIRS = (
@@ -752,14 +765,25 @@ def import_vita3k(home=None):
     for root in roots:
         if not root.is_dir():
             continue
-        for folder in sorted(root.iterdir()):
+        try:
+            folders = sorted(root.iterdir())
+        except OSError:
+            continue
+        for folder in folders:
             if not folder.is_dir():
                 continue
             sfo = folder / "sce_sys" / "param.sfo"
+            try:
+                has_sfo = sfo.is_file()
+            except OSError:
+                has_sfo = False
+            # Parsed once, not twice: `_read_sfo_title` reads the whole file.
+            # `fallback=folder.name` because the SFO's own parent is `sce_sys`.
+            title = _read_sfo_title(sfo, fallback=folder.name) if has_sfo else folder.name
             entry = {
-                "title": _read_sfo_title(sfo) if sfo.is_file() else folder.name,
+                "title": title,
                 "title_id": folder.name,
-                "metadata": {"Title": _read_sfo_title(sfo) if sfo.is_file() else folder.name},
+                "metadata": {"Title": title},
             }
             from pkg.parity.parity_premium import resolve_vita_title
             title = resolve_vita_title(entry)

@@ -241,7 +241,10 @@ def _evaluate_moment_resume_availability(state, game, moment) -> tuple[bool, str
         if candidate.is_symlink():
             return False, "missing-snapshot"
         resolved = candidate.resolve()
-        root = state_dir.resolve()
+        # Snapshots live under ``moments/``; ``moments/../other.state`` still passes the
+        # ``moments/`` prefix check above, so containment is measured from that folder
+        # (as ``_cleanup_owned_snapshot_file`` already does) and not the whole state dir.
+        root = (state_dir / "moments").resolve()
         if root not in resolved.parents or not resolved.is_file():
             return False, "missing-snapshot"
     except (OSError, ValueError, RuntimeError):

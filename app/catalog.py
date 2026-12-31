@@ -132,6 +132,19 @@ def total_playtime_seconds(game):
     return max(0, observed) + max(0, manual)
 
 
+def _safe_int(value, default=0):
+    """Coerce an external value to int, falling back to *default*.
+
+    Bulk payloads, imported settings and legacy game records can hold ``null``
+    or a non-numeric string where an integer is expected; a comparison or an
+    ``int()`` on those used to raise out of the caller.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def progress_suggest_due(game, settings):
     """True when the one-time "Playing?" auto-suggest may fire (F4a).
 
@@ -187,6 +200,10 @@ def apply_tag_changes(game, *, replace=None, add=None, remove=None):
     current = game.get("tags")
     if not isinstance(current, list):
         current = []
+    # Stored tags are not guaranteed to be strings: an import or a hand-edited
+    # library can hold numbers or nulls, and ``label.casefold()`` then raised
+    # AttributeError from the tag editor for the whole library.
+    current = [label for label in current if isinstance(label, str) and label.strip()]
     result = list(current)
     if replace is not None:
         result = normalize_tags(replace)
@@ -280,13 +297,15 @@ def _clean_bulk_fields(changes):
         elif field in ("play_count", "playtime_seconds"):
             try:
                 num = int(value)
-                if num < 0:
-                    raise ValueError(f"{field} must be non-negative.")
-                clean[field] = num
             except (ValueError, TypeError):
                 raise ValueError(f"{field} must be a valid integer.") from None
+            # Outside the try: this message used to be swallowed by the handler
+            # above and re-reported as "must be a valid integer".
+            if num < 0:
+                raise ValueError(f"{field} must be non-negative.")
+            clean[field] = num
         elif field == "last_played":
-            text = str(value).strip()
+            text = "" if value is None else str(value).strip()
             # Every date rule (played:, idle, picker recency) skips a value it
             # cannot parse, so a typo like "yesterday" would hide the game silently.
             if text and parse_timestamp(text) is None:
@@ -298,7 +317,12 @@ def _clean_bulk_fields(changes):
                 raise ValueError("Unknown progress value.")
             clean[field] = value
         elif field == "rating":
-            rating = float(value)
+            try:
+                rating = float(value)
+            except (TypeError, ValueError):
+                # ``rating: null`` used to escape as a TypeError from float()
+                # instead of a validation message.
+                raise ValueError("Rating must be a number between 0 and 5.") from None
             if not 0 <= rating <= 5:
                 raise ValueError("Rating must be between 0 and 5.")
             clean[field] = rating
@@ -309,17 +333,22 @@ def _clean_bulk_fields(changes):
         elif field == "user_rating":
             clean[field] = clean_user_rating(value)
         elif field == "esrb":
-            clean[field] = str(value).strip()
+            # A JSON null clears the field; str(None) stored the literal "None".
+            clean[field] = "" if value is None else str(value).strip()
         elif field == "custom_fields":
             if not isinstance(value, dict):
                 raise ValueError("Custom fields must be an object.")
-            clean[field] = {str(key).strip(): str(val).strip() for key, val in value.items() if str(key).strip()}
+            clean[field] = {
+                str(key).strip(): str(val).strip()
+                for key, val in value.items()
+                if str(key).strip() and val is not None
+            }
         elif field == "tags":
             clean[field] = normalize_tags(value)
         elif field in ("tags_add", "tags_remove"):
             clean[field] = normalize_tags(value)
         else:
-            clean[field] = str(value).strip()
+            clean[field] = "" if value is None else str(value).strip()
     if "price_paid_cents" in clean:
         if clean["price_paid_cents"] is None:
             clean.pop("price_currency", None)
@@ -328,6 +357,23 @@ def _clean_bulk_fields(changes):
     elif "price_currency" in clean:
         raise ValueError("Currency cannot be set without a price.")
     return clean
+
+
+def _bulk_index_for(value, stable_indexes):
+    """Resolve one bulk id (stable id/alias or index) to a game index.
+
+    ``int(True) == 1`` used to select the second game for ``ids: [true]``, and
+    ``int(None)`` escaped as a TypeError from a request-shaped error path.
+    """
+    if isinstance(value, bool):
+        raise ValueError("A selected game no longer exists.")
+    key = str(value)
+    if key in stable_indexes:
+        return stable_indexes[key]
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError("A selected game no longer exists.") from None
 
 
 def _resolve_bulk_indexes(games, ids):
@@ -341,10 +387,9 @@ def _resolve_bulk_indexes(games, ids):
             for alias in aliases:
                 if str(alias).strip():
                     stable_indexes[str(alias)] = index
-    selected = sorted({
-        stable_indexes[str(value)] if str(value) in stable_indexes else int(value)
-        for value in ids
-    })
+    selected = sorted({_bulk_index_for(value, stable_indexes) for value in ids})
+    if not selected:
+        raise ValueError("Select at least one game.")
     if selected[0] < 0 or selected[-1] >= len(games):
         raise IndexError("A selected game no longer exists.")
     return selected
@@ -393,9 +438,13 @@ def apply_progress_automation(game, settings, now=None):
     allowed = settings.get("progress_values")
     allowed = set(allowed) if isinstance(allowed, list) else PROGRESS
     now = now or datetime.now()
-    play_minutes = int(settings.get("progress_automation_play_minutes", 0) or 0)
-    idle_days = int(settings.get("progress_automation_idle_days", 0) or 0)
-    if play_minutes and "Playing" in allowed and game.get("playtime_seconds", 0) >= play_minutes * 60:
+    play_minutes = _safe_int(settings.get("progress_automation_play_minutes", 0))
+    idle_days = _safe_int(settings.get("progress_automation_idle_days", 0))
+    # ``playtime_seconds`` and the two thresholds above are external values: a
+    # null or a "12:30"-style string used to raise TypeError/ValueError out of
+    # session-end bookkeeping instead of skipping the rule.
+    playtime = _safe_int(game.get("playtime_seconds", 0))
+    if play_minutes and "Playing" in allowed and playtime >= play_minutes * 60:
         if not game.get("progress") or game["progress"] == "Paused":
             game["progress"] = "Playing"
     if idle_days and "Paused" in allowed and game.get("last_played"):

@@ -1171,6 +1171,21 @@ impl JsonStateStore {
         Ok(arc)
     }
 
+    /// The same snapshot, paired with the signature it was read at.
+    ///
+    /// `load_readonly()` followed by `signature()` is two separate reads: an
+    /// external write in between stamps the older snapshot with the newer file
+    /// signature, so a caller that indexes the state would advertise the stale
+    /// index as fresh. Both values come from one `thread_lock` acquisition here.
+    pub fn load_readonly_with_signature(
+        &self,
+    ) -> Result<(Arc<Value>, Option<FileSignature>), StateError> {
+        let (arc, cache) = self.load_readonly_locked()?;
+        let sig = cache.signature;
+        drop(cache);
+        Ok((arc, sig))
+    }
+
     pub fn load(&self) -> Result<Value, StateError> {
         Ok((*self.load_readonly()?).clone())
     }

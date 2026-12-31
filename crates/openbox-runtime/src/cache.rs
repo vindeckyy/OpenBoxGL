@@ -296,6 +296,15 @@ impl CacheCoordinator {
         self.plugin_epoch.load(Ordering::Acquire)
     }
 
+    /// Snapshot both epochs, before a payload is built.
+    ///
+    /// Callers pass the returned pair back to `set_cached_state_bytes` /
+    /// `set_cached_page` so a payload built under these epochs is never stored
+    /// as if it had been built under later ones.
+    pub fn epochs(&self) -> (u64, u64) {
+        (self.media_epoch(), self.plugin_epoch())
+    }
+
     pub fn bump_media_epoch(&self) {
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         self.invalidate_all();
@@ -332,12 +341,21 @@ impl CacheCoordinator {
     pub fn set_cached_page(
         &self,
         sig: Option<FileSignature>,
+        epochs: (u64, u64),
         offset: usize,
         limit: usize,
         raw_json: Vec<u8>,
     ) -> Bytes {
-        let key = (sig, self.media_epoch(), self.plugin_epoch(), offset, limit);
+        let (media_epoch, plugin_epoch) = epochs;
+        let key = (sig, media_epoch, plugin_epoch, offset, limit);
         let bytes = Bytes::from(raw_json);
+        // Only store the entry while the epochs it was built under are still
+        // current. A bump between "build the payload" and "store it" already
+        // cleared the cache, and tagging the stale bytes with the *new* epochs
+        // would serve them for that signature indefinitely.
+        if self.epochs() != epochs {
+            return bytes;
+        }
         let mut guard = self.page_cache.lock();
         if !guard.map.contains_key(&key) {
             guard.order.push_back(key);
@@ -384,6 +402,7 @@ impl CacheCoordinator {
     pub fn set_cached_state_bytes(
         &self,
         sig: Option<FileSignature>,
+        epochs: (u64, u64),
         raw_json_vec: Vec<u8>,
     ) -> Arc<CachedPayload> {
         let raw_gzip = if raw_json_vec.len() >= GZIP_THRESHOLD {
@@ -398,22 +417,26 @@ impl CacheCoordinator {
         };
         let digest = blake2_short_hex(&raw_json_vec);
         let entry = Arc::new(CachedPayload {
-            signature: (sig, self.media_epoch(), self.plugin_epoch()),
+            signature: (sig, epochs.0, epochs.1),
             raw_json: Bytes::from(raw_json_vec),
             raw_gzip,
             etag: format!("\"{digest}\""),
         });
-        *self.public_state_cache.lock() = Some(Arc::clone(&entry));
+        // See `set_cached_page`: never re-tag a stale payload with newer epochs.
+        if self.epochs() == epochs {
+            *self.public_state_cache.lock() = Some(Arc::clone(&entry));
+        }
         entry
     }
 
     pub fn set_cached_state(
         &self,
         sig: Option<FileSignature>,
+        epochs: (u64, u64),
         payload: Value,
     ) -> Arc<CachedPayload> {
         let raw_json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-        self.set_cached_state_bytes(sig, raw_json)
+        self.set_cached_state_bytes(sig, epochs, raw_json)
     }
 
     pub fn get_cached_settings(&self, sig: Option<FileSignature>) -> Option<Value> {
@@ -435,4 +458,48 @@ fn blake2_short_hex(bytes: &[u8]) -> String {
     let mut hasher = Blake2b::<U8>::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RC-24: a payload built before an epoch bump was tagged with the *new*
+    // epochs, so a stale page/state payload was then served indefinitely.
+    #[test]
+    fn a_payload_built_before_an_epoch_bump_is_not_cached() {
+        let cache = CacheCoordinator::new();
+
+        let fresh = cache.epochs();
+        let page = cache.set_cached_page(None, fresh, 0, 10, b"[1]".to_vec());
+        assert_eq!(&page[..], b"[1]");
+        assert!(cache.get_cached_page(None, 0, 10).is_some());
+
+        // The bump clears the cache while the reader is still building.
+        let stale = cache.epochs();
+        cache.bump_media_epoch();
+        let page = cache.set_cached_page(None, stale, 0, 10, b"[2]".to_vec());
+        assert_eq!(&page[..], b"[2]", "the caller still gets its own payload");
+        assert!(
+            cache.get_cached_page(None, 0, 10).is_none(),
+            "a page built under a stale epoch must not be cached"
+        );
+
+        let stale = cache.epochs();
+        cache.bump_plugin_epoch();
+        let payload = cache.set_cached_state_bytes(None, stale, b"{\"games\":[]}".to_vec());
+        assert_eq!(&payload.raw_json[..], b"{\"games\":[]}");
+        assert!(
+            cache.get_cached_state(None).is_none(),
+            "a state payload built under a stale epoch must not be cached"
+        );
+
+        // A payload built after the bump is cached normally.
+        let fresh = cache.epochs();
+        cache.set_cached_state_bytes(None, fresh, b"{}".to_vec());
+        let cached = cache
+            .get_cached_state(None)
+            .expect("fresh payload is cached");
+        assert_eq!(cached.signature, (None, fresh.0, fresh.1));
+    }
 }

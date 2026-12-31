@@ -1175,6 +1175,10 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
                 "exit_code": reported_code,
                 "timed_out": timed_out,
                 "outcome": outcome_kind,
+                // A session that finished while recap was off must stay
+                // un-recap-able after a restart, when the in-memory suppression
+                // set is gone and the recap route falls back to this row (RH-124).
+                "recap_suppressed": !recap_on,
             }));
             if hist.len() > 2000 {
                 let drop_n = hist.len() - 2000;
@@ -1404,7 +1408,23 @@ fn finalize_session_once(args: FinalizeArgs<'_>) {
     app.mark_session_finalized(launch_id);
 
     if restart_requested && outcome.kind != SessionExitKind::Shutdown && !game_id.is_empty() {
-        let _ = start_game(app, 0, game_id);
+        // The post-session hook may have just reserved a Save Vault / ZIP backup for
+        // this game, and `start_game` refuses while one runs
+        // (`409 SAVE_OPERATION_IN_PROGRESS`). Waiting for the backup to release keeps
+        // a restart working; the old `let _ =` turned the conflict into a silent
+        // no-op (RH-135).
+        let deadline = Instant::now() + RESTART_SAVE_OP_GRACE;
+        while app.registry.active_save_op(game_id).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match start_game(app, 0, game_id) {
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    "Session restart for {game_id} after {launch_id} did not start: {err}"
+                );
+            }
+        }
     }
 }
 
@@ -1421,6 +1441,9 @@ fn owned_process_matches(pid: i32, expected_start: &str) -> bool {
         .map(|actual| actual.trim() == trimmed)
         .unwrap_or(false)
 }
+
+/// How long a restart waits for a backup-on-close to release the game.
+const RESTART_SAVE_OP_GRACE: Duration = Duration::from_secs(60);
 
 pub fn control_game_session(
     app: &Arc<AppState>,

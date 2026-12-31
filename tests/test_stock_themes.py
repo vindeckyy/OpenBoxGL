@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 if not (ROOT / "themes").is_dir() and (ROOT.parent / "themes").is_dir():
@@ -139,6 +140,51 @@ class StockThemesTests(unittest.TestCase):
             self.assertNotIn("backdrop-filter: blur(8px)", refreshed)
             # A second run with the current version is a no-op.
             self.assertEqual(ensure_stock_themes(destination, ROOT), [])
+
+    def test_ensure_survives_a_target_that_becomes_unreadable(self):
+        # _stock_version returns None for an unreadable file. It used to reach
+        # the "target >= source" comparison as None and abort startup with
+        # TypeError: '>=' not supported between instances of 'NoneType' and 'int'.
+        import stock_themes
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "themes"
+            destination.mkdir()
+            target = destination / "Midnight Circuit.css"
+            target.write_text("/* OpenBox Stock Theme v1: Midnight Circuit */\nbody{}\n", encoding="utf-8")
+            real = stock_themes._stock_version
+
+            def unreadable_target(path):
+                if Path(path) == target:
+                    return None
+                return real(Path(path))
+
+            with mock.patch.object(stock_themes, "_stock_version", side_effect=unreadable_target):
+                installed = ensure_stock_themes(destination, ROOT)
+            self.assertIn("Midnight Circuit", installed, "an unreadable target must be refreshed")
+            self.assertIn("v", target.read_text(encoding="utf-8"))
+
+    def test_ensure_skips_a_source_it_cannot_version(self):
+        import stock_themes
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "themes"
+            destination.mkdir()
+            target = destination / "Midnight Circuit.css"
+            target.write_text("/* OpenBox Stock Theme v1: Midnight Circuit */\nbody{}\n", encoding="utf-8")
+            with mock.patch.object(stock_themes, "_stock_version", return_value=None):
+                installed = ensure_stock_themes(destination, ROOT)
+            self.assertNotIn("Midnight Circuit", installed, "an unreadable source cannot be copied")
+            self.assertIn("v1", target.read_text(encoding="utf-8"))
+
+    def test_ensure_keeps_starting_when_a_theme_cannot_be_written(self):
+        import stock_themes
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "themes"
+            destination.mkdir()
+            with mock.patch.object(stock_themes.shutil, "copy2", side_effect=OSError("read-only")):
+                self.assertEqual(ensure_stock_themes(destination, ROOT), [])
 
     def test_stock_themes_keep_tools_menu_usable(self):
         """The Tools menu is position:fixed inside the topbar; a theme must not

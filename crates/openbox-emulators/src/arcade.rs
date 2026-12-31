@@ -35,16 +35,21 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32]
     t
 }
 
+/// The shared `ARCADE_INVALID_PIN` error (`_pin` in `handlers/arcade.py`).
+pub fn invalid_pin_error() -> ApiError {
+    ApiError::new(
+        400,
+        "ARCADE_INVALID_PIN",
+        format!("Museum PIN must be {PIN_MIN_LENGTH}-{PIN_MAX_LENGTH} digits."),
+    )
+}
+
 pub fn validate_pin(value: &str) -> Result<&str, ApiError> {
     if value.len() < PIN_MIN_LENGTH
         || value.len() > PIN_MAX_LENGTH
         || !value.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(ApiError::new(
-            400,
-            "ARCADE_INVALID_PIN",
-            format!("Museum PIN must be {PIN_MIN_LENGTH}-{PIN_MAX_LENGTH} digits."),
-        ));
+        return Err(invalid_pin_error());
     }
     Ok(value)
 }

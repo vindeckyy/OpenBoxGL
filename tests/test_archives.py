@@ -364,10 +364,89 @@ def test_zip_stream_fd_and_bounds():
     print("archive zip stream fd and bounds self-test: ok")
 
 
+def test_windows_backslash_directory_entries_extract_as_directories():
+    """PC-68: `ZipInfo.is_dir()` misses a trailing backslash."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        archive = root / "windows.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("assets\\", "")
+            package.writestr("assets\\readme.rom", b"rom")
+        destination = root / "out"
+        safe_zip_extract(archive, destination)
+        assert (destination / "assets").is_dir(), "a backslash directory entry must not become a file"
+        assert (destination / "assets" / "readme.rom").read_bytes() == b"rom"
+    print("archive windows directory entries: ok")
+
+
+def test_the_7z_listing_and_extraction_cannot_wait_on_a_prompt():
+    """PC-68: `-p-` plus a closed stdin, or an encrypted archive hangs."""
+    with TemporaryDirectory() as directory:
+        archive = Path(directory) / "encrypted.7z"
+        archive.write_bytes(b"7z\xbc\xaf")
+        with mock.patch.object(archives.subprocess, "Popen", side_effect=OSError("stop")) as popen:
+            try:
+                validate_7z_paths("/usr/bin/7z", archive)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the listing failure must surface")
+        command, kwargs = popen.call_args
+        assert "-p-" in command[0], command[0]
+        assert command[0][1] == "l"
+        assert kwargs["stdin"] is subprocess.DEVNULL
+    print("archive 7z prompt handling: ok")
+
+
+def test_extract_game_refuses_a_symlinked_cache_parent():
+    """PC-68: the 7z branch runs an external extractor that follows the parent."""
+    if sys.platform == "win32":
+        print("archive symlinked cache destination: skipped on Windows")
+        return
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        real_cache = root / "real-cache"
+        real_cache.mkdir()
+        link = root / "cache"
+        link.symlink_to(real_cache, target_is_directory=True)
+        archive = root / "game.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("game.rom", b"rom")
+        try:
+            extract_game(archive, link)
+        except ValueError as error:
+            assert "symlink" in str(error), error
+        else:
+            raise AssertionError("a symlinked cache destination must be refused")
+        assert not any(real_cache.iterdir()), "nothing may be written through the link"
+    print("archive symlinked cache destination: ok")
+
+
+def test_find_archive_manual_survives_an_extractor_failure():
+    """PC-68: a 7z exit code is a SubprocessError, not an OSError."""
+    from metadata import find_archive_manual
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        archive = root / "game.7z"
+        archive.write_bytes(b"7z\xbc\xaf")
+        game = {"path": str(archive), "name": "Game"}
+        with mock.patch.object(
+            archives, "extract_game",
+            side_effect=subprocess.CalledProcessError(2, "7z"),
+        ):
+            assert find_archive_manual(game, root / "media" / "Game") is None
+    print("archive manual extraction failure: ok")
+
+
 if __name__ == "__main__":
     test()
     test_7z_member_records_are_validated_without_size()
     test_7z_extraction_blocks_unsized_traversal_member()
     test_safe_streaming_extraction()
     test_zip_stream_fd_and_bounds()
+    test_windows_backslash_directory_entries_extract_as_directories()
+    test_the_7z_listing_and_extraction_cannot_wait_on_a_prompt()
+    test_extract_game_refuses_a_symlinked_cache_parent()
+    test_find_archive_manual_survives_an_extractor_failure()
 

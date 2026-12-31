@@ -269,6 +269,60 @@ class OperationServiceTests(unittest.TestCase):
         after = operations_path(self.data_path).read_text(encoding="utf-8")
         self.assertEqual(before, after)
 
+    def test_restart_persists_the_interrupted_transition_once(self):
+        """RC-23: the interrupted transition lived only in memory."""
+        op = self._create()
+        jid = op["job_id"]
+        self.service.mark_running(jid, message="Working")
+        # A second instance simulates a restart while the job was active.
+        first = OperationService(self.data_path)
+        after = first.get(jid)
+        self.assertEqual(after["state"], "interrupted")
+        finished_at = after["finished_at"]
+        self.assertTrue(finished_at)
+        second = OperationService(self.data_path)
+        self.assertEqual(
+            second.get(jid)["finished_at"],
+            finished_at,
+            "a restart rewrote finished_at for an already-interrupted job",
+        )
+
+    def test_a_finished_job_stays_finished_while_progress_is_in_flight(self):
+        """RC-23: persist wrote outside the lock, so a stale snapshot could win."""
+        import threading
+
+        op = self._create()
+        jid = op["job_id"]
+        self.service.mark_running(jid, message="Working")
+        stop = threading.Event()
+
+        def pump(worker):
+            n = 0
+            while not stop.is_set():
+                try:
+                    self.service.update_progress(jid, current=worker * 1000 + n)
+                except JobStateConflictError:
+                    pass
+                n += 1
+
+        workers = [threading.Thread(target=pump, args=(i,)) for i in range(4)]
+        for worker in workers:
+            worker.start()
+        try:
+            self.service.finish(jid, state="done")
+        finally:
+            stop.set()
+            for worker in workers:
+                worker.join()
+        self.assertEqual(self.service.get(jid)["state"], "done")
+        reloaded = OperationService(self.data_path)
+        doc = reloaded.get(jid)
+        self.assertEqual(
+            doc["state"],
+            "done",
+            "a stale progress snapshot overwrote the finished job on disk",
+        )
+
     def test_retention_drops_old_completed(self):
         service = OperationService(self.data_path)
         op = service.create(operation_type="setup.scan", title="old")

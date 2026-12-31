@@ -30,6 +30,83 @@ from pkg.parity.parity_duplicates import (  # noqa: E402
 )
 
 
+class TruncationAndShapeTests(unittest.TestCase):
+    """PP-147/PP-148: `truncated` counts group sizes, and the merge survives
+    non-object records plus `None` playlists/trash."""
+
+    def _unique_library(self, count):
+        return {
+            "games": [
+                {"game_id": f"g{index}", "name": f"Game {index}", "platform": "PC", "path": f"/roms/g{index}"}
+                for index in range(count)
+            ],
+            "playlists": [],
+            "trash": [],
+        }
+
+    def test_a_large_duplicate_free_library_is_not_truncated(self):
+        result = find_duplicates(self._unique_library(60))
+        self.assertEqual(result["count"], 0)
+        self.assertIs(
+            result["truncated"], False,
+            "26+ distinct games used to report truncated because the bucket *key count* was compared",
+        )
+
+    def test_an_oversized_group_still_reports_truncation(self):
+        state = {
+            "games": [
+                {"game_id": f"g{index}", "name": "Same Game", "platform": "PC", "path": f"/roms/s{index}"}
+                for index in range(30)
+            ],
+            "playlists": [],
+            "trash": [],
+        }
+        result = find_duplicates(state)
+        self.assertIs(result["truncated"], True)
+
+    def test_a_non_object_record_is_refused_not_crashed(self):
+        state = {"games": [{"game_id": "g1", "name": "A", "platform": "PC"}, None], "playlists": [], "trash": []}
+        with self.assertRaises(ValueError):
+            merge_plan(state, [0, 1])
+
+    def test_merge_tolerates_none_playlists_and_trash(self):
+        state = {
+            "games": [
+                {"game_id": "g1", "name": "Game", "platform": "PC", "path": "/roms/a"},
+                {"game_id": "g2", "name": "Game", "platform": "PC", "path": "/roms/a"},
+            ],
+            "playlists": None,
+            "trash": None,
+        }
+        result = apply_merge(state, [0, 1], trash_game=lambda _state, game: dict(game))
+        self.assertEqual(result["merged"], 1)
+        self.assertEqual(len(state["games"]), 1)
+        self.assertEqual(len(state["trash"]), 1)
+
+    def test_distinct_application_dicts_both_survive_the_union(self):
+        """`{"command": "a"}` and `{"command": "b"}` used to collapse to one "|||" key."""
+        state = {
+            "games": [
+                {"game_id": "g1", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "applications": [{"command": "run-a"}]},
+                {"game_id": "g2", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "applications": [{"command": "run-b"}]},
+            ],
+            "playlists": [],
+            "trash": [],
+        }
+        plan = merge_plan(state, [0, 1])
+        commands = sorted(item["command"] for item in plan["changes"]["applications"]["value"])
+        self.assertEqual(commands, ["run-a", "run-b"])
+
+    def test_a_value_only_differs_by_field_name_is_not_a_collision(self):
+        """The old key joined *sorted values*, so name=A and path=A collided."""
+        from pkg.parity.parity_duplicates import _union_list
+
+        merged = _union_list([[{"name": "A"}], [{"path": "A"}]])
+        self.assertEqual(len(merged), 2)
+
+
 def _handler():
     from handlers.library import LibraryHandlers
 

@@ -444,24 +444,33 @@ def validate_record(record: Any) -> dict[str, Any]:
 
 
 def _check_record_dag(records: dict[str, dict[str, Any]]) -> None:
-    """Reject cycles in the parent graph reachable from ``records``."""
-    visiting: set[str] = set()
-    visited: set[str] = set()
+    """Reject cycles in the parent graph reachable from ``records``.
 
-    def visit(ident: str) -> None:
-        if ident in visiting:
-            raise SyncValidationError("Household record DAG contains a cycle.")
-        if ident in visited:
-            return
-        visiting.add(ident)
-        for parent in records[ident]["parents"]:
-            if parent in records:
-                visit(parent)
-        visiting.remove(ident)
-        visited.add(ident)
-
-    for ident in records:
-        visit(ident)
+    An explicit stack, not recursion: a long parent chain is a stack overflow
+    in the middle of a request, and MAX_RECORDS allows 10,000 links.
+    ``state`` is 0 unvisited, 1 on the current path, 2 finished.
+    """
+    state: dict[str, int] = dict.fromkeys(records, 0)
+    for root in records:
+        if state[root] == 2:
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        state[root] = 1
+        while stack:
+            ident, index = stack[-1]
+            parents = records[ident]["parents"]
+            if index < len(parents):
+                stack[-1] = (ident, index + 1)
+                parent = parents[index]
+                if state.get(parent) == 1:
+                    raise SyncValidationError("Household record DAG contains a cycle.")
+                if state.get(parent, 2) == 2:
+                    continue
+                state[parent] = 1
+                stack.append((parent, 0))
+            else:
+                state[ident] = 2
+                stack.pop()
 
 
 def validate_record_set(records: Iterable[dict[str, Any]], known_records: Iterable[dict[str, Any]] = ()) -> list[dict[str, Any]]:

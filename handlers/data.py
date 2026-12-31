@@ -673,7 +673,14 @@ class DataHandlers:
             with PROCESS_LOCK:
                 INSTALLS[job_key] = result
 
-        job = JOB_MANAGER.submit(job_key, worker)
+        try:
+            job = JOB_MANAGER.submit(job_key, worker)
+        except Exception:
+            # Release the claimed slot: leaving it at "installing" made every later
+            # retry answer 200 "installing" without ever running a worker (RH-98).
+            with PROCESS_LOCK:
+                INSTALLS.pop(job_key, None)
+            raise
         self.send_json(202, {"state": "installing", "gameyfin_id": game_id, "job_id": job["job_id"]})
 
     def uninstall_gameyfin(self, payload):

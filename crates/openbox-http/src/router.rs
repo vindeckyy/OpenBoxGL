@@ -58,7 +58,7 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .with_state(state)
 }
 
-fn sanitize_instance(path: &str, query: &str) -> String {
+pub(crate) fn sanitize_instance(path: &str, query: &str) -> String {
     if query.is_empty() {
         return path.to_owned();
     }
@@ -233,7 +233,7 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
             && let Some(proxy) = &state.strangler
         {
             return proxy
-                .forward(&method, &instance, &headers, Vec::new())
+                .forward(&method, &instance, &headers, Vec::new(), &request_id)
                 .await;
         }
         return api_error_response(
@@ -314,7 +314,7 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
         && let Some(proxy) = &state.strangler
     {
         return proxy
-            .forward(&method, &instance, &headers, body_bytes)
+            .forward(&method, &instance, &headers, body_bytes, &request_id)
             .await;
     }
 

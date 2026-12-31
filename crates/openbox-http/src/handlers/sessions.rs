@@ -17,6 +17,17 @@ use serde_json::{Map, Value, json};
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
+/// True when this history row recorded a session whose recap was suppressed.
+///
+/// The flag is persisted with the row so the post-restart history fallback cannot
+/// serve a session the user asked never to see a recap for (RH-124).
+fn history_row_recap_suppressed(entry: &Value) -> bool {
+    entry
+        .get("recap_suppressed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn build_history_fallback_recap(
     state: &Value,
     entry: &Value,
@@ -303,6 +314,14 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         ctx.instance,
                     ));
                 };
+                if history_row_recap_suppressed(entry) {
+                    // The launch ran with recaps off; the row is history only (RH-124).
+                    return Some(api_error_response(
+                        &ApiError::not_found("No session recap is available."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
                 let recap = build_history_fallback_recap(
                     &state,
                     entry,
@@ -363,6 +382,15 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             };
+            if history_row_recap_suppressed(last) {
+                // The newest session finished with recaps off, so there is no
+                // recap for it — never serve an older one in its place (RH-124).
+                return Some(api_error_response(
+                    &ApiError::not_found("No session recap is available."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             let recap =
                 build_history_fallback_recap(&state, last, &ctx.app.root_dir, &ctx.app.data_dir);
             Some(json_response(StatusCode::OK, &recap, ctx.instance))

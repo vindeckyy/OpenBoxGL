@@ -245,6 +245,60 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(merged["dimensions"], expected["dimensions"], f"seed {seed}")
             self.assertEqual(len(merged["deductions"]), len(expected["deductions"]), f"seed {seed}")
 
+    def test_incremental_drops_a_stale_duplicate_of_a_deleted_first_member(self):
+        """RC-35: the surviving partner kept a duplicate flag after a delete."""
+        games = [
+            healthy_game("g0", steam_app_id="1145360"),
+            healthy_game("g1", steam_app_id="1145360"),
+            healthy_game("g2"),
+        ]
+        state = {"profiles": {}}
+        probe = make_probe(existing_for(games))
+        full = engine.score_library(games, state, probe=probe)
+        self.assertEqual(full["dimensions"]["duplicates"]["issues"], 1)
+
+        # The first member of the pair goes away; only it is dirty.
+        del games[0]
+        expected = engine.score_library(games, state, probe=probe)
+        self.assertEqual(expected["dimensions"]["duplicates"]["issues"], 0)
+        merged = engine.merge_incremental(full, games, state, ["g0"], probe=probe)
+        self.assertEqual(merged["dimensions"], expected["dimensions"])
+        self.assertEqual(merged["score"], expected["score"])
+
+    def test_incremental_only_probes_the_dirty_games(self):
+        """RC-35: clean games were fully re-detected just to seed the seen-set."""
+        games = [healthy_game("g0"), healthy_game("g1"), healthy_game("g2")]
+        probed = []
+
+        def probe(path, *, file_only=False):
+            probed.append(str(path or ""))
+            return True
+
+        engine.merge_incremental({"deductions": [], "full": True}, games, {"profiles": {}}, ["g1"], probe=probe)
+        clean_paths = {
+            value
+            for game in games
+            if game["game_id"] != "g1"
+            for value in (game.get("path"), game.get("cover"), *(game.get(field) for field in MEDIA_FIELDS))
+            if isinstance(value, str) and value
+        }
+        self.assertFalse(
+            clean_paths & set(probed),
+            f"clean games were probed: {sorted(clean_paths & set(probed))}",
+        )
+
+    def test_a_tilde_path_is_expanded_before_probing(self):
+        """RC-35: `os.stat("~/x")` never matches, so a tilde path looked missing."""
+        from pkg.parity import parity_library_health as health
+
+        marker = Path.home() / ".openbox-health-probe-test"
+        marker.write_bytes(b"x")
+        try:
+            self.assertTrue(health._default_probe(f"~/{marker.name}", file_only=True))
+        finally:
+            marker.unlink(missing_ok=True)
+        self.assertFalse(health._default_probe("~/definitely-not-a-real-openbox-file", file_only=True))
+
     def test_incremental_empty_dirty_is_noop(self):
         games, probe = self._library(7)
         snapshot = engine.score_library(games, {"profiles": {}}, probe=probe)

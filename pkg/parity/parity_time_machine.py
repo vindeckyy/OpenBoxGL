@@ -58,6 +58,9 @@ JOURNAL_COMPACT_CHECK_HOURS = 24
 AS_OF_CACHE_SIZE = 16
 EVENT_PAGE_DEFAULT = 200
 EVENT_PAGE_MAX = 1000
+# `timedelta(days=...)` overflows for days >= 1e9 and the date subtraction
+# underflows past ~739000 days. A thousand years is past any journal.
+MAX_EVENT_DAYS = 365_000
 REVERT_FORMAT = "time-machine-revert-v1"
 # Read-side two-date comparison (1.15). Bounded like every other list surface
 # in this module so a large library cannot turn a diff into an unbounded payload.
@@ -280,13 +283,24 @@ def list_events(
     # ``not > 0`` also rejects NaN; inf would overflow timedelta below.
     if days is not None and (not float(days) > 0 or float(days) == float("inf")):
         raise SyncValidationError("days must be a positive number")
+    # `timedelta(days=...)` raises OverflowError well before the value stops
+    # being a float, and that escaped as an HTTP 500. A thousand years is far
+    # past any journal, so clamp there instead.
+    if days is not None and float(days) > MAX_EVENT_DAYS:
+        raise SyncValidationError(f"days must be at most {MAX_EVENT_DAYS}")
     offset = max(0, int(offset or 0))
     # A negative limit made ``matched[offset:offset + limit]`` an open-ended
     # slice that returned nearly the whole journal past EVENT_PAGE_MAX.
     limit = EVENT_PAGE_DEFAULT if limit is None else max(0, min(EVENT_PAGE_MAX, int(limit)))
     cutoff = None
     if days is not None:
-        cutoff = (now if isinstance(now, datetime) else _utc_now()) - timedelta(days=float(days))
+        # `_parse_dt` attaches UTC to a naive `now`; without that, `created < cutoff`
+        # raised "can't compare offset-naive and offset-aware datetimes".
+        base = (_parse_dt(now) if isinstance(now, datetime) else None) or _utc_now()
+        try:
+            cutoff = base - timedelta(days=float(days))
+        except (OverflowError, OSError) as error:
+            raise SyncValidationError(f"days must be at most {MAX_EVENT_DAYS}") from error
     gap = any(
         any(pid not in events for pid in (event.get("parents") or []))
         for event in events.values()
@@ -345,7 +359,14 @@ def materialize_as_of(
         key = str(event.get("sync_key") or "")
         if key and (key not in heads or _order_key(event) > _order_key(heads[key])):
             heads[key] = event
-    corrupt_keys = {row.get("sync_key") for row in corrupt if row.get("sync_key")}
+    # A corrupt journal row can hold any JSON type in `sync_key`; a list/dict is
+    # unhashable and a mix of int and str is unsortable. Only strings can name a
+    # sync key, so everything else is ignored rather than crashing the fold.
+    corrupt_keys = {
+        row["sync_key"]
+        for row in corrupt
+        if isinstance(row.get("sync_key"), str) and row["sync_key"]
+    }
     rows = [
         {**(event.get("catalog") or {}), "sync_key": key}
         for key, event in heads.items()

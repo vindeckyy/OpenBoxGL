@@ -3042,11 +3042,18 @@ pub fn collect_resume_capture(
     session_confirmed: bool,
     limits: CaptureLimits,
 ) -> CaptureOutcome {
-    let skip = |reason: &str| CaptureOutcome {
-        captured: false,
-        reason: reason.to_owned(),
-        meta: None,
-        preserved_previous: true,
+    // Every skip leaves the launch's staged scratch files unreferenced, so they are
+    // removed here. On an unclean exit nothing is promoted and a staged MAME
+    // `<machine>/<slot>.sta` used to stay behind in the state directory forever
+    // (RH-135). `previous_file` is never touched.
+    let skip = |reason: &str| {
+        cleanup_aborted_staging(armed);
+        CaptureOutcome {
+            captured: false,
+            reason: reason.to_owned(),
+            meta: None,
+            preserved_previous: true,
+        }
     };
 
     if !session_confirmed {
@@ -3809,6 +3816,66 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf()
+    }
+
+    /// Minimal armed launch pointing at `state_dir`, with `staged` scratch files.
+    fn armed_with_staged(state_dir: &Path, staged: Vec<String>) -> ArmedResumeLaunch {
+        ArmedResumeLaunch {
+            game_id: "g1".to_owned(),
+            launch_id: "lid-1".to_owned(),
+            adapter_id: "retroarch-nes".to_owned(),
+            emulator_version: String::new(),
+            effective_core: String::new(),
+            kind: "mame".to_owned(),
+            slot: "auto".to_owned(),
+            precedence: "game_adapter".to_owned(),
+            state_dir: state_dir.to_path_buf(),
+            expected_output_rel: None,
+            expected_globs: Vec::new(),
+            template: Vec::new(),
+            capture: vec!["{state_dir}/{state_name}".to_owned()],
+            capture_armed: true,
+            is_explicit_resume: false,
+            resumed_file: None,
+            resumed_capture_id: None,
+            started_at_secs: 0.0,
+            started_at_ns: 0,
+            pre_launch_snapshot_taken: false,
+            pre_launch_files: Vec::new(),
+            staged_files: staged,
+            previous_capture_id: None,
+            previous_file: None,
+            rom_stem: "game".to_owned(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_session_still_removes_its_staged_slot_files() {
+        // RH-135: an unclean exit returns before promotion, which used to leave the
+        // staged MAME `<machine>/<slot>.sta` behind in the state directory.
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let machine_dir = state_dir.join("mame").join("mk2");
+        fs::create_dir_all(&machine_dir).unwrap();
+        let staged = machine_dir.join("0.sta");
+        fs::write(&staged, b"SLOT").unwrap();
+
+        let armed = armed_with_staged(&state_dir, vec!["mame/mk2/0.sta".to_owned()]);
+        let outcome = collect_resume_capture(
+            &armed,
+            &Map::new(),
+            &serde_json::json!({"game_id": "g1", "name": "MK2", "path": "/roms/mk2.zip"}),
+            dir.path(),
+            false,
+            CaptureLimits::default(),
+        );
+        assert!(!outcome.captured);
+        assert_eq!(outcome.reason, "unconfirmed-session");
+        assert!(
+            !staged.exists(),
+            "staged slot file must be removed when the session is not promoted"
+        );
     }
 
     fn fake_exe_path(dir: &Path, name: &str) -> PathBuf {

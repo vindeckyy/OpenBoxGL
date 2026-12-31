@@ -51,13 +51,13 @@ pub async fn handle_post(ctx: &RequestCtx<'_>, _payload: &Map<String, Value>) ->
                     });
                     Some(json_response(
                         StatusCode::BAD_REQUEST,
-                        &json!({"error": "signature_verification_failed", "detail": msg}),
+                        &json!({"error": "signature_verification_failed", "detail": msg, "request_id": ctx.request_id}),
                         ctx.instance,
                     ))
                 }
                 Err(DefsUpdateError::Definition(msg)) => Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "invalid_definition_pack", "detail": msg}),
+                    &json!({"error": "invalid_definition_pack", "detail": msg, "request_id": ctx.request_id}),
                     ctx.instance,
                 )),
             }

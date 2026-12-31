@@ -355,22 +355,33 @@ fn as_list(val: Option<&Value>) -> Vec<Value> {
     }
 }
 
+/// A stable type tag, so `1` and `"1"` are not the same list entry.
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "num",
+        Value::String(_) => "str",
+        Value::Array(_) => "arr",
+        Value::Object(_) => "obj",
+    }
+}
+
 fn union_lists(groups: &[Vec<Value>]) -> Vec<Value> {
     let mut merged = Vec::new();
     let mut seen = HashSet::new();
     for group in groups {
         for item in group {
-            let key = if let Some(m) = item.as_object() {
-                let mut parts: Vec<String> = ["path", "name", "id", "url"]
-                    .iter()
-                    .map(|k| m.get(*k).and_then(Value::as_str).unwrap_or("").to_owned())
-                    .collect();
-                parts.sort();
-                parts.join("|")
+            // Canonical JSON of the whole entry. The old field join compared
+            // *sorted values*, so `{"name": "A"}` collided with `{"path": "A"}`,
+            // and an entry identified only by `command` collapsed to the same
+            // "|||" key as every other such entry.
+            let key = if item.is_object() {
+                serde_json::to_string(item).unwrap_or_else(|_| item.to_string())
             } else {
                 match item {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
+                    Value::String(s) => format!("str:{s}"),
+                    other => format!("{}:{}", value_kind(other), other),
                 }
             };
             if seen.insert(key) {
@@ -403,11 +414,22 @@ pub fn merge_plan(state: &Value, indexes: &[usize]) -> Result<Value, String> {
         .filter(|&&i| games[i].is_object())
         .map(|&i| game_row(i, &games[i], &session_counts))
         .collect();
+    // Count the *valid* records: a group whose other members are not objects used
+    // to pass with a single real row, and then indexed the missing one.
+    if rows.len() < 2 {
+        return Err("A merge needs two valid records.".to_owned());
+    }
     let primary_row =
         primary_choice(&rows).ok_or_else(|| "A merge needs two valid records.".to_owned())?;
     let primary_index = primary_row["id"].as_u64().unwrap_or(0) as usize;
     let primary = &games[primary_index];
-    let duplicates: Vec<usize> = unique.into_iter().filter(|&i| i != primary_index).collect();
+    // Only the surviving rows can be absorbed; an index whose record is not an
+    // object is neither the primary nor a duplicate.
+    let duplicates: Vec<usize> = rows
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap_or(0) as usize)
+        .filter(|&i| i != primary_index)
+        .collect();
 
     let mut changes = Map::new();
     for field in MEDIA_UNION_FIELDS {

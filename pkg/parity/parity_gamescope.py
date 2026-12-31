@@ -43,6 +43,10 @@ KIOSK_BROWSERS = (
     "microsoft-edge-stable",
 )
 
+#: Kiosk/app windows never use Firefox: it needs ``--new-window`` plus its own
+#: sizing flags, so `kiosk_command` treats everything else as Chromium-family.
+KIOSK_FIREFOX_MARKER = "firefox"
+
 FLATPAK_BROWSERS = (
     "org.chromium.Chromium",
     "com.google.Chrome",
@@ -86,12 +90,16 @@ def game_mode_url(base_url):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def resolve_kiosk_browser(which=None, run=None):
-    """Return argv prefix for a kiosk/--app browser, or None."""
-    finder = which or shutil.which
-    runner = run or subprocess.run
-    names = KIOSK_BROWSERS if which is not None else browser_application_commands()
-    for name in names:
+def _installed_browser(finder, *, allow_firefox):
+    """First installed argv prefix from the platform's browser candidate list.
+
+    ``browser_application_commands()`` is where the macOS/Windows absolute install
+    paths live, so it is always consulted -- an injected ``which`` only replaces
+    the PATH lookup and must not hide those entries.
+    """
+    for name in browser_application_commands():
+        if not allow_firefox and KIOSK_FIREFOX_MARKER in name.casefold():
+            continue
         if os.sep in name or Path(name).is_absolute():
             if Path(name).is_file():
                 return [name]
@@ -99,10 +107,20 @@ def resolve_kiosk_browser(which=None, run=None):
         path = finder(name)
         if path:
             return [path]
-    if which is None:
-        resolved = resolve_browser_application()
-        if resolved:
-            return [resolved]
+    return None
+
+
+def resolve_kiosk_browser(which=None, run=None):
+    """Return argv prefix for a kiosk/--app browser, or None.
+
+    Mirrors Rust ``gamescope.rs::resolve_kiosk_browser``: the platform's browser
+    candidates without Firefox, then a Flatpak browser.
+    """
+    finder = which or shutil.which
+    runner = run or subprocess.run
+    browser = _installed_browser(finder, allow_firefox=False)
+    if browser:
+        return browser
     flatpak = finder("flatpak")
     if flatpak and IS_LINUX:
         for app_id in FLATPAK_BROWSERS:
@@ -122,12 +140,20 @@ def resolve_kiosk_browser(which=None, run=None):
 
 
 def resolve_app_window_browser(which=None, run=None):
-    """Return argv for a chrome-less app window, or None; Chromium uses --app=URL, Firefox falls back to --new-window."""
+    """Return argv for a chrome-less app window, or None; Chromium uses --app=URL, Firefox falls back to --new-window.
+
+    Same order as Rust ``gamescope.rs::resolve_app_window_browser``: the kiosk
+    list, then any browser the platform advertises (Firefox included), then a
+    plain ``firefox`` on PATH.
+    """
     finder = which or shutil.which
     browser = resolve_kiosk_browser(which=finder, run=run)
     if browser:
         return browser
-    firefox = finder("firefox")
+    resolved = _installed_browser(finder, allow_firefox=True)
+    if resolved:
+        return resolved
+    firefox = finder(KIOSK_FIREFOX_MARKER)
     if firefox:
         return [firefox]
     return None
@@ -169,10 +195,17 @@ def kiosk_command(browser_argv, url, width=None, height=None):
 
 
 def host_helper_env(environ=None):
-    """Env for xdg-open/host browsers without AppImage library overrides."""
+    """Env for xdg-open/host browsers without AppImage library overrides or secrets.
+
+    The helper is a *host* process, so it also must not inherit the server's
+    ``OPENBOX_TOKEN`` or provider credentials: anything it starts (a browser
+    extension, a remote page's local helper) would read them. ``DISPLAY`` and the
+    ``XDG_*``/``WAYLAND_DISPLAY`` variables stay, because the window needs them.
+    """
     env = dict(environ if environ is not None else os.environ)
     for key in ("LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"):
         env.pop(key, None)
+    _strip_secret_env(env)
     return env
 
 
@@ -585,6 +618,24 @@ GAMESCOPE_PRESETS = {
 }
 
 
+def _extra_args_list(extra):
+    """Raw gamescope extras as one argv entry per argument.
+
+    A saved preset (or a caller) can hold ``extra_args`` as a list *or* as one
+    string; iterating a string would emit one entry per character, so a string is
+    split on whitespace (matching Rust ``split_whitespace``). ``--`` is dropped
+    because gamescope stops parsing there and everything after it would become
+    the nested command's argv instead of gamescope's.
+    """
+    if isinstance(extra, str):
+        parts = extra.split()
+    elif isinstance(extra, (list, tuple)):
+        parts = [item.strip() for item in extra if isinstance(item, str)]
+    else:
+        return []
+    return [part for part in parts if part and part != "--"]
+
+
 def _custom_preset_args(preset):
     """Build gamescope args from a user-defined preset dict (1.8.0).
 
@@ -625,11 +676,9 @@ def _custom_preset_args(preset):
         args += ["--fsr-sharpness", str(max(0, min(5, sharpness)))]
     if preset.get("borderless"):
         args += ["-b"]
-    extra = preset.get("extra_args")
-    if extra:
-        # gamescope stops parsing at the first "--". A preset that includes
-        # one would make the emulator argv the nested command's arguments.
-        args.extend(str(a) for a in extra if a and str(a) != "--")
+    # gamescope stops parsing at the first "--". A preset that includes one
+    # would make the emulator argv the nested command's arguments.
+    args.extend(_extra_args_list(preset.get("extra_args")))
     return args
 
 
@@ -667,21 +716,26 @@ def merge_gamescope_preset(name, extra_args=None, custom_presets=None):
     if not preset:
         return []
     args = list(preset.get("args", []))
-    if extra_args:
-        args.extend(str(a) for a in extra_args if a and str(a) != "--")
+    args.extend(_extra_args_list(extra_args))
     return args
 
 
 _SECRET_ENV_MARKERS = (
-    "TOKEN", "PASSWORD", "SECRET", "API_KEY", "WEBHOOK",
+    "TOKEN", "PASSWORD", "PASSWD", "SECRET", "API_KEY", "ACCESS_KEY",
+    "PRIVATE_KEY", "CREDENTIAL", "COOKIE", "AUTH", "WEBHOOK",
     "OPENBOX_", "RETROACHIEVEMENTS_", "EMUMOVIES_", "GITHUB_", "STRIPE_",
     "IGDB_", "GAMEYFIN_", "SCREENSCRAPER_", "STEAMGRIDDB_",
 )
+# `AUTH` also appears in variables that carry no credential of their own; an
+# ssh-agent socket must survive or a launch that signs in fails for no reason.
+_SECRET_ENV_KEEP = frozenset({"SSH_AUTH_SOCK"})
 
 
 def _strip_secret_env(env: dict) -> None:
     """Drop OpenBox credential variables before they are copied into a game."""
     for key in list(env):
+        if key in _SECRET_ENV_KEEP:
+            continue
         upper = key.upper()
         if any(marker in upper for marker in _SECRET_ENV_MARKERS):
             env.pop(key, None)

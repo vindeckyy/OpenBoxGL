@@ -251,38 +251,50 @@ impl MediaProbeService {
     }
 
     pub fn media_roots(&self) -> Result<Vec<PathBuf>, String> {
-        let mut values = vec![self.data_dir.join("media")];
         let configured = std::env::var(MEDIA_ROOTS_ENV).unwrap_or_default();
         if configured.len() > 16 * 4096 {
             return Err(format!("{MEDIA_ROOTS_ENV} is too long."));
         }
         let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut entries = Vec::new();
         for item in configured.split(sep) {
             let trimmed = item.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let cand = expand_user(Path::new(trimmed));
-            if !cand.is_absolute() {
-                return Err(format!("{MEDIA_ROOTS_ENV} entries must be absolute paths."));
-            }
-            values.push(cand);
+            entries.push(trimmed.to_owned());
         }
-        if values.len() > 32 {
+        if entries.len() > 32 {
             return Err(format!("{MEDIA_ROOTS_ENV} contains too many roots."));
         }
         let mut roots = Vec::new();
-        for val in values {
-            reject_media_symlink_components(&val)?;
-            let resolved = resolve_non_strict(&val);
-            if resolved == Path::new("/") {
-                return Err("Filesystem root is not an approved media root.".to_owned());
-            }
+        let base = self.data_dir.join("media");
+        let base = self.resolve_media_root(&base.to_string_lossy())?;
+        roots.push(base);
+        for entry in entries {
+            let resolved = self.resolve_media_root(&entry)?;
             if !roots.contains(&resolved) {
                 roots.push(resolved);
             }
         }
         Ok(roots)
+    }
+
+    /// Validate and resolve one `OPENBOX_MEDIA_ROOTS` entry.
+    fn resolve_media_root(&self, raw: &str) -> Result<PathBuf, String> {
+        let cand = expand_user(Path::new(raw));
+        if !cand.is_absolute() {
+            return Err(format!("{MEDIA_ROOTS_ENV} entries must be absolute paths."));
+        }
+        reject_media_symlink_components(&cand)?;
+        let resolved = resolve_non_strict(&cand);
+        // `parent().is_none()` also catches Windows drive roots: "C:\"
+        // resolves to a verbatim "\\?\C:\" path whose parent is itself, so
+        // comparing against POSIX "/" alone approved an entire drive.
+        if resolved.parent().is_none() {
+            return Err("Filesystem root is not an approved media root.".to_owned());
+        }
+        Ok(resolved)
     }
 
     pub fn approved_media_path(&self, path: &str, must_exist: bool) -> Result<PathBuf, String> {
@@ -441,4 +453,41 @@ fn reject_media_symlink_components(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> MediaProbeService {
+        MediaProbeService::new(std::env::temp_dir().join("openbox-media-probe-test"))
+    }
+
+    // RC-30: only POSIX "/" was rejected, so a Windows drive root (`C:\`) — which
+    // `resolve_non_strict` turns into a verbatim `\\?\C:\` path — was approved.
+    #[test]
+    fn the_filesystem_root_is_not_an_approved_media_root() {
+        let probe = service();
+        let err = probe
+            .resolve_media_root("/")
+            .expect_err("the filesystem root must be refused");
+        assert!(err.contains("Filesystem root"), "unexpected error: {err}");
+        // A normal directory is still accepted.
+        let dir = std::env::temp_dir();
+        let resolved = probe
+            .resolve_media_root(&dir.to_string_lossy())
+            .expect("a normal directory is a valid root");
+        assert!(resolved.parent().is_some());
+        // Relative entries are refused.
+        assert!(probe.resolve_media_root("relative/path").is_err());
+    }
+
+    // The always-present `<data_dir>/media` root must survive the rework.
+    #[test]
+    fn the_data_media_root_is_always_present() {
+        let probe = service();
+        let roots = probe.media_roots().expect("media roots");
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].ends_with("media"));
+    }
 }

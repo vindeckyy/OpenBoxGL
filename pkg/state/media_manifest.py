@@ -9,18 +9,56 @@ drops entries whose file is gone.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
 from backend_io import atomic_write_text
+from pkg.platform_compat import file_lock
 
 MANIFEST_NAME = "manifest.json"
+MANIFEST_LOCK_NAME = ".manifest.json.lock"
 MANIFEST_FORMAT = "openbox-media-manifest"
 MANIFEST_VERSION = 1
 UNTRACKED_SOURCE = "untracked"
+
+# Serializes the read-modify-write of ``manifest.json`` inside this process; the
+# ``<media_root>/.manifest.json.lock`` file lock covers other processes.
+_MANIFEST_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _manifest_lock(media_root: Path):
+    """Hold the in-process and cross-process manifest lock."""
+    with _MANIFEST_LOCK:
+        with file_lock(Path(media_root) / MANIFEST_LOCK_NAME):
+            yield
+
+
+def _manifest_path(media_root: Path, relative: str) -> Path | None:
+    """Resolve a manifest key inside ``media_root``, or ``None`` when it escapes.
+
+    ``manifest.json`` is writable by anything that can write the media folder,
+    and ``verify``/``rebuild`` stat and hash every key in it, so a key such as
+    ``../../.ssh/id_rsa`` must never be resolved.
+    """
+    if not relative or "\0" in relative or "\\" in relative or relative.startswith("/"):
+        return None
+    if len(relative) >= 2 and relative[1] == ":":
+        return None
+    if any(part in ("", ".", "..") or part.endswith(":") for part in relative.split("/")):
+        return None
+    full = Path(media_root) / relative
+    try:
+        if not full.resolve().is_relative_to(Path(media_root).resolve()):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return full
 
 
 def _digest(path: Path) -> str:
@@ -47,7 +85,7 @@ def _tree_files(media_root: Path) -> list[str]:
     found = []
     for directory, _dirs, names in os.walk(media_root):
         for name in names:
-            if name == MANIFEST_NAME or name.endswith(".tmp"):
+            if name in (MANIFEST_NAME, MANIFEST_LOCK_NAME) or name.endswith(".tmp"):
                 continue
             path = Path(directory) / name
             if path.is_file() and not path.is_symlink():
@@ -80,9 +118,13 @@ def record(media_root: Path, path: Path, source: str) -> str | None:
     relative = _relative(media_root, path)
     if relative is None or not path.is_file():
         return None
-    entries = load(media_root)
-    entries[relative] = _entry(path, source)
-    _save(media_root, entries)
+    # Hash outside the lock: it only has to cover the read-modify-write of the
+    # manifest, not a multi-megabyte file.
+    entry = _entry(path, source)
+    with _manifest_lock(media_root):
+        entries = load(media_root)
+        entries[relative] = entry
+        _save(media_root, entries)
     return relative
 
 
@@ -93,8 +135,10 @@ def verify(media_root: Path) -> dict[str, Any]:
     missing: list[str] = []
     changed: list[str] = []
     for relative, entry in sorted(entries.items()):
-        path = media_root / relative
-        if not path.is_file():
+        # A key that escapes the media root is treated as gone, so ``rebuild``
+        # drops it instead of hashing an unrelated file.
+        path = _manifest_path(media_root, relative)
+        if path is None or not path.is_file():
             missing.append(relative)
             continue
         stat = path.stat()
@@ -111,14 +155,21 @@ def rebuild(media_root: Path) -> dict[str, int]:
     media_root = Path(media_root)
     if not media_root.is_dir():
         return {"added": 0, "refreshed": 0, "dropped": 0}
-    report = verify(media_root)
-    entries = load(media_root)
-    for relative in report["missing"]:
-        entries.pop(relative, None)
-    for relative in report["changed"]:
-        entries[relative] = _entry(media_root / relative, entries[relative].get("source", UNTRACKED_SOURCE))
-    for relative in report["untracked"]:
-        entries[relative] = _entry(media_root / relative, UNTRACKED_SOURCE)
-    if report["missing"] or report["changed"] or report["untracked"]:
-        _save(media_root, entries)
+    with _manifest_lock(media_root):
+        report = verify(media_root)
+        entries = load(media_root)
+        for relative in report["missing"]:
+            entries.pop(relative, None)
+        for relative in report["changed"]:
+            path = _manifest_path(media_root, relative)
+            if path is None:
+                continue
+            entries[relative] = _entry(path, entries[relative].get("source", UNTRACKED_SOURCE))
+        for relative in report["untracked"]:
+            path = _manifest_path(media_root, relative)
+            if path is None:
+                continue
+            entries[relative] = _entry(path, UNTRACKED_SOURCE)
+        if report["missing"] or report["changed"] or report["untracked"]:
+            _save(media_root, entries)
     return {"added": len(report["untracked"]), "refreshed": len(report["changed"]), "dropped": len(report["missing"])}

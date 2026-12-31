@@ -87,6 +87,19 @@ fn required_folder_path(payload: &Map<String, Value>) -> Result<String, ApiError
     Ok(val.to_owned())
 }
 
+/// Read an external store id as text.
+///
+/// Python keys deduplication on `str(game.get("steam_app_id", ""))`, so a library
+/// entry storing `367520` as a JSON number must key the same game as the imported
+/// `"367520"` string instead of collapsing every numeric id onto `""` (RH-111).
+fn id_text(game: &Value, key: &str) -> String {
+    match game.get(key) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn require_native_storefronts(source: &str) -> Result<(), ApiError> {
     if !platform_features().native_storefronts {
         return Err(ApiError::bad_request(format!(
@@ -132,6 +145,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             ) {
                 if let Some(obj) = item.as_object_mut() {
                     obj.insert("kind".into(), json!("plugin"));
+                    // Plugin storefronts have no install state yet; Python emits an
+                    // explicit `null` so the row shape stays stable (RH-110).
+                    obj.insert("installed".into(), Value::Null);
                 }
                 storefronts.push(item);
             }
@@ -290,38 +306,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let imp_len = imported.len();
             let sk = source_key.clone();
             match merge_imported_games(&ctx.app, imported, |g| match sk.as_str() {
-                "steam" => vec![
-                    "steam".into(),
-                    g.get("steam_app_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ],
+                "steam" => vec!["steam".into(), id_text(g, "steam_app_id")],
                 "heroic" => vec![
                     "heroic".into(),
                     g.get("source")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
-                    g.get("heroic_app_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    id_text(g, "heroic_app_id"),
                 ],
-                "lutris" => vec![
-                    "lutris".into(),
-                    g.get("lutris_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ],
-                _ => vec![
-                    "gameyfin".into(),
-                    g.get("gameyfin_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ],
+                "lutris" => vec!["lutris".into(), id_text(g, "lutris_id")],
+                _ => vec!["gameyfin".into(), id_text(g, "gameyfin_id")],
             }) {
                 Ok((added, found)) => {
                     ctx.app.media_probe.clear_caches();
@@ -537,13 +532,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let mut errors = Vec::new();
             let imported = import_steam(None, &mut errors);
             match merge_imported_games(&ctx.app, imported, |g| {
-                vec![
-                    "steam".into(),
-                    g.get("steam_app_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ]
+                vec!["steam".into(), id_text(g, "steam_app_id")]
             }) {
                 Ok((added, found)) => {
                     ctx.app.media_probe.clear_caches();
@@ -564,10 +553,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
-                    g.get("heroic_app_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    id_text(g, "heroic_app_id"),
                 ]
             })
         }) {
@@ -583,13 +569,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         },
         "/api/v2/import/lutris" => match import_lutris(None).and_then(|imp| {
             merge_imported_games(&ctx.app, imp, |g| {
-                vec![
-                    "lutris".into(),
-                    g.get("lutris_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ]
+                vec!["lutris".into(), id_text(g, "lutris_id")]
             })
         }) {
             Ok((added, found)) => {
@@ -605,13 +585,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         "/api/v2/import/epic" => {
             let imported = import_epic();
             match merge_imported_games(&ctx.app, imported, |g| {
-                vec![
-                    "epic".into(),
-                    g.get("heroic_app_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ]
+                vec!["epic".into(), id_text(g, "heroic_app_id")]
             }) {
                 Ok((added, found)) => {
                     ctx.app.media_probe.clear_caches();
@@ -640,13 +614,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 _ => import_ubisoft(&mut errors),
             };
             match merge_imported_games(&ctx.app, imported, |g| {
-                vec![
-                    source.to_owned(),
-                    g.get(id_field)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ]
+                vec![source.to_owned(), id_text(g, id_field)]
             }) {
                 Ok((added, found)) => {
                     ctx.app.media_probe.clear_caches();
@@ -784,13 +752,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         "/api/v2/import/scummvm" => {
             let imp = import_scummvm(None);
             match merge_imported_games(&ctx.app, imp, |g| {
-                vec![
-                    "scummvm".into(),
-                    g.get("scummvm_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                ]
+                vec!["scummvm".into(), id_text(g, "scummvm_id")]
             }) {
                 Ok((added, found)) => {
                     ctx.app.media_probe.clear_caches();
@@ -1411,5 +1373,23 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-111: numeric external ids key the same game as their string form instead of
+    /// collapsing onto "".
+    #[test]
+    fn id_text_coerces_numbers_and_ignores_missing() {
+        let numeric = json!({"steam_app_id": 367520, "lutris_id": 12});
+        assert_eq!(id_text(&numeric, "steam_app_id"), "367520");
+        assert_eq!(id_text(&numeric, "lutris_id"), "12");
+        let text = json!({"steam_app_id": "367520"});
+        assert_eq!(id_text(&text, "steam_app_id"), "367520");
+        assert_eq!(id_text(&text, "gog_id"), "");
+        assert_eq!(id_text(&json!({"gog_id": null}), "gog_id"), "");
     }
 }

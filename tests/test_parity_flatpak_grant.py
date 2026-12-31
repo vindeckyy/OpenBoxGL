@@ -65,6 +65,24 @@ class GrantGuardTests(unittest.TestCase):
         self.assertEqual(app, "org.libretro.RetroArch")
         self.assertEqual(folder, str(self.games.resolve()))
 
+    def test_a_folder_name_flatpak_reads_as_a_delimiter_is_refused(self):
+        """`;` appends a second grant and `:` upgrades `:ro` to `:rw` in `filesystems=`."""
+        for name in ("roms;host", "roms:rw", "roms\nhost"):
+            with self.subTest(name=name):
+                folder = self.home / name
+                folder.mkdir()
+                with self.assertRaises(BadRequest) as raised:
+                    grant.validate_grant("org.libretro.RetroArch", str(folder))
+                self.assertIn("rename it first", str(raised.exception))
+
+    def test_only_the_delimiter_rules_are_flagged(self):
+        self.assertEqual(grant.unsafe_grant_delimiter("/home/u/Games"), "")
+        self.assertEqual(grant.unsafe_grant_delimiter("/home/u/roms;host"), ";")
+        self.assertEqual(grant.unsafe_grant_delimiter("/home/u/roms:rw"), ":")
+        # A NUL can never name a real directory, but the builder must never emit it.
+        self.assertEqual(grant.unsafe_grant_delimiter("/home/u/roms\x00host"), "\x00")
+        self.assertEqual(grant.unsafe_grant_delimiter("/home/u/roms\rhost"), "\r")
+
 
 class GrantCommandTests(unittest.TestCase):
     def test_grant_is_read_only_and_undo_removes_the_same_path(self):

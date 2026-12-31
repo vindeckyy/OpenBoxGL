@@ -15,6 +15,7 @@ use openbox_imports::{
     LIST_COLUMNS_DEFAULT, custom_field_defs, list_exclusions, normalize_manual_sessions,
     normalize_notes, platform_categories, public_tokens,
 };
+use openbox_plugins::stats::load_plugin_stats;
 use openbox_runtime::cache::{CachedPayload, available_locales};
 use openbox_runtime::{AppState, MEDIA_TYPES_ALL};
 use openbox_store::StateError;
@@ -443,6 +444,7 @@ fn achievement_source_entry(
 
 fn achievement_sources_for_game(
     g: &Map<String, Value>,
+    ra_cache: &Map<String, Value>,
     data_dir: &std::path::Path,
     overrides: Option<&Map<String, Value>>,
 ) -> Map<String, Value> {
@@ -450,7 +452,6 @@ fn achievement_sources_for_game(
     let game_id = g.get("game_id").and_then(Value::as_str).unwrap_or("");
     let ra_game_id = g.get("ra_game_id").and_then(Value::as_str).unwrap_or("");
     if !ra_game_id.is_empty() {
-        let ra_cache = ra_cache_record(game_id, data_dir);
         let earned = ra_cache
             .get("earned")
             .or_else(|| g.get("ra_achievements_earned"))
@@ -545,6 +546,16 @@ fn achievement_sources_for_game(
     sources
 }
 
+/// Python-compatible `int(value or 0)` for cached counters (RH-101).
+fn json_i64(val: Option<&Value>) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+        Some(Value::Bool(flag)) => i64::from(*flag),
+        _ => 0,
+    }
+}
+
 fn json_truthy(val: &Value) -> bool {
     match val {
         Value::Bool(b) => *b,
@@ -562,6 +573,7 @@ fn project_game(
     index: usize,
     plat_cats: &std::collections::BTreeMap<String, String>,
     overrides: Option<&Map<String, Value>>,
+    plugin_stats: Option<&Map<String, Value>>,
 ) -> Value {
     let empty = Map::new();
     let g = game.as_object().unwrap_or(&empty);
@@ -668,6 +680,30 @@ fn project_game(
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
+    // Plugin-synced (Steam/GOG/...) playtime must display even when the library entry
+    // itself has never been observed playing (`cache.py:914-919`) (RH-100).
+    let plugin_entry = plugin_stats
+        .and_then(|stats| stats.get(str_k("game_id")))
+        .and_then(Value::as_object);
+    let plugin_seconds = plugin_entry
+        .and_then(|entry| entry.get("playtime_seconds"))
+        .and_then(Value::as_i64)
+        .filter(|seconds| *seconds >= 0)
+        .unwrap_or(0);
+    let display_playtime = observed_seconds.max(plugin_seconds);
+    let plugin_last_played = plugin_entry
+        .and_then(|entry| entry.get("last_played"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let last_played = {
+        let observed_last = str_k("last_played");
+        // ISO-8601 timestamps order lexicographically, matching Python's `max`.
+        if !plugin_last_played.is_empty() && plugin_last_played > observed_last {
+            plugin_last_played
+        } else {
+            observed_last
+        }
+    };
     let note_entries = normalize_notes(g.get("notes"));
     let user_rating = g
         .get("user_rating")
@@ -773,7 +809,32 @@ fn project_game(
         })
         .unwrap_or_default();
 
-    let ach_sources = achievement_sources_for_game(g, &app.data_dir, overrides);
+    // The RetroAchievements cache is read once and shared by the achievement sources
+    // and the top-level `ra_*` fields below (`cache.py:854-863`) (RH-101).
+    let ra_cache = if str_k("ra_game_id").is_empty() {
+        Map::new()
+    } else {
+        ra_cache_record(str_k("game_id"), &app.data_dir)
+    };
+    let ra_int = |key: &str, fallback_key: &str| -> i64 {
+        json_i64(ra_cache.get(key).or_else(|| g.get(fallback_key)))
+    };
+    let ra_progress_pct = {
+        let raw = ra_cache
+            .get("progress_pct")
+            .or_else(|| g.get("ra_progress_pct"));
+        match raw {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+            Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+            Some(Value::Bool(flag)) => f64::from(u8::from(*flag)),
+            _ => 0.0,
+        }
+    };
+    let ra_mastered = ra_cache
+        .get("mastered")
+        .or_else(|| g.get("ra_mastered"))
+        .is_some_and(json_truthy);
+    let ach_sources = achievement_sources_for_game(g, &ra_cache, &app.data_dir, overrides);
 
     json!({
         "name": str_k("name"),
@@ -824,11 +885,11 @@ fn project_game(
         "clone_of": str_k("clone_of"),
         "set_type": str_k("set_type"),
         "ra_game_id": str_k("ra_game_id"),
-        "ra_achievements_earned": g.get("ra_achievements_earned").and_then(Value::as_i64).unwrap_or(0),
-        "ra_achievements_earned_hardcore": g.get("ra_achievements_earned_hardcore").and_then(Value::as_i64).unwrap_or(0),
-        "ra_achievements_total": g.get("ra_achievements_total").and_then(Value::as_i64).unwrap_or(0),
-        "ra_progress_pct": g.get("ra_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
-        "ra_mastered": g.get("ra_mastered").and_then(Value::as_bool).unwrap_or(false),
+        "ra_achievements_earned": ra_int("earned", "ra_achievements_earned"),
+        "ra_achievements_earned_hardcore": ra_int("earned_hardcore", "ra_achievements_earned_hardcore"),
+        "ra_achievements_total": ra_int("total", "ra_achievements_total"),
+        "ra_progress_pct": ra_progress_pct,
+        "ra_mastered": ra_mastered,
         "ra_hash": str_k("ra_hash"),
         "launchbox_db_id": str_k("launchbox_db_id"),
         "archive_member": str_k("archive_member"),
@@ -846,7 +907,7 @@ fn project_game(
         "price_currency": str_k("price_currency"),
         "manual_playtime_seconds": manual_seconds,
         "manual_sessions": manual_sessions,
-        "total_playtime_seconds": observed_seconds + manual_seconds,
+        "total_playtime_seconds": display_playtime + manual_seconds,
         "region": str_k("region"),
         "play_mode": str_k("play_mode"),
         "sort_title": str_k("sort_title"),
@@ -880,9 +941,9 @@ fn project_game(
         "game_id": str_k("game_id"),
         "favorite": g.get("favorite").and_then(Value::as_bool).unwrap_or(false),
         "hidden": g.get("hidden").and_then(Value::as_bool).unwrap_or(false),
-        "last_played": str_k("last_played"),
+        "last_played": last_played,
         "play_count": g.get("play_count").and_then(Value::as_i64).unwrap_or(0),
-        "playtime_seconds": observed_seconds,
+        "playtime_seconds": display_playtime,
         "time_to_beat_hours": g.get("time_to_beat_hours").cloned().unwrap_or(Value::Null),
         "path_exists": path_exists,
         "has_cover": has_cov,
@@ -972,6 +1033,7 @@ struct StreamingGames<'a> {
     start_index: usize,
     plat_cats: &'a std::collections::BTreeMap<String, String>,
     overrides: Option<&'a Map<String, Value>>,
+    plugin_stats: &'a Map<String, Value>,
 }
 
 impl Serialize for StreamingGames<'_> {
@@ -984,6 +1046,7 @@ impl Serialize for StreamingGames<'_> {
                 self.start_index + i,
                 self.plat_cats,
                 self.overrides,
+                Some(self.plugin_stats),
             );
             seq.serialize_element(&projected)?;
         }
@@ -1065,6 +1128,9 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
     if let Some(cached) = app.cache.get_cached_state(sig) {
         return Ok(cached);
     }
+    // Capture the epochs the payload is built under: a media/plugin bump while
+    // this payload is in flight must not let it be stored as current.
+    let epochs = app.cache.epochs();
     let state = app.load_state_view()?;
     let empty_obj = json!({});
     let empty_arr = json!([]);
@@ -1078,6 +1144,7 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
     let overrides = state
         .get("achievement_overrides")
         .and_then(Value::as_object);
+    let plugin_stats = load_plugin_stats(&app.data_dir);
     let source_labels = cached_source_labels(app, sig, raw_games);
     let startup_errors: Vec<Value> = app
         .startup_errors
@@ -1113,6 +1180,7 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
             start_index: 0,
             plat_cats: &plat_cats,
             overrides,
+            plugin_stats: &plugin_stats,
         },
         playlists,
         filter_presets: openbox_discovery::filter_presets::list_presets(&state),
@@ -1122,13 +1190,13 @@ pub fn public_state_cached(app: &AppState) -> Result<Arc<CachedPayload>, StateEr
         settings: pub_set,
         continue_shelf,
         discovery,
-        media_epoch: app.cache.media_epoch(),
+        media_epoch: epochs.0,
         startup_errors,
         source_labels,
     };
     let mut buf = Vec::with_capacity(raw_games.len().saturating_mul(2048).min(32 * 1024 * 1024));
     let _ = serde_json::to_writer(&mut buf, &streaming);
-    Ok(app.cache.set_cached_state_bytes(sig, buf))
+    Ok(app.cache.set_cached_state_bytes(sig, epochs, buf))
 }
 
 /// Project only the requested `[offset..offset+limit)` page of games directly to cached
@@ -1142,6 +1210,7 @@ pub fn public_library_page_bytes(
     if let Some(cached) = app.cache.get_cached_page(sig, offset, limit) {
         return Ok(cached);
     }
+    let epochs = app.cache.epochs();
     let state = app.load_state_view()?;
     let empty_obj = json!({});
     let empty_arr = json!([]);
@@ -1158,6 +1227,7 @@ pub fn public_library_page_bytes(
     let total_count = raw_games.len();
     let start = offset.min(total_count);
     let end = start.saturating_add(limit).min(total_count);
+    let plugin_stats = load_plugin_stats(&app.data_dir);
     let source_labels = cached_source_labels(app, sig, raw_games);
     let startup_errors: Vec<Value> = app
         .startup_errors
@@ -1178,6 +1248,7 @@ pub fn public_library_page_bytes(
             start_index: start,
             plat_cats: &plat_cats,
             overrides,
+            plugin_stats: &plugin_stats,
         },
         total_count,
         offset,
@@ -1185,14 +1256,14 @@ pub fn public_library_page_bytes(
         playlists,
         filter_presets: openbox_discovery::filter_presets::list_presets(&state),
         settings: pub_set,
-        media_epoch: app.cache.media_epoch(),
+        media_epoch: epochs.0,
         ra_configured,
         startup_errors,
         source_labels,
     };
     let mut buf = Vec::with_capacity((end - start).saturating_mul(2048).min(4 * 1024 * 1024));
     let _ = serde_json::to_writer(&mut buf, &page);
-    Ok(app.cache.set_cached_page(sig, offset, limit, buf))
+    Ok(app.cache.set_cached_page(sig, epochs, offset, limit, buf))
 }
 
 /// Project only the explicitly requested game IDs in O(k) using the store's `games_by_id` index.
@@ -1209,6 +1280,7 @@ pub fn public_library_delta(app: &AppState, ids: &[&str]) -> Result<Value, State
     let overrides = state
         .get("achievement_overrides")
         .and_then(Value::as_object);
+    let plugin_stats = load_plugin_stats(&app.data_dir);
     let mut seen = HashSet::new();
     let mut delta_games = Vec::with_capacity(ids.len());
     let mut fallback_map: Option<HashMap<String, usize>> = None;
@@ -1234,6 +1306,7 @@ pub fn public_library_delta(app: &AppState, ids: &[&str]) -> Result<Value, State
                 idx,
                 &plat_cats,
                 overrides,
+                Some(&plugin_stats),
             ));
         }
     }
@@ -1480,5 +1553,160 @@ mod tests {
         assert_eq!(defaults["media_manifest_enabled"], json!(true));
         assert_eq!(defaults["last_cloud_sync_error"], json!(""));
         assert_eq!(defaults["cloud_sync_beta"], json!(false));
+    }
+
+    /// RH-100: plugin-synced playtime/last-played must win when they are newer or
+    /// larger than the observed library values, exactly like `cache.py:914-919`.
+    #[test]
+    fn project_game_overlays_plugin_playtime_and_last_played() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("projection-token".to_owned()),
+        );
+        let game = json!({
+            "game_id": "plugin-game",
+            "name": "Celeste",
+            "platform": "PC",
+            "playtime_seconds": 60,
+            "last_played": "2024-01-01T00:00:00Z",
+        });
+        let mut stats = Map::new();
+        stats.insert(
+            "plugin-game".to_owned(),
+            json!({
+                "playtime_seconds": 3600,
+                "last_played": "2024-06-01T00:00:00Z",
+                "sources": {},
+            }),
+        );
+
+        let projected = project_game(
+            &app,
+            &game,
+            0,
+            &std::collections::BTreeMap::new(),
+            None,
+            Some(&stats),
+        );
+        assert_eq!(projected["playtime_seconds"], json!(3600));
+        assert_eq!(projected["total_playtime_seconds"], json!(3600));
+        assert_eq!(projected["last_played"], json!("2024-06-01T00:00:00Z"));
+
+        // A stale plugin timestamp never rewinds the library's newer one.
+        let stale = json!({
+            "game_id": "plugin-game",
+            "name": "Celeste",
+            "platform": "PC",
+            "playtime_seconds": 7200,
+            "last_played": "2025-01-01T00:00:00Z",
+        });
+        let projected = project_game(
+            &app,
+            &stale,
+            0,
+            &std::collections::BTreeMap::new(),
+            None,
+            Some(&stats),
+        );
+        assert_eq!(projected["playtime_seconds"], json!(7200));
+        assert_eq!(projected["last_played"], json!("2025-01-01T00:00:00Z"));
+    }
+
+    /// RH-101: the RetroAchievements cache overlays the top-level `ra_*` fields, not
+    /// just `achievement_sources` (`cache.py:854-863, 1034-1038`).
+    #[test]
+    fn project_game_overlays_retroachievements_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("cache").join("retroachievements")).unwrap();
+        std::fs::write(
+            data.join("cache")
+                .join("retroachievements")
+                .join("ra-game.json"),
+            r#"{"earned":7,"earned_hardcore":3,"total":20,"progress_pct":35.0,"mastered":false}"#,
+        )
+        .unwrap();
+        let app = AppState::new(
+            Some(data),
+            dir.path().to_path_buf(),
+            Some("projection-token".to_owned()),
+        );
+        let game = json!({
+            "game_id": "ra-game",
+            "name": "Chrono Trigger",
+            "platform": "SNES",
+            "ra_game_id": "1234",
+            "ra_achievements_earned": 0,
+            "ra_achievements_earned_hardcore": 0,
+            "ra_achievements_total": 0,
+            "ra_progress_pct": 0.0,
+            "ra_mastered": false,
+        });
+
+        let projected = project_game(
+            &app,
+            &game,
+            0,
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(projected["ra_achievements_earned"], json!(7));
+        assert_eq!(projected["ra_achievements_earned_hardcore"], json!(3));
+        assert_eq!(projected["ra_achievements_total"], json!(20));
+        assert_eq!(projected["ra_progress_pct"], json!(35.0));
+        assert_eq!(projected["ra_mastered"], json!(false));
+        assert_eq!(
+            projected["achievement_sources"]["retroachievements"]["earned"],
+            json!(7)
+        );
+
+        // Without an RA cache the library's own counters survive.
+        let bare = json!({
+            "game_id": "ra-game",
+            "name": "Chrono Trigger",
+            "platform": "SNES",
+            "ra_game_id": "1234",
+            "ra_achievements_earned": 2,
+            "ra_achievements_total": 9,
+            "ra_progress_pct": 22.2,
+            "ra_mastered": true,
+        });
+        let no_cache_app = AppState::new(
+            Some(dir.path().join("other-data")),
+            dir.path().to_path_buf(),
+            Some("projection-token".to_owned()),
+        );
+        let projected = project_game(
+            &no_cache_app,
+            &bare,
+            0,
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(projected["ra_achievements_earned"], json!(2));
+        assert_eq!(projected["ra_achievements_total"], json!(9));
+        assert_eq!(projected["ra_progress_pct"], json!(22.2));
+        assert_eq!(projected["ra_mastered"], json!(true));
+
+        // `has_highscores` keeps the Python rule: arcade platform + rom_name.
+        let arcade = json!({
+            "game_id": "arcade-game",
+            "name": "Metal Slug",
+            "platform": "Arcade",
+            "rom_name": "mslug.zip",
+        });
+        let projected = project_game(
+            &no_cache_app,
+            &arcade,
+            0,
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(projected["has_highscores"], json!(true));
     }
 }

@@ -482,6 +482,35 @@ class ParallelScannerAndDiscTests(unittest.TestCase):
             deps = detect_dependencies("DuckStation", root)
             self.assertTrue("required" in deps)
 
+    def test_vita3k_titles_fall_back_to_the_game_folder_not_sce_sys(self):
+        """PP-150: the Vita manifest's parent is literally `sce_sys`."""
+        import struct as _struct
+
+        def write_sfo(path, title):
+            key = b"TITLE\x00"
+            value = title.encode() + b"\x00"
+            key_table = 20 + 16
+            data_table = key_table + len(key)
+            header = b"\x00PSF" + _struct.pack("<I", 0x101) + _struct.pack("<III", key_table, data_table, 1)
+            entry = _struct.pack("<HHIII", 0, 0x0204, len(value), len(value), 0)
+            path.write_bytes(header + entry + key + value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app_root = root / ".config/Vita3K/ux0/app"
+            # A wrapped TITLE: the newline must not reach the library name.
+            wrapped = app_root / "PCSE00001" / "sce_sys"
+            wrapped.mkdir(parents=True)
+            write_sfo(wrapped / "param.sfo", "Persona 4\nGolden")
+            # A malformed manifest falls back to the *game folder*, never "sce_sys".
+            broken = app_root / "PCSG00002" / "sce_sys"
+            broken.mkdir(parents=True)
+            (broken / "param.sfo").write_bytes(b"not an sfo")
+            # No manifest at all.
+            (app_root / "PCSG00003").mkdir(parents=True)
+            names = [game["name"] for game in import_vita3k(root)]
+        self.assertEqual(names, ["Persona 4 Golden", "PCSG00002", "PCSG00003"])
+
     def test_arcade_fast_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -624,6 +653,92 @@ class MacOSImportNameTests(unittest.TestCase):
             str(Path("/Users/example/Library/Application Support/DuckStation/bios")),
         )
         self.assertNotIn("PCSX2", hints)
+
+
+    @unittest.skipIf(sys.platform != "linux", "the Steam layout here is the Linux one")
+    def test_a_steam_app_without_installdir_is_not_reported_installed(self):
+        # The empty installdir resolved to steamapps/common itself, which always
+        # exists: the game looked installed and shared every other game's folder.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            steamapps = steam_candidate_roots(root)[0] / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "common").mkdir()
+            (steamapps / "appmanifest_7.acf").write_text(
+                '"AppState"\n{\n"appid" "7"\n"name" "No Install Dir"\n}', encoding="utf-8"
+            )
+            games = import_steam(root)
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0]["install_dir"], "")
+        self.assertFalse(games[0]["store_installed"])
+
+    @unittest.skipIf(sys.platform != "linux", "the Steam layout here is the Linux one")
+    def test_steam_discovery_uses_the_caller_supplied_home(self):
+        # steam_command() was called without ``home``, so the launch path came
+        # from the real user's install roots instead of the supplied one.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            steamapps = steam_candidate_roots(root)[0] / "steamapps"
+            steamapps.mkdir(parents=True)
+            requested = []
+
+            def fake_steam_command(home=None, roots=None, opener=None):
+                requested.append(home)
+                return "", "steam -applaunch {app_id}"
+
+            with mock.patch.object(importers, "steam_command", side_effect=fake_steam_command):
+                self.assertEqual(import_steam(root), [])
+        self.assertEqual(requested, [root])
+
+    def test_lutris_output_with_log_lines_still_imports(self):
+        # A leading "[INFO]" line made output.find("[") slice between the log
+        # bracket and the JSON's last bracket, which never parses.
+        noisy = '[INFO] Starting Lutris\n[WARNING] no wine\n[{"id":7,"name":"EA Game","installed":true,"runner":"wine"}]'
+        record = importers._extract_json_document(noisy)
+        assert isinstance(record, list) and record[0]["name"] == "EA Game"
+        pretty = '[INFO] start\n[\n  {"id": 8, "name": "Pretty"}\n]'
+        assert importers._extract_json_document(pretty)[0]["name"] == "Pretty"
+        assert importers._extract_json_document('{"games": []}') == {"games": []}
+        try:
+            importers._extract_json_document("[INFO] nothing here")
+        except ValueError as error:
+            assert "invalid game list" in str(error)
+        else:
+            raise AssertionError("output without JSON must be refused")
+
+    def test_windows_heroic_import_runs_with_a_caller_supplied_home(self):
+        # ``IS_WINDOWS and home is None`` sent a Windows import with a home down
+        # the POSIX branch, which builds an xdg-open Heroic URL that cannot launch.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "AppData" / "Roaming" / "heroic"
+            (base / "gog_store").mkdir(parents=True)
+            (base / "gog_store" / "installed.json").write_text(
+                '{"gog-id": {"title": "GOG Game", "install_path": "C:/Games/GOG", "executable": "game.exe"}}',
+                encoding="utf-8",
+            )
+            with mock.patch.object(importers, "IS_WINDOWS", True), \
+                 mock.patch.object(importers, "heroic_bases", return_value=[base]), \
+                 mock.patch.object(importers, "_import_heroic_windows", return_value=[{"name": "x"}]) as windows:
+                games = importers.import_heroic(root)
+            windows.assert_called_once_with(root)
+        self.assertEqual(games, [{"name": "x"}])
+
+    def test_heroic_launch_uses_the_resolved_opener(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / ".config" / "heroic"
+            (base / "gog_store").mkdir(parents=True)
+            (base / "gog_store" / "installed.json").write_text(
+                '{"gog-id": {"title": "GOG Game", "install_path": "/games/gog"}}', encoding="utf-8"
+            )
+            with mock.patch.object(importers, "url_opener_command", return_value="/usr/bin/my-opener"), \
+                 mock.patch.object(importers, "IS_WINDOWS", False), \
+                 mock.patch.object(importers, "IS_MACOS", False):
+                games = importers.import_heroic(root)
+        self.assertEqual(len(games), 1)
+        self.assertTrue(games[0]["launch"].startswith("/usr/bin/my-opener "), games[0]["launch"])
+        self.assertNotIn("xdg-open", games[0]["launch"])
 
 
 if __name__ == "__main__":

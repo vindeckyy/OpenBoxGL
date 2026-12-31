@@ -45,6 +45,57 @@ class MediaManifestTests(unittest.TestCase):
         self.assertIsNone(media_manifest.record(self.media, outside, "capture"))
         self.assertEqual(media_manifest.load(self.media), {})
 
+    def test_a_manifest_key_that_escapes_the_media_tree_is_never_read(self):
+        """RC-28: verify/rebuild must not stat or hash a key outside the root."""
+        self.cover.unlink()
+        outside = Path(self.tmp.name) / "outside.png"
+        outside.write_bytes(b"outside-bytes")
+        (self.media / "manifest.json").write_text(
+            json.dumps({
+                "format": media_manifest.MANIFEST_FORMAT,
+                "version": media_manifest.MANIFEST_VERSION,
+                "files": {
+                    "../outside.png": {"size": 1, "mtime_ns": 1, "sha256": "0" * 64, "source": "x"},
+                    "/etc/passwd": {"size": 1, "mtime_ns": 1, "sha256": "0" * 64, "source": "x"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        report = media_manifest.verify(self.media)
+        self.assertEqual(report["changed"], [])
+        self.assertIn("../outside.png", report["missing"])
+        self.assertIn("/etc/passwd", report["missing"])
+        rebuilt = media_manifest.rebuild(self.media)
+        self.assertEqual(rebuilt["dropped"], 2)
+        self.assertEqual(media_manifest.load(self.media), {})
+        self.assertEqual(outside.read_bytes(), b"outside-bytes")
+
+    def test_concurrent_records_keep_every_entry(self):
+        """RC-28: an unlocked read-modify-write lost entries under load."""
+        import threading
+
+        self.cover.unlink()
+        files = []
+        for index in range(24):
+            path = self.media / "covers" / f"shot-{index:02d}.png"
+            path.write_bytes(f"shot-{index}".encode())
+            files.append(path)
+
+        threads = [
+            threading.Thread(target=media_manifest.record, args=(self.media, path, "capture"))
+            for path in files
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        entries = media_manifest.load(self.media)
+        self.assertEqual(len(entries), len(files))
+        report = media_manifest.verify(self.media)
+        self.assertEqual(report["untracked"], [])
+        self.assertEqual(report["missing"], [])
+
     def test_verify_reports_missing_and_untracked_files(self):
         media_manifest.record(self.media, self.cover, "emumovies-cover")
         self.cover.unlink()

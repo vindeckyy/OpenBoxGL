@@ -78,6 +78,32 @@ fn collect_prefix_dirs(base: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// A Faugus *game* config names something to run or the prefix to run it in. The
+/// launcher's own `config.json`/`settings.json` name none of these, and treating
+/// them as games put phantom entries (named after the file stem) in the library.
+pub const FAUGUS_GAME_FIELDS: &[&str] = &[
+    "exe",
+    "path",
+    "executable",
+    "prefix",
+    "WINEPREFIX",
+    "wine_prefix",
+    "game_id",
+    "GAMEID",
+];
+
+/// Whether a Faugus JSON describes a game rather than launcher configuration.
+pub fn has_game_field(obj: &serde_json::Map<String, Value>) -> bool {
+    FAUGUS_GAME_FIELDS.iter().any(|key| {
+        obj.get(*key).is_some_and(|value| match value {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Number(_) => true,
+            Value::Bool(_) => true,
+            _ => false,
+        })
+    })
+}
+
 pub fn scan_faugus_games(data_dirs: Option<&[String]>) -> Vec<Value> {
     let owned_dirs;
     let dirs = match data_dirs {
@@ -114,6 +140,9 @@ pub fn scan_faugus_games(data_dirs: Option<&[String]>) -> Vec<Value> {
                 let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if !has_game_field(&obj) {
+                    continue;
+                }
                 let stem = cfg
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())

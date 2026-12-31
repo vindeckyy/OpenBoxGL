@@ -16,9 +16,26 @@ from pathlib import Path
 
 from api_errors import BadRequest
 from pkg.parity.parity_emulator_defs import _registry
-from pkg.platform_compat import IS_LINUX
+from pkg.platform_compat import IS_LINUX, IS_WINDOWS
 
 GRANT_TIMEOUT_SECONDS = 30
+
+# Flatpak keeps every grant in one semicolon-delimited `filesystems=` INI value
+# and reads `:` as the permission separator (`:ro`/`:rw`/`:create`). A folder
+# whose name carries either delimiter can therefore append a second grant or
+# upgrade this one from read-only, so both are refused before the command is
+# built. `:` stays legal on Windows, where it only appears as a drive letter.
+GRANT_DELIMITERS = (";", "\r", "\n", "\x00")
+
+
+def unsafe_grant_delimiter(folder: str) -> str:
+    """The character in *folder* Flatpak would misread as a delimiter, or ``""``."""
+    for char in GRANT_DELIMITERS:
+        if char in folder:
+            return char
+    if ":" in folder and not IS_WINDOWS:
+        return ":"
+    return ""
 
 
 def known_flatpak_ids() -> set[str]:
@@ -39,6 +56,10 @@ def validate_grant(app_id, folder) -> tuple[str, str]:
         raise BadRequest("Only a folder inside your home directory can be granted.")
     if not resolved.is_dir():
         raise BadRequest("That folder does not exist.")
+    if unsafe_grant_delimiter(str(resolved)):
+        raise BadRequest(
+            "That folder's name contains a character Flatpak reads as part of the grant (`;`, `:` or a line break); rename it first."
+        )
     return app, str(resolved)
 
 

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 from api_errors import BadRequest, PreviewExpired, PreviewNotFound, PreviewStale
-from backend_io import atomic_write_text, download_file
+from backend_io import atomic_write_text, download_file, guarded_urlopen
 
 
 DATABASE_URL = "https://gamesdb.launchbox-app.com/Metadata.zip"
@@ -303,18 +304,59 @@ def _expected_metadata_sha(checksum_file: Path) -> str:
         return ""
 
 
-def sync_database(destination, opener=urlopen, progress=None, *, sleep=None, checksum_path=None):
+def reset_metadata_checksum(destination=None, *, checksum_path=None) -> bool:
+    """Forget a trust-on-first-use metadata digest; return True when one was removed.
+
+    The digest recorded by the first successful sync gates every later one. When
+    the published database is rebuilt upstream its digest changes, and without a
+    way to forget the old value every subsequent sync failed with "checksum
+    mismatch" forever. The pinned ``DATABASE_SHA256`` is *not* affected: it comes
+    from the build, so a reset can never weaken a pinned install.
+    """
+    if checksum_path is not None:
+        checksum_file = Path(checksum_path)
+    elif destination is not None:
+        checksum_file = _metadata_sha_path(Path(destination))
+    else:
+        raise ValueError("A destination or a checksum path is required.")
+    if str(DATABASE_SHA256 or "").strip():
+        return False
+    try:
+        checksum_file.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def sync_database(
+    destination,
+    opener=urlopen,
+    progress=None,
+    *,
+    sleep=None,
+    checksum_path=None,
+    reset_checksum=False,
+):
     """Download, verify, and atomically build the LaunchBox metadata database.
 
     ``DATABASE_SHA256`` (or a previously recorded digest) gates the build. A
     mismatch deletes the temporary archive and retries the whole download up to
     two more times with 2 s/8 s backoff before raising. When no digest is known
-    the first verified download records it (trust on first use).
+    the first verified download records it (trust on first use). ``reset_checksum``
+    forgets a recorded (not pinned) digest first, which is the recovery path once
+    the published database has been rebuilt with a new digest.
     """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     checksum_file = Path(checksum_path) if checksum_path else _metadata_sha_path(destination)
+    if reset_checksum:
+        reset_metadata_checksum(destination, checksum_path=checksum_file)
     expected = _expected_metadata_sha(checksum_file)
+    # ``download_file`` only runs its SSRF guard when it is handed the default
+    # opener. The hashing wrapper below is a custom opener, so the guard has to
+    # be applied here or the metadata download -- a 2 GB fetch from a URL the
+    # user never chooses -- would follow a redirect anywhere.
+    guard = opener is urlopen
     sleep = sleep or time.sleep
     last_checksum = ""
     for attempt in range(_MAX_SYNC_ATTEMPTS):
@@ -326,7 +368,10 @@ def sync_database(destination, opener=urlopen, progress=None, *, sleep=None, che
             _notify_progress(progress, "download", received, total)
 
         def streaming_opener(request, timeout=120, holder=holder):
-            response = opener(request, timeout=timeout)
+            if guard:
+                response = guarded_urlopen(request, timeout=timeout, https_only=True)
+            else:
+                response = opener(request, timeout=timeout)
             wrapped = _HashingResponse(response, on_read)
             holder["response"] = wrapped
             return wrapped
@@ -352,7 +397,12 @@ def sync_database(destination, opener=urlopen, progress=None, *, sleep=None, che
                 if attempt < _MAX_SYNC_ATTEMPTS - 1:
                     sleep(_SYNC_BACKOFF[min(attempt, len(_SYNC_BACKOFF) - 1)])
                     continue
-                raise ValueError("Metadata database checksum mismatch")
+                # The recorded digest is trust-on-first-use: a database rebuilt
+                # upstream never matches it again, so name the recovery path.
+                raise ValueError(
+                    "Metadata database checksum mismatch. The published database may have "
+                    "been rebuilt; retry with a checksum reset to accept the new digest."
+                )
             if not expected:
                 atomic_write_text(checksum_file, digest + "\n", mode=0o600)
             _notify_progress(progress, "build", 0, size)
@@ -362,7 +412,10 @@ def sync_database(destination, opener=urlopen, progress=None, *, sleep=None, che
             archive.unlink(missing_ok=True)
     # The loop always returns or raises; this defends against a future edit
     # that lowers the attempt count without adjusting the final mismatch path.
-    raise ValueError(f"Metadata database checksum mismatch ({last_checksum or 'unknown'})")
+    raise ValueError(
+        f"Metadata database checksum mismatch ({last_checksum or 'unknown'}). "
+        "The published database may have been rebuilt; retry with a checksum reset."
+    )
 
 
 def search_games(database_path, title, platform="", limit=20):
@@ -1191,7 +1244,10 @@ def find_archive_manual(game, media_root, opener=urlopen):
         extracted = extract_game(archive, Path(media_root).parent.parent / "cache" / "archives")
         # extract_game returns the chosen launch file; its parent holds the other extracted members.
         extraction_dir = Path(extracted).parent
-    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError):
+        # A 7z/unar exit code (CalledProcessError) or a timeout is a
+        # SubprocessError, not an OSError: it escaped and failed the whole
+        # metadata fetch for a game whose archive simply holds no manual.
         return None
     candidates = [
         path for path in extraction_dir.rglob("*")

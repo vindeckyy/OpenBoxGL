@@ -187,13 +187,39 @@ def _duplicate_groups(state):
 
 
 def _index_by_game_id(games):
+    """Every record index each game id resolves to, in library order.
+
+    A single index per id hid the case that matters most for a merge: two
+    duplicate rows that share one ``game_id``. The lookup then produced
+    ``[i, i]``, which ``apply_merge`` de-duplicated to a one-element list and
+    refused, so the fix crashed instead of merging the group.
+    """
     index_by_id = {}
     for index, game in enumerate(games):
         if isinstance(game, dict):
             for key in (game.get("game_id"), game.get("id")):
                 if key:
-                    index_by_id[str(key)] = index
+                    index_by_id.setdefault(str(key), []).append(index)
     return index_by_id
+
+
+def _members_for_ids(index_by_id, ids, taken=None):
+    """Resolve game ids to distinct record indexes, consuming each occurrence once."""
+    taken = taken if taken is not None else {}
+    members = []
+    for gid in ids:
+        key = str(gid)
+        queue = index_by_id.get(key)
+        if not queue:
+            continue
+        position = taken.get(key, 0)
+        if position >= len(queue):
+            continue
+        taken[key] = position + 1
+        index = queue[position]
+        if index not in members:
+            members.append(index)
+    return members
 
 
 def _plan_duplicates(state, issues):
@@ -204,8 +230,9 @@ def _plan_duplicates(state, issues):
     wanted = {str(item.get("game_id")) for item in issues}
     plans = []
     for group in _duplicate_groups(state):
-        members = [index_by_id[str(gid)] for gid in group.get("games", []) if str(gid) in index_by_id]
-        if len(members) < 2 or not (wanted & {str(gid) for gid in group.get("games", [])}):
+        ids = group.get("games", [])
+        members = _members_for_ids(index_by_id, ids)
+        if len(members) < 2 or not (wanted & {str(gid) for gid in ids}):
             continue
         try:
             plans.append(merge_plan(state, members))
@@ -227,10 +254,17 @@ def _execute_duplicates(state, issues):
     merged = 0
     for group in _duplicate_groups(state):
         index_by_id = _index_by_game_id(state.get("games", []) or [])
-        members = [index_by_id[str(gid)] for gid in group.get("games", []) if str(gid) in index_by_id]
-        if len(members) < 2 or not (wanted & {str(gid) for gid in group.get("games", [])}):
+        ids = group.get("games", [])
+        members = _members_for_ids(index_by_id, ids)
+        if len(members) < 2 or not (wanted & {str(gid) for gid in ids}):
             continue
-        result = apply_merge(state, members, trash_game=_trash_entry_for)
+        try:
+            # A group that cannot be merged (rows that are not objects, a group
+            # that shrank between the preview and now) is skipped like the
+            # preview does, not raised into a 500.
+            result = apply_merge(state, members, trash_game=_trash_entry_for)
+        except ValueError:
+            continue
         merged += int(result.get("merged", 0))
     new_ids = [
         str(entry.get("trash_id"))

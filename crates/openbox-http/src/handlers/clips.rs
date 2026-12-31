@@ -119,19 +119,53 @@ fn clip_destination(
     } else {
         safe_id
     };
+    // Every level is checked before and after creation, and the resolved root must
+    // stay inside the resolved media root, so a symlinked `media`, `clips`, or game
+    // directory can never redirect the copy outside `data_dir/media`
+    // (`handlers/clips.py:116-135`) (RH-103).
     let media_root = data_dir.join("media");
+    if has_symlink_component(&media_root) {
+        return Err(std::io::Error::other(
+            "The OpenBox media directory contains a symlink.",
+        ));
+    }
     fs::create_dir_all(&media_root)?;
     let media_resolved = fs::canonicalize(&media_root)?;
-    let root = media_resolved.join("clips").join(&safe_id);
+
+    let clips_root = media_resolved.join("clips");
+    if has_symlink_component(&clips_root) {
+        return Err(std::io::Error::other(
+            "The OpenBox clips directory contains a symlink.",
+        ));
+    }
+    fs::create_dir_all(&clips_root)?;
+    if has_symlink_component(&clips_root) {
+        return Err(std::io::Error::other(
+            "The OpenBox clips directory contains a symlink.",
+        ));
+    }
+
+    let root = clips_root.join(&safe_id);
     if has_symlink_component(&root) {
         return Err(std::io::Error::other(
             "The OpenBox clip directory contains a symlink.",
         ));
     }
     fs::create_dir_all(&root)?;
+    if has_symlink_component(&root) {
+        return Err(std::io::Error::other(
+            "The OpenBox clip directory contains a symlink.",
+        ));
+    }
+    let root_resolved = fs::canonicalize(&root)?;
+    if !root_resolved.starts_with(&media_resolved) {
+        return Err(std::io::Error::other(
+            "The OpenBox clip directory escapes the media directory.",
+        ));
+    }
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let hex_id = &Uuid::new_v4().simple().to_string()[..12];
-    Ok(root.join(format!("{stamp}-{hex_id}{suffix}")))
+    Ok(root_resolved.join(format!("{stamp}-{hex_id}{suffix}")))
 }
 
 fn copy_clip(
@@ -339,15 +373,26 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .to_owned();
             let vid_rec = target.get("video_recording").cloned();
             let vid = target.get("video").cloned();
-            if let Err(e) = ctx.app.transact_state(move |st| {
+            // Reporting 200 while writing nothing hid a concurrent delete / empty
+            // `game_id` from the caller (RH-104).
+            let mut missing = false;
+            let missing_slot = &mut missing;
+            let tx = ctx.app.transact_state(move |st| {
                 let mut lookup = Map::new();
                 lookup.insert("game_id".into(), Value::String(gid));
-                if let Ok(idx) = find_game_index_in_state(st, &lookup)
-                    && let Some(g) = st
-                        .get_mut("games")
-                        .and_then(Value::as_array_mut)
-                        .and_then(|a| a.get_mut(idx))
-                        .and_then(Value::as_object_mut)
+                let Some(idx) = find_game_index_in_state(st, &lookup).ok().filter(|idx| {
+                    st.get("games")
+                        .and_then(Value::as_array)
+                        .is_some_and(|games| *idx < games.len())
+                }) else {
+                    *missing_slot = true;
+                    return Err(openbox_store::StateError::Corrupt("not found".into()));
+                };
+                if let Some(g) = st
+                    .get_mut("games")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.get_mut(idx))
+                    .and_then(Value::as_object_mut)
                 {
                     if let Some(vr) = vid_rec {
                         g.insert("video_recording".into(), vr);
@@ -357,7 +402,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }
                 }
                 Ok(())
-            }) {
+            });
+            if let Err(e) = tx {
+                if missing {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Game not found"),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
                 return Some(state_error_response(&e, ctx.request_id, ctx.instance));
             }
             ctx.app.bump_media_epoch();
@@ -553,5 +606,61 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-103: a symlinked media directory is refused instead of being followed, and
+    /// the destination always resolves inside `data_dir/media`.
+    #[test]
+    fn clip_destination_refuses_symlinked_media_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Control: a plain media root works and lands under data_dir/media.
+        let dest = clip_destination(&data_dir, "game-1", ".mp4").unwrap();
+        let media = std::fs::canonicalize(data_dir.join("media")).unwrap();
+        assert!(
+            dest.starts_with(&media),
+            "{} escaped {}",
+            dest.display(),
+            media.display()
+        );
+        assert!(dest.parent().is_some_and(|p| p.is_dir()));
+
+        // Now point `data_dir/media` at a directory outside data_dir.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let data_dir2 = dir.path().join("data2");
+        std::fs::create_dir_all(&data_dir2).unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir2.join("media")).unwrap();
+        let err = clip_destination(&data_dir2, "game-1", ".mp4").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("media directory contains a symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(!outside.join("clips").exists());
+
+        // A symlinked per-game directory inside `clips` is refused too.
+        let data_dir3 = dir.path().join("data3");
+        let clips_root = data_dir3.join("media").join("clips");
+        std::fs::create_dir_all(&clips_root).unwrap();
+        let escaped = dir.path().join("escaped");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::os::unix::fs::symlink(&escaped, clips_root.join("game-2")).unwrap();
+        let err = clip_destination(&data_dir3, "game-2", ".mp4").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("clip directory contains a symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !escaped.join("game-2").exists() || std::fs::read_dir(&escaped).unwrap().count() == 0
+        );
     }
 }

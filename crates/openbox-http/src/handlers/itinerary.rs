@@ -93,12 +93,29 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
         "/api/v2/itinerary/plan" => {
-            let strategy = payload
-                .get("strategy")
-                .and_then(Value::as_str)
-                .unwrap_or("quick-wins")
-                .trim()
-                .to_owned();
+            // `str(payload.get("strategy") or "quick-wins").strip()`
+            // (`handlers/itinerary.py:32`): an empty string takes the default, while a
+            // non-string is a 400 instead of a silent fallback (RH-112).
+            let strategy = match payload.get("strategy") {
+                None | Some(Value::Null) => "quick-wins".to_owned(),
+                Some(Value::String(text)) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        "quick-wins".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                }
+                Some(other) => {
+                    return Some(api_error_response(
+                        &ApiError::itinerary_invalid_strategy(format!(
+                            "Unsupported strategy '{other}'."
+                        )),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             if !VALID_STRATEGIES.contains(&strategy.as_str()) {
                 return Some(api_error_response(
                     &ApiError::itinerary_invalid_strategy(format!(
@@ -176,6 +193,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 Some(jctx.cancel_flag()),
                                 Some(&mut cb),
                             );
+                            // A cancelled job must not overwrite `state["itinerary"]`
+                            // with a plan built from partial IGDB estimates (RH-113).
+                            if jctx.is_cancelled() {
+                                return Ok(json!({"cancelled": true}));
+                            }
                             let (_, res) = app
                                 .transact_state(|cur| {
                                     let plan = build_itinerary(

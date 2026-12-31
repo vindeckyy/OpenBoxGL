@@ -27,12 +27,17 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
         "/api/v2/arcade/kiosk/pin" => {
-            let supplied = payload
-                .get("pin")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            // `handlers/arcade.py:85-89` looks at the raw value: a non-string PIN is
+            // present (so it conflicts with `clear`) and then must be rejected as text
+            // instead of silently leaving the stored PIN untouched (RH-102).
+            let raw_pin = payload.get("pin");
+            let supplied_present = match raw_pin {
+                None | Some(Value::Null) => false,
+                Some(Value::String(text)) => !text.is_empty(),
+                Some(_) => true,
+            };
             let clear = bool_field(payload, "clear");
-            if supplied.is_some() && clear {
+            if supplied_present && clear {
                 return Some(api_error_response(
                     &ApiError::new(
                         400,
@@ -43,6 +48,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            let supplied = if supplied_present {
+                match raw_pin {
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    Some(_) => {
+                        return Some(api_error_response(
+                            &arcade::invalid_pin_error(),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let new_hash = match supplied {
                 Some(pin) => match arcade::hash_kiosk_pin(pin, None, arcade::PIN_ITERATIONS) {
                     Ok(h) => Some(h),

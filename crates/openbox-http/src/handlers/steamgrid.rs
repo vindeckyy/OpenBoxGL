@@ -22,7 +22,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::handlers::projection::find_game_index_in_state as find_game_index;
-use crate::handlers::shared::{RequestCtx, bool_field, str_field};
+use crate::handlers::shared::{RequestCtx, bool_field, id_list, str_field, with_game_mut};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
 const MATCH_BATCH_LIMIT: usize = 100;
@@ -353,27 +353,29 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     let downloaded =
                         download_sgdb_media(&media_urls, &original, &mroot, replace_existing);
                     let dl_keys: Vec<String> = downloaded.keys().cloned().collect();
-                    let mut game_name = String::new();
-                    app.transact_state(|cur| {
-                        if let Some(gs) = cur.get_mut("games").and_then(Value::as_array_mut)
-                            && let Some(g) = gs.iter_mut().find(|x| {
-                                x.get("game_id").and_then(Value::as_str) == Some(&stable_id)
-                            })
-                            && let Some(m) = g.as_object_mut()
-                        {
-                            apply_to_game(m, &meta, &fields);
-                            for (k, v) in &downloaded {
-                                m.insert(k.clone(), v.clone());
-                            }
-                            game_name = m
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| e.to_string())?;
+                    let (found, game_name) = app
+                        .transact_state(|cur| {
+                            let mut game_name = String::new();
+                            let found = with_game_mut(cur, &stable_id, |m| {
+                                apply_to_game(m, &meta, &fields);
+                                for (k, v) in &downloaded {
+                                    m.insert(k.clone(), v.clone());
+                                }
+                                game_name = m
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                            });
+                            Ok((found, game_name))
+                        })
+                        .map_err(|e| e.to_string())?
+                        .1;
+                    if !found {
+                        // The game was deleted while the artwork downloaded; the job
+                        // applied nothing and must say so (RH-118).
+                        return Err("Game not found.".to_owned());
+                    }
                     app.bump_media_epoch();
                     Ok(json!({"applied": true, "game": game_name, "media": dl_keys}))
                 }) {
@@ -401,16 +403,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if let Err(e) = require_available(&settings) {
                 return Some(api_error_response(&e, ctx.request_id, ctx.instance));
             }
-            let ids: Vec<String> = payload
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .take(MATCH_BATCH_LIMIT)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = id_list(payload, "ids", MATCH_BATCH_LIMIT);
             let media_kinds = media_kinds_from(payload);
             let app = Arc::clone(&ctx.app);
             let job = match ctx
@@ -423,8 +416,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    if !ids.is_empty() {
-                        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                    if let Some(wanted) = ids.as_deref().filter(|v| !v.is_empty()) {
+                        let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
                         games.retain(|g| {
                             g.get("game_id")
                                 .and_then(Value::as_str)

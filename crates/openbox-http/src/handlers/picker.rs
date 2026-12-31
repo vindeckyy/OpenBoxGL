@@ -15,6 +15,30 @@ use crate::handlers::discovery::dna_index_for_search;
 use crate::handlers::shared::RequestCtx;
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
+/// One enumerated string choice (`mood`, `familiarity`, `scope`).
+///
+/// Python runs a present value through `str()` and then validates it, so a
+/// non-string (`{"mood": 123}`, `{"scope": null}`) can never be a valid choice.
+/// Defaulting on the wrong type instead returns 200 for a request Python rejects,
+/// and quietly picks games the caller did not ask for (RH-121).
+fn choice_field(
+    payload: &Map<String, Value>,
+    key: &str,
+    default: &str,
+    valid: &[&str],
+) -> Result<String, ApiError> {
+    let invalid = || ApiError::bad_request(format!("{key} must be one of {valid:?}"));
+    let value = match payload.get(key) {
+        None => default.to_owned(),
+        Some(Value::String(s)) => s.to_lowercase(),
+        Some(_) => return Err(invalid()),
+    };
+    if !valid.contains(&value.as_str()) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
 fn parse_opt_int(val: Option<&Value>, default: i64, err_msg: &str) -> Result<i64, ApiError> {
     match val {
         None | Some(Value::Null) => Ok(default),
@@ -44,33 +68,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
     };
 
-    let mood = payload
-        .get("mood")
-        .and_then(Value::as_str)
-        .unwrap_or("any")
-        .to_lowercase();
-    if !VALID_MOODS.contains(&mood.as_str()) {
-        return Some(api_error_response(
-            &ApiError::bad_request(format!("mood must be one of {VALID_MOODS:?}")),
-            ctx.request_id,
-            ctx.instance,
-        ));
-    }
+    let mood = match choice_field(payload, "mood", "any", VALID_MOODS) {
+        Ok(m) => m,
+        Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
+    };
 
-    let familiarity = payload
-        .get("familiarity")
-        .and_then(Value::as_str)
-        .unwrap_or("any")
-        .to_lowercase();
-    if !VALID_FAMILIARITIES.contains(&familiarity.as_str()) {
-        return Some(api_error_response(
-            &ApiError::bad_request(format!(
-                "familiarity must be one of {VALID_FAMILIARITIES:?}"
-            )),
-            ctx.request_id,
-            ctx.instance,
-        ));
-    }
+    let familiarity = match choice_field(payload, "familiarity", "any", VALID_FAMILIARITIES) {
+        Ok(f) => f,
+        Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
+    };
 
     let players = match parse_opt_int(payload.get("players"), 1, "players must be an integer") {
         Ok(p) if (1..=8).contains(&p) => p,
@@ -84,18 +90,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
     };
 
-    let scope = payload
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("all")
-        .to_lowercase();
-    if !VALID_SCOPES.contains(&scope.as_str()) {
-        return Some(api_error_response(
-            &ApiError::bad_request(format!("scope must be one of {VALID_SCOPES:?}")),
-            ctx.request_id,
-            ctx.instance,
-        ));
-    }
+    let scope = match choice_field(payload, "scope", "all", VALID_SCOPES) {
+        Ok(s) => s,
+        Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
+    };
     let scope_name = payload
         .get("scope_name")
         .and_then(Value::as_str)

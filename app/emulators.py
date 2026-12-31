@@ -3,6 +3,7 @@
 import shlex
 import shutil
 import subprocess
+import threading
 
 from pkg.parity.parity_emulator_defs import EMULATORS, PLATFORM_EMULATORS
 from pkg.parity.parity_gamescope import scrubbed_env
@@ -48,6 +49,17 @@ def recommendations_for_platform(platform):
     return recommend_emulators(platform)
 
 
+def _spawn_reaped(argv, **kwargs):
+    """Start the emulator and reap it on a daemon thread.
+
+    Dropping the ``Popen`` handle left a finished emulator as a zombie until some
+    later ``Popen`` cleaned it up (RH-133).
+    """
+    proc = subprocess.Popen(argv, **kwargs)
+    threading.Thread(target=proc.wait, name="openbox-reap-emulator", daemon=True).start()
+    return proc
+
+
 def launch_emulator(app_id, which=shutil.which):
     if app_id not in EMULATORS:
         raise ValueError("Unknown emulator.")
@@ -58,10 +70,10 @@ def launch_emulator(app_id, which=shutil.which):
     # OPENBOX_TOKEN or provider credentials from the launcher.
     env = scrubbed_env()
     if native:
-        subprocess.Popen([native], env=env, **launch_kwargs())
+        _spawn_reaped([native], env=env, **launch_kwargs())
         return {"mode": "native", "command": native}
     if flatpak and flatpak_app_installed(app_id, flatpak=flatpak):
-        subprocess.Popen([flatpak, "run", app_id], env=env, **launch_kwargs())
+        _spawn_reaped([flatpak, "run", app_id], env=env, **launch_kwargs())
         return {"mode": "flatpak", "command": f"flatpak run {app_id}"}
     raise FileNotFoundError(f"{emulator['name']} is not installed.")
 

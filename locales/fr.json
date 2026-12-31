@@ -1662,7 +1662,10 @@
     "issue_missing_file": "Fichier d'illustration manquant",
     "issue_low_res": "Faible résolution",
     "issue_wrong_aspect": "Mauvais rapport d'aspect",
-    "issue_duplicate": "Illustration en double"
+    "issue_duplicate": "Illustration en double",
+    "interrupted": "La tâche de jaquettes a été interrompue.",
+    "partial": "La correction des jaquettes s’est terminée partiellement : {count} appliquées.",
+    "partial_one": "La correction des jaquettes s’est terminée partiellement : {count} appliquée."
   },
   "repair": {
     "title": "Réparer les fichiers manquants",
@@ -1947,7 +1950,10 @@
       "access_removed": "Accès au dossier retiré",
       "core_set": "Ce jeu utilise maintenant {core}.",
       "core_default": "Ce jeu utilise de nouveau le cœur par défaut.",
-      "resume_slot_saved": "Emplacement de sauvegarde enregistré"
+      "resume_slot_saved": "Emplacement de sauvegarde enregistré",
+      "emulator_installed": "{app} est installé.",
+      "emulator_install_failed": "{app} n’a pas pu être installé.",
+      "emulator_install_timeout": "{app} est toujours en cours d’installation. Suivez la progression dans les profils d’émulateur."
     },
     "metadata": {
       "decision_saved": "Décision enregistrée",

@@ -1,7 +1,7 @@
 import { $, escapeHtml, motionMs } from './util.js';
 import { AppState, api, ensureProfiles, filteredGames, nativePickFile, showToast, raiseToasts } from './state.js';
 import { t } from './i18n.js';
-import { closeBigBoxMenu } from './bigbox.js';
+import { closeBigBoxMenu, closeBigBoxPause } from './bigbox.js';
 import { renderGrid, renderDetails } from './library.js';
 import { resetReaderFrame } from './reader.js';
 
@@ -549,7 +549,7 @@ document.addEventListener('mousedown', event => {
   }
   [
     [$('bigBoxMenu'), '.bigbox-menu-panel', closeBigBoxMenu],
-    [$('bigBoxPause'), '.bigbox-pause-panel', () => { $('bigBoxPause').hidden = true; }],
+    [$('bigBoxPause'), '.bigbox-pause-panel', closeBigBoxPause],
   ].forEach(([overlay, panelSelector, close]) => {
     if (!overlay || overlay.hidden) return;
     if (event.target.closest(panelSelector)) return;

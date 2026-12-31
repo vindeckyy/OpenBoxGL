@@ -22,6 +22,7 @@ from pkg.parity.parity_library_sync import (
     SyncValidationError,
     _common_base,
     _merge_catalogs,
+    _merge_remote_heads,
     apply_sync,
     bootstrap_local_catalog,
     build_catalog,
@@ -778,6 +779,38 @@ class LibrarySyncTests(unittest.TestCase):
             {"game:g1": {"name": "local"}},
         )
         self.assertEqual(merged["name"], "local")
+        self.assertEqual(conflicts, [])
+
+    def test_a_criss_cross_base_raises_one_conflict_row_per_field(self):
+        """PP-146: the uncertain field was emitted twice, once by each merge pass."""
+        base = {"__sync_ambiguous_bases__": [{"genre": "RPG"}, {"genre": "Action"}]}
+        merged, conflicts = _merge_catalogs(
+            "game:g1", {"genre": "RPG", "name": "Game"}, {"genre": "Action", "name": "Game"}, base,
+        )
+        self.assertEqual(
+            [row["field"] for row in conflicts], ["genre"],
+            f"expected exactly one genre row, got {[(r['field'], r.get('base')) for r in conflicts]}",
+        )
+        self.assertEqual(conflicts[0]["base"], ["RPG", "Action"])
+        self.assertEqual(merged["name"], "Game")
+
+    def test_two_of_three_heads_making_the_same_edit_is_not_a_conflict(self):
+        """PP-146: `len(changed) == 2` was read as a three-way disagreement."""
+        events = {
+            "root": {"event_id": "root", "catalog": {"genre": "RPG", "name": "G"}, "parents": []},
+            "h1": {"event_id": "h1", "catalog": {"genre": "FPS", "name": "G"}, "parents": ["root"]},
+            "h2": {"event_id": "h2", "catalog": {"genre": "FPS", "name": "G"}, "parents": ["root"]},
+            "h3": {"event_id": "h3", "catalog": {"genre": "RPG", "name": "G"}, "parents": ["root"]},
+        }
+        merged, conflicts = _merge_remote_heads("game:g1", ["h1", "h2", "h3"], events)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(merged["genre"], "FPS")
+
+    def test_a_head_the_event_map_does_not_hold_is_not_a_KeyError(self):
+        """PP-146: `events[head_id]` on a compacted journal raised KeyError."""
+        events = {"h1": {"event_id": "h1", "catalog": {"genre": "FPS"}, "parents": []}}
+        merged, conflicts = _merge_remote_heads("game:g1", ["h1", "missing"], events)
+        self.assertEqual(merged["genre"], "FPS")
         self.assertEqual(conflicts, [])
 
     def test_apply_guards_and_divergent_delete_resolution(self):

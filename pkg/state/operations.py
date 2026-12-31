@@ -311,6 +311,7 @@ class OperationService:
             if not isinstance(entry, dict) or not entry.get("job_id"):
                 continue
             operations.append(entry)
+        interrupted = False
         with self._lock:
             self._operations.clear()
             self._order.clear()
@@ -323,10 +324,16 @@ class OperationService:
                     entry["updated_at"] = _now()
                     if not entry.get("finished_at"):
                         entry["finished_at"] = entry["updated_at"]
+                    interrupted = True
                 snapshot = self._snapshot(entry)
                 self._operations[job_id] = snapshot
                 self._order.append(job_id)
             self._order.sort(key=lambda item: self._operations[item]["updated_at"], reverse=True)
+        if interrupted:
+            # Persist the transition once. Leaving it only in memory makes every
+            # restart re-derive "interrupted" from the same on-disk "running"
+            # record and overwrite `finished_at` again.
+            self.persist()
 
     def _prune_locked(self) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
@@ -349,6 +356,9 @@ class OperationService:
         self._order = kept[:MAX_OPERATIONS]
 
     def persist(self) -> bool:
+        # Hold the lock across "snapshot + write". Writing outside it lets two
+        # callers reorder an older snapshot on top of a newer one, so a finished
+        # job comes back as `interrupted` after a restart.
         with self._lock:
             self._prune_locked()
             payload = {
@@ -356,12 +366,12 @@ class OperationService:
                 "operations": [self._operations[job_id] for job_id in self._order if job_id in self._operations],
             }
             data = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        try:
-            atomic_write_text(self._path, data, mode=0o600)
-            return True
-        except OSError:
-            LOGGER.exception("Failed to persist operations store")
-            return False
+            try:
+                atomic_write_text(self._path, data, mode=0o600)
+                return True
+            except OSError:
+                LOGGER.exception("Failed to persist operations store")
+                return False
 
     def _should_persist_progress(self, job_id: str, *, phase_changed: bool) -> bool:
         if phase_changed:

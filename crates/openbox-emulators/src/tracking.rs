@@ -4,13 +4,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openbox_platform::{
     ProcessIdentity, expand_user, find_identities_by_name, find_identities_in_folder,
-    process_identity, process_identity_alive, resolve_non_strict, which,
+    find_pids_by_name, process_identity, process_identity_alive, resolve_non_strict,
+    spawn_detached_pid, terminate_process, which,
 };
 use openbox_runtime::SessionExitOutcome;
 use parking_lot::{Condvar, Mutex};
@@ -40,6 +41,10 @@ const KNOWN_OPENERS: &[&str] = &[
 ];
 
 const DETACHED_STORE_CLIENTS: &[&str] = &["steam", "steam.exe", "heroic", "heroic.exe", "lutris"];
+
+/// Wrappers a launch is prefixed with (`wrap_launch_command` adds MangoHud inside
+/// Gamescope). They are peeled off before the real executable is inspected.
+const LAUNCH_WRAPPERS: &[&str] = &["mangohud", "gamemoderun"];
 
 const DETACHED_STORE_FLATPAKS: &[&str] = &[
     "com.valvesoftware.Steam",
@@ -274,23 +279,52 @@ pub fn resolve_mode(game: &Value, settings: &Value) -> TrackingConfig {
     }
 }
 
-/// Unwrap outer `gamescope ... -- <inner...>` wrappers when inspecting the launched command.
-pub fn effective_command(args: &[String]) -> &[String] {
-    let Some(first) = args.first() else {
-        return args;
-    };
-    let exe = Path::new(first)
+fn executable_name(arg: &str) -> String {
+    Path::new(arg)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase();
-    if exe == "gamescope"
-        && let Some(sep) = args.iter().position(|a| a == "--")
-        && sep + 1 < args.len()
-    {
-        return &args[sep + 1..];
+        .to_ascii_lowercase()
+}
+
+/// Unwrap outer `gamescope ... --` and `mangohud` / `gamemoderun` wrappers when
+/// inspecting the launched command.
+///
+/// With MangoHud on, `wrap_launch_command` produces
+/// `gamescope … -- mangohud steam …`. Stripping only the Gamescope layer left
+/// `mangohud` as the executable, so `is_opener_or_detached_launch` no longer
+/// recognized Steam/Heroic/Lutris/`xdg-open` and the session was tracked against
+/// the short-lived wrapper instead of the game (RH-132).
+pub fn effective_command(args: &[String]) -> &[String] {
+    let mut rest = args;
+    loop {
+        let Some(first) = rest.first() else {
+            return rest;
+        };
+        let exe = executable_name(first);
+        if exe == "gamescope" {
+            match rest.iter().position(|a| a == "--") {
+                Some(sep) if sep + 1 < rest.len() => {
+                    rest = &rest[sep + 1..];
+                    continue;
+                }
+                _ => return rest,
+            }
+        }
+        if LAUNCH_WRAPPERS.contains(&exe.as_str()) {
+            // Drop the wrapper and its own flags (`mangohud --dlsym cmd`).
+            let mut next = &rest[1..];
+            while next.first().is_some_and(|a| a.starts_with('-')) {
+                next = &next[1..];
+            }
+            if next.is_empty() {
+                return rest;
+            }
+            rest = next;
+            continue;
+        }
+        return rest;
     }
-    args
 }
 
 /// True when `args` invokes a known URI opener (`xdg-open`, `open`, `cmd /c start`,
@@ -537,6 +571,32 @@ pub fn classify_exit_status(status: ExitStatus) -> SessionExitOutcome {
     SessionExitOutcome::ambiguous("Child exited without a reported exit code or signal.")
 }
 
+/// How long a supervisor waits for its own child to exit after a shutdown signal.
+const SHUTDOWN_REAP_GRACE: Duration = Duration::from_secs(2);
+
+/// Reap `child` on shutdown instead of returning with the handle still open.
+///
+/// Dropping a `std::process::Child` never reaps on Unix, so leaving on
+/// `control.is_shutdown()` without waiting left a zombie for the remaining life of
+/// the launcher (RH-134). `reap_sessions_for_shutdown` has already sent SIGTERM
+/// (and escalates to SIGKILL), so this only waits out a short grace.
+fn reap_child_after_shutdown(child: &mut Child) {
+    let deadline = Instant::now() + SHUTDOWN_REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 /// Supervise `child` according to `baseline` until the real game session closes,
 /// times out, becomes ambiguous, or server shutdown interrupts tracking.
 pub fn wait_for_session_exit(
@@ -562,16 +622,34 @@ pub fn wait_for_session_exit(
             if !initial_delay.is_zero() {
                 let _ = control.sleep_interruptible(initial_delay);
             }
-            let outcome = match child.wait() {
-                Ok(status) => classify_exit_status(status),
-                Err(err) => SessionExitOutcome::ambiguous(format!(
-                    "Failed waiting for child process: {err}"
-                )),
-            };
-            if control.is_shutdown() {
-                SessionExitOutcome::shutdown("Session ended during server shutdown.")
-            } else {
-                outcome
+            // Blocking `child.wait()` ignored shutdown: a child that resisted
+            // SIGTERM, or was detached from the signalled process group, held the
+            // supervisor thread past the shutdown deadline. Poll it instead and
+            // reap before returning (RH-134).
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return if control.is_shutdown() {
+                            SessionExitOutcome::shutdown("Session ended during server shutdown.")
+                        } else {
+                            classify_exit_status(status)
+                        };
+                    }
+                    Ok(None) => {
+                        if control.is_shutdown() {
+                            reap_child_after_shutdown(child);
+                            return SessionExitOutcome::shutdown(
+                                "Session ended during server shutdown.",
+                            );
+                        }
+                        let _ = control.sleep_interruptible(poll_interval);
+                    }
+                    Err(err) => {
+                        return SessionExitOutcome::ambiguous(format!(
+                            "Failed waiting for child process: {err}"
+                        ));
+                    }
+                }
             }
         }
         EffectiveTrackingMode::OriginalProcess => {
@@ -589,6 +667,9 @@ pub fn wait_for_session_exit(
                     }
                     Ok(None) => {
                         if control.is_shutdown() {
+                            // Reap the child the shutdown signal just asked to exit;
+                            // returning here used to leave it unreaped (RH-134).
+                            reap_child_after_shutdown(child);
                             return SessionExitOutcome::shutdown(
                                 "Session ended during server shutdown.",
                             );
@@ -842,18 +923,24 @@ pub fn close_store_client(game: &Value, settings: &Value) {
         return;
     };
     if let Some(bin) = which(binary) {
-        let _ = Command::new(bin)
-            .arg("-shutdown")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        if binary == "steam" {
+            // Steam CLI is the only store client that understands `-shutdown`.
+            // Heroic and Lutris have no such flag: passing it made them treat the
+            // argument as a new launch instead of closing (RH-133).
+            let mut cmd = Command::new(bin);
+            cmd.arg("-shutdown");
+            // Reaped by a helper thread, so the launcher keeps no zombie (RH-133).
+            let _ = spawn_detached_pid(cmd);
+        } else {
+            // Their supported way to quit is a graceful signal, the same one the
+            // session path uses for a user-requested close.
+            for pid in find_pids_by_name(binary) {
+                let _ = terminate_process(pid, false);
+            }
+        }
     } else if let Some(fp) = which("flatpak") {
-        let _ = Command::new(fp)
-            .args(["kill", flatpak_id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new(fp);
+        cmd.args(["kill", flatpak_id]);
+        let _ = spawn_detached_pid(cmd);
     }
 }

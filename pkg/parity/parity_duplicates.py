@@ -16,6 +16,8 @@ mechanism: no merge silently drops a record.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import re
 from typing import Any
@@ -255,7 +257,14 @@ def find_duplicates(
         "count": len(groups),
         "truncated": truncated
         or any(len(entries) > MAX_GROUP_GAMES for _key, entries in identity_groups)
-        or any(len(bucket) > MAX_GROUP_GAMES for _kind, bucket in buckets),
+        # `bucket` maps every distinct path/title in the whole library to its
+        # entries, so `len(bucket)` is the library size: it reported truncation
+        # for every library over MAX_GROUP_GAMES games, duplicates or not.
+        or any(
+            len(entries) > MAX_GROUP_GAMES
+            for _kind, bucket in buckets
+            for entries in bucket.values()
+        ),
     }
 
 
@@ -292,13 +301,22 @@ def _union_list(values: Iterable[Iterable[Any]]) -> list[Any]:
             continue
         for item in group:
             if isinstance(item, dict):
-                key = "|".join(sorted(str(item.get(key, "")) for key in ("path", "name", "id", "url")))
+                # Canonical JSON of the whole entry. The old field join compared
+                # *sorted values*, so `{"name": "A"}` collided with
+                # `{"path": "A"}`, and an entry identified only by `command`
+                # collapsed to the same "|||" key as every other such entry.
+                try:
+                    key = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
+                except (TypeError, ValueError):
+                    key = repr(item)
             else:
-                key = str(item)
+                key = f"{type(item).__name__}:{item}"
             if key in seen:
                 continue
             seen.add(key)
-            merged.append(item)
+            # Copied, not aliased: the primary's list and the trash entry used to
+            # share one dict, so undoing a merge edited the merged record too.
+            merged.append(copy.deepcopy(item))
             if len(merged) >= MAX_LIST_ITEMS:
                 return merged
     return merged
@@ -326,12 +344,18 @@ def merge_plan(state: dict[str, Any], indexes: Iterable[int]) -> dict[str, Any]:
         raise ValueError("A merge needs at least two records.")
     session_counts = _sessions_by_game(state)
     rows = [game_row(index, games[index], session_counts) for index in unique if isinstance(games[index], dict)]
+    # Count the *valid* records: a group whose other members are not objects used
+    # to pass with a single real row, and then crashed on the missing one.
+    if len(rows) < 2:
+        raise ValueError("A merge needs two valid records.")
     primary_row = primary_choice(rows)
     if primary_row is None:
         raise ValueError("A merge needs two valid records.")
     primary_index = int(primary_row["id"])
     primary = games[primary_index]
-    duplicates = [index for index in unique if index != primary_index]
+    # Only the surviving rows can be absorbed; an index whose record is not an
+    # object is neither the primary nor a duplicate.
+    duplicates = [int(row["id"]) for row in rows if int(row["id"]) != primary_index]
     changes: dict[str, Any] = {}
     for field in MEDIA_UNION_FIELDS:
         current = str(primary.get(field) or "").strip()
@@ -424,7 +448,7 @@ def apply_merge(
             if isinstance(entry, dict):
                 trashed.append(entry)
         member_keys = {str(game.get("game_id") or ""), str(game.get("id") or "")} - {""}
-        for playlist in state.get("playlists", []):
+        for playlist in state.get("playlists") or []:
             if not isinstance(playlist, dict) or playlist.get("type") != "manual":
                 continue
             members = playlist.get("members")
@@ -434,7 +458,12 @@ def apply_merge(
                 )
         state["games"].pop(index)
     if trashed:
-        trash = state.setdefault("trash", [])
+        # `setdefault` returns the existing None, so a state with `"trash": null`
+        # crashed on `None.extend`.
+        trash = state.get("trash")
+        if not isinstance(trash, list):
+            trash = []
+            state["trash"] = trash
         trash.extend(trashed)
         state["trash"] = prune_trash(trash)
     return {

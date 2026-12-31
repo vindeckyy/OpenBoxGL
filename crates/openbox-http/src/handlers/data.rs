@@ -1,7 +1,7 @@
 //! Saves, save tools, documents (frameable), platform videos, netplay lobby, highscores table,
 //! and Steam store URI action handlers (`handlers/data.py`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -23,7 +23,6 @@ use openbox_sync::saves::{
     expand_user_path, extra_save_candidates, inspect_save_backup, list_backup_metadata,
     preview_restore, restore_saves, scan_all_saves,
 };
-use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -40,8 +39,6 @@ const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".ogv", ".ogg", ".mkv"];
 const AUDIO_EXTS: &[&str] = &[
     ".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac",
 ];
-static GAMEYFIN_INSTALLS: LazyLock<Mutex<HashMap<String, Value>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static HS_SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
 
 fn save_management_enabled(state: &Value) -> bool {
@@ -779,10 +776,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ));
                 }
             };
-            let job = GAMEYFIN_INSTALLS
-                .lock()
-                .get(&format!("gameyfin:{gid}"))
-                .cloned()
+            let job = ctx
+                .app
+                .install_status(&format!("gameyfin:{gid}"))
                 .unwrap_or_else(|| json!({"state": "idle"}));
             Some(json_response(StatusCode::OK, &job, ctx.instance))
         }
@@ -1060,6 +1056,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         StatusCode::CONFLICT,
                         &json!({
                             "error": "Restoring this backup would overwrite local save files.",
+                            "code": "SAVE_RESTORE_CONFLICT",
+                            "request_id": ctx.request_id,
                             "preview": preview,
                         }),
                         ctx.instance,
@@ -1592,24 +1590,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             let library_id = payload.get("library_id").cloned();
             let job_key = format!("gameyfin:{gid}");
+            if !ctx
+                .app
+                .begin_install(&job_key, json!({"state": "installing", "gameyfin_id": gid}))
             {
-                let mut map = GAMEYFIN_INSTALLS.lock();
-                if map
-                    .get(&job_key)
-                    .and_then(|j| j.get("state"))
-                    .and_then(Value::as_str)
-                    == Some("installing")
-                {
-                    return Some(json_response(
-                        StatusCode::OK,
-                        &json!({"state": "installing", "gameyfin_id": gid}),
-                        ctx.instance,
-                    ));
-                }
-                map.insert(
-                    job_key.clone(),
-                    json!({"state": "installing", "gameyfin_id": gid}),
-                );
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({"state": "installing", "gameyfin_id": gid}),
+                    ctx.instance,
+                ));
             }
             let app = Arc::clone(&ctx.app);
             let gid_c = gid.clone();
@@ -1669,12 +1658,15 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             json!({"state": "error", "gameyfin_id": gid_c, "error": err})
                         }
                     };
-                    GAMEYFIN_INSTALLS.lock().insert(jkey_c.clone(), res.clone());
+                    app.finish_install(&jkey_c, res.clone());
                     Ok(res)
                 },
             ) {
                 Ok(j) => j,
                 Err(e) => {
+                    // Release the claimed slot: leaving it at `installing` made every
+                    // later retry answer 200 `installing` without ever running (RH-98).
+                    ctx.app.cancel_install(&job_key);
                     return Some(api_error_response(
                         &ApiError::job_state_conflict(e),
                         ctx.request_id,

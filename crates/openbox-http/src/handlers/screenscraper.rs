@@ -18,7 +18,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::projection::find_game_index_in_state as find_game_index;
-use crate::handlers::shared::{RequestCtx, bool_field, str_field};
+use crate::handlers::shared::{RequestCtx, bool_field, id_list, str_field};
 use crate::middleware::{api_error_response, json_response};
 
 const MATCH_BATCH_LIMIT: usize = 100;
@@ -196,16 +196,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         "/api/v2/screenscraper/match" => {
-            let ids: Vec<String> = payload
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .take(MATCH_BATCH_LIMIT)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = id_list(payload, "ids", MATCH_BATCH_LIMIT);
             let apply_confident = bool_field(payload, "apply_confident");
             let app = Arc::clone(&ctx.app);
             let job =
@@ -219,8 +210,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             .and_then(Value::as_array)
                             .cloned()
                             .unwrap_or_default();
-                        if !ids.is_empty() {
-                            let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        if let Some(wanted) = ids.as_deref().filter(|v| !v.is_empty()) {
+                            let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
                             games.retain(|g| {
                                 g.get("game_id")
                                     .and_then(Value::as_str)
@@ -531,28 +522,37 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 downloaded.insert(kind, Value::String(p));
                             }
                         }
-                        let mut game_name = String::new();
                         let dl_keys: Vec<String> = downloaded.keys().cloned().collect();
-                        app.transact_state(|cur| {
-                            if let Some(gs) = cur.get_mut("games").and_then(Value::as_array_mut)
-                                && let Some(g) = gs.iter_mut().find(|x| {
-                                    x.get("game_id").and_then(Value::as_str) == Some(&stable_id)
-                                })
-                                && let Some(m) = g.as_object_mut()
-                            {
-                                apply_to_game(m, &meta, &fields);
-                                for (k, v) in &downloaded {
-                                    m.insert(k.clone(), v.clone());
+                        let (found, game_name) = app
+                            .transact_state(|cur| {
+                                let mut found = false;
+                                let mut game_name = String::new();
+                                if let Some(gs) = cur.get_mut("games").and_then(Value::as_array_mut)
+                                    && let Some(g) = gs.iter_mut().find(|x| {
+                                        x.get("game_id").and_then(Value::as_str) == Some(&stable_id)
+                                    })
+                                    && let Some(m) = g.as_object_mut()
+                                {
+                                    found = true;
+                                    apply_to_game(m, &meta, &fields);
+                                    for (k, v) in &downloaded {
+                                        m.insert(k.clone(), v.clone());
+                                    }
+                                    game_name = m
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
                                 }
-                                game_name = m
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                            }
-                            Ok(())
-                        })
-                        .map_err(|e| e.to_string())?;
+                                Ok((found, game_name))
+                            })
+                            .map_err(|e| e.to_string())?
+                            .1;
+                        if !found {
+                            // The game was deleted while the media downloaded; the job
+                            // applied nothing and must say so (RH-118).
+                            return Err("Game not found.".to_owned());
+                        }
                         Ok(json!({"applied": true, "game": game_name, "media": dl_keys}))
                     }) {
                     Ok(j) => j,

@@ -1124,6 +1124,9 @@ class CoreChoiceTests(unittest.TestCase):
     def test_only_a_plain_core_file_name_is_accepted(self):
         self.assertTrue(self.defs.valid_core_name("bsnes_libretro.so"))
         self.assertTrue(self.defs.valid_core_name("bsnes_libretro.dylib"))
+        # Windows RetroArch cores are `.dll`; Rust `defs.rs` accepts them, so the
+        # Python backend must not silently drop a core override chosen there.
+        self.assertTrue(self.defs.valid_core_name("snes9x_libretro.dll"))
         for bad in ("", "../x_libretro.so", "a/b_libretro.so", "snes9x.so", "x_libretro.so; rm"):
             with self.subTest(bad=bad):
                 self.assertFalse(self.defs.valid_core_name(bad))

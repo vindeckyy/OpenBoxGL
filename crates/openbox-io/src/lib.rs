@@ -19,8 +19,9 @@ pub use env_config::{
     github_token_from_env, load_dotenv, parse_env_line, retroachievements_from_env,
 };
 pub use fs::{
-    CHUNK_SIZE, DEFAULT_MAX_DOWNLOAD, DownloadOptions, MAX_RESPONSE_BYTES, atomic_copy_stream,
-    atomic_write_bytes, atomic_write_text, download_file, fsync_directory, set_mode,
+    BoundedBodyError, CHUNK_SIZE, DEFAULT_MAX_DOWNLOAD, DownloadOptions, MAX_RESPONSE_BYTES,
+    atomic_copy_stream, atomic_write_bytes, atomic_write_text, download_file, fsync_directory,
+    read_bounded_body, set_mode,
 };
 pub use logging::{
     LOG_FILE, append_diagnostic_line, diagnostic_log_path, read_diagnostic_log, redact_log_text,

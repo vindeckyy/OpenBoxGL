@@ -475,6 +475,27 @@ class HouseholdRecordTests(unittest.TestCase):
         with self.assertRaises(SyncValidationError):
             validate_record_set((root for _ in range(MAX_RECORDS + 1)))
 
+    def test_a_long_record_chain_does_not_recurse(self):
+        """RC-22: the DAG walk was recursive and MAX_RECORDS allows 10,000 links."""
+        records = []
+        parents = []
+        for sequence in range(1, 501):
+            record = make_record(
+                kind="member", device_id="a", sequence=sequence, sync_key="member:m1",
+                payload={"member_id": "m1", "display_name": f"M{sequence}", "avatar_color": "blue"},
+                parents=parents, created_at="2026-01-01T00:00:00+00:00",
+            )
+            records.append(record)
+            parents = [record["event_id"]]
+
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(120)
+        try:
+            # A recursive walk blows the stack here; an explicit stack does not.
+            self.assertEqual(len(validate_record_set(records)), 500)
+        finally:
+            sys.setrecursionlimit(limit)
+
     def test_latest_helpers_are_deterministic_and_detached(self):
         first = make_member_record("m1", "A", device_id="a", created_at="2026-01-01T00:00:00+00:00")
         second = make_member_record("m1", "B", device_id="b", created_at="2026-01-02T00:00:00+00:00")

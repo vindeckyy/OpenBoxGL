@@ -1662,7 +1662,10 @@
     "issue_missing_file": "Falta el archivo de imagen",
     "issue_low_res": "Resolución baja",
     "issue_wrong_aspect": "Relación de aspecto incorrecta",
-    "issue_duplicate": "Carátula duplicada"
+    "issue_duplicate": "Carátula duplicada",
+    "interrupted": "La tarea de carátulas se ha interrumpido.",
+    "partial": "La corrección de carátulas terminó parcialmente: {count} aplicadas.",
+    "partial_one": "La corrección de carátulas terminó parcialmente: {count} aplicada."
   },
   "repair": {
     "title": "Reparar archivos faltantes",
@@ -1947,7 +1950,10 @@
       "access_removed": "Acceso a la carpeta quitado",
       "core_set": "Este juego ahora usa {core}.",
       "core_default": "Este juego vuelve a usar el núcleo predeterminado.",
-      "resume_slot_saved": "Ranura de estado guardada"
+      "resume_slot_saved": "Ranura de estado guardada",
+      "emulator_installed": "{app} se ha instalado.",
+      "emulator_install_failed": "No se ha podido instalar {app}.",
+      "emulator_install_timeout": "{app} sigue instalándose. Consulta el progreso en Perfiles de emuladores."
     },
     "metadata": {
       "decision_saved": "Decisión guardada",

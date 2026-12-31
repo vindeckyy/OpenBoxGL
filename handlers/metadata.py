@@ -129,7 +129,7 @@ class MetadataHandlers:
 
     @route("POST", "/api/metadata/sync")
     def _api_post_api_metadata_sync(self, payload):
-        self.sync_metadata()
+        self.sync_metadata(payload)
 
     @route("POST", "/api/metadata/apply")
     def _api_post_api_metadata_apply(self, payload):
@@ -506,7 +506,11 @@ class MetadataHandlers:
         transact_state(mutate)
         self.send_json(200, {"ok": True})
 
-    def sync_metadata(self):
+    def sync_metadata(self, payload=None):
+        # ``reset_checksum`` is the opt-in recovery path for a recorded
+        # trust-on-first-use digest that no longer matches a rebuilt database;
+        # without it every later sync failed forever.
+        reset_checksum = (payload or {}).get("reset_checksum") is True
         with PROCESS_LOCK:
             if METADATA_JOB.get("state") == "downloading":
                 self.send_json(200, METADATA_JOB)
@@ -524,7 +528,7 @@ class MetadataHandlers:
 
         def worker():
             try:
-                sync_database(METADATA_DATABASE, progress=progress)
+                sync_database(METADATA_DATABASE, progress=progress, reset_checksum=reset_checksum)
                 job = {"state":"done", "phase":"done"}
             except (OSError, ValueError, zipfile.BadZipFile, sqlite3.Error) as error:
                 job = {"state":"error", "error":str(error)}

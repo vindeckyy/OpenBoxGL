@@ -298,6 +298,45 @@ def test_macos_save_discovery_uses_only_documented_folders():
     assert dispatched == [str(ppsspp)]
 
 
+def test_backup_hashes_the_bytes_it_archives():
+    """PC-67: one pass per save file, so the manifest hash matches the member.
+
+    The hash used to come from a separate earlier read of the path; an emulator
+    flushing its save between the two passes produced an archive whose recorded
+    checksum described a different file state than the bytes it stored.
+    """
+    import hashlib
+    from unittest import mock
+
+    import saves
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        save_dir = root / "saves"
+        save_dir.mkdir()
+        save_file = save_dir / "slot1.sav"
+        save_file.write_text("before", encoding="utf-8")
+        game = {"name": "Hash Game", "path": "/games/hash", "save_paths": [str(save_dir)]}
+        real_open = saves.os.open
+        opened = []
+
+        def counting_open(path, flags, *args, **kwargs):
+            opened.append(os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(saves.os, "open", counting_open):
+            archive = backup_saves(game, root / "backups")
+        self_opens = [path for path in opened if path == str(save_file)]
+        assert self_opens == [str(save_file)], f"the save file must be read once, saw {self_opens}"
+        with zipfile.ZipFile(archive) as package:
+            manifest = json.loads(package.read("manifest.json"))
+            entry = manifest["entries"][0]
+            archived = package.read(entry["archive"])
+        assert entry["sha256"] == hashlib.sha256(archived).hexdigest()
+        assert entry["size"] == len(archived)
+
+
 if __name__ == "__main__":
     test()
+    test_backup_hashes_the_bytes_it_archives()
     test_macos_save_discovery_uses_only_documented_folders()

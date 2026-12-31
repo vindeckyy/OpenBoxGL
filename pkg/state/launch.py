@@ -46,6 +46,9 @@ from saves import backup_saves
 
 LOGGER = logging.getLogger("openbox")
 
+#: How long a session restart waits for a backup-on-close to release the game.
+RESTART_SAVE_OP_GRACE_SECONDS = 60.0
+
 _OBS_REPLAY_LOCK = threading.RLock()
 _OBS_REPLAY_SESSIONS = 0
 _OBS_REPLAY_OWNED = False
@@ -1354,6 +1357,10 @@ def finish_session(launch_id, game_index, started, process, lease):
                 "timed_out": bool(settled_timed_out_early),
                 "outcome": outcome_kind,
                 "game_id": str((game or {}).get("game_id") or identity.get("stable_game_id") or ""),
+                # A session that ended while recaps were off must stay
+                # un-recap-able after a restart, when the in-memory suppression set
+                # is gone and the recap route falls back to this row (RH-124).
+                "recap_suppressed": not settings.get("session_recap_enabled", True),
             }
             if settings.get("track_session_history", True):
                 history = state.setdefault("history", [])
@@ -1460,7 +1467,25 @@ def finish_session(launch_id, game_index, started, process, lease):
         target = res_game(state, identity, fallback_index=game_index)
         if target is not None:
             index = state["games"].index(target)
+            stable_id = str(target.get("game_id") or "")
+            # A backup-on-close job may still hold this game's save reservation, and
+            # start_game refuses while one runs (SAVE_OPERATION_IN_PROGRESS). Waiting
+            # keeps a restart working; the old silent except turned the conflict into
+            # a no-op (RH-135).
             try:
-                start_fn(index, stable_game_id=target.get("game_id", ""))
-            except (OSError, ValueError, IndexError):
+                from pkg.state.registry import active_save_op
+
+                deadline = time.monotonic() + RESTART_SAVE_OP_GRACE_SECONDS
+                while active_save_op(stable_id) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            except (ImportError, OSError, ValueError):
                 pass
+            try:
+                start_fn(index, stable_game_id=stable_id)
+            except (OSError, ValueError, IndexError) as error:
+                LOGGER.warning(
+                    "Session restart for %s after %s did not start: %s",
+                    stable_id,
+                    launch_id,
+                    error,
+                )

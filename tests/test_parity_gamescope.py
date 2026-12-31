@@ -93,6 +93,67 @@ class UrlAndBrowserTests(unittest.TestCase):
     def test_resolve_app_window_browser_none(self):
         self.assertIsNone(resolve_app_window_browser(which=lambda name: None))
 
+    def test_an_injected_finder_does_not_hide_platform_browser_paths(self):
+        """`browser_application_commands()` carries the macOS/Windows absolute paths."""
+        absolute = "/opt/host/Google Chrome"
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands", return_value=[absolute, "firefox"]
+        ), mock.patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(resolve_kiosk_browser(which=lambda name: None), [absolute])
+        # Firefox stays out of the kiosk list even when it is the only install.
+        with mock.patch.object(
+            parity_gamescope, "browser_application_commands", return_value=["firefox"]
+        ), mock.patch.object(parity_gamescope, "IS_LINUX", False):
+            self.assertIsNone(resolve_kiosk_browser(which=lambda name: None))
+
+    def test_app_window_retries_the_platform_list_before_firefox(self):
+        """Rust `resolve_app_window_browser` retries the platform list; Python must too."""
+        seen = []
+
+        def which(name):
+            seen.append(name)
+            return "/usr/bin/msedge" if name == "microsoft-edge" else None
+
+        with mock.patch.object(
+            parity_gamescope,
+            "browser_application_commands",
+            return_value=["chromium", "firefox", "microsoft-edge"],
+        ):
+            self.assertEqual(resolve_app_window_browser(which=which), ["/usr/bin/msedge"])
+        self.assertIn("microsoft-edge", seen)
+
+    def test_host_helper_env_drops_credentials_and_keeps_the_display(self):
+        """xdg-open and host browsers must not inherit the server's secrets."""
+        source = {
+            "PATH": "/usr/bin",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "SSH_AUTH_SOCK": "/run/agent.sock",
+            "LD_LIBRARY_PATH": "/tmp/.mount/lib",
+            "OPENBOX_TOKEN": "server-token",
+            "IGDB_CLIENT_SECRET": "igdb-secret",
+            "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+            "TLS_PRIVATE_KEY": "key-material",
+            "SUDO_PASSWD": "hunter2",
+            "SESSION_COOKIE": "cookie",
+            "HTTP_AUTHORIZATION": "Bearer x",
+        }
+        env = parity_gamescope.host_helper_env(source)
+        for kept in ("PATH", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK"):
+            self.assertIn(kept, env)
+        for dropped in (
+            "LD_LIBRARY_PATH",
+            "OPENBOX_TOKEN",
+            "IGDB_CLIENT_SECRET",
+            "AWS_ACCESS_KEY_ID",
+            "TLS_PRIVATE_KEY",
+            "SUDO_PASSWD",
+            "SESSION_COOKIE",
+            "HTTP_AUTHORIZATION",
+        ):
+            self.assertNotIn(dropped, env)
+
     def test_kiosk_command_app_flag(self):
         cmd = kiosk_command(["/usr/bin/google-chrome"], "http://127.0.0.1/?token=1")
         self.assertEqual(cmd[0], "/usr/bin/google-chrome")

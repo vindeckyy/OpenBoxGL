@@ -5,15 +5,18 @@ hooks, palette commands, a bounded library read, and a notification post.
 Everything else is internal and may change.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import tempfile
+import time
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +24,7 @@ from urllib.parse import urlsplit
 
 from archives import safe_zip_extract
 from backend_io import atomic_write_text
-from pkg.platform_compat import resolved_data_dir
+from pkg.platform_compat import file_lock, resolved_data_dir
 
 
 # Capability declarations are additive on top of the frozen v1 hook set
@@ -252,6 +255,13 @@ def _sandboxed_command(package_root, entry, hook, *, share_net=False, api_versio
     # tmpfs entries above; a redundant --tmpfs would needlessly hide it twice.
     if _needs_data_dir_mask(data_dir.as_posix()):
         command.extend(["--tmpfs", data_dir.as_posix()])
+    # A Python interpreter below a masked path (pyenv under /home, a venv in
+    # /tmp) disappears inside the sandbox: every bind after the tmpfs mounts it
+    # again. Without this, a perfectly usable host looked like "bubblewrap is
+    # unavailable" and every plugin was skipped.
+    interpreter_dir = Path(sys.executable).resolve().parent
+    if not _needs_data_dir_mask(interpreter_dir.as_posix()):
+        command.extend(["--ro-bind", interpreter_dir.as_posix(), interpreter_dir.as_posix()])
     command.extend([
         "--dir", "/opt/openbox",
         "--dir", "/opt/openbox/plugin",
@@ -295,11 +305,15 @@ def _sandbox_available():
     command = shutil.which("bwrap")
     if not command:
         return False
+    # Probe with the interpreter the sandbox is actually going to run. Probing
+    # /usr/bin/true reported "no sandbox" on hosts without it (NixOS) and on any
+    # host whose interpreter lives under a masked path, so every plugin was
+    # skipped even though bubblewrap worked.
     probe = subprocess.run(
-        [command, "--die-with-parent", "--new-session", "--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"],
+        [command, "--die-with-parent", "--new-session", "--unshare-all", "--ro-bind", "/", "/", sys.executable, "-c", ""],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=2,
+        timeout=5,
         check=False,
     )
     return probe.returncode == 0
@@ -336,6 +350,23 @@ def _plugin_command(package_root, entry, hook, *, trusted=False, share_net=False
 
 def state_file(directory):
     return Path(directory) / "plugins-state.json"
+
+
+# Every plugin-state mutation is a read-modify-write of one JSON document, so a
+# concurrent writer (another request thread, or a second OpenBox process) made
+# one of the two changes disappear. The lock file is separate from the state
+# file so the atomic replace below never invalidates the held lock.
+_PLUGIN_STATE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _plugin_state_lock(directory):
+    """Serialise a plugin-state read-modify-write across threads and processes."""
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    with _PLUGIN_STATE_LOCK:
+        with file_lock(root / ".plugins-state.lock"):
+            yield
 
 
 def load_plugin_state(directory):
@@ -390,8 +421,22 @@ def _clean_settings_schema(raw):
         enum = field.get("enum")
         if enum is not None and (not isinstance(enum, list) or not enum):
             raise ValueError(f"Plugin setting {name!r} enum must be a non-empty list.")
+        # Coerce the constraints once, here. ``int(field["minLength"])`` at
+        # validation time raised TypeError/ValueError for a schema that spelled
+        # a bound as text or an object, so a settings save crashed the caller
+        # instead of reporting a bad schema.
+        for key in ("minLength", "maxLength"):
+            if key in field:
+                field[key] = _schema_length(name, key, field[key])
+        for key in ("minimum", "maximum"):
+            if key in field:
+                field[key] = _schema_bound(name, key, field[key])
     required = raw.get("required", [])
-    if not isinstance(required, list) or any(name not in properties for name in required):
+    if (
+        not isinstance(required, list)
+        or not all(isinstance(name, str) for name in required)
+        or any(name not in properties for name in required)
+    ):
         raise ValueError("Plugin settings schema has an invalid required list.")
     return {"type": "object", "properties": properties, "required": list(required)}
 
@@ -490,7 +535,12 @@ def _clean_emulator_capabilities(raw):
         if schema is None:
             raise ValueError("Plugin emulator_settings requires a settings schema.")
         scopes_raw = entry.get("scopes", ["global", "platform"])
-        if not isinstance(scopes_raw, list) or not set(scopes_raw) <= {"global", "platform"}:
+        if (
+            not isinstance(scopes_raw, list)
+            or not all(isinstance(scope, str) for scope in scopes_raw)
+            or not set(scopes_raw) <= {"global", "platform"}
+        ):
+            # The set() call raised TypeError for an unhashable entry.
             raise ValueError("Plugin emulator_settings scopes must be global and/or platform.")
         scopes = [scope for scope in ("global", "platform") if scope in scopes_raw]
         if not scopes:
@@ -544,15 +594,29 @@ def _clean_capabilities(raw, plugin_id, hooks=None):
     return capabilities
 
 
+def _schema_length(name, key, raw):
+    """A non-negative integer schema length, or ValueError for a bad one."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"Plugin setting {name!r} {key} must be a non-negative whole number.")
+    return raw
+
+
+def _schema_bound(name, key, raw):
+    """A finite numeric schema bound, or ValueError for a bad one."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        raise ValueError(f"Plugin setting {name!r} {key} must be a number.")
+    return raw
+
+
 def _check_setting_value(name, field, value):
     """Type/range-check one setting value; return the cleaned value."""
     field_type = field.get("type", "string")
     if field_type == "string":
         if not isinstance(value, str):
             raise ValueError(f"Setting {name!r} must be a string.")
-        if "minLength" in field and len(value) < int(field["minLength"]):
+        if "minLength" in field and len(value) < _schema_length(name, "minLength", field["minLength"]):
             raise ValueError(f"Setting {name!r} is too short.")
-        if "maxLength" in field and len(value) > int(field["maxLength"]):
+        if "maxLength" in field and len(value) > _schema_length(name, "maxLength", field["maxLength"]):
             raise ValueError(f"Setting {name!r} is too long.")
         return value
     if field_type == "boolean":
@@ -564,14 +628,16 @@ def _check_setting_value(name, field, value):
             raise ValueError(f"Setting {name!r} must be a whole number.")
         number = value
     elif field_type == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            # NaN/Infinity compared false against every bound, so they were
+            # stored and later serialized into plugins-state.json.
             raise ValueError(f"Setting {name!r} must be a number.")
         number = value
     else:  # pragma: no cover - guarded by _clean_settings_schema
         raise ValueError(f"Setting {name!r} has unsupported type {field_type!r}.")
-    if "minimum" in field and number < field["minimum"]:
+    if "minimum" in field and number < _schema_bound(name, "minimum", field["minimum"]):
         raise ValueError(f"Setting {name!r} is below the minimum.")
-    if "maximum" in field and number > field["maximum"]:
+    if "maximum" in field and number > _schema_bound(name, "maximum", field["maximum"]):
         raise ValueError(f"Setting {name!r} is above the maximum.")
     return number
 
@@ -711,25 +777,41 @@ def set_plugin_trust(directory, plugin_id, trusted):
     """
     root = Path(directory)
     resolved, manifest = _plugin_dir(root, plugin_id)
-    state = load_plugin_state(root)
-    trust = state.setdefault("trust", {})
-    if trusted:
-        trust[manifest["id"]] = {
-            "trusted": True,
-            "checksum": plugin_checksum(root, manifest["id"]),
-            "granted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-    else:
-        trust.pop(manifest["id"], None)
-    save_plugin_state(root, state)
+    with _plugin_state_lock(root):
+        state = load_plugin_state(root)
+        trust = state.setdefault("trust", {})
+        if trusted:
+            trust[manifest["id"]] = {
+                "trusted": True,
+                "checksum": plugin_checksum(root, manifest["id"]),
+                "granted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        else:
+            trust.pop(manifest["id"], None)
+        save_plugin_state(root, state)
     return bool(trusted)
 
 
 def plugin_permission_grants(directory, plugin_id):
-    """Permissions the user has granted this plugin (subset of its manifest)."""
-    state = load_plugin_state(Path(directory))
+    """Permissions the user granted *and* the installed manifest still declares.
+
+    The grant is stored by plugin id, so before this a grant recorded for an
+    earlier version kept applying after the manifest dropped the permission --
+    a plugin that no longer declares ``network`` still got the host network.
+    """
+    root = Path(directory)
+    try:
+        _resolved, manifest = _plugin_dir(root, plugin_id)
+    except (OSError, ValueError):
+        return []
+    declared = set(manifest.get("permissions") or [])
+    if not declared:
+        return []
+    state = load_plugin_state(root)
     granted = (state.get("permissions") or {}).get(str(plugin_id), [])
-    return sorted({item for item in granted if item in PERMISSIONS})
+    if not isinstance(granted, list):
+        return []
+    return sorted({item for item in granted if item in PERMISSIONS and item in declared})
 
 
 def set_plugin_permissions(directory, plugin_id, permissions):
@@ -743,10 +825,11 @@ def set_plugin_permissions(directory, plugin_id, permissions):
     undeclared = wanted - set(manifest.get("permissions") or [])
     if undeclared:
         raise ValueError(f"Plugin does not declare permissions: {', '.join(sorted(undeclared))}.")
-    state = load_plugin_state(root)
-    grants = state.setdefault("permissions", {})
-    grants[manifest["id"]] = sorted(wanted)
-    save_plugin_state(root, state)
+    with _plugin_state_lock(root):
+        state = load_plugin_state(root)
+        grants = state.setdefault("permissions", {})
+        grants[manifest["id"]] = sorted(wanted)
+        save_plugin_state(root, state)
     return sorted(wanted)
 
 
@@ -779,10 +862,11 @@ def set_plugin_settings(directory, plugin_id, values):
     root = Path(directory)
     _resolved, manifest = _plugin_dir(root, plugin_id)
     cleaned = validate_plugin_settings(manifest.get("settings") or {}, values)
-    state = load_plugin_state(root)
-    settings = state.setdefault("settings", {})
-    settings[manifest["id"]] = cleaned
-    save_plugin_state(root, state)
+    with _plugin_state_lock(root):
+        state = load_plugin_state(root)
+        settings = state.setdefault("settings", {})
+        settings[manifest["id"]] = cleaned
+        save_plugin_state(root, state)
     return cleaned
 
 
@@ -893,13 +977,17 @@ def set_plugin_data(directory, plugin_id, patch):
             raise ValueError("Plugin data keys must be short strings.")
         _json_depth(value)
         cleaned[key] = value
-    merged = {**plugin_data_values(directory, plugin_id), **cleaned}
-    if _json_depth(merged) > MAX_PLUGIN_DATA_DEPTH:
-        raise ValueError("Plugin data is nested too deeply.")
-    encoded = json.dumps(merged, sort_keys=True)
-    if len(encoded.encode("utf-8")) > MAX_PLUGIN_DATA:
-        raise ValueError("Plugin data exceeds the 1 MiB limit.")
-    _write_json_store(_plugin_store_path(directory, "data", plugin_id), merged)
+    path = _plugin_store_path(directory, "data", plugin_id)
+    with _plugin_state_lock(Path(directory)):
+        # Read inside the lock: a concurrent merge against the same bag would
+        # otherwise drop one writer's keys.
+        merged = {**plugin_data_values(directory, plugin_id), **cleaned}
+        if _json_depth(merged) > MAX_PLUGIN_DATA_DEPTH:
+            raise ValueError("Plugin data is nested too deeply.")
+        encoded = json.dumps(merged, sort_keys=True)
+        if len(encoded.encode("utf-8")) > MAX_PLUGIN_DATA:
+            raise ValueError("Plugin data exceeds the 1 MiB limit.")
+        _write_json_store(path, merged)
     return merged
 
 
@@ -932,6 +1020,15 @@ def set_plugin_credentials(directory, plugin_id, values, *, clear=None):
         clear = []
     if not isinstance(clear, list) or any(not isinstance(item, str) for item in clear):
         raise ValueError("Plugin credential clear list must be a list of names.")
+    path = _plugin_store_path(directory, "credentials", plugin_id)
+    with _plugin_state_lock(Path(directory)):
+        # The merge reads the stored bag and writes it back; doing that outside
+        # a lock dropped whichever set of credentials was written second.
+        return _merge_plugin_credentials(directory, plugin_id, values, clear, path)
+
+
+def _merge_plugin_credentials(directory, plugin_id, values, clear, path):
+    """The locked half of :func:`set_plugin_credentials`."""
     existing = plugin_credentials_values(directory, plugin_id)
     for key, value in values.items():
         if not isinstance(key, str) or not key or len(key) > MAX_PLUGIN_DATA_KEY:
@@ -946,7 +1043,6 @@ def set_plugin_credentials(directory, plugin_id, values, *, clear=None):
         existing.pop(key, None)
     if len(existing) > MAX_CREDENTIAL_KEYS:
         raise ValueError("Plugins may store at most 128 credentials.")
-    path = _plugin_store_path(directory, "credentials", plugin_id)
     if existing:
         _write_json_store(path, existing)
     else:
@@ -1360,12 +1456,21 @@ def read_manifest(path):
         manifest = json.loads((path / "plugin.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError("Plugin package needs a valid plugin.json.") from error
+    # A JSON array/string/null plugin.json used to reach ``manifest.get`` and
+    # raise AttributeError, which list_plugins does not catch: one broken
+    # package broke the whole Plugins listing.
+    if not isinstance(manifest, dict):
+        raise ValueError("Plugin package needs a valid plugin.json.")
     plugin_id = str(manifest.get("id", ""))
     entry = str(manifest.get("entry", "plugin.py"))
     hooks = manifest.get("hooks", [])
     if not PLUGIN_ID.fullmatch(plugin_id) or plugin_id in RESERVED_PLUGIN_IDS or not manifest.get("name") or not manifest.get("version"):
         raise ValueError("Plugin id, name, and version are required.")
-    if not isinstance(hooks, list) or not set(hooks) <= HOOKS:
+    if not isinstance(hooks, list) or not all(isinstance(hook, str) for hook in hooks):
+        # ``set(hooks)`` raised TypeError for an unhashable entry (a nested
+        # object), escaping every caller that only expects ValueError.
+        raise ValueError("Plugin declares an unsupported hook.")
+    if not set(hooks) <= HOOKS:
         raise ValueError("Plugin declares an unsupported hook.")
     if "api_version" not in manifest:
         raise PluginApiRetired(PLUGIN_API_RETIRED_MESSAGE)
@@ -1557,6 +1662,68 @@ def _parse_v2_response(output):
     return None, "Plugin returned no response."
 
 
+def _run_plugin_process(command, request, *, timeout, env):
+    """Run one plugin process with bounded output and a bounded wall clock.
+
+    Both streams used to be plain ``TemporaryFile``s the child could fill
+    without limit: a plugin printing in a loop filled the user's disk long
+    before the host looked at the file, and the size cap was only checked
+    afterwards. The size is now checked while the child runs, and the process is
+    killed as soon as either stream passes the cap. The request goes through a
+    temp file rather than a pipe, so a plugin that never reads stdin cannot
+    block the host on a full pipe buffer.
+    """
+    deadline = time.monotonic() + timeout
+    oversized = False
+    timed_out = False
+    stdout = b""
+    stderr = ""
+    with (
+        tempfile.TemporaryFile() as stdin_file,
+        tempfile.TemporaryFile() as stdout_file,
+        tempfile.TemporaryFile() as stderr_file,
+    ):
+        stdin_file.write(request)
+        stdin_file.seek(0)
+        process = subprocess.Popen(
+            command,
+            stdin=stdin_file,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            env=env,
+            start_new_session=True,
+        )
+        while process.poll() is None:
+            if (
+                os.fstat(stdout_file.fileno()).st_size > MAX_PLUGIN_OUTPUT_V2
+                or os.fstat(stderr_file.fileno()).st_size > MAX_PLUGIN_OUTPUT_V2
+            ):
+                oversized = True
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            time.sleep(0.02)
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - kill is immediate
+            process.kill()
+            process.wait()
+        stdout_file.seek(0)
+        stdout = stdout_file.read(MAX_PLUGIN_OUTPUT_V2 + 1)
+        stderr_file.seek(0, 2)
+        stderr_file.seek(max(0, stderr_file.tell() - 400))
+        stderr = stderr_file.read().decode("utf-8", errors="replace")
+        returncode = process.returncode
+    if timed_out and not oversized:
+        # Report the exhausted wall clock the way subprocess.run(timeout=) did,
+        # so the caller's message and the tests that assert on it stay the same.
+        raise subprocess.TimeoutExpired(command, timeout)
+    return stdout, stderr, returncode, oversized
+
+
 def _invoke_hook_v2(root, manifest, hook, payload, *, timeout=None):
     """Run a v2 hook through the JSON Lines runner (ADR 0092).
 
@@ -1577,24 +1744,18 @@ def _invoke_hook_v2(root, manifest, hook, payload, *, timeout=None):
         return None, "bubblewrap is unavailable; trust this plugin in the Plugins manager to run it unsandboxed."
     try:
         plugin_env = _plugin_environment()
-        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-            completed = subprocess.run(
-                command,
-                input=request.encode("utf-8"), stdout=stdout_file, stderr=stderr_file,
-                timeout=_resolve_hook_timeout(hook, timeout), env=plugin_env, start_new_session=True,
-                check=False,
-            )
-            stdout_file.seek(0)
-            stdout = stdout_file.read(MAX_PLUGIN_OUTPUT_V2 + 1)
-            stderr_file.seek(0, 2)
-            stderr_file.seek(max(0, stderr_file.tell() - 400))
-            stderr = stderr_file.read().decode("utf-8", errors="replace")
+        stdout, stderr, returncode, oversized = _run_plugin_process(
+            command,
+            request.encode("utf-8"),
+            timeout=_resolve_hook_timeout(hook, timeout),
+            env=plugin_env,
+        )
     except (OSError, subprocess.SubprocessError) as error:
         return None, str(error)
-    if len(stdout) > MAX_PLUGIN_OUTPUT_V2:
+    if oversized:
         return None, "Plugin output exceeded the payload limit."
-    if completed.returncode:
-        return None, f"Plugin exited with status {completed.returncode}: {stderr}"
+    if returncode:
+        return None, f"Plugin exited with status {returncode}: {stderr}"
     candidate, error = _parse_v2_response(stdout.decode("utf-8", errors="replace"))
     if error:
         return None, error
@@ -1629,6 +1790,10 @@ def _plugin_environment():
 
 def install_plugin(source, directory):
     source, root = Path(source).expanduser(), Path(directory)
+    if source.is_symlink():
+        # A symlinked source is resolved by copytree/zipfile, so the "no
+        # symlinks inside the package" check below never saw the link itself.
+        raise ValueError("Plugin source may not be a symlink.")
     if not source.exists() or (not source.is_dir() and source.suffix.casefold() != ".zip"):
         raise ValueError("Plugin path must be a directory or ZIP package.")
     root.mkdir(parents=True, exist_ok=True)
@@ -1656,10 +1821,15 @@ def install_plugin(source, directory):
         if updated:
             backup = root / ".backups" / f"{manifest['id']}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
             backup.parent.mkdir(parents=True, exist_ok=True)
-        staging = root / f".{manifest['id']}.installing"
-        if staging.exists():
+        # A unique staging directory: the old fixed name meant two concurrent
+        # installs of the same package shared one tree, and the loser's cleanup
+        # deleted the winner's files mid-replace.
+        staging = Path(tempfile.mkdtemp(prefix=f".{manifest['id']}.installing-", dir=root))
+        try:
+            shutil.copytree(package, staging, dirs_exist_ok=True)
+        except Exception:
             shutil.rmtree(staging, ignore_errors=True)
-        shutil.copytree(package, staging)
+            raise
         try:
             if updated:
                 destination.replace(backup)
@@ -1680,11 +1850,12 @@ def install_plugin(source, directory):
 def set_plugin_enabled(directory, plugin_id, enabled):
     root = Path(directory)
     _resolved, manifest = _plugin_dir(root, plugin_id)
-    state = load_plugin_state(root)
-    disabled = set(state.get("disabled", []))
-    disabled.discard(manifest["id"]) if enabled else disabled.add(manifest["id"])
-    state["disabled"] = sorted(disabled)
-    save_plugin_state(root, state)
+    with _plugin_state_lock(root):
+        state = load_plugin_state(root)
+        disabled = set(state.get("disabled", []))
+        disabled.discard(manifest["id"]) if enabled else disabled.add(manifest["id"])
+        state["disabled"] = sorted(disabled)
+        save_plugin_state(root, state)
     return enabled
 
 
@@ -1697,15 +1868,16 @@ def remove_plugin(directory, plugin_id):
     # Clear any disabled state so a reinstall comes back enabled, and drop
     # the plugin's trust, permission, and settings records: a reinstall must
     # re-prompt rather than inherit the previous install's approvals.
-    state = load_plugin_state(root)
-    disabled = set(state.get("disabled", []))
-    disabled.discard(manifest["id"])
-    state["disabled"] = sorted(disabled)
-    for section in ("trust", "permissions", "settings"):
-        records = state.get(section)
-        if isinstance(records, dict):
-            records.pop(manifest["id"], None)
-    save_plugin_state(root, state)
+    with _plugin_state_lock(root):
+        state = load_plugin_state(root)
+        disabled = set(state.get("disabled", []))
+        disabled.discard(manifest["id"])
+        state["disabled"] = sorted(disabled)
+        for section in ("trust", "permissions", "settings"):
+            records = state.get(section)
+            if isinstance(records, dict):
+                records.pop(manifest["id"], None)
+        save_plugin_state(root, state)
     for folder in ("data", "credentials"):
         try:
             _plugin_store_path(root, folder, manifest["id"]).unlink()

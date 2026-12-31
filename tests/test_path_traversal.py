@@ -206,6 +206,11 @@ class SafeFilenameComponentTests(unittest.TestCase):
             "bad\x00name",
             "bad\nname",
             "x" * 300,
+            # A colon is not a separator but still moves the write: NTFS reads
+            # "name.bin:stream" as an alternate data stream, and "C:evil.bin"
+            # is drive-relative rather than a plain name.
+            "game.bin:stream",
+            "C:evil.bin",
         ):
             with self.subTest(name=name):
                 with self.assertRaises(UnsafeIdentifier):

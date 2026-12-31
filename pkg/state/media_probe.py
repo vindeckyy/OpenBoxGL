@@ -195,7 +195,9 @@ def _media_roots():
             root = value.resolve(strict=False)
         except (OSError, RuntimeError) as error:
             raise ValueError(f"Could not resolve media root: {value}") from error
-        if root == Path("/"):
+        # Windows drive roots have no parent either, so check the anchor
+        # rather than comparing against POSIX "/" alone.
+        if root == Path(root.anchor) or root.parent == root:
             raise ValueError("Filesystem root is not an approved media root.")
         if root not in roots:
             roots.append(root)

@@ -255,6 +255,76 @@ mod tests {
     }
 
     #[test]
+    fn audit_group_drops_the_fix_action_when_members_need_different_fixes() {
+        // RH-125: two games in one group (same code + fix kind) with different
+        // payloads must not offer the first game's button for both.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let adapters = load_adapters(repo_root, None);
+        let rom_a = dir.path().join("a.nes");
+        let rom_b = dir.path().join("b.nes");
+        std::fs::write(&rom_a, b"NES").unwrap();
+        std::fs::write(&rom_b, b"NES").unwrap();
+        let games = json!([
+            {
+                "game_id": "ga",
+                "name": "A",
+                "platform": "NES",
+                "path": rom_a.to_string_lossy(),
+                "launch": format!("{} {{alpha_core}}", rom_a.to_string_lossy()),
+            },
+            {
+                "game_id": "gb",
+                "name": "B",
+                "platform": "NES",
+                "path": rom_b.to_string_lossy(),
+                "launch": format!("{} {{beta_core}}", rom_b.to_string_lossy()),
+            },
+        ]);
+        let report = audit::audit_library(
+            games.as_array().unwrap(),
+            &serde_json::Map::new(),
+            &adapters,
+            dir.path(),
+            false,
+        );
+        let groups = report["groups"].as_array().unwrap();
+        let token_group = groups
+            .iter()
+            .find(|g| g["code"] == json!("INVALID_TOKEN"))
+            .expect("both games report the same INVALID_TOKEN group");
+        assert_eq!(token_group["count"], json!(2));
+        assert!(
+            token_group["fix_action"].is_null(),
+            "a heterogeneous group must not offer one member's fix: {token_group}"
+        );
+
+        // A group whose members share one cause keeps its single button.
+        let same = audit::audit_library(
+            &[games[0].clone()],
+            &serde_json::Map::new(),
+            &adapters,
+            dir.path(),
+            false,
+        );
+        let group = same["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["code"] == json!("INVALID_TOKEN"))
+            .unwrap();
+        assert_eq!(group["fix_action"]["kind"], json!("explain_token"));
+        assert_eq!(
+            group["fix_action"]["payload"]["invalid_tokens"],
+            json!(["{alpha_core}"])
+        );
+    }
+
+    #[test]
     fn launch_engine_starts_tracks_and_stops_real_process() {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready.sig");
@@ -375,6 +445,51 @@ mod tests {
         let after2 = app.load_state().unwrap();
         assert_eq!(after2["history"].as_array().unwrap().len(), 2);
         assert_eq!(after2["history"][1]["exit_code"], json!(0));
+    }
+
+    #[test]
+    fn wrapper_peeling_reaches_the_real_command_under_mangohud() {
+        // RH-132: `wrap_launch_command` puts MangoHud inside Gamescope, so the
+        // executable is `mangohud` until the wrappers are peeled. Opener detection
+        // must still see the store client underneath.
+        let mangohud_steam: Vec<String> = vec![
+            "gamescope".into(),
+            "-W".into(),
+            "1920".into(),
+            "-H".into(),
+            "1080".into(),
+            "--".into(),
+            "mangohud".into(),
+            "steam".into(),
+            "steam://rungameid/440".into(),
+        ];
+        assert_eq!(
+            tracking::effective_command(&mangohud_steam),
+            &mangohud_steam[7..]
+        );
+        assert!(tracking::is_opener_or_detached_launch(&mangohud_steam));
+
+        // A wrapper flag before the command (`mangohud --dlsym`) is skipped too.
+        let with_flag: Vec<String> = vec![
+            "mangohud".into(),
+            "--dlsym".into(),
+            "xdg-open".into(),
+            "heroic://launch/gog/1".into(),
+        ];
+        assert_eq!(tracking::effective_command(&with_flag), &with_flag[2..]);
+        assert!(tracking::is_opener_or_detached_launch(&with_flag));
+
+        // `gamemoderun` is peeled the same way.
+        let gamemode: Vec<String> = vec!["gamemoderun".into(), "lutris".into(), "lutris:x".into()];
+        assert_eq!(tracking::effective_command(&gamemode), &gamemode[1..]);
+        assert!(tracking::is_opener_or_detached_launch(&gamemode));
+
+        // A wrapper with nothing after it keeps its own argv instead of emptying it.
+        let bare: Vec<String> = vec!["mangohud".into()];
+        assert_eq!(tracking::effective_command(&bare), &bare[..]);
+        // A plain command is returned unchanged.
+        let direct: Vec<String> = vec!["/games/celeste/Celeste".into(), "-f".into()];
+        assert_eq!(tracking::effective_command(&direct), &direct[..]);
     }
 
     #[test]

@@ -215,13 +215,15 @@ def test():
         # Hook timeouts resolve through HOOK_TIMEOUTS and honour overrides.
         recorded = []
 
-        def fake_run(_command, **kwargs):
-            recorded.append(kwargs["timeout"])
-            return SimpleNamespace(returncode=0)
+        def fake_run(_command, _request, *, timeout, env):
+            # The host now drives the child itself (bounded streams), so the
+            # wall-clock budget is handed to _run_plugin_process.
+            recorded.append(timeout)
+            return b'{"id": "1", "type": "result", "result": {}}', "", 0, False
 
         manifest = {"id": "store.plugin", "entry": "plugin.py", "api_version": 2}
         with mock.patch.object(plugins, "_plugin_command", return_value=["true"]), \
-             mock.patch.object(plugins.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(plugins, "_run_plugin_process", side_effect=fake_run), \
              mock.patch.dict(os.environ, {"OPENBOX_ALLOW_UNSANDBOXED_PLUGINS": "1"}):
             plugins._invoke_hook(root, manifest, "storefront", {})
             plugins._invoke_hook(root, manifest, "before_launch", {})

@@ -1890,17 +1890,65 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
         json!("saved")
     );
 
-    // Test 7: Post-restart history fallback accurately computes `game_missing`.
+    // Test 7: the newest history row is Game B's, which ran with recaps off, so the
+    // post-restart history fallback MUST NOT serve a recap for it (RH-124). The
+    // suppression flag is persisted with the row because the in-memory suppression
+    // set does not survive the restart.
     let restarted_app = AppState::new(
         Some(tmp.path().join("data")),
         repo_root(),
         Some("tok".into()),
     );
     let restarted_router = build_router(HttpState::new(Arc::clone(&restarted_app), None));
-    let (fb_s, fb_body) = api_get(&restarted_router, "tok", "/api/v2/sessions/recap").await;
-    assert_eq!(fb_s, 200);
-    assert_eq!(fb_body["partial"], json!(true));
-    assert_eq!(fb_body["game_missing"], json!(false));
+    let restarted_state = restarted_app.load_state().unwrap();
+    let newest = restarted_state["history"]
+        .as_array()
+        .and_then(|a| a.last())
+        .cloned()
+        .expect("re-enabled recaps must still record history");
+    assert_eq!(newest["launch_id"], json!(lidb));
+    assert_eq!(
+        newest["recap_suppressed"],
+        json!(true),
+        "a session recorded with recaps off must carry the persisted suppression flag"
+    );
+    let (fb_s, _) = api_get(&restarted_router, "tok", "/api/v2/sessions/recap").await;
+    assert_eq!(
+        fb_s, 404,
+        "a recap-suppressed session must never be served from history after a restart"
+    );
+    let (fb_q_s, _) = api_get(
+        &restarted_router,
+        "tok",
+        &format!("/api/v2/sessions/recap?launch_id={lidb}"),
+    )
+    .await;
+    assert_eq!(
+        fb_q_s, 404,
+        "?launch_id must not serve a suppressed launch from history either"
+    );
+
+    // An eligible session still falls back correctly, and reports `game_missing`.
+    restarted_app
+        .transact_state(|st| {
+            st["history"].as_array_mut().unwrap().push(json!({
+                "launch_id": "fb-eligible-1",
+                "game_id": gids[0],
+                "game": "Game A",
+                "platform": "PC",
+                "seconds": 5,
+                "exit_code": 0,
+                "timed_out": false,
+                "outcome": "clean",
+                "recap_suppressed": false,
+            }));
+            Ok(())
+        })
+        .unwrap();
+    let (fb2_s, fb2_body) = api_get(&restarted_router, "tok", "/api/v2/sessions/recap").await;
+    assert_eq!(fb2_s, 200);
+    assert_eq!(fb2_body["partial"], json!(true));
+    assert_eq!(fb2_body["game_missing"], json!(false));
 
     restarted_app
         .transact_state(|st| {
@@ -1908,10 +1956,10 @@ async fn a4_privacy_parity_invalidation_dedup_and_never_serving_previous_recap()
             Ok(())
         })
         .unwrap();
-    let (fb2_s, fb2_body) = api_get(&restarted_router, "tok", "/api/v2/sessions/recap").await;
-    assert_eq!(fb2_s, 200);
-    assert_eq!(fb2_body["partial"], json!(true));
-    assert_eq!(fb2_body["game_missing"], json!(true));
+    let (fb3_s, fb3_body) = api_get(&restarted_router, "tok", "/api/v2/sessions/recap").await;
+    assert_eq!(fb3_s, 200);
+    assert_eq!(fb3_body["partial"], json!(true));
+    assert_eq!(fb3_body["game_missing"], json!(true));
 }
 
 #[tokio::test]

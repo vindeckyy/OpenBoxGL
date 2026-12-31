@@ -536,6 +536,12 @@ fn main() {
         app.shutdown_webhooks(Duration::from_secs(2)).await;
         app.jobs.cancel("auto-import");
         app.jobs.shutdown();
+        // `shutdown()` only flips the cancel flags. A save-vault snapshot or a
+        // backup restore that is already running has to notice the flag and
+        // release its locks; exiting the runtime first abandons it mid-write.
+        if !app.jobs.drain(Duration::from_secs(5)).await {
+            tracing::warn!("in-flight jobs did not finish before shutdown");
+        }
         app.registry.clear_save_ops();
         let _ = std::fs::remove_file(app.data_dir.join("server.token"));
         let _ = std::fs::remove_file(app.data_dir.join("server.port"));
@@ -648,7 +654,10 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
         });
     }
 
-    if !on_startup && auto_backup_due(&settings) {
+    // The hourly scheduler skips its first tick, so this startup pass is the
+    // only chance a session shorter than an hour has to run a due backup. The
+    // due check keeps it cheap when nothing is scheduled.
+    if auto_backup_due(&settings) {
         let items: Vec<String> = AUTO_BACKUP_ITEMS.iter().map(|s| (*s).to_owned()).collect();
         if let Ok(archive) = create_backup(
             &app.data_dir,
@@ -682,7 +691,7 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
         }
     }
 
-    if !on_startup && auto_vault_due(&app.data_dir, &settings) {
+    if auto_vault_due(&app.data_dir, &settings) {
         let vault_app = Arc::clone(app);
         let _ = app
             .jobs
@@ -714,11 +723,9 @@ fn run_maintenance_tick(app: &Arc<AppState>, on_startup: bool) {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("weekly"),
         );
-        let should_queue = if on_startup {
-            rescan_mode == "on_startup"
-        } else {
-            rescan_due(&settings)
-        };
+        // A daily/weekly rescan that is due must not wait an hour for the first
+        // scheduler tick; ``rescan_due`` already excludes the on_startup/off modes.
+        let should_queue = (on_startup && rescan_mode == "on_startup") || rescan_due(&settings);
         if should_queue {
             queue_scheduled_scans(app);
         }
@@ -817,6 +824,13 @@ fn handle_cli_flags(argv: &[String], data_dir: &Path, root_dir: &Path) -> Option
             eprintln!("Usage: openbox --restore-backup <file>");
             return Some(2);
         };
+        // A restore rewrites library.json and media/ in place. Unlike
+        // --repair-library and --migrate-library this refused nothing, so it
+        // could overwrite the state underneath a live server.
+        if openbox_store::server_running(data_dir) {
+            eprintln!("OpenBox is running. Quit OpenBox before restoring a backup.");
+            return Some(3);
+        }
         return match restore_backup(Path::new(archive), data_dir, None, false, true) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());

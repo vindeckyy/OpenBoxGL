@@ -241,6 +241,35 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.captured[-1]["name"], "quick")
         self.assertEqual(self.captured[-1]["state"], "done")
 
+    def test_snapshot_rereads_the_job_when_the_worker_finishes_mid_read(self):
+        """A poller must never see state "done" without the worker's result."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            started.set()
+            self.assertTrue(release.wait(POLL_TIMEOUT))
+            return {"ok": True}
+
+        self.manager.submit("race", worker)
+        self.assertTrue(started.wait(POLL_TIMEOUT))
+        real_operation_for_job = self.manager._operation_for_job
+        fired = []
+
+        def operation_for_job(job_id):
+            # Finish the job here: between the snapshot's copy of the job record
+            # and its read of the operation row.
+            if not fired:
+                fired.append(job_id)
+                release.set()
+                self.assertTrue(_wait_until(lambda: self.manager._jobs["race"].get("state") == "done"))
+            return real_operation_for_job(job_id)
+
+        self.manager._operation_for_job = operation_for_job
+        snapshot = self.manager.snapshot("race")
+        self.assertEqual(snapshot["state"], "done")
+        self.assertEqual(snapshot.get("ok"), True)
+
     def test_cancel_running_job(self):
         started = threading.Event()
         release = threading.Event()

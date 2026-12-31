@@ -392,7 +392,11 @@ impl AuthRateLimiter {
         }
         Some(json_response(
             StatusCode::FORBIDDEN,
-            &json!({"error": "Unauthorized"}),
+            &json!({
+                "error": "Unauthorized",
+                "code": "UNAUTHORIZED",
+                "request_id": request_id,
+            }),
             instance,
         ))
     }

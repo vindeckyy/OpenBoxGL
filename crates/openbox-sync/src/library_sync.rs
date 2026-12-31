@@ -73,6 +73,19 @@ pub const EXPLICIT_IDENTITY_FIELDS: &[&str] = &[
     "verified_provider_identity",
 ];
 
+/// `EXPLICIT_IDENTITY_FIELDS` plus the verified-provider flag, which is routing
+/// evidence rather than shared catalog data (mirrors Python
+/// `SNAPSHOT_IDENTITY_FIELDS`). Omitting the flag made a verified provider game
+/// fall back to `game:<id>` in detached transaction snapshots and broke the
+/// sync lineage that `stable_sync_key` had already established.
+pub const SNAPSHOT_IDENTITY_FIELDS: &[&str] = &[
+    "library_sync_id",
+    "sync_identity",
+    "verified_sync_key",
+    "verified_provider_identity",
+    "provider_identity_verified",
+];
+
 pub const EVENT_FIELDS: &[&str] = &[
     "format",
     "event_id",
@@ -1519,7 +1532,24 @@ fn merge_remote_heads(
     events: &HashMap<String, Value>,
     choices: Option<&Value>,
 ) -> (Option<Map<String, Value>>, Vec<Value>) {
-    if head_ids.is_empty() {
+    merge_remote_heads_with_local(key, head_ids, events, choices, None)
+}
+
+/// `merge_remote_heads` with the local record as the leading candidate.
+///
+/// A local game can hold edits while having no event head (an unsynced game).
+/// Leading the candidate list with it keeps exactly one conflict row per field,
+/// in one vocabulary; pairwise-reducing the local record against the
+/// already-merged heads instead produced a second row for the same field whose
+/// `local` and `remote` meant different things.
+fn merge_remote_heads_with_local(
+    key: &str,
+    head_ids: &[String],
+    events: &HashMap<String, Value>,
+    choices: Option<&Value>,
+    local_catalog: Option<&Map<String, Value>>,
+) -> (Option<Map<String, Value>>, Vec<Value>) {
+    if head_ids.is_empty() && local_catalog.is_none() {
         return (None, Vec::new());
     }
     let mut dedup_ids = Vec::new();
@@ -1529,14 +1559,29 @@ fn merge_remote_heads(
         }
     }
     let mut candidates = Vec::new();
+    if let Some(local) = local_catalog {
+        candidates.push(json!({
+            "event_id": "",
+            "choice": "local",
+            "value": Value::Object(local.clone()),
+            "present": true,
+        }));
+    }
     for (idx, hid) in dedup_ids.iter().enumerate() {
         let Some(ev) = events.get(hid) else {
             continue;
         };
-        let choice = match idx {
-            0 => "local".to_owned(),
-            1 => "remote".to_owned(),
-            n => format!("alternative:{n}"),
+        let choice = if local_catalog.is_some() {
+            match idx {
+                0 => "remote".to_owned(),
+                n => format!("alternative:{n}"),
+            }
+        } else {
+            match idx {
+                0 => "local".to_owned(),
+                1 => "remote".to_owned(),
+                n => format!("alternative:{n}"),
+            }
         };
         let cat = event_catalog(ev);
         let present = ev.get("tombstone") != Some(&Value::Bool(true));
@@ -1660,15 +1705,23 @@ fn merge_remote_heads(
                 base_values.iter().any(|(bp, bv)| vp != *bp || vv != *bv)
             })
             .collect();
-        if changed.len() == 1 && changed.len() < values.len() {
-            if changed[0]
+        // Two of three concurrent heads can make the exact same edit. Counting
+        // list *entries* treated that as a three-way disagreement and raised a
+        // conflict whose choices were indistinguishable.
+        let distinct_changed: Vec<Value> =
+            alternative_values(&changed.into_iter().cloned().collect::<Vec<Value>>());
+        if distinct_changed.len() == 1 && distinct_changed.len() < values.len() {
+            if distinct_changed[0]
                 .get("present")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
                 merged.insert(
                     field,
-                    changed[0].get("value").cloned().unwrap_or(Value::Null),
+                    distinct_changed[0]
+                        .get("value")
+                        .cloned()
+                        .unwrap_or(Value::Null),
                 );
             }
             continue;
@@ -1709,6 +1762,32 @@ fn merge_catalogs(
     base: &Value,
     conflicts: Option<&Value>,
     local_deleted: bool,
+) -> (Option<Map<String, Value>>, Vec<Value>) {
+    let skip_fields = BTreeSet::new();
+    merge_catalogs_skipping(
+        key,
+        local,
+        remote,
+        base,
+        conflicts,
+        local_deleted,
+        &skip_fields,
+    )
+}
+
+/// `merge_catalogs` with a field set the recursive pass must leave alone.
+///
+/// A criss-cross base leaves some fields out of `canonical_base`; the recursion
+/// then read them as a both-sides edit and emitted a conflict row, and the
+/// caller emitted a second row for the same field.
+fn merge_catalogs_skipping(
+    key: &str,
+    local: Option<&Map<String, Value>>,
+    remote: Option<&Map<String, Value>>,
+    base: &Value,
+    conflicts: Option<&Value>,
+    local_deleted: bool,
+    skip_fields: &BTreeSet<String>,
 ) -> (Option<Map<String, Value>>, Vec<Value>) {
     if local.is_none() && !local_deleted {
         return (remote.cloned(), Vec::new());
@@ -1761,13 +1840,14 @@ fn merge_catalogs(
                 uncertain.insert(field);
             }
         }
-        let (merged_opt, mut rows) = merge_catalogs(
+        let (merged_opt, mut rows) = merge_catalogs_skipping(
             key,
             Some(local_m),
             Some(remote_m),
             &Value::Object(canonical_base),
             conflicts,
             local_deleted,
+            &uncertain,
         );
         let mut merged = merged_opt.unwrap_or_else(|| local_m.clone());
         for field in uncertain {
@@ -1811,7 +1891,7 @@ fn merge_catalogs(
     all_fields.extend(local_m.keys().cloned());
     all_fields.extend(remote_m.keys().cloned());
 
-    for field in all_fields {
+    for field in all_fields.into_iter().filter(|f| !skip_fields.contains(f)) {
         let lv = local_m.get(&field).cloned().unwrap_or(Value::Null);
         let rv = remote_m.get(&field).cloned().unwrap_or(Value::Null);
         let bv = base_m.get(&field).cloned().unwrap_or(Value::Null);
@@ -1970,16 +2050,27 @@ pub fn preview_sync(
                 .all(|rid| is_ancestor(rid, lid, &combined))
         {
             continue;
-        } else if let Some(lid) = local_id
-            && remote_ids.len() > 1
-        {
-            let mut cand_ids = vec![lid.to_owned()];
+        } else if remote_ids.len() > 1 && (local_id.is_some() || local_catalog.is_some()) {
+            // A local game with no event head still belongs in the single
+            // multi-way merge; pairwise-reducing it against the merged heads
+            // raised a second, contradictory row for the same field.
+            let mut cand_ids: Vec<String> = local_id.map(str::to_owned).into_iter().collect();
             for r in &remote_ids {
                 if !cand_ids.contains(r) {
                     cand_ids.push(r.clone());
                 }
             }
-            let (m, crows) = merge_remote_heads(&key, &cand_ids, &combined, conflicts);
+            let (m, crows) = merge_remote_heads_with_local(
+                &key,
+                &cand_ids,
+                &combined,
+                conflicts,
+                if local_id.is_none() {
+                    local_catalog.as_ref()
+                } else {
+                    None
+                },
+            );
             let mode = if !crows.is_empty() {
                 "conflict"
             } else if m.is_none() {

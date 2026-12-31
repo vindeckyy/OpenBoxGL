@@ -296,8 +296,14 @@ class WebhookDispatcher:
                 continue
             if not config.get("enabled"):
                 continue
-            events = config.get("events") or []
-            if isinstance(events, list) and event not in events:
+            events = config.get("events")
+            if not isinstance(events, list):
+                # A saved webhook always carries a list (validate_webhook
+                # enforces it). A corrupt or hand-edited value used to fall
+                # through this check and subscribe the endpoint to *every*
+                # event.
+                continue
+            if event not in events:
                 continue
             webhook_id = str(config.get("id") or "")
             if not webhook_id or not str(config.get("url") or "").strip():
@@ -341,43 +347,68 @@ class WebhookDispatcher:
         for attempt in range(attempts):
             if self._stopping:
                 terminal = False
+                final_status = None
                 final_error = "stopped"
                 break
+            # Every attempt reports its own outcome. A status left over from a
+            # previous attempt described a response this one never received, so
+            # an OSError after a 503 was reported as "503 / <socket error>".
+            final_status = None
+            retry_after = None
+            retry = False
             try:
                 status, retry_after, redirected = self._send_once(item, url, timeout)
             except ValueError as error:
                 # Invalid URLs fail validation before first delivery; a redirect is a terminal failure, not a follow.
-                final_status = None
                 final_error = str(error)
                 break
             except HTTPError as error:
+                # HTTPError is an OSError subclass; it used to `continue`
+                # straight into the next attempt with no backoff at all.
                 final_error = str(error)
-                continue
+                retry = True
             except (OSError, TimeoutError) as error:
                 final_error = str(error)
-                continue
-            sent_at = utc_now()
-            if redirected or not _retryable_status(status):
-                final_status = status
-                final_error = "" if 200 <= status < 300 else f"HTTP {status}"
-                break
-            final_status = status
-            final_error = f"HTTP {status}"
-            if attempt + 1 < attempts:
-                delay = _attempt_delay(attempt, retry_after)
-                if self._stopping:
-                    terminal = False
-                    final_error = "stopped"
+                retry = True
+            else:
+                sent_at = utc_now()
+                if redirected or not _retryable_status(status):
+                    final_status = status
+                    final_error = "" if 200 <= status < 300 else f"HTTP {status}"
                     break
-                started = self._clock()
-                time.sleep(delay)
-                elapsed = max(0.0, self._clock() - started)
-                if elapsed > max(delay * 1.1, delay + 1.0):
-                    LOGGER.warning("Webhook retry sleep took %.2fs (expected %.2fs)", elapsed, delay)
+                final_status = status
+                final_error = f"HTTP {status}"
+                retry = True
+            if not retry or attempt + 1 >= attempts:
+                break
+            if not self._wait_before_retry(attempt, retry_after):
+                terminal = False
+                final_status = None
+                final_error = "stopped"
+                break
         try:
             self._on_result(webhook_id, event_id, final_status, final_error, sent_at, terminal)
         except Exception:  # the callback must never break a delivery worker
             LOGGER.exception("Webhook on_result callback failed for %s", webhook_id)
+
+    def _wait_before_retry(self, attempt_index: int, retry_after=None) -> bool:
+        """Wait the backoff delay; return False when the dispatcher is stopping.
+
+        A plain ``time.sleep`` is not interruptible, so a 30 s ``Retry-After``
+        stalled ``shutdown()`` for its whole duration. Waiting on the
+        dispatcher's condition lets a stop wake the worker immediately.
+        """
+        delay = _attempt_delay(attempt_index, retry_after)
+        started = self._clock()
+        with self._condition:
+            if self._stopping:
+                return False
+            self._condition.wait(timeout=delay)
+            stopping = self._stopping
+        elapsed = max(0.0, self._clock() - started)
+        if elapsed > max(delay * 1.1, delay + 1.0):
+            LOGGER.warning("Webhook retry sleep took %.2fs (expected %.2fs)", elapsed, delay)
+        return not stopping
 
     def _send_once(self, item: dict, url: str, timeout: int):
         _validate_delivery_url(url, resolver=self._resolver)

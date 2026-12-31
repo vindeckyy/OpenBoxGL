@@ -97,6 +97,19 @@ pub fn path_parent(resolved: &str) -> String {
     path_parts(resolved).0
 }
 
+/// A launch-token value from the library, accepting JSON numbers as well as strings.
+///
+/// Importers store `steam_app_id`/`lutris_id` as numbers, and `Value::as_str`
+/// answered `None` for those, so `{app_id}` and `{lutris_id}` quietly expanded to
+/// an empty string (RH-131).
+fn token_text(game: &Value, key: &str) -> String {
+    match game.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn build_context(
     game: &Value,
     path_override: Option<&str>,
@@ -125,21 +138,9 @@ pub fn build_context(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        app_id: game
-            .get("steam_app_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        heroic_app_id: game
-            .get("heroic_app_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        lutris_id: game
-            .get("lutris_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        app_id: token_text(game, "steam_app_id"),
+        heroic_app_id: token_text(game, "heroic_app_id"),
+        lutris_id: token_text(game, "lutris_id"),
         rom_name: game
             .get("rom_name")
             .and_then(Value::as_str)

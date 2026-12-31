@@ -87,10 +87,18 @@ def read_diagnostic_log(data_dir, limit=250_000):
     try:
         with path.open("rb") as source:
             source.seek(0, 2)
-            source.seek(max(0, source.tell() - limit))
-            return redact(source.read().decode("utf-8", errors="replace"))
+            start = max(0, source.tell() - limit)
+            source.seek(start)
+            raw = source.read()
     except OSError:
         return "No diagnostic log has been written yet."
+    if start > 0:
+        # A window that starts mid-line can slice off the key half of a
+        # credential (``token=`` before the window), and the value would then
+        # reach a shared crash report unredacted. Drop the partial first line.
+        newline = raw.find(b"\n")
+        raw = raw[newline + 1:] if newline >= 0 else b""
+    return redact(raw.decode("utf-8", errors="replace"))
 
 
 def configure_logging(data_dir):

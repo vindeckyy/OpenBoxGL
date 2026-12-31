@@ -250,17 +250,30 @@ def _insert_before_rom(argv, flags):
 
 
 def _mame_argv(argv, values, warnings):
-    flags = ["-screen", str(values["monitor"])]
+    """MAME flags, inserted before the ROM.
+
+    Mirrors Rust ``crates/openbox-emulators/src/settings.rs``. MAME has no
+    ``-borderless`` flag (a borderless window is ``-window -nomaximize``), and
+    ``-screen`` only means something for a second or later display, where it
+    takes the display *name* -- ``\\\\.\\DISPLAY<n>`` on Windows -- rather than a
+    bare index. MAME drives a mouse as ``-mouse``; there is no ``-trackball``.
+    """
+    flags = []
+    monitor = values["monitor"]
+    if monitor > 1:
+        flags.extend(["-screen", f"\\\\.\\DISPLAY{monitor}"])
     if values["borderless"]:
-        flags.append("-borderless")
+        flags.extend(["-window", "-nomaximize"])
     if values["screen_effect"] == "scanlines":
         effect = APP_ROOT / "assets" / "mame" / "scanlines.png"
         if effect.is_file():
             flags.extend(["-effect", str(effect)])
         else:
             warnings.append("MAME scanlines were requested but the bundled effect image is missing.")
-    flags.append("-lightgun" if values["lightgun"] else "-nolightgun")
-    flags.append("-trackball" if values["trackball"] else "-notrackball")
+    if values["lightgun"]:
+        flags.append("-lightgun")
+    if values["trackball"]:
+        flags.append("-mouse")
     return _insert_before_rom(argv, flags)
 
 

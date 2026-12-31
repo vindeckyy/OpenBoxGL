@@ -49,6 +49,24 @@ use crate::middleware::{
     api_error_response, apply_security_headers, json_response, state_error_response,
 };
 
+/// Response for a failed `transact_state` call in this module.
+///
+/// Handler validation errors abort a transaction with `StateError::Corrupt` (callers
+/// keep their typed `ApiError` in a side channel such as `fav_res`), so `Corrupt`
+/// stays a 400. The store's own failure variants are real state failures and must
+/// report 409 (`STATE_FUTURE_VERSION`, `STATE_SCHEMA_TOO_OLD`, `LIBRARY_FROZEN`) or
+/// 503 (`STATE_UNAVAILABLE`) instead of a blanket 400 (RH-99).
+fn tx_failure_response(err: &openbox_store::StateError, ctx: &RequestCtx<'_>) -> Response {
+    match err {
+        openbox_store::StateError::Corrupt(message) => api_error_response(
+            &ApiError::bad_request(message.clone()),
+            ctx.request_id,
+            ctx.instance,
+        ),
+        other => state_error_response(other, ctx.request_id, ctx.instance),
+    }
+}
+
 static ENV_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid env key regex"));
 static DATE_RE: LazyLock<Regex> =
@@ -1017,11 +1035,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, fav_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(fav)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"favorite": fav}),
@@ -1214,11 +1228,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 return Some(api_error_response(&err, ctx.request_id, ctx.instance));
             }
             if let Err(err) = tx {
-                return Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
+                return Some(tx_failure_response(&err, ctx));
             }
             ctx.app.media_probe.clear_caches();
             Some(json_response(
@@ -1284,11 +1294,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 return Some(api_error_response(&err, ctx.request_id, ctx.instance));
             }
             if let Err(err) = tx {
-                return Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
+                return Some(tx_failure_response(&err, ctx));
             }
             let (deleted_media, shared_media) = if delete_media {
                 let pair = remove_media_files(ctx, &media_paths, &referenced);
@@ -1382,11 +1388,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     &json!({"removed": removed, "left": left}),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/games/bulk" => {
@@ -1443,11 +1445,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             };
             match (tx, bulk_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok((changed, moved, errors))) => Some(json_response(
                     StatusCode::OK,
                     &json!({"updated": changed, "media_moved": moved, "media_errors": errors}),
@@ -1483,11 +1481,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, bulk_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok((changed, moved, errors))) => Some(json_response(
                     StatusCode::OK,
                     &json!({
@@ -1550,11 +1544,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 });
                 match (tx, fr_res) {
                     (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                    (Err(err), _) => Some(api_error_response(
-                        &ApiError::bad_request(err.to_string()),
-                        ctx.request_id,
-                        ctx.instance,
-                    )),
+                    (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                     (Ok(_), Ok(res)) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
                 }
             }
@@ -1574,11 +1564,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(val)) => Some(json_response(StatusCode::OK, &val, ctx.instance)),
             }
         }
@@ -1604,11 +1590,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(val)) => Some(json_response(StatusCode::OK, &val, ctx.instance)),
             }
         }
@@ -1745,11 +1727,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/notifications" => {
@@ -1785,11 +1763,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/tags" => {
@@ -1819,11 +1793,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, updated_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok((committed, _)), Ok(updated)) => {
                     let games = committed
                         .get("games")
@@ -1920,11 +1890,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     let pub_s = public_settings(&ctx.app, &committed);
                     Some(json_response(StatusCode::OK, &pub_s, ctx.instance))
                 }
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/library/manual-entry" => {
@@ -2006,11 +1972,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         ctx.instance,
                     ))
                 }
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/library/manual-entry/convert" => {
@@ -2072,11 +2034,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => {
                     ctx.app.media_probe.clear_caches();
                     Some(json_response(
@@ -2176,11 +2134,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => {
                     ctx.app.media_probe.clear_caches();
                     Some(json_response(
@@ -2225,11 +2179,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid, "entry": entry}),
@@ -2285,11 +2235,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid, "entry": entry}),
@@ -2341,11 +2287,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid}),
@@ -2400,11 +2342,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid}),
@@ -2475,11 +2413,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid}),
@@ -2530,11 +2464,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid}),
@@ -2597,11 +2527,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid, "progress": progress}),
@@ -2640,11 +2566,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, gid_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(gid)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"ok": true, "game_id": gid, "user_rating": rating}),
@@ -2723,11 +2645,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, entry_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(entry)) => {
                     let (deleted_media, shared_media) = if delete_media {
                         let pair = remove_media_files(ctx, &media_paths, &referenced);
@@ -2872,11 +2790,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(tx_failure_response(&err, ctx)),
                 (Ok(_), Ok(val)) => {
                     ctx.app.media_probe.clear_caches();
                     Some(json_response(StatusCode::OK, &val, ctx.instance))
@@ -2926,11 +2840,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     &json!({"ok": true, "purged": purged}),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/playlists" => {
@@ -3077,11 +2987,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     &json!({"saved": name}),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/playlists/delete" => {
@@ -3114,11 +3020,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         ctx.instance,
                     ))
                 }
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/webhooks" => {
@@ -3269,11 +3171,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/filter-presets" => {
@@ -3295,11 +3193,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.request_id,
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/filter-presets/delete" => {
@@ -3319,11 +3213,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.request_id,
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         "/api/v2/library/query/parse" => {
@@ -3417,11 +3307,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     &json!({"removed": removed}),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(tx_failure_response(&err, ctx)),
             }
         }
         _ => None,

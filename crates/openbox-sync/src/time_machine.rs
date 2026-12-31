@@ -1161,7 +1161,7 @@ fn project_sync_game(game: &Value) -> Value {
     let mut slim = Map::new();
     for &k in crate::library_sync::CATALOG_FIELDS
         .iter()
-        .chain(crate::library_sync::EXPLICIT_IDENTITY_FIELDS.iter())
+        .chain(crate::library_sync::SNAPSHOT_IDENTITY_FIELDS.iter())
     {
         if let Some(v) = obj.get(k) {
             slim.insert(k.to_owned(), v.clone());
@@ -1176,7 +1176,7 @@ fn sync_game_matches(before_slim: &Value, after_full: &Value) -> bool {
     };
     for &k in crate::library_sync::CATALOG_FIELDS
         .iter()
-        .chain(crate::library_sync::EXPLICIT_IDENTITY_FIELDS.iter())
+        .chain(crate::library_sync::SNAPSHOT_IDENTITY_FIELDS.iter())
     {
         if b.get(k) != a.get(k) {
             return false;

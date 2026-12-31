@@ -116,7 +116,9 @@ pub fn sign_event(secret: &str, timestamp: &str, body: &[u8]) -> String {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
+    // `localhost.` is the same DNS name as `localhost`: the static validator
+    // already strips the trailing dot, so every delivery-time check must too.
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower == "localhost.localdomain" {
         return true;
     }
@@ -125,6 +127,14 @@ fn is_loopback_host(host: &str) -> bool {
         .parse::<IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+/// `OPENBOX_ALLOW_HTTP_WEBHOOKS=1` opt-in, resolved through the allowlisted
+/// `.env`-aware helper: the plain environment alone would silently ignore a
+/// value configured in the OpenBox `.env` file.
+fn http_webhooks_allowed() -> bool {
+    openbox_io::ensure_env_loaded(None);
+    openbox_io::env_value(&["OPENBOX_ALLOW_HTTP_WEBHOOKS"]) == "1"
 }
 
 fn validate_webhook_static(config: &Value) -> Result<(String, u16, bool), String> {
@@ -159,7 +169,10 @@ fn validate_webhook_static(config: &Value) -> Result<(String, u16, bool), String
     if scheme != "http" && scheme != "https" {
         return Err("Webhook URL must use http or https.".to_owned());
     }
-    if scheme == "http" && std::env::var("OPENBOX_ALLOW_HTTP_WEBHOOKS").as_deref() != Ok("1") {
+    // `OPENBOX_ALLOW_HTTP_WEBHOOKS` is allowlisted in `openbox_io::env_config`,
+    // which keeps `.env` values out of `std::env`; reading `std::env` directly
+    // silently ignored a configured `.env` opt-in.
+    if scheme == "http" && !http_webhooks_allowed() {
         return Err(
             "HTTP webhooks are disabled; enable them with OPENBOX_ALLOW_HTTP_WEBHOOKS=1."
                 .to_owned(),
@@ -304,7 +317,11 @@ impl WebhookDispatcher {
     /// for events published from OS threads (`session.stopped` finalization)
     /// and left a permanently dead dispatcher cached for the whole process
     /// (RC-09).
-    pub fn spawn(on_result: WebhookResultCallback, handle: &tokio::runtime::Handle) -> Self {
+    pub fn spawn(
+        on_result: WebhookResultCallback,
+        handle: &tokio::runtime::Handle,
+        openbox_port: Option<u16>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<DeliveryItem>(DEFAULT_MAX_PENDING);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
@@ -319,7 +336,7 @@ impl WebhookDispatcher {
                 let cb = Arc::clone(&on_result);
                 tokio::spawn(async move {
                     let _guard = guard;
-                    deliver_item(item, cb).await;
+                    deliver_item(item, cb, openbox_port).await;
                 });
             }
         });
@@ -335,14 +352,24 @@ impl WebhookDispatcher {
             self.tx.lock().take();
         }
         let deadline = Instant::now() + timeout;
-        while self.in_flight.load(Ordering::Acquire) > 0 {
+        loop {
+            // Register the waiter *before* reading `in_flight`: a guard that
+            // drops between the check and the wait calls `notify_waiters()`
+            // with nothing registered, and the loop would sleep out the whole
+            // timeout even though delivery already drained.
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             if remaining.is_zero() {
                 break;
             }
-            let _ = tokio::time::timeout(remaining, self.drained.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -459,13 +486,24 @@ fn build_webhook_client(
     b.build().map_err(|e| e.to_string())
 }
 
-async fn deliver_item(item: DeliveryItem, on_result: WebhookResultCallback) {
+async fn deliver_item(
+    item: DeliveryItem,
+    on_result: WebhookResultCallback,
+    openbox_port: Option<u16>,
+) {
     let mut final_status = None;
     let mut final_error = String::new();
     let mut sent_at = String::new();
 
     for attempt in 0..item.attempts {
-        if let Err(err) = validate_webhook(&json!({"url": item.url, "events": [item.event]}), None)
+        // Re-validate per attempt through the async resolver: the sync
+        // `getaddrinfo` call blocks the Tokio worker, and `openbox_port` must
+        // still be refused here if the stored configuration predates it.
+        if let Err(err) = validate_webhook_async(
+            &json!({"url": item.url, "events": [item.event]}),
+            openbox_port,
+        )
+        .await
         {
             final_error = err;
             break;
@@ -612,5 +650,103 @@ pub async fn test_ping(config: &Value, openbox_port: Option<u16>) -> Value {
             })
         }
         Err(err) => json!({"ok": false, "status": null, "error": err.to_string()}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RC-25.3: `validate_webhook_static` accepted `localhost.`, but delivery and
+    // test-ping passed the raw `host_str()`, so the dotted name was treated as a
+    // public host and the loopback guards were skipped.
+    #[test]
+    fn a_trailing_dot_loopback_host_is_still_loopback() {
+        assert!(is_loopback_host("localhost."));
+        assert!(is_loopback_host("LOCALHOST."));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("example.com."));
+    }
+
+    fn failing_hook() -> Value {
+        json!({
+            "id": "w1",
+            "enabled": true,
+            "events": ["session.started"],
+            // Refused immediately: the delivery guard drops without any wait.
+            "url": "https://127.0.0.1:9/hook",
+            "attempts": 1,
+            "timeout": 1,
+        })
+    }
+
+    fn envelope() -> Value {
+        json!({
+            "id": "evt-1",
+            "type": "session.started",
+            "version": ENVELOPE_VERSION,
+            "created_at": "2026-01-01T00:00:00Z",
+            "source": SOURCE_NAME,
+            "data": {},
+        })
+    }
+
+    fn dispatcher() -> WebhookDispatcher {
+        WebhookDispatcher::spawn(
+            Arc::new(|_webhook_id, _event_id, _status, _error, _sent_at, _terminal| {}),
+            &tokio::runtime::Handle::current(),
+            None,
+        )
+    }
+
+    // RC-25.4: `shutdown` read `in_flight` before registering its waiter, so a
+    // guard dropping in between lost the wake-up and shutdown slept out the
+    // whole timeout.
+    #[tokio::test]
+    async fn shutdown_returns_as_soon_as_delivery_drains() {
+        let dispatcher = dispatcher();
+        let started = Instant::now();
+        dispatcher.shutdown(Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "an idle dispatcher must not sleep out the shutdown timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_an_in_flight_delivery_to_drain() {
+        let dispatcher = dispatcher();
+        assert!(dispatcher.enqueue(&[failing_hook()], &envelope()));
+        let started = Instant::now();
+        dispatcher.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(
+            dispatcher.in_flight.load(Ordering::Acquire),
+            0,
+            "shutdown must return only once the delivery guards are gone"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "shutdown should wake as soon as the last guard drops, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // RC-25.1/RC-25.2: the `http://` opt-in comes from the allowlisted `.env`
+    // helper, and an `https://` hook on OpenBox's own loopback port is refused.
+    #[tokio::test]
+    async fn a_webhook_may_not_target_the_openbox_port() {
+        let config = json!({
+            "url": "https://127.0.0.1:8737/hook",
+            "events": ["session.started"],
+        });
+        let err = validate_webhook_async(&config, Some(8737))
+            .await
+            .expect_err("the server's own port must be refused");
+        assert!(err.contains("OpenBox server"), "unexpected error: {err}");
+        validate_webhook_async(&config, Some(9999))
+            .await
+            .expect("another loopback port is allowed");
     }
 }

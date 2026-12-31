@@ -203,5 +203,67 @@ class ArchiveEntryNameTests(unittest.TestCase):
         self.assertEqual({"settings": {}}, json.loads((plugins / "plugins-state.json").read_text(encoding="utf-8")))
 
 
+class RestoreMergeAndStampTests(unittest.TestCase):
+    """PP-140: the merge was discarded, an unreadable member escaped as OSError,
+    and the manifest's `created` stamp was naive local time."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "data"
+        self.root.mkdir()
+        (self.root / "library.json").write_text(
+            json.dumps({"games": [], "settings": {"locale": "en"}}), encoding="utf-8"
+        )
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_a_non_redacted_restore_keeps_the_archived_settings_merge(self):
+        archive = _write_archive(
+            self.base / "backup.zip",
+            {
+                "library.json": json.dumps({"games": [], "settings": {"locale": "en"}}),
+                "settings.json": json.dumps({"locale": "fr"}),
+            },
+            items=("library", "settings"),
+            manifest_extra={"redacted_secrets": False},
+        )
+        backup.restore_backup(archive, self.root, force=True)
+        restored = json.loads((self.root / "library.json").read_text(encoding="utf-8"))
+        # The raw member would have carried `en`: the settings.json merge was
+        # computed and then thrown away by copying the member instead.
+        self.assertEqual(restored["settings"]["locale"], "fr")
+
+    def test_a_non_redacted_restore_keeps_the_state_defaults(self):
+        archive = _write_archive(
+            self.base / "backup.zip",
+            {"library.json": json.dumps({"games": []})},
+            items=("library",),
+            manifest_extra={"redacted_secrets": False},
+        )
+        backup.restore_backup(archive, self.root, force=True)
+        restored = json.loads((self.root / "library.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(restored), set(backup.default_state()))
+
+    def test_an_undecodable_settings_member_is_a_bad_request_not_a_crash(self):
+        archive = self.base / "backup.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr(
+                "manifest.json",
+                json.dumps({"items": ["settings"], "created": "2024-01-01T00:00:00+00:00"}),
+            )
+            package.writestr("settings.json", b"\xff\xfe{}")
+        with self.assertRaises(ValueError) as ctx:
+            backup.restore_backup(archive, self.root, force=True)
+        self.assertIn("settings are invalid", str(ctx.exception))
+
+    def test_the_created_stamp_is_utc_with_an_offset(self):
+        archive = backup.create_backup(self.root, {"games": []}, ["library"], keep=0)
+        manifest = backup._load_backup_manifest(zipfile.ZipFile(archive))
+        created = manifest["created"]
+        self.assertRegex(created, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")
+        # A naive stamp made the age check compare local against UTC.
+        self.assertIsNotNone(backup.datetime.fromisoformat(created).tzinfo)
+
+
 if __name__ == "__main__":
     unittest.main()

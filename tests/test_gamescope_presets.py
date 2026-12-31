@@ -163,6 +163,19 @@ def test_merge_preset_custom():
     assert merge_gamescope_preset("missing-custom", custom_presets=custom) == []
 
 
+def test_string_extra_args_are_split_not_iterated_per_character():
+    """A saved preset may hold `extra_args` as one string; `"-f"` is one flag."""
+    custom = [{"name": "strargs", "extra_args": "-f --adaptive-sync"}]
+    assert get_gamescope_preset("strargs", custom_presets=custom)["args"] == ["-f", "--adaptive-sync"]
+    # `--` ends gamescope's own parsing, so it is never forwarded.
+    as_list = [{"name": "dashdash", "extra_args": ["-f", "--", "-g"]}]
+    assert get_gamescope_preset("dashdash", custom_presets=as_list)["args"] == ["-f", "-g"]
+    as_string = [{"name": "dashdash", "extra_args": "-f -- -g"}]
+    assert get_gamescope_preset("dashdash", custom_presets=as_string)["args"] == ["-f", "-g"]
+    # merge_gamescope_preset takes the same shape and must not split per character.
+    assert merge_gamescope_preset("deck", extra_args="-e")[-1] == "-e"
+
+
 def test_apply_mangohud_default_env():
     """apply_mangohud_env() should use os.environ when env is None."""
     env = apply_mangohud_env(None, enabled=True)
@@ -281,6 +294,7 @@ def run_all_tests():
         test_custom_preset_garbage_values_degrade_safely,
         test_list_presets_includes_custom,
         test_merge_preset_custom,
+        test_string_extra_args_are_split_not_iterated_per_character,
     ]
     failures = 0
     for test in tests:

@@ -28,7 +28,14 @@ pub fn process_is_zombie(pid: i32) -> bool {
         };
         matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // A zombie still answers `kill(pid, 0)` and still reports its start
+        // time, so a check that only looks at liveness treats an unreaped game
+        // child as running forever.
+        macos_impl::is_zombie(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         false
     }
@@ -663,6 +670,11 @@ mod macos_impl {
         bsd_info(pid).map(|b| b.pbi_ppid as i32).unwrap_or(0)
     }
 
+    /// `SZOMB` (state 5 in `<sys/proc.h>`): exited, not yet reaped.
+    pub fn is_zombie(pid: i32) -> bool {
+        bsd_info(pid).is_some_and(|b| b.pbi_status == 5)
+    }
+
     pub fn start_token(pid: i32) -> Option<String> {
         let b = bsd_info(pid)?;
         Some(format!("{}.{:06}", b.pbi_start_tvsec, b.pbi_start_tvusec))
@@ -955,6 +967,32 @@ mod tests {
         // A foreign group still wins, and a dead pid falls back to its own id.
         assert_eq!(group_target(4242, Some(4242)), Some(4242));
         assert_eq!(group_target(4242, None), Some(4242));
+    }
+
+    // RC-32: `process_is_zombie` was hardcoded to `false` off Linux, so on
+    // macOS an unreaped game child looked alive forever (a zombie still answers
+    // `kill(pid, 0)` and still reports its start time).
+    #[test]
+    fn an_unreaped_child_is_reported_as_a_zombie() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !process_is_zombie(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an exited, unreaped child was never reported as a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.wait().expect("reap");
+        assert!(
+            !process_is_zombie(pid),
+            "a reaped pid must not report as a zombie"
+        );
     }
 
     #[test]

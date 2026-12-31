@@ -91,11 +91,31 @@ pub fn read_diagnostic_log(data_dir: &Path, limit: usize) -> String {
     if file.read_to_end(&mut buf).is_err() {
         return "No diagnostic log has been written yet.".to_owned();
     }
-    redact_log_text(&String::from_utf8_lossy(&buf))
+    // Seeking into the middle of a line can slice off the key half of a
+    // credential (`token=` before the window) and the value would then reach a
+    // shared crash report unredacted. Drop the partial first line.
+    let body = if start > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(idx) => &buf[idx + 1..],
+            None => &[][..],
+        }
+    } else {
+        &buf[..]
+    };
+    redact_log_text(&String::from_utf8_lossy(body))
 }
+
+/// Serializes rotation and the append itself.
+///
+/// `openbox.log` is written from every tracing thread. Two callers inside the
+/// rotation chain rename the same files, double-rotating and overwriting the
+/// backups; on Windows a second handle open during the rename fails with
+/// `ERROR_SHARING_VIOLATION` and rotation never recovers.
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Append a redacted line to `openbox.log`, rotating up to `BACKUP_COUNT` files at `MAX_LOG_BYTES`.
 pub fn append_diagnostic_line(data_dir: &Path, level: &str, message: &str) {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = diagnostic_log_path(data_dir);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -113,9 +133,17 @@ pub fn append_diagnostic_line(data_dir: &Path, level: &str, message: &str) {
             }
         }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        // The log carries diagnostic detail about the user's machine; keep it
-        // owner-only instead of the default umask (0644).
+    let mut open = OpenOptions::new();
+    open.create(true).append(true);
+    // The log carries diagnostic detail about the user's machine; create it
+    // owner-only rather than with the default umask, so it is never 0644 even
+    // for the moment before `set_mode` runs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    if let Ok(mut f) = open.open(&path) {
         let _ = crate::fs::set_mode(&path, 0o600);
         let now = jiff::Timestamp::now();
         let clean = redact_log_text(message);
@@ -126,6 +154,106 @@ pub fn append_diagnostic_line(data_dir: &Path, level: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-log-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    // RC-29: rotation ran unsynchronized on every tracing thread.
+    #[test]
+    fn concurrent_appends_rotate_once_per_threshold() {
+        let dir = temp_dir("rotate");
+        // Pre-fill past the threshold so the first append rotates.
+        fs::write(dir.join(LOG_FILE), vec![b'x'; MAX_LOG_BYTES as usize]).expect("seed log");
+        let mut handles = Vec::new();
+        for index in 0..16 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for line in 0..4 {
+                    append_diagnostic_line(&dir, "INFO", &format!("worker {index} line {line}"));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        // A double rotation loses a backup and leaves `openbox.log.2` empty.
+        assert!(
+            dir.join(format!("{LOG_FILE}.1")).exists(),
+            "the rotated backup is missing"
+        );
+        // Every append lands somewhere: one seed file plus 64 new lines.
+        let mut lines = 0usize;
+        let mut current_name = LOG_FILE.to_owned();
+        let mut index = 1;
+        loop {
+            let path = dir.join(&current_name);
+            let Ok(text) = fs::read_to_string(&path) else {
+                break;
+            };
+            lines += text.lines().count();
+            if index > BACKUP_COUNT {
+                break;
+            }
+            current_name = format!("{LOG_FILE}.{index}");
+            index += 1;
+        }
+        assert!(
+            lines >= 64,
+            "appends were lost to a double rotation: {lines}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_log_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("perms");
+        append_diagnostic_line(&dir, "INFO", "hello");
+        let mode = fs::metadata(dir.join(LOG_FILE))
+            .expect("log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "openbox.log must not be created world-readable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RC-29: a window that starts mid-line can cut a secret's key prefix off.
+    #[test]
+    fn a_tail_window_never_starts_mid_line() {
+        let dir = temp_dir("tail");
+        // A line written before redaction ran (or by a crash that bypassed the
+        // handler) reaches the reader verbatim, as `read_diagnostic_log` exists
+        // to catch it.
+        let first = "2026-01-01T00:00:00Z INFO openbox: token=super-secret-value\n";
+        let text = format!("{first}2026-01-01T00:00:01Z INFO openbox: second line\n");
+        fs::write(dir.join(LOG_FILE), &text).expect("seed log");
+
+        // The window starts after `token=` but before the value, so the partial
+        // first line holds a secret whose key prefix is outside the window.
+        let value_at = first.find("super-secret-value").expect("secret");
+        let start = value_at - 4;
+        let tail = read_diagnostic_log(&dir, text.len() - start);
+        assert!(tail.contains("second line"), "{tail}");
+        assert!(
+            !tail.contains("super-secret-value"),
+            "the redaction window exposed a secret: {tail}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn prefixed_and_query_secrets_are_redacted() {

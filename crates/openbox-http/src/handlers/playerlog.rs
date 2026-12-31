@@ -63,7 +63,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     .iter()
                     .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect();
-                let _ = ctx.app.transact_state(|cur| {
+                // `mark_seen` is a write: a frozen or unwritable library must not
+                // answer 200 as though the milestones were recorded (RH-122).
+                if let Err(e) = ctx.app.transact_state(|cur| {
                     if let Some(root) = cur.as_object_mut() {
                         let ui = root
                             .entry("ui_state".to_owned())
@@ -92,7 +94,9 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         }
                     }
                     Ok(())
-                });
+                }) {
+                    return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                }
             }
             Some(json_response(StatusCode::OK, &report, ctx.instance))
         }

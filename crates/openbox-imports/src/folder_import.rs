@@ -760,13 +760,15 @@ pub fn import_scummvm(home: Option<&Path>) -> Vec<Value> {
     games
 }
 
-fn read_sfo_title(param_sfo: &Path) -> String {
-    let fallback = param_sfo
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_owned();
+/// The `TITLE` in a PSP/PS3/Vita `PARAM.SFO`, or `fallback`.
+///
+/// The default fallback used to be the containing folder's name, which is right
+/// for RPCS3 (`<game>/PARAM.SFO`) but wrong for Vita3K: its manifest lives at
+/// `<game>/sce_sys/param.sfo`, so the parent is literally `"sce_sys"` -- a title
+/// no one wants, and one that also hid the real folder name from the title
+/// resolver. Callers pass the game folder explicitly.
+fn read_sfo_title(param_sfo: &Path, fallback: &str) -> String {
+    let fallback = fallback.to_owned();
     let Ok(data) = fs::read(param_sfo) else {
         return fallback;
     };
@@ -805,7 +807,10 @@ fn read_sfo_title(param_sfo: &Path) -> String {
             if dstart < dend {
                 let dslice = &data[dstart..dend];
                 let dzero = dslice.iter().position(|&b| b == 0).unwrap_or(dslice.len());
-                let title = String::from_utf8_lossy(&dslice[..dzero]).into_owned();
+                let raw = String::from_utf8_lossy(&dslice[..dzero]);
+                // PS3/Vita SFOs embed newlines to wrap a long title; a game name
+                // is one line, and the line breaks reached the library verbatim.
+                let title = raw.replace(['\r', '\n'], " ").trim().to_owned();
                 if !title.is_empty() {
                     return title;
                 }
@@ -924,7 +929,12 @@ pub fn import_rpcs3_hdd(home: Option<&Path>, errors: &mut Vec<String>) -> Vec<Va
                 errors.push(format!("{}: no PARAM.SFO found", expanded.display()));
                 continue;
             }
-            read_sfo_title(&sfo)
+            // RPCS3 keeps `PARAM.SFO` inside the game folder, so its parent *is*
+            // the game folder.
+            read_sfo_title(
+                &sfo,
+                expanded.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            )
         } else if expanded.is_file()
             && expanded
                 .extension()
@@ -988,8 +998,10 @@ pub fn import_vita3k(home: Option<&Path>) -> Vec<Value> {
                 }
                 let sfo = folder.join("sce_sys/param.sfo");
                 let fname = folder.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                // Vita3K's manifest lives at `<game>/sce_sys/param.sfo`, so the
+                // title has to fall back to the game folder, never to "sce_sys".
                 let sfo_title = if sfo.is_file() {
-                    read_sfo_title(&sfo)
+                    read_sfo_title(&sfo, fname)
                 } else {
                     fname.to_owned()
                 };

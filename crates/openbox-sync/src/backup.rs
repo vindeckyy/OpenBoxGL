@@ -493,8 +493,11 @@ pub fn create_backup_scoped(
     let archive = backup_path_in(data_dir, prefix, folder);
     let now = Timestamp::now();
     let dt = jiff::tz::TimeZone::UTC.to_datetime(now);
+    // UTC with an explicit offset. A naive stamp here made a backup written by
+    // one backend look older than the live library to the other one in any
+    // non-zero UTC offset, which blocked the restore.
     let created = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
         dt.year(),
         dt.month(),
         dt.day(),
@@ -1142,14 +1145,17 @@ pub fn restore_backup(
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         } else {
-            let entry = package
-                .by_name("library.json")
-                .map_err(|_| ApiError::bad_request("Backup library is invalid."))?;
+            // Always write the *merged* state. Copying the raw member for a
+            // non-redacted archive discarded both the archived-settings merge
+            // above and every `default_state()` key, so a restore could leave
+            // behind a library missing the settings it had just merged.
+            let data =
+                serde_json::to_string_pretty(st).map_err(|e| ApiError::internal(e.to_string()))?;
             atomic_copy_stream(
-                entry,
+                Cursor::new(data.as_bytes()),
                 &library_file,
                 0o600,
-                Some(restore_budget(total_restored)),
+                Some(MAX_BACKUP_MEMBER_BYTES),
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
             account_restored(&mut total_restored, &library_file)?;
@@ -1365,7 +1371,11 @@ pub fn diff_manifests(
             names.insert(n.into_owned());
         }
     }
-    let (backup_games, backup_settings) = if names.contains("library.json") {
+    // Whether the archive carries settings *at all*. A media-only backup carries
+    // none, and comparing against an empty block would report every live key as
+    // a change.
+    let mut backup_carries_settings = false;
+    let (backup_games, mut backup_settings) = if names.contains("library.json") {
         let mut raw = Vec::new();
         let parsed = package
             .by_name("library.json")
@@ -1378,10 +1388,32 @@ pub fn diff_manifests(
             .filter(|_| raw.len() as u64 <= MAX_BACKUP_MEMBER_BYTES)
             .and_then(|_| serde_json::from_slice::<Value>(&raw).ok())
             .unwrap_or(Value::Null);
+        backup_carries_settings = parsed.get("settings").is_some_and(Value::is_object);
         library_index(&parsed)
     } else {
         (BTreeMap::new(), Map::new())
     };
+    // A settings-only backup has no library.json settings block: its payload is
+    // settings.json, which `restore_backup` lays over the library's settings.
+    // Reading only library.json reported "no settings change" for exactly the
+    // backup whose purpose is to change settings.
+    if names.contains("settings.json") {
+        let mut raw = Vec::new();
+        let parsed = package
+            .by_name("settings.json")
+            .ok()
+            .and_then(|e| {
+                e.take(MAX_BACKUP_MEMBER_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .ok()
+            })
+            .filter(|_| raw.len() as u64 <= MAX_BACKUP_MEMBER_BYTES)
+            .and_then(|_| serde_json::from_slice::<Value>(&raw).ok());
+        if let Some(Value::Object(map)) = parsed {
+            backup_settings = map;
+            backup_carries_settings = true;
+        }
+    }
 
     let mut removed_by_restore: Vec<String> = current_games
         .keys()
@@ -1406,7 +1438,10 @@ pub fn diff_manifests(
             let cv = cur.get(*f).cloned().unwrap_or(Value::Null);
             let bv = bak.get(*f).cloned().unwrap_or(Value::Null);
             if cv != bv {
-                fields.insert((*f).into(), json!({"from": bv, "to": cv}));
+                // `from` is the live value, `to` is what the restore leaves
+                // behind; the preview renders them as `current -> backup`.
+                // Emitting `bak -> cur` showed the inverse of the restore.
+                fields.insert((*f).into(), json!({"from": cv, "to": bv}));
             }
         }
         if !fields.is_empty() {
@@ -1424,21 +1459,37 @@ pub fn diff_manifests(
         }
     }
 
-    let settings_changed = !current_settings.is_empty()
-        && !backup_settings.is_empty()
-        && current_settings != backup_settings;
+    let redacted_secrets = manifest
+        .get("redacted_secrets")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // A redacted archive stores settings with the credential keys removed and
+    // every webhook secret rewritten to `secret_set`, so comparing the live
+    // settings against it directly always reports a change and names the
+    // credential keys. Redact the live copy the same way first.
+    let comparable_settings = if redacted_secrets {
+        redact_settings(&current_settings)
+    } else {
+        current_settings.clone()
+    };
+    // No `is_empty` guard on either side: a settings block that is empty on one
+    // side is a real difference (that is how a restore deletes, or adds, every
+    // key), and the guard used to hide it.
+    let settings_changed = backup_carries_settings && comparable_settings != backup_settings;
     let mut settings_keys = Vec::new();
-    if !current_settings.is_empty() && !backup_settings.is_empty() {
-        let mut all_keys: HashSet<&String> = current_settings.keys().collect();
+    if backup_carries_settings {
+        let mut all_keys: HashSet<&String> = comparable_settings.keys().collect();
         all_keys.extend(backup_settings.keys());
         for k in all_keys {
-            if current_settings.get(k) != backup_settings.get(k) {
+            if comparable_settings.get(k) != backup_settings.get(k) {
                 settings_keys.push(k.clone());
             }
         }
         settings_keys.sort();
     }
-    let manifest_items: Vec<String> = manifest
+    // A legacy archive may carry no `items` list; `restore_backup` then defaults
+    // to library+settings, so the preview has to describe the same restore.
+    let declared_items: Vec<String> = manifest
         .get("items")
         .and_then(Value::as_array)
         .map(|a| {
@@ -1448,6 +1499,11 @@ pub fn diff_manifests(
                 .collect()
         })
         .unwrap_or_default();
+    let manifest_items = if declared_items.is_empty() {
+        vec!["library".to_owned(), "settings".to_owned()]
+    } else {
+        normalize_items(Some(&declared_items))?
+    };
     let settings_restored = manifest_items.iter().any(|x| x == "settings");
     let settings_present = names.contains("settings.json");
 
@@ -1493,7 +1549,7 @@ pub fn diff_manifests(
             "present": settings_present,
             "would_change": settings_changed && settings_restored && settings_present,
             "differs": settings_changed,
-            "redacted_secrets": manifest.get("redacted_secrets").and_then(Value::as_bool).unwrap_or(false),
+            "redacted_secrets": redacted_secrets,
             "keys_changed": &settings_keys[..settings_keys.len().min(limit)],
         },
         "truncated": {
@@ -1697,6 +1753,63 @@ mod restore_credentials_tests {
             "unexpected error: {error}"
         );
         assert!(!data.join("plugins").join("plugins-state.json").exists());
+        fs::remove_dir_all(&data).ok();
+    }
+
+    // RC-26: the diff compared live settings (with credentials and webhook
+    // secrets) against the archive's redacted block, so a backup just taken
+    // always reported `settings_changed` and named the credential keys.
+    #[test]
+    fn a_redacted_backup_does_not_invent_settings_changes() {
+        let data = temp_dir("diff-redacted");
+        let manifest = json!({
+            "format": 1,
+            "items": ["library", "settings"],
+            "redacted_secrets": true,
+        });
+        let archive = data.join("backup.zip");
+        let current = json!({
+            "games": [{"game_id": "g1", "name": "Game"}],
+            "settings": {
+                "locale": "en",
+                "integration_tokens": {"igdb": "token"},
+                "webhooks": [{"id": "w1", "secret": "live-hook-secret", "url": "https://example.com"}],
+            },
+        });
+        // Exactly what `create_backup` writes: the redacted settings block.
+        let live_settings = current["settings"].as_object().cloned().expect("settings");
+        let library = json!({
+            "games": [{"game_id": "g1", "name": "Game"}],
+            "settings": Value::Object(redact_settings(&live_settings)),
+        })
+        .to_string();
+        // `create_backup` writes settings.json as a bare settings object, which
+        // is what the diff reads back.
+        let settings_only = Value::Object(redact_settings(&live_settings)).to_string();
+        write_backup(
+            &archive,
+            manifest,
+            &[
+                ("library.json", library.as_str()),
+                ("settings.json", settings_only.as_str()),
+            ],
+        );
+        let diff = diff_manifests(&current, &archive, 50).expect("diff");
+        assert_eq!(diff["settings"]["redacted_secrets"], json!(true));
+        assert_eq!(
+            diff["settings_changed"],
+            json!(false),
+            "a redacted backup must not report a settings change: {}",
+            diff["settings"]
+        );
+        assert_eq!(diff["settings"]["keys_changed"], json!([]));
+
+        // A genuine change is still reported, for that key only.
+        let mut changed = current.clone();
+        changed["settings"]["locale"] = json!("es");
+        let diff = diff_manifests(&changed, &archive, 50).expect("diff");
+        assert_eq!(diff["settings_changed"], json!(true));
+        assert_eq!(diff["settings"]["keys_changed"], json!(["locale"]));
         fs::remove_dir_all(&data).ok();
     }
 

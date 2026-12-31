@@ -9,7 +9,7 @@ use openbox_io::atomic_write_text;
 use serde_json::{Map, Value, json};
 
 use crate::defs::Adapter;
-use crate::doctor::{derive_status, run_preflight_checks};
+use crate::doctor::{ProbeCache, derive_status, run_preflight_checks};
 
 pub const AUDIT_FILE_NAME: &str = "launch_audit.json";
 
@@ -94,6 +94,11 @@ pub fn audit_library(
     let mut ready = 0usize;
     let mut warning = 0usize;
     let mut blocked = 0usize;
+    // One probe cache for the whole pass: `flatpak info` /
+    // `flatpak info --show-permissions` cost at most one spawn per distinct app id
+    // instead of two per game, like Python's `ProbeCache` (RH-125).
+    let mut probes = ProbeCache::new();
+    let mut group_cause: HashMap<String, Map<String, Value>> = HashMap::new();
 
     for (idx, game) in games.iter().enumerate() {
         if !game.is_object() {
@@ -104,7 +109,8 @@ pub fn audit_library(
             "index": idx,
             "name": game.get("name").and_then(Value::as_str).unwrap_or(""),
         });
-        let (checks, _) = run_preflight_checks(game, profiles, adapters, data_dir, deep);
+        let (checks, _) =
+            run_preflight_checks(game, profiles, adapters, data_dir, deep, &mut probes);
         match derive_status(&checks) {
             "blocked" => blocked += 1,
             "warning" => warning += 1,
@@ -117,6 +123,9 @@ pub fn audit_library(
                 continue;
             }
             let cause = cause_payload(check.get("fix_action"));
+            let stored_cause = group_cause
+                .entry(key.clone())
+                .or_insert_with(|| cause.clone());
             let entry = groups.entry(key.clone()).or_insert_with(|| {
                 let fix = check.get("fix_action").and_then(Value::as_object).map(|f| {
                     let mut m = f.clone();
@@ -133,6 +142,12 @@ pub fn audit_library(
                     "games": [],
                 })
             });
+            // A group's one button is only offered when the fix is the same for every
+            // member. The first game's payload used to be applied to a heterogeneous
+            // group, so acting on it fixed (or broke) the wrong games (RH-125).
+            if *stored_cause != cause {
+                entry["fix_action"] = Value::Null;
+            }
             if let Some(arr) = entry.get_mut("games").and_then(Value::as_array_mut) {
                 arr.push(member.clone());
             }

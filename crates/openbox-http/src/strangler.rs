@@ -9,12 +9,21 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::header::{CONTENT_LENGTH, HeaderName, HeaderValue};
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use parking_lot::Mutex;
 
 use crate::middleware::json_response;
+
+/// Error bodies (`instance`) must never echo `?token=<secret>` back to the client.
+fn sanitized_instance(path_and_query: &str) -> String {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (path_and_query, ""),
+    };
+    crate::router::sanitize_instance(path, query)
+}
 
 pub struct StranglerProxy {
     base_url: String,
@@ -86,13 +95,34 @@ impl StranglerProxy {
                 return Err("Timed out waiting for strangler Python backend URL".to_owned());
             }
         };
-        let py_token = std::fs::read_to_string(data_dir.join("server.token"))
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        // Fail fast: every proxied request authenticates with this token, so silently
+        // defaulting to "" turned a missing/empty `server.token` into confusing 403s.
+        let token_path = data_dir.join("server.token");
+        let py_token = match std::fs::read_to_string(&token_path) {
+            Ok(raw) => raw.trim().to_owned(),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Strangler backend token {} is unreadable: {err}",
+                    token_path.display()
+                ));
+            }
+        };
+        if py_token.is_empty() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "Strangler backend token {} is empty; refusing to proxy without authentication",
+                token_path.display()
+            ));
+        }
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            // Transparent byte pipe: the client's `accept-encoding` is relayed as-is, so
+            // decompressing here would desync `content-encoding`/`content-length`.
+            .gzip(false)
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
@@ -110,6 +140,7 @@ impl StranglerProxy {
         path_and_query: &str,
         req_headers: &HeaderMap,
         body: Vec<u8>,
+        request_id: &str,
     ) -> Response {
         let url = format!("{}{}", self.base_url, path_and_query);
         let req_method =
@@ -121,6 +152,7 @@ impl StranglerProxy {
 
         for name in [
             "content-type",
+            "content-encoding",
             "accept",
             "accept-encoding",
             "if-none-match",
@@ -140,15 +172,17 @@ impl StranglerProxy {
                 let status = StatusCode::from_u16(upstream.status().as_u16())
                     .unwrap_or(StatusCode::BAD_GATEWAY);
                 let headers = upstream.headers().clone();
-                let bytes = upstream.bytes().await.unwrap_or_default();
-                let len = bytes.len();
-                let mut resp = Response::new(Body::from(bytes));
+                // Stream instead of buffering: large media/backup downloads must not be
+                // materialized in memory (OOM) before reaching the client.
+                let mut resp = Response::new(Body::from_stream(upstream.bytes_stream()));
                 *resp.status_mut() = status;
                 for (k, v) in &headers {
                     let lower = k.as_str().to_ascii_lowercase();
+                    // Hop-by-hop headers and framing headers are not relayed: the body is
+                    // streamed, so hyper chooses the framing for the relayed response.
                     if matches!(
                         lower.as_str(),
-                        "transfer-encoding" | "connection" | "server"
+                        "transfer-encoding" | "connection" | "server" | "content-length"
                     ) {
                         continue;
                     }
@@ -159,9 +193,6 @@ impl StranglerProxy {
                         resp.headers_mut().append(hn, hv);
                     }
                 }
-                if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
-                    resp.headers_mut().insert(CONTENT_LENGTH, cl);
-                }
                 resp
             }
             Err(err) => json_response(
@@ -169,8 +200,9 @@ impl StranglerProxy {
                 &serde_json::json!({
                     "error": format!("Strangler backend unreachable: {err}"),
                     "code": "UPSTREAM_UNAVAILABLE",
+                    "request_id": request_id,
                 }),
-                path_and_query,
+                &sanitized_instance(path_and_query),
             ),
         }
     }

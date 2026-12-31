@@ -36,6 +36,9 @@ pub type CaptureBeforeHook = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 pub type PostCommitHook = Arc<dyn Fn(&Value, &mut Value) + Send + Sync>;
 pub type CacheInvalidateHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Upper bound on retained install-status entries before finished ones are evicted.
+const INSTALL_STATUS_MAX: usize = 64;
+
 /// Classification of how a supervised game session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionExitKind {
@@ -350,6 +353,10 @@ pub struct AppState {
     post_session_hook: Mutex<Option<PostSessionHook>>,
     cache_invalidate_hooks: Mutex<BTreeMap<&'static str, CacheInvalidateHook>>,
     session_finalizers: Mutex<SessionFinalizerTracker>,
+    /// Install status per job key (Gameyfin installs). Per-instance so two servers
+    /// (or two tests) in one process cannot observe each other's installs, and
+    /// bounded so terminal entries never accumulate process-wide (RH-98).
+    install_status: Mutex<BTreeMap<String, Value>>,
 }
 
 impl AppState {
@@ -395,6 +402,7 @@ impl AppState {
             post_session_hook: Mutex::new(None),
             cache_invalidate_hooks: Mutex::new(BTreeMap::new()),
             session_finalizers: Mutex::new(SessionFinalizerTracker::default()),
+            install_status: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -613,6 +621,7 @@ impl AppState {
             return event_id;
         };
         let mut guard = self.webhooks.lock();
+        let bound_port = self.port();
         let dispatcher = guard.get_or_insert_with(|| {
             let app = Arc::clone(self);
             WebhookDispatcher::spawn(
@@ -669,6 +678,7 @@ impl AppState {
                     },
                 ),
                 &handle,
+                Some(bound_port),
             )
         });
         dispatcher.enqueue(&configs, &envelope);
@@ -706,5 +716,108 @@ impl AppState {
     /// entered (RH-25).
     pub fn leave_bigbox(&self) -> bool {
         self.bigbox_entered.swap(false, Ordering::AcqRel)
+    }
+
+    /// Read the install status recorded for `key` (RH-98).
+    pub fn install_status(&self, key: &str) -> Option<Value> {
+        self.install_status.lock().get(key).cloned()
+    }
+
+    /// Claim the install slot for `key`. Returns `false` when an install is already
+    /// in flight, so the caller can answer `installing` instead of queueing a
+    /// second worker (RH-98).
+    pub fn begin_install(&self, key: &str, value: Value) -> bool {
+        let mut map = self.install_status.lock();
+        if map
+            .get(key)
+            .and_then(|job| job.get("state"))
+            .and_then(Value::as_str)
+            == Some("installing")
+        {
+            return false;
+        }
+        if map.len() >= INSTALL_STATUS_MAX {
+            map.retain(|_, job| {
+                matches!(job.get("state").and_then(Value::as_str), Some("installing"))
+            });
+        }
+        map.insert(key.to_owned(), value);
+        true
+    }
+
+    /// Record the terminal status of an install (RH-98).
+    pub fn finish_install(&self, key: &str, value: Value) {
+        self.install_status.lock().insert(key.to_owned(), value);
+    }
+
+    /// Drop an install slot, e.g. when the background job could not be queued.
+    /// Without this a failed submit left `state: installing` behind forever, which
+    /// permanently rejected every retry for that game (RH-98).
+    pub fn cancel_install(&self, key: &str) {
+        self.install_status.lock().remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_app(dir: &std::path::Path) -> Arc<AppState> {
+        AppState::new(Some(dir.join("data")), dir.to_path_buf(), None)
+    }
+
+    /// RH-98: install slots belong to the instance, and a slot released after a failed
+    /// submit can be claimed again.
+    #[test]
+    fn install_status_is_per_instance_and_cancellable() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = test_app(dir.path());
+        let second = test_app(dir.path());
+
+        assert!(
+            first.begin_install("gameyfin:42", json!({"state": "installing"})),
+            "first claim succeeds"
+        );
+        assert!(
+            !first.begin_install("gameyfin:42", json!({"state": "installing"})),
+            "a second claim sees the in-flight install"
+        );
+        // A different instance starts empty: two servers in one process never share
+        // install state.
+        assert!(second.install_status("gameyfin:42").is_none());
+        assert!(second.begin_install("gameyfin:42", json!({"state": "installing"})));
+
+        // Releasing the slot (failed `jobs.submit`) allows a retry.
+        first.cancel_install("gameyfin:42");
+        assert!(first.install_status("gameyfin:42").is_none());
+        assert!(first.begin_install("gameyfin:42", json!({"state": "installing"})));
+
+        first.finish_install("gameyfin:42", json!({"state": "done"}));
+        assert_eq!(
+            first.install_status("gameyfin:42"),
+            Some(json!({"state": "done"}))
+        );
+        // A finished entry no longer blocks a fresh install.
+        assert!(first.begin_install("gameyfin:42", json!({"state": "installing"})));
+    }
+
+    /// RH-98: terminal entries are evicted instead of accumulating process-wide.
+    #[test]
+    fn install_status_evicts_finished_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        for i in 0..(INSTALL_STATUS_MAX + 8) {
+            app.finish_install(&format!("gameyfin:{i}"), json!({"state": "done"}));
+        }
+        app.begin_install("gameyfin:active", json!({"state": "installing"}));
+        assert!(
+            app.install_status("gameyfin:active").is_some(),
+            "an in-flight install is never evicted"
+        );
+        assert!(
+            app.install_status("gameyfin:0").is_none(),
+            "finished entries are evicted once the map is full"
+        );
     }
 }

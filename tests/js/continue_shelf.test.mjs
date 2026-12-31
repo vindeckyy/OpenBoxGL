@@ -8,6 +8,7 @@ import {
   isBookmarkOlderThanLatest,
   isBookmarkSnapshotLoadable,
   isResumeCheckpointReady,
+  momentScreenshotIndex,
   normalizeRecapOutcome,
   recapCheckpointForLaunch,
   resolveDiscoveryContinueIds,
@@ -298,4 +299,25 @@ test('bookmark age warning, checkpoint readiness, second-machine degradation, an
     }),
     null,
   );
+});
+
+// FE-62 / FE-74: a note-only bookmark stores `screenshot_index: null`, and
+// `Number(null)` is 0 -- both Continue shelves used to swap the cover for an
+// unrelated screenshot[0] (or a 404) because they only checked Number.isInteger.
+test('momentScreenshotIndex treats a missing screenshot index as absent', () => {
+  assert.equal(momentScreenshotIndex({ screenshot_index: null }), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: undefined }), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: '' }), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: '   ' }), null);
+  assert.equal(momentScreenshotIndex({}), null);
+  assert.equal(momentScreenshotIndex(null), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: 'none' }), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: -1 }), null);
+  assert.equal(momentScreenshotIndex({ screenshot_index: 1.5 }), null);
+});
+
+test('momentScreenshotIndex keeps a real screenshot index', () => {
+  assert.equal(momentScreenshotIndex({ screenshot_index: 0 }), 0);
+  assert.equal(momentScreenshotIndex({ screenshot_index: 3 }), 3);
+  assert.equal(momentScreenshotIndex({ screenshot_index: '2' }), 2);
 });

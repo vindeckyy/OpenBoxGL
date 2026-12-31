@@ -14,11 +14,12 @@ from pathlib import Path
 from pkg.platform_compat import IS_LINUX
 
 
-# Common Wine prefix roots users actually use (including Lutris, Bottles, Faugus, Steam).
+# Common Wine prefix roots users actually use (including Bottles, Faugus, Steam).
+# Lutris keeps its *runners* under `lutris/runners/wine`; a runner is not a
+# prefix, so that path belongs only in DEFAULT_PROTON_ROOTS below.
 DEFAULT_PREFIX_ROOTS = [
     "~/.wine",
     "~/.local/share/wineprefixes",
-    "~/.local/share/lutris/runners/wine",
     "~/.config/faugus-launcher/prefixes",
     "~/.local/share/bottles/bottles",
     "~/Games",
@@ -67,8 +68,7 @@ def list_wine_prefixes(search_roots=None):
                     continue
                 if (child / "drive_c").is_dir():
                     candidates.append(child)
-                # Bottles nests one deeper: Bottles/<bottle>/drive_c?
-                # Also Lutris runners are not prefixes, skip them here
+                # Bottles nests one deeper: Bottles/<bottle>/drive_c
                 try:
                     for grand in child.iterdir():
                         if (grand / "drive_c").is_dir():
@@ -138,14 +138,13 @@ def list_proton_versions(search_roots=None):
             for child in base.iterdir():
                 if not child.is_dir() or child.is_symlink():
                     continue
-                # Proton dirs typically contain 'proton' file or 'files/bin/wine' or just version name
+                # A runner directory has to actually hold a runner: a version
+                # name alone (or a stray folder named "wine-notes") is not one.
                 has_proton = (
                     (child / "proton").is_file()
                     or (child / "files" / "bin" / "wine").is_file()
                     or (child / "dist" / "bin" / "wine").is_file()
-                    or child.name.lower().startswith("proton")
-                    or "proton" in child.name.lower()
-                    or "wine" in child.name.lower()
+                    or (child / "bin" / "wine").is_file()
                 )
                 if has_proton:
                     key = str(child.resolve()) if child.exists() else str(child)

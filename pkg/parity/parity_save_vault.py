@@ -28,7 +28,7 @@ from api_errors import (
 )
 from backend_io import atomic_write_text, fsync_directory
 from pkg.parity.parity_saves import extra_save_candidates
-from pkg.platform_compat import parse_timestamp, path_identity_fold, user_symlink_component
+from pkg.platform_compat import path_identity_fold, user_symlink_component
 from saves import SAVE_SYNC_LOCK, _reject_symlink_components, discover_save_paths, file_sha256, save_source_for
 
 LOGGER = logging.getLogger("openbox.save_vault")
@@ -310,6 +310,19 @@ def _collect_root_files(roots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return collected
 
 
+def _safe_int(value, default: int = 0) -> int:
+    """Coerce a stored number, tolerating the shapes a hand-edited index can hold.
+
+    The vault is a user-visible directory, so `index.json` and a stray
+    `snapshot.json` are writable by hand. An `int("corrupt")`/`int({})` used to
+    crash the whole read instead of degrading to the default and rebuilding.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _write_index_locked(vault_dir: Path, index: dict[str, Any]) -> None:
     vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     payload = {
@@ -328,6 +341,20 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
     """Reconstruct ``save-vault/index.json`` by scanning self-describing ``snapshot.json`` files."""
     vault_dir = vault_dir_for(data_dir)
     entries: list[dict[str, Any]] = []
+    # Hold the vault lock for the whole scan. The scan used to run unlocked while
+    # `create_snapshot`/`delete_snapshot` were mutating the same tree, so a
+    # rebuild could index a snapshot that was mid-write or already deleted.
+    with _VAULT_LOCK:
+        entries = _scan_snapshot_manifests(vault_dir)
+        entries.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("folder") or "")), reverse=True)
+        rebuilt = {"format": INDEX_FORMAT, "last_auto_at": last_auto_at, "snapshots": entries}
+        _write_index_locked(vault_dir, rebuilt)
+    return rebuilt
+
+
+def _scan_snapshot_manifests(vault_dir: Path) -> list[dict[str, Any]]:
+    """Rows for every self-describing ``snapshot.json`` under *vault_dir*."""
+    entries: list[dict[str, Any]] = []
     if vault_dir.is_dir():
         for game_dir in sorted(vault_dir.iterdir()):
             if not game_dir.is_dir() or game_dir.is_symlink() or game_dir.name.startswith("."):
@@ -336,7 +363,9 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
                 if not snap_dir.is_dir() or snap_dir.is_symlink() or snap_dir.name.startswith("."):
                     continue
                 manifest_path = snap_dir / SNAPSHOT_FILE_NAME
-                if not manifest_path.is_file():
+                # A symlinked manifest would let a link inside the vault point the
+                # rebuild at a file outside it.
+                if not manifest_path.is_file() or manifest_path.is_symlink():
                     continue
                 try:
                     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -355,7 +384,7 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
                     "created_at": str(raw.get("created_at") or ""),
                     "trigger": trigger,
                     "files": len(raw.get("files") or []),
-                    "bytes": int(raw.get("bytes") or 0),
+                    "bytes": _safe_int(raw.get("bytes")),
                     "sha256": digest,
                     "exempt_from_prune": trigger == "pre-restore",
                 }
@@ -363,11 +392,7 @@ def rebuild_index(data_dir: Path | str, *, last_auto_at: str = "") -> dict[str, 
                 if lid:
                     row["launch_id"] = lid
                 entries.append(row)
-    entries.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("folder") or "")), reverse=True)
-    rebuilt = {"format": INDEX_FORMAT, "last_auto_at": last_auto_at, "snapshots": entries}
-    with _VAULT_LOCK:
-        _write_index_locked(vault_dir, rebuilt)
-    return rebuilt
+    return entries
 
 
 def load_index(data_dir: Path | str) -> dict[str, Any]:
@@ -388,7 +413,7 @@ def load_index(data_dir: Path | str) -> dict[str, Any]:
             LOGGER.warning("Save Vault index.json has invalid structure; rebuilding from snapshot manifests.")
             return rebuild_index(data_dir)
         return {
-            "format": int(raw.get("format") or INDEX_FORMAT),
+            "format": _safe_int(raw.get("format"), INDEX_FORMAT),
             "last_auto_at": str(raw.get("last_auto_at") or ""),
             "snapshots": [dict(item) for item in raw["snapshots"] if isinstance(item, dict) and item.get("id")],
         }
@@ -626,14 +651,14 @@ def vault_summary_readonly(data_dir: Path | str) -> dict[str, int]:
     valid = [row for row in rows if isinstance(row, dict) and row.get("id")]
     return {
         "snapshots": len(valid),
-        "bytes": sum(int(row.get("bytes") or 0) for row in valid),
+        "bytes": sum(_safe_int(row.get("bytes")) for row in valid),
         "games": len({str(row.get("game_key") or "") for row in valid if row.get("game_key")}),
     }
 
 
 def vault_status(data_dir: Path | str, *, game_id: str = "", settings: dict[str, Any] | None = None) -> dict[str, Any]:
     rows = list_snapshots(data_dir)
-    total_bytes = sum(int(row.get("bytes") or 0) for row in rows)
+    total_bytes = sum(_safe_int(row.get("bytes")) for row in rows)
     games_count = len({str(row.get("game_key") or "") for row in rows if row.get("game_key")})
     game_rows = [row for row in rows if str(row.get("game_id") or "") == str(game_id).strip()] if game_id else []
     cfg = settings if isinstance(settings, dict) else {}
@@ -644,7 +669,7 @@ def vault_status(data_dir: Path | str, *, game_id: str = "", settings: dict[str,
         "over_5gb_warning": total_bytes >= SIZE_WARNING_BYTES,
         "warning_threshold_bytes": SIZE_WARNING_BYTES,
         "game_snapshots": len(game_rows),
-        "game_bytes": sum(int(row.get("bytes") or 0) for row in game_rows),
+        "game_bytes": sum(_safe_int(row.get("bytes")) for row in game_rows),
         "settings": {
             "save_vault_enabled": bool(cfg.get("save_vault_enabled", True)),
             "save_vault_keep": _clamp_keep(cfg.get("save_vault_keep", DEFAULT_KEEP)),
@@ -784,9 +809,16 @@ def _diff_snapshot_with_limit(
         expected_targets.add(target)
         snap_sha = str(item.get("sha256") or "")
         row_info = {"path": str(target), "relpath": str(item["relpath"]), "size": int(item.get("size") or 0)}
-        if not target.exists():
-            added.append(row_info)
-            digest_rows.append(f"A|{root_idx}|{item['relpath']}|{snap_sha}|missing")
+        if not target.is_file():
+            if not target.exists():
+                added.append(row_info)
+                digest_rows.append(f"A|{root_idx}|{item['relpath']}|{snap_sha}|missing")
+                continue
+            # The live path exists but is a directory (or a FIFO/link target):
+            # `file_sha256` raises for that, which used to 500 the whole
+            # preview. Report the collision as a change instead.
+            changed.append(row_info)
+            digest_rows.append(f"C|{root_idx}|{item['relpath']}|{snap_sha}|not-a-file")
             continue
         live_hash = file_sha256(target)
         if live_hash == item.get("sha256"):
@@ -1098,11 +1130,16 @@ def auto_vault_due(data_dir: Path | str, settings: dict[str, Any], *, now: datet
     raw = str(index.get("last_auto_at") or "").strip()
     if not raw:
         return True
-    parsed = parse_timestamp(raw)
-    if parsed is None:
+    # Parse straight to an aware UTC instant. `parse_timestamp` converts to naive
+    # *local* time first, so relabelling it UTC shifted the comparison by the
+    # host's whole UTC offset -- and detached it across a DST fall-back hour.
+    text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
         return True
-    last = parsed.astimezone(timezone.utc) if raw.endswith(("Z", "z")) or "+" in raw[10:] else parsed.replace(tzinfo=timezone.utc)
-    return (_utc_now(now) - last).total_seconds() >= auto_days * 86400
+    last = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return (_utc_now(now) - last.astimezone(timezone.utc)).total_seconds() >= auto_days * 86400
 
 
 def run_auto_vault_pass(
@@ -1120,9 +1157,11 @@ def run_auto_vault_pass(
     snapshotted = 0
     skipped = 0
     errors: list[str] = []
+    cancelled = False
 
     for game in games if isinstance(games, list) else []:
         if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
             break
         if not isinstance(game, dict) or game.get("hidden"):
             continue
@@ -1152,6 +1191,7 @@ def run_auto_vault_pass(
         except VaultNoSaves:
             skipped += 1
         except Conflict:
+            cancelled = True
             break
         except (OSError, ValueError, VaultPathEscape, VaultLimitExceeded) as error:
             errors.append(f"{game.get('name', 'game')}: {error}")
@@ -1159,9 +1199,12 @@ def run_auto_vault_pass(
             if gid and token_id is not None:
                 release_save_op(gid, token_id)
 
-    with _VAULT_LOCK:
-        index = load_index(data_dir)
-        index["last_auto_at"] = _utc_iso(now)
-        _write_index_locked(vault_dir_for(data_dir), index)
+    # A cancelled pass snapshotted little or nothing: stamping `last_auto_at`
+    # anyway suppressed the next scheduled cycle for the whole auto-days window.
+    if not cancelled:
+        with _VAULT_LOCK:
+            index = load_index(data_dir)
+            index["last_auto_at"] = _utc_iso(now)
+            _write_index_locked(vault_dir_for(data_dir), index)
 
-    return {"snapshotted": snapshotted, "skipped": skipped, "errors": errors[:20]}
+    return {"snapshotted": snapshotted, "skipped": skipped, "errors": errors[:20], "cancelled": cancelled}

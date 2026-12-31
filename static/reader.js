@@ -1,11 +1,14 @@
 import { $, defaultControllerMap, prefersReducedMotion, motionMs, apiPath } from './util.js';
 import { AppState, token, api, notify, nativeOpenLocalFile } from './state.js';
-import { matchesKey, keyAction } from './pure.js';
+import { matchesKey, keyAction, readerPageHashSupported } from './pure.js';
 import { registerGamepadSurface, ensureGamepadLoop, syncGamepadLoop, stopGamepadLoop, consumeGamepadButtons } from './gamepad.js';
 import { t } from './i18n.js';
 
 const PAGE_MAX = 999;
 let turnTimer = 0;
+// The URL the frame is actually showing; `iframe.src` stays empty because page
+// turns navigate with `location.replace()` (FE-72).
+let readerFrameHref = '';
 let readerSettingsTimer = 0;
 let pendingReaderSettings = {};
 let gamepadPrevious = { left: false, right: false, back: false, play: false };
@@ -49,6 +52,8 @@ function openReader(game, index, customUrl) {
   // and the platform-document viewer both do -- so it gets no host fallback.
   AppState.readerHostLaunch = customUrl ? null : { id: game.id, game_id: game.game_id || '', index };
   AppState.readerUrl = customUrl || apiPath(`/api/document?id=${game.id}&index=${index}&token=${encodeURIComponent(token)}`);
+  // A new document must always navigate, even though the page number stays 1.
+  readerFrameHref = '';
   $('readerTitle').textContent = doc.name;
   $('readerOpenExternal').hidden = !AppState.readerPath;
   applyReaderAppearance();
@@ -63,12 +68,18 @@ function openReader(game, index, customUrl) {
 function setReaderPage(page, { animate = true } = {}) {
   const previous = AppState.readerPage;
   const next = Math.min(PAGE_MAX, Math.max(1, Number(page) || 1));
-  if (next === AppState.readerPage && $('readerFrame')?.src) {
+  // FE-72: `frame.src` stays empty when the page is set through
+  // `location.replace()` (below), so the no-op guard tested an attribute that is
+  // never assigned and Page 1 was re-navigated on every open. Track the URL the
+  // frame actually holds instead.
+  if (next === AppState.readerPage && readerFrameHref) {
     $('readerPageLabel').textContent = `Page ${next}`;
     return;
   }
   AppState.readerPage = next;
-  const suffix = AppState.readerUrl.toLowerCase().includes('.pdf') || AppState.readerUrl.includes('/api/v2/document') ? `#page=${AppState.readerPage}` : '';
+  // FE-72: manuals and platform documents are PDFs too -- paging them without a
+  // `#page=` fragment only re-rendered page 1.
+  const suffix = readerPageHashSupported(AppState.readerUrl) ? `#page=${AppState.readerPage}` : '';
   const url = `${AppState.readerUrl}${suffix}`;
   const frame = $('readerFrame');
   // Assigning iframe.src pushes a session-history entry per page turn;
@@ -80,6 +91,7 @@ function setReaderPage(page, { animate = true } = {}) {
   } catch {
     frame.src = url;
   }
+  readerFrameHref = url;
   $('readerPageLabel').textContent = `Page ${AppState.readerPage}`;
   if (animate) animateTurn(next > previous);
 }
@@ -101,6 +113,7 @@ function resetReaderFrame() {
   if (!frame) return;
   frame.removeAttribute('src');
   try { frame.contentWindow?.location.replace('about:blank'); } catch { /* frame not navigable */ }
+  readerFrameHref = '';
   AppState.readerUrl = '';
   AppState.readerPath = '';
   AppState.readerPage = 1;

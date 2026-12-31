@@ -184,6 +184,103 @@ def _price_paid_checks():
     print("catalog price checks: ok")
 
 
+def _bulk_null_and_type_checks():
+    """PC-71: request-shaped values must validate, never corrupt or crash."""
+    def game(**extra):
+        return {"game_id": "g1", "name": "A", **extra}
+
+    # A JSON null clears a text field instead of storing the literal "None".
+    games = [game(esrb="M", platform="NES", custom_fields={"region": "NTSC"})]
+    bulk_update(games, ["g1"], {"esrb": None, "platform": None})
+    assert games[0]["esrb"] == "" and games[0]["platform"] == "", games[0]
+    bulk_update(games, ["g1"], {"last_played": None})
+    assert games[0]["last_played"] == "", games[0]
+    bulk_update(games, ["g1"], {"custom_fields": {"region": None, "players": 2}})
+    assert games[0]["custom_fields"] == {"region": "NTSC", "players": "2"}, games[0]
+
+    # rating: null must be a validation error, not a TypeError from float().
+    for bad in (None, "abc", {}):
+        try:
+            bulk_update([game()], ["g1"], {"rating": bad})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid bulk rating accepted: {bad!r}")
+
+    # ids: [true] used to select index 1 through int(True); ids: [null] raised
+    # TypeError instead of the "no longer exists" message.
+    for bad_ids in ([[True]], [None], [{"x": 1}], [1.5j]):
+        try:
+            bulk_update([game(), {"game_id": "g2", "name": "B"}], bad_ids, {"favorite": True})
+        except ValueError as error:
+            assert "selected game" in str(error), error
+        else:
+            raise AssertionError(f"unusable bulk ids accepted: {bad_ids!r}")
+
+    # The negative-value message must not be swallowed and re-reported.
+    try:
+        bulk_update([game()], ["g1"], {"play_count": -1})
+    except ValueError as error:
+        assert "non-negative" in str(error), error
+    else:
+        raise AssertionError("negative play_count accepted")
+    try:
+        bulk_update([game()], ["g1"], {"play_count": "many"})
+    except ValueError as error:
+        assert "valid integer" in str(error), error
+    else:
+        raise AssertionError("non-numeric play_count accepted")
+
+    # Stored tags from an import may not be strings; the tag editor crashed on
+    # them with AttributeError before it changed anything.
+    from catalog import apply_tag_changes
+    dirty = {"tags": [1, None, "Keep", "  "]}
+    assert apply_tag_changes(dirty, add=["New"]) is True
+    assert dirty["tags"] == ["Keep", "New"], dirty
+    assert bulk_update([{"game_id": "g1", "tags": [7, "Old"]}], ["g1"], {"tags_remove": ["Old"]}) == 1
+
+    # Progress automation reads playtime and thresholds from stored/external
+    # values; null or a non-numeric string must skip the rule, not raise.
+    from datetime import datetime
+    from catalog import apply_progress_automation
+    settings = {"progress_automation_enabled": True, "progress_automation_play_minutes": "10",
+                "progress_automation_idle_days": None}
+    for playtime in (None, "12:30", 11 * 60, []):
+        candidate = {"playtime_seconds": playtime, "progress": ""}
+        apply_progress_automation(candidate, settings, now=datetime(2024, 2, 1))
+    assert candidate["progress"] == "" or candidate["progress"] == "Playing"
+    print("catalog bulk type checks: ok")
+
+
+def _single_game_platform_patch_check():
+    # FE-67: the Launch Doctor's ambiguous-platform chip used to POST the whole
+    # record to /api/game, which re-validates `path` and rewrites structured
+    # `notes`, `progress`, ratings, and the boolean flags. It now sends only the
+    # field it changes through the bulk patch, so nothing else can move -- not even
+    # for a game whose path no longer exists.
+    games = [{
+        "game_id": "g-1",
+        "name": "Quake",
+        "platform": "",
+        "path": "/roms/definitely-missing.bin",
+        "progress": "Playing",
+        "rating": 4.5,
+        "notes": [{"ts": "2026-01-02T10:00:00", "text": "keep me"}],
+        "manual_sessions": [{"date": "2026-01-02", "seconds": 600, "note": ""}],
+        "hidden": True,
+    }]
+    assert bulk_update(games, ["g-1"], {"platform": "PC"}) == 1
+    game = games[0]
+    assert game["platform"] == "PC", game
+    assert game["notes"] == [{"ts": "2026-01-02T10:00:00", "text": "keep me"}], game["notes"]
+    assert game["progress"] == "Playing", game["progress"]
+    assert game["rating"] == 4.5, game["rating"]
+    assert game["manual_sessions"] == [{"date": "2026-01-02", "seconds": 600, "note": ""}]
+    assert game["hidden"] is True, game["hidden"]
+    assert game["path"] == "/roms/definitely-missing.bin", game["path"]
+    print("catalog single-game platform patch: ok")
+
+
 if __name__ == "__main__":
     main()
     _f4_backlog_checks()
@@ -191,3 +288,5 @@ if __name__ == "__main__":
     _progress_automation_respects_whitelist()
     _bulk_last_played_must_be_a_date()
     _price_paid_checks()
+    _bulk_null_and_type_checks()
+    _single_game_platform_patch_check()

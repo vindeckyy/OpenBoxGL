@@ -65,6 +65,10 @@ mod tests {
         assert!(safe_filename_component("nul", "file").is_err());
         assert!(safe_filename_component("game.", "file").is_err());
         assert!(safe_filename_component("a\\b", "file").is_err());
+        // A colon is an NTFS stream separator / drive-relative prefix, so it
+        // moves the write even though it is not a path separator.
+        assert!(safe_filename_component("game.bin:stream", "file").is_err());
+        assert!(safe_filename_component("C:evil.bin", "file").is_err());
     }
 
     #[test]

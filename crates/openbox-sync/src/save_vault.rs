@@ -533,6 +533,10 @@ fn sort_entries_desc(entries: &mut [Value]) {
 
 pub fn rebuild_index(data_dir: &Path, last_auto_at: &str) -> Value {
     let vault_dir = vault_dir_for(data_dir);
+    // Hold the vault lock for the whole scan. The scan used to run unlocked
+    // while `create_snapshot`/`delete_snapshot` were mutating the same tree, so a
+    // rebuild could index a snapshot that was mid-write or already deleted.
+    let _guard = VAULT_LOCK.lock();
     let mut entries: Vec<Value> = Vec::new();
     if vault_dir.is_dir()
         && let Ok(g_rd) = fs::read_dir(&vault_dir)
@@ -567,6 +571,15 @@ pub fn rebuild_index(data_dir: &Path, last_auto_at: &str) -> Value {
                     continue;
                 }
                 let manifest_path = snap_dir.join(SNAPSHOT_FILE_NAME);
+                // A symlinked manifest would let a link inside the vault point the
+                // rebuild at a file outside it.
+                if manifest_path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
                 let Ok(bytes) = fs::read(&manifest_path) else {
                     continue;
                 };
@@ -619,7 +632,6 @@ pub fn rebuild_index(data_dir: &Path, last_auto_at: &str) -> Value {
         "last_auto_at": last_auto_at,
         "snapshots": entries,
     });
-    let _guard = VAULT_LOCK.lock();
     let _ = write_index_locked(&vault_dir, &rebuilt);
     rebuilt
 }
@@ -1363,9 +1375,18 @@ fn diff_snapshot_inner(
                 "relpath": relpath,
                 "size": item.get("size").and_then(Value::as_u64).unwrap_or(0),
             });
-            if !target.exists() {
-                added.push(row_info);
-                digest_rows.push(format!("A|{root_idx}|{relpath}|{snap_sha}|missing"));
+            if !target.is_file() {
+                if !target.exists() {
+                    added.push(row_info);
+                    digest_rows.push(format!("A|{root_idx}|{relpath}|{snap_sha}|missing"));
+                    continue;
+                }
+                // The live path exists but is not a regular file (a directory
+                // squatting on the save name, say): `file_sha256` errors on that,
+                // which used to fail the whole preview. Report the collision as
+                // a change instead.
+                changed.push(row_info);
+                digest_rows.push(format!("C|{root_idx}|{relpath}|{snap_sha}|not-a-file"));
                 continue;
             }
             let live_hash =
@@ -1984,9 +2005,11 @@ pub fn run_auto_vault_pass_with_registry(
     let mut snapshotted = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut cancelled = false;
 
     for game in games {
         if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
             break;
         }
         if !game.is_object() || game.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
@@ -2032,7 +2055,10 @@ pub fn run_auto_vault_pass_with_registry(
         ) {
             Ok(_) => snapshotted += 1,
             Err(err) if err.code == "NO_SAVES" || err.code == "VAULT_NO_SAVES" => skipped += 1,
-            Err(err) if err.code == "JOB_CANCELLED" => break,
+            Err(err) if err.code == "JOB_CANCELLED" => {
+                cancelled = true;
+                break;
+            }
             Err(err) => {
                 let name = game.get("name").and_then(Value::as_str).unwrap_or("game");
                 errors.push(format!("{name}: {}", err.message));
@@ -2040,7 +2066,9 @@ pub fn run_auto_vault_pass_with_registry(
         }
     }
 
-    {
+    // A cancelled pass snapshotted little or nothing: stamping `last_auto_at`
+    // anyway suppressed the next scheduled cycle for the whole auto-days window.
+    if !cancelled {
         let _guard = VAULT_LOCK.lock();
         let mut index = load_index(data_dir);
         if let Some(obj) = index.as_object_mut() {
@@ -2055,6 +2083,7 @@ pub fn run_auto_vault_pass_with_registry(
     let mut out = Map::new();
     out.insert("snapshotted".into(), json!(snapshotted));
     out.insert("skipped".into(), json!(skipped));
+    out.insert("cancelled".into(), json!(cancelled));
     out.insert(
         "errors".into(),
         Value::Array(errors.into_iter().take(20).map(Value::String).collect()),

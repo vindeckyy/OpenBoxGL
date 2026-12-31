@@ -1662,7 +1662,10 @@
     "issue_missing_file": "Artwork file missing",
     "issue_low_res": "Low resolution",
     "issue_wrong_aspect": "Wrong aspect ratio",
-    "issue_duplicate": "Duplicate artwork"
+    "issue_duplicate": "Duplicate artwork",
+    "interrupted": "The artwork fix job was interrupted.",
+    "partial": "The artwork fix finished partially: {count} applied.",
+    "partial_one": "The artwork fix finished partially: {count} applied."
   },
   "repair": {
     "title": "Repair missing files",
@@ -1947,7 +1950,10 @@
       "access_removed": "Folder access removed",
       "core_set": "This game now uses {core}.",
       "core_default": "This game uses the default core again.",
-      "resume_slot_saved": "Resume state slot saved"
+      "resume_slot_saved": "Resume state slot saved",
+      "emulator_installed": "{app} installed.",
+      "emulator_install_failed": "{app} could not be installed.",
+      "emulator_install_timeout": "{app} is still installing. Check Emulator profiles for progress."
     },
     "metadata": {
       "decision_saved": "Decision saved",

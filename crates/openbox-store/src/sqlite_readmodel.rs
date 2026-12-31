@@ -101,6 +101,8 @@ struct RebuildQueue {
     last_queued_at: Option<Instant>,
     rebuilding: bool,
     worker_started: bool,
+    shutdown: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 struct IndexedGameRow {
@@ -132,6 +134,13 @@ struct IndexedGameRow {
     order: i64,
 }
 
+/// Read a whole number that may be stored as a JSON float (`120.0`).
+fn int_of(value: Option<&Value>) -> i64 {
+    value
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .unwrap_or(0)
+}
+
 pub struct SqliteReadModel {
     db_path: PathBuf,
     enabled: Arc<AtomicBool>,
@@ -139,6 +148,36 @@ pub struct SqliteReadModel {
     meta: Arc<Mutex<ReadModelMeta>>,
     db: Arc<Mutex<Option<Connection>>>,
     rebuild_queue: Arc<(StdMutex<RebuildQueue>, Condvar)>,
+}
+
+impl Drop for SqliteReadModel {
+    /// Stop the rebuild worker and wait for it.
+    ///
+    /// The worker holds strong `Arc` clones of the connection and the queue and
+    /// loops forever, so without this the thread and its `-wal`/`-shm` handles
+    /// leak for the rest of the process (and block removing the data folder on
+    /// Windows).
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.rebuild_queue;
+        let handle = {
+            let mut q = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            q.shutdown = true;
+            q.pending = None;
+            q.first_queued_at = None;
+            q.last_queued_at = None;
+            let handle = q.handle.take();
+            cvar.notify_all();
+            handle
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        // Close the connection so the `-wal`/`-shm` files are released.
+        *self.db.lock() = None;
+    }
 }
 
 impl SqliteReadModel {
@@ -229,18 +268,27 @@ impl SqliteReadModel {
         }
         q.last_queued_at = Some(now);
         q.pending = Some(source);
-        if !q.worker_started {
+        if !q.worker_started && !q.shutdown {
             q.worker_started = true;
             let db_path = self.db_path.clone();
             let enabled = Arc::clone(&self.enabled);
             let meta = Arc::clone(&self.meta);
             let db = Arc::clone(&self.db);
             let queue = Arc::clone(&self.rebuild_queue);
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("openbox-sqlite-rebuild".to_owned())
                 .spawn(move || {
                     Self::rebuild_worker(db_path, enabled, meta, db, queue);
-                });
+                })
+            {
+                // Kept so `Drop` can wake and join the worker. Without it the
+                // thread (and the SQLite -wal/-shm handles it pins) outlives the
+                // read model forever and blocks removing the data folder on
+                // Windows.
+                q.handle = Some(handle);
+            } else {
+                q.worker_started = false;
+            }
         }
         cvar.notify_all();
     }
@@ -262,6 +310,9 @@ impl SqliteReadModel {
                     Err(p) => p.into_inner(),
                 };
                 loop {
+                    if q.shutdown {
+                        return;
+                    }
                     let Some(first_at) = q.first_queued_at else {
                         q = match cvar.wait(q) {
                             Ok(g) => g,
@@ -295,15 +346,25 @@ impl SqliteReadModel {
                 let start_gen = meta.lock().generation;
                 let extracted = match source {
                     RebuildSource::Snapshot(st, sig) => Some((Self::extract_rows(&st), sig)),
-                    RebuildSource::Store(store) => store.load_readonly().ok().map(|st| {
-                        let sig = store.signature();
-                        let rows = Self::extract_rows(&st);
-                        drop(st);
-                        (rows, sig)
-                    }),
+                    // The snapshot and its signature come from one locked read:
+                    // calling `load_readonly()` and `signature()` separately let
+                    // an external write in between stamp an older snapshot with
+                    // the newer file signature, so a stale index looked fresh.
+                    RebuildSource::Store(store) => store
+                        .load_readonly_with_signature()
+                        .ok()
+                        .map(|(st, sig)| (Self::extract_rows(&st), sig)),
                 };
-                if let Some((rows, sig)) = extracted {
-                    let _ = Self::write_rows(&db_path, &enabled, &meta, &db, rows, sig, start_gen);
+                if let Some((rows, sig)) = extracted
+                    && let Err(err) =
+                        Self::write_rows(&db_path, &enabled, &meta, &db, rows, sig, start_gen)
+                {
+                    // Swallowing the error left `trusted = true` over an index
+                    // that was never written. Mark it untrusted and drop the
+                    // connection so the next rebuild starts from a fresh file.
+                    tracing::warn!("sqlite read model rebuild failed: {err}");
+                    *db.lock() = None;
+                    meta.lock().trusted = false;
                 }
             }
             let mut q = match lock.lock() {
@@ -402,11 +463,10 @@ impl SqliteReadModel {
                 installed: b("installed"),
                 broken: b("broken"),
                 portable: b("portable"),
-                play_count: obj.get("play_count").and_then(Value::as_i64).unwrap_or(0),
-                playtime_seconds: obj
-                    .get("playtime_seconds")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
+                // Python and JSON round-trips store whole numbers as floats:
+                // `as_i64()` returns `None` for `120.0`, which silently wrote 0.
+                play_count: int_of(obj.get("play_count")),
+                playtime_seconds: int_of(obj.get("playtime_seconds")),
                 last_played: s("last_played"),
                 date_added: s("date_added"),
                 rating,
@@ -429,7 +489,7 @@ impl SqliteReadModel {
         }
         let start_gen = self.meta.lock().generation;
         let rows = Self::extract_rows(state);
-        Self::write_rows(
+        let result = Self::write_rows(
             &self.db_path,
             &self.enabled,
             &self.meta,
@@ -437,7 +497,15 @@ impl SqliteReadModel {
             rows,
             sig,
             start_gen,
-        )
+        );
+        if result.is_err() {
+            // An index that was never written must not keep advertising itself
+            // as trusted; dropping the connection makes the next attempt open a
+            // fresh database instead of reusing a half-broken one.
+            *self.db.lock() = None;
+            self.meta.lock().trusted = false;
+        }
+        result
     }
 
     fn write_rows(
@@ -813,5 +881,113 @@ mod tests {
         let hits = rm.search("metroid", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["favorite"], json!(true));
+    }
+}
+
+#[cfg(test)]
+mod rc34_tests {
+    use super::*;
+
+    fn state_with_floats() -> Value {
+        json!({
+            "games": [
+                {
+                    "game_id": "g1",
+                    "name": "Chrono Trigger",
+                    "platform": "SNES",
+                    "play_count": 7.0,
+                    "playtime_seconds": 12345.0,
+                },
+                {
+                    "game_id": "g2",
+                    "name": "Quake II",
+                    "platform": "PC",
+                    "play_count": 3,
+                    "playtime_seconds": 90,
+                },
+            ]
+        })
+    }
+
+    // RC-34.4: `as_i64()` returns None for 120.0, so Python-written playtime was
+    // silently indexed as 0.
+    #[test]
+    fn float_playtime_and_play_count_are_indexed() {
+        let rows = SqliteReadModel::extract_rows(&state_with_floats());
+        assert_eq!(rows[0].play_count, 7);
+        assert_eq!(rows[0].playtime_seconds, 12345);
+        assert_eq!(rows[1].play_count, 3);
+        assert_eq!(rows[1].playtime_seconds, 90);
+    }
+
+    // RC-34.2: a failed write kept `trusted = true`.
+    #[test]
+    fn a_failed_rebuild_marks_the_index_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        // The parent of the database path is a regular file, so SQLite cannot
+        // open (or create) the database there.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let rm = SqliteReadModel::new(blocker.join("readmodel.db"));
+        rm.set_enabled(true);
+        assert!(rm.rebuild(&state_with_floats(), None).is_err());
+        let status = rm.status();
+        assert_eq!(
+            status["trusted"],
+            json!(false),
+            "a rebuild that never wrote the index must not report it as trusted"
+        );
+    }
+
+    // RC-34.1: the worker thread outlived the read model forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_the_read_model_stops_the_rebuild_worker() {
+        /// Open file descriptors pointing at `needle`.
+        fn open_handles(needle: &str) -> usize {
+            let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .filter(|entry| {
+                    fs::read_link(entry.path())
+                        .map(|target| target.to_string_lossy().contains(needle))
+                        .unwrap_or(false)
+                })
+                .count()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sqlite_readmodel.db");
+        let needle = db_path.to_string_lossy().into_owned();
+        let rm = Arc::new(SqliteReadModel::new(&db_path));
+        // The worker holds a strong clone of the queue, so the count reaching
+        // zero is proof that it exited. Other tests in this binary run their own
+        // read model, so only this instance's queue is observed.
+        let queue = Arc::downgrade(&rm.rebuild_queue);
+        rm.set_enabled(true);
+        let state = Arc::new(state_with_floats());
+        rm.schedule_rebuild(Arc::clone(&state), None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(queue.strong_count() > 1, "the rebuild worker never started");
+        // Wait for the queued rebuild to finish so `drop` joins an idle worker.
+        while rm.count() == 0 {
+            assert!(Instant::now() < deadline, "the rebuild never wrote rows");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(open_handles(&needle) > 0, "the database was never opened");
+        drop(rm);
+        while queue.strong_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the rebuild worker must be joined when the read model is dropped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The connection is closed too, so no handle pins the database or its
+        // WAL sidecars.
+        assert_eq!(open_handles(&needle), 0, "the database handle was leaked");
+        assert!(!db_path.with_extension("db-wal").exists());
     }
 }

@@ -28,6 +28,7 @@ from openbox_logging import configure_logging
 from openbox import DATA, STATE_STORE, load_state, purge_demo_games, update_state
 from plugins import emit_plugin_event
 from pkg.parity.parity_backup import AUTO_BACKUP_ITEMS, AUTO_BACKUP_KEEP, auto_backup_due, create_backup, restore_backup
+from pkg.state import library_v7
 from pkg.parity.parity_deeplinks import handle_cli
 from pkg.parity.parity_emulator_defs import merge_profiles_from_definitions
 from pkg.parity.parity_gameyfin import GameyfinError
@@ -923,6 +924,12 @@ def main():
         return
     if "--restore-backup" in args:
         archive = approved_backup_file(args[args.index("--restore-backup") + 1])
+        # A restore rewrites library.json and media/ in place. `--repair-library`
+        # and `--migrate-library` already refuse while a server is live; this
+        # path used to overwrite the data underneath it.
+        if library_v7.server_running(DATA.parent):
+            print("OpenBox is running. Quit OpenBox before restoring a backup.", file=sys.stderr)
+            raise SystemExit(3)
         restored = restore_backup(archive, DATA.parent, running_map=RUNNING)["items"]
         print(",".join(restored))
         return
@@ -987,6 +994,14 @@ def main():
     WATCH_STOP.clear()
     _capsule_unlock_tick()
     _deals_auto_tick()
+    # Run the hourly ticks once at startup as well. The workers below sleep for
+    # a full hour before their first pass, so a session shorter than that never
+    # performed an automatic backup, a scheduled Save Vault pass, or a
+    # daily/weekly health rescan -- the three things those workers exist for.
+    # Every tick is best-effort and does its own "is it due" check.
+    _auto_backup_tick()
+    _save_vault_auto_tick()
+    _health_rescan_tick()
     JOB_MANAGER.submit("auto-import", auto_import_worker)
     start_media_queue_worker()
     threading.Thread(target=_auto_backup_worker, name="auto-backup", daemon=True).start()
@@ -1113,6 +1128,11 @@ def main():
         WATCH_STOP.set()
         JOB_MANAGER.cancel("auto-import")
         JOB_MANAGER.shutdown(wait=False, cancel_futures=True)
+        # A save-vault snapshot or backup restore that is already running has to
+        # notice the cancel flag and release its locks; exiting first abandons it
+        # mid-write.
+        if not JOB_MANAGER.drain(timeout=5.0):
+            LOGGER.warning("in-flight jobs did not finish before shutdown")
         server.server_close()
         (DATA.parent / "server.token").unlink(missing_ok=True)
         (DATA.parent / "server.port").unlink(missing_ok=True)

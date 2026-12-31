@@ -1662,7 +1662,10 @@
     "issue_missing_file": "Artwork-Datei fehlt",
     "issue_low_res": "Niedrige Auflösung",
     "issue_wrong_aspect": "Falsches Seitenverhältnis",
-    "issue_duplicate": "Doppeltes Artwork"
+    "issue_duplicate": "Doppeltes Artwork",
+    "interrupted": "Der Artwork-Auftrag wurde unterbrochen.",
+    "partial": "Die Artwork-Korrektur wurde nur teilweise abgeschlossen: {count} übernommen.",
+    "partial_one": "Die Artwork-Korrektur wurde nur teilweise abgeschlossen: {count} übernommen."
   },
   "repair": {
     "title": "Fehlende Dateien reparieren",
@@ -1947,7 +1950,10 @@
       "access_removed": "Ordnerzugriff entfernt",
       "core_set": "Dieses Spiel verwendet jetzt {core}.",
       "core_default": "Dieses Spiel verwendet wieder den Standardkern.",
-      "resume_slot_saved": "Resume-Speicherplatz gespeichert"
+      "resume_slot_saved": "Resume-Speicherplatz gespeichert",
+      "emulator_installed": "{app} wurde installiert.",
+      "emulator_install_failed": "{app} konnte nicht installiert werden.",
+      "emulator_install_timeout": "{app} wird noch installiert. Der Fortschritt steht in den Emulator-Profilen."
     },
     "metadata": {
       "decision_saved": "Entscheidung gespeichert",

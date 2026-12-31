@@ -141,6 +141,68 @@ mod tests {
     }
 
     #[test]
+    fn the_sandbox_probe_runs_a_program_that_exists() {
+        let (program, args) = host::sandbox_probe_program().expect("a probe program");
+        assert!(program.is_file(), "{program:?} does not exist");
+        let is_python = program
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("python"))
+            .unwrap_or(false);
+        if is_python {
+            assert_eq!(args, vec!["-c", ""]);
+        }
+        assert_ne!(
+            args.first().copied(),
+            Some("--version"),
+            "the probe must not depend on stdout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_masked_interpreter_directory_is_bound_back() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let python = bin.join("python3");
+        fs::write(&python, "#!/bin/sh\n").unwrap();
+        let binds = host::interpreter_binds(&python);
+        assert_eq!(
+            binds.first().map(String::as_str),
+            Some("--ro-bind"),
+            "{binds:?}"
+        );
+        assert_eq!(binds.len(), 3, "{binds:?}");
+        assert_eq!(binds[1], binds[2]);
+        assert!(binds[1].ends_with("/bin"), "{binds:?}");
+
+        // An interpreter that `--ro-bind / /` already exposes needs no mount.
+        assert!(host::interpreter_binds(std::path::Path::new("/usr/bin/python3")).is_empty());
+    }
+
+    #[test]
+    fn permission_grants_stop_applying_once_the_manifest_drops_them() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_plugin(tmp.path(), "demo.v2", Some(2));
+        host::set_plugin_permissions(tmp.path(), "demo.v2", &["network".into()]).unwrap();
+        assert_eq!(
+            host::plugin_permission_grants(tmp.path(), "demo.v2"),
+            vec!["network".to_owned()]
+        );
+
+        // Rewriting the manifest without the declaration retires the stored grant.
+        let manifest_path = tmp.path().join("demo.v2/plugin.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.as_object_mut().unwrap().remove("permissions");
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+        assert!(host::plugin_permission_grants(tmp.path(), "demo.v2").is_empty());
+
+        // Unresolvable ids never surface grants either.
+        assert!(host::plugin_permission_grants(tmp.path(), "missing.v2").is_empty());
+    }
+
+    #[test]
     fn sandbox_data_dir_mask_and_storefront_launch_guard() {
         assert!(!host::needs_data_dir_mask(
             "/home/user/.local/share/openbox"

@@ -18,7 +18,7 @@ import { openSetupCenter } from './setup.js';
 import { t } from './i18n.js';
 import { registerGamepadSurface, ensureGamepadLoop, stopGamepadLoop, syncGamepadLoop, consumeGamepadButtons } from './gamepad.js';
 import { oskIsOpen, closeOsk } from './osk.js';
-import { isResumeCheckpointReady, isBookmarkSnapshotLoadable, formatShortShelfDate } from './continue_shelf.js';
+import { isResumeCheckpointReady, isBookmarkSnapshotLoadable, momentScreenshotIndex, formatShortShelfDate } from './continue_shelf.js';
 import { dnaSearchMode, setDnaSearchMode, scheduleBigBoxSmartSearch, cancelBigBoxSmartSearch, dnaMoreLikeThisBigBox } from './dna.js';
 import { renderCoverModel, bindCoverModel, coverModelFor } from './model3d.js';
 
@@ -27,6 +27,16 @@ import { renderCoverModel, bindCoverModel, coverModelFor } from './model3d.js';
 const ACTION_ORDER = ['pause', 'menu', 'back', 'play', 'favorite', 'random', 'pageLeft', 'pageRight'];
 let pointerNavigator = null;
 let pointerNavigatorConfig = '';
+// FE-77: `configureThemeSounds()` awaits an API call, so its `.then(startThemeMusic)`
+// could fire after Big Box was closed -- theme music looping over the desktop.
+// Every open bumps the ticket and every close retires it.
+let themeSoundGen = 0;
+
+function startBigBoxThemeMusic(gen) {
+  if (gen !== themeSoundGen) return;
+  if (!$('bigBox') || $('bigBox').hidden) return;
+  startThemeMusic();
+}
 
 function backHoldSeconds() {
   const value = Number(AppState.appSettings.bigbox_back_hold_seconds);
@@ -194,8 +204,9 @@ function releaseBigBoxBack() {
       readBattery().then(status => { AppState.bigBoxBattery = status; renderBigBox(); }).catch(() => {});
       $('bigBox').hidden = false;
       setBackgroundInert(true);
+      const soundGen = ++themeSoundGen;
       configureThemeSounds(AppState.appSettings.theme, { enabled: AppState.appSettings.bigbox_sounds_enabled !== false })
-        .then(() => startThemeMusic())
+        .then(() => startBigBoxThemeMusic(soundGen))
         .catch(() => {});
       $('bigBox').focus();
       const startup = $('bigBoxStartupVideo');
@@ -238,7 +249,9 @@ function releaseBigBoxBack() {
       if (partyOverlayOpen()) closeParty();
       if (oskIsOpen()) closeOsk(false);
       // FE-20: nothing paused the background track on the way out, so library
-      // music kept playing over the desktop.
+      // music kept playing over the desktop. FE-77: retiring the ticket first means
+      // an in-flight load cannot start it again after this line.
+      themeSoundGen += 1;
       stopLibraryMusic();
       stopThemeMusic();
       syncGamepadLoop();
@@ -465,8 +478,11 @@ function releaseBigBoxBack() {
         // Approved Moment thumbnail only when available
         const thumbImg = $('bigBoxContinueThumb');
         if (momentItem && thumbImg instanceof HTMLImageElement) {
-          const sIdx = Number(momentItem.screenshot_index);
-          if (Number.isInteger(sIdx) && sIdx >= 0) {
+          // FE-74: a note-only bookmark stores `screenshot_index: null`, and
+          // `Number(null)` is 0 -- the old guard therefore replaced the cover
+          // with an unrelated screenshot[0] (or a 404).
+          const sIdx = momentScreenshotIndex(momentItem);
+          if (sIdx !== null) {
             const fallback = thumbImg.src;
             thumbImg.onerror = () => { thumbImg.onerror = null; thumbImg.src = fallback; };
             thumbImg.src = media(item.game, 'screenshot', sIdx);
@@ -680,6 +696,14 @@ function releaseBigBoxBack() {
     }
     function applyBigBoxMenu() {
       const currentId = AppState.bigBoxGames[AppState.bigBoxIndex]?.id;
+      // FE-75: the new filters are applied and evaluated before anything is
+      // committed. Committing first left `AppState.bigBoxGames` empty when the
+      // combination matched nothing, and the panel stayed open on a frozen Big Box.
+      const previous = {
+        filter: AppState.bigBoxFilter,
+        sort: AppState.bigBoxSort,
+        raFilter: AppState.bigBoxRaFilter,
+      };
       AppState.bigBoxFilter = $('bigBoxFilter').value;
       AppState.bigBoxSort = $('bigBoxSort').value;
       AppState.bigBoxRaFilter = $('bigBoxRaFilter').value;
@@ -690,8 +714,15 @@ function releaseBigBoxBack() {
           AppState.bigBoxFilter = preset.rules.view === 'favorites' ? 'favorites' : preset.rules.view === 'installed' ? 'installed' : preset.rules.view === 'owned' ? 'owned' : preset.rules.view === 'playing' ? 'playing' : preset.rules.view === 'completed' ? 'completed' : AppState.bigBoxFilter;
         }
       }
-      AppState.bigBoxGames = filteredBigBoxGames();
-      if (!AppState.bigBoxGames.length) { notify(t('notify.bigbox.no_matches')); return; }
+      const matching = filteredBigBoxGames();
+      if (!matching.length) {
+        AppState.bigBoxFilter = previous.filter;
+        AppState.bigBoxSort = previous.sort;
+        AppState.bigBoxRaFilter = previous.raFilter;
+        notify(t('notify.bigbox.no_matches'));
+        return;
+      }
+      AppState.bigBoxGames = matching;
       AppState.bigBoxIndex = Math.max(0,AppState.bigBoxGames.findIndex(game => game.id === currentId));
       closeBigBoxMenu();
       renderBigBox();
@@ -797,12 +828,28 @@ function releaseBigBoxBack() {
       video.addEventListener('pause', sync);
       video.addEventListener('timeupdate', sync);
       sync();
+      // FE-76: one teardown per bar. Re-rendering the same game re-attached the
+      // video and mounted a second bar -- two listener sets on one element and an
+      // orphaned bar whose hide timer kept firing after it left the DOM.
+      bar._cleanup = () => {
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; }
+        video.removeEventListener('play', sync);
+        video.removeEventListener('pause', sync);
+        video.removeEventListener('timeupdate', sync);
+        cover.removeEventListener('pointerenter', show);
+        cover.removeEventListener('pointermove', show);
+        cover.removeEventListener('pointerleave', scheduleHide);
+        bar.remove();
+      };
       return bar;
     }
 
     function clearVideoSnap() {
       if (_videoSnapTimer) { clearTimeout(_videoSnapTimer); _videoSnapTimer = 0; }
       if (_videoSnapEl) { _videoSnapEl.pause(); _videoSnapEl.removeAttribute('src'); _videoSnapEl.load(); _videoSnapEl = null; }
+      // FE-76: tear the bar down through its own cleanup so the video listeners and
+      // the hide timer go with it.
+      _videoSnapControls?._cleanup?.();
       _videoSnapControls?.remove();
       _videoSnapControls = null;
       _videoSnapGameId = null;
@@ -825,7 +872,13 @@ function releaseBigBoxBack() {
         if (_videoSnapGameId === game.id && _videoSnapEl) {
           if (!_videoSnapEl.isConnected) {
             coverEl.appendChild(_videoSnapEl);
+            // FE-76: the previous bar belongs to a cover that no longer exists.
+            _videoSnapControls?._cleanup?.();
+            _videoSnapControls = null;
             _videoSnapControls = mountVideoControls(_videoSnapEl);
+            // ...and re-attaching must resume the snap instead of leaving a still
+            // frame until the user touches the controls.
+            _videoSnapEl.play?.().catch(() => {});
           }
           return;
         }
@@ -999,7 +1052,14 @@ function releaseBigBoxBack() {
       AppState.libraryBgm.play().catch(() => {});
     }
     function closeBigBoxPause() {
-      $('bigBoxPause').hidden = true;
+      const panel = $('bigBoxPause');
+      // FE-71: the panel is a sibling of #bigBox, so hiding it while it owns focus
+      // dropped focus to <body> and the stage stopped answering the pad/keys. One
+      // shared close keeps the restore, whether Escape, a backdrop press, or an
+      // action button got here.
+      const hadFocus = Boolean(panel && panel.contains(document.activeElement));
+      panel.hidden = true;
+      if (hadFocus && $('bigBox') && !$('bigBox').hidden) $('bigBox').focus();
       AppState.bigBoxLastInput = performance.now();
     }
     // FE-26: one reader for the session list, shared by the pause panel's
@@ -1118,12 +1178,20 @@ function releaseBigBoxBack() {
       if (!visible.length) return;
       const game = visible[Math.floor(Math.random() * visible.length)];
       AppState.screenSaverGame = game;
+      const video = $('screenSaverVideo');
       if (game.has_video) {
-        $('screenSaverVideo').src = media(game, 'video');
-      } else if (game.has_cover) {
-        $('screenSaverVideo').src = coverSource(game);
+        // A poster would only flash before the first frame.
+        video.removeAttribute('poster');
+        video.src = media(game, 'video');
       } else {
-        $('screenSaverVideo').removeAttribute('src');
+        // FE-73: a cover is not a decodable video track, so the old `src` assignment
+        // left a black screen for every game without a video snap. The cover belongs
+        // in `poster`, and `load()` drops the previous game's decoder.
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        if (game.has_cover) video.poster = coverSource(game);
+        else video.removeAttribute('poster');
       }
       $('screenSaverTitle').textContent = game.name;
       $('screenSaverPlatform').textContent = game.platform || 'Game';
@@ -1137,8 +1205,13 @@ function releaseBigBoxBack() {
     function stopScreenSaver() {
       if ($('screenSaver').hidden) return;
       $('screenSaver').hidden = true;
-      $('screenSaverVideo').pause();
-      $('screenSaverVideo').removeAttribute('src');
+      const video = $('screenSaverVideo');
+      video.pause();
+      video.removeAttribute('src');
+      video.removeAttribute('poster');
+      // FE-73: dropping `src` alone leaves the previous element playing into a
+      // detached decoder; `load()` is what actually cancels it.
+      video.load();
       AppState.screenSaverGame = null;
       AppState.bigBoxLastInput = performance.now();
     }
@@ -1298,9 +1371,10 @@ function releaseBigBoxBack() {
     if (typeof document !== 'undefined') {
       window.addEventListener('openbox:theme-changed', event => {
         if (!$('bigBox') || $('bigBox').hidden) return;
+        const soundGen = ++themeSoundGen;
         configureThemeSounds(event.detail?.theme || AppState.appSettings.theme, {
           enabled: AppState.appSettings.bigbox_sounds_enabled !== false,
-        }).then(() => startThemeMusic()).catch(() => {});
+        }).then(() => startBigBoxThemeMusic(soundGen)).catch(() => {});
       });
       window.addEventListener('pagehide', () => { pointerNavigator?.destroy(); pointerNavigator = null; });
       // (visibilitychange/gamepad lifecycle is owned by the unified loop in gamepad.js)

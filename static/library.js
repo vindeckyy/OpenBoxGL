@@ -3,8 +3,8 @@ import { formatMoney, cycleFilterState, integerScale, facetCounts } from './pure
 import { renderCoverModel, bindCoverModel } from './model3d.js';
 import { openDetailsPopup } from './details.js';
 import { $, escapeHtml, duration, fact, gameLinks, RATIO_BUCKETS, RATIO_REP, coverBucketOf, artworkKinds, trigramsOf, expandTrigrams, apiPath } from './util.js';
-import { token, AppState, gameIdOf, selectedIds, media, coverSource, badgeVisibility, renderBadges, api, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, notify, showToast, setButtonBusy, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, scheduleSearch, resetQuery, invalidateFilterCache } from './state.js';
-import { loadTheme, deletePlaylist } from './settings.js';
+import { token, AppState, gameIdOf, selectedIds, media, coverSource, badgeVisibility, renderBadges, api, nativePickFolder, nativePickFile, nativeReveal, notify, showToast, setButtonBusy, waitForJob, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, scheduleSearch, resetQuery, invalidateFilterCache } from './state.js';
+import { loadTheme, deletePlaylist, openProfiles } from './settings.js';
 import { importFolder, importDroppedFolder } from './imports.js';
 import { openGameDialog, convertShelfEntry, confirmAction, promptInput, promptChoice, openDialog, closeDialog } from './dialogs.js';
 import { syncHash } from './router.js';
@@ -18,6 +18,7 @@ import {
   isResumeCheckpointReady,
   isBookmarkSnapshotLoadable,
   isBookmarkOlderThanLatest,
+  momentScreenshotIndex,
   formatShortShelfDate,
 } from './continue_shelf.js';
 import { renderVaultSummaryBadge } from './savevault.js';
@@ -30,11 +31,17 @@ import { t, getLocale } from './i18n.js';
 import { mountMomentsPanel, mountResumeAffordance } from './moments.js';
 import { openSetupCenter, setupDismissedPersisted } from './setup.js';
 import { initDnaSearch, dnaMoreLikeThis, dnaSearchMode } from './dna.js';
-import { isJobActive } from './machines.js';
 
 const DETAILS_WIDTH_KEY = 'openbox-details-width';
 // Folder grants made in this session, by game id. They let the Launch Doctor offer Remove access.
 const grantedAccess = new Map();
+// FE-63: ticket for the async platform details pane; only the newest call paints.
+let platformDetailsGen = 0;
+// FE-69: bumped whenever the platform video changes so the <video> URL bypasses
+// the browser's cached response for the previous file.
+let platformVideoEpoch = 0;
+// FE-67: ticket for the per-game high score table fetch; only the newest paints.
+let highscoreGen = 0;
 
 // Story reuses the History → Timeline markup (timeline-group/entry/meta) so
 // the per-game narrative needs no new styles or design tokens.
@@ -1989,8 +1996,10 @@ function markFilterAria() {
           // Bookmark reminder, approved Moment thumbnail, and separate Load bookmark button
           const momentItem = momentPayload?.item || null;
           if (momentItem && thumbImg instanceof HTMLImageElement) {
-            const sIdx = Number(momentItem.screenshot_index);
-            if (Number.isInteger(sIdx) && sIdx >= 0) {
+            // FE-62: only a real screenshot index may replace the cover; a
+            // note-only bookmark stores `screenshot_index: null`.
+            const sIdx = momentScreenshotIndex(momentItem);
+            if (sIdx !== null) {
               const fallbackSrc = thumbImg.src;
               thumbImg.onerror = () => { thumbImg.onerror = null; thumbImg.src = fallbackSrc; };
               thumbImg.src = media(item.game, 'screenshot', sIdx);
@@ -2317,6 +2326,9 @@ function markFilterAria() {
     }
     function renderDetails() {
       const game = AppState.games.find(item => item.id === AppState.selectedId);
+      // FE-67: rebuilding the pane invalidates any high score fetch still in
+      // flight for the previous game.
+      highscoreGen += 1;
       applyMoodForGame(game).catch(() => {});
       if (!game && (AppState.platform !== 'all' || AppState.platformCategory !== 'all' || AppState.activePlaylist)) {
         if (AppState.activePlaylist) renderCollectionDetails(AppState.activePlaylist, visibleGames(), 'Playlist');
@@ -2434,7 +2446,6 @@ function markFilterAria() {
       overviewTab?.addEventListener('click', () => selectDetailTab('overview'));
       momentsTab?.addEventListener('click', () => selectDetailTab('moments'));
       storyTab?.addEventListener('click', () => selectDetailTab('story'));
-      $('momentsButton')?.addEventListener('click', () => selectDetailTab('moments'));
       if ($('popoutDetailsButton')) $('popoutDetailsButton').onclick = () => openDetailsPopup(game.game_id || game.id);
       mountResumeAffordance(game, $('resumeActionSlot'));
       $('playButton').onclick = async () => {
@@ -2476,7 +2487,18 @@ function markFilterAria() {
       if ($('downloadBezel')) $('downloadBezel').onclick = () => downloadBezel(game.platform);
       if ($('uninstallGameyfin')) $('uninstallGameyfin').onclick = () => uninstallGameyfin(game);
       if ($('exportHighscores')) $('exportHighscores').onclick = async () => { try { const result = await api('/api/highscores/export',{method:'POST',body:JSON.stringify({id:game.id})}); notify(t('notify.library.high_scores_exported', {count: result.files.length})); } catch(error) { notify(error.message); } };
-      if ($('loadHighscores')) $('loadHighscores').onclick = async () => { try { const result = await api(`/api/v2/highscores/table?id=${game.id}`); $('highscoreTable').innerHTML = result.parsed ? `<input type="search" id="highscoreSearch" placeholder="Search scores" aria-label="Search scores"><table><thead><tr><th>Rank</th><th>Score</th><th>Name</th></tr></thead><tbody>${result.scores.map(row => `<tr><td>${escapeHtml(String(row.rank ?? ''))}</td><td>${escapeHtml(String(row.score ?? ''))}</td><td>${escapeHtml(row.name || '')}</td></tr>`).join('')}</tbody></table>` : escapeHtml(result.message || 'Not parsed (install hi2txt).'); if ($('highscoreSearch')) $('highscoreSearch').oninput = () => { const query = $('highscoreSearch').value.trim().toLowerCase(); document.querySelectorAll('#highscoreTable tbody tr').forEach(row => { row.hidden = Boolean(query) && !row.textContent.toLowerCase().includes(query); }); }; } catch(error) { notify(error.message); } };
+      // FE-67: the table is fetched per game, so select another game mid-fetch and
+      // the slow answer used to paint (and toast) the previous game's scores.
+      if ($('loadHighscores')) $('loadHighscores').onclick = async () => {
+        const requestGen = ++highscoreGen;
+        const target = game.id;
+        try {
+          const result = await api(`/api/v2/highscores/table?id=${target}`);
+          if (requestGen !== highscoreGen) return;
+          $('highscoreTable').innerHTML = result.parsed ? `<input type="search" id="highscoreSearch" placeholder="Search scores" aria-label="Search scores"><table><thead><tr><th>Rank</th><th>Score</th><th>Name</th></tr></thead><tbody>${result.scores.map(row => `<tr><td>${escapeHtml(String(row.rank ?? ''))}</td><td>${escapeHtml(String(row.score ?? ''))}</td><td>${escapeHtml(row.name || '')}</td></tr>`).join('')}</tbody></table>` : escapeHtml(result.message || 'Not parsed (install hi2txt).');
+          if ($('highscoreSearch')) $('highscoreSearch').oninput = () => { const query = $('highscoreSearch').value.trim().toLowerCase(); document.querySelectorAll('#highscoreTable tbody tr').forEach(row => { row.hidden = Boolean(query) && !row.textContent.toLowerCase().includes(query); }); };
+        } catch(error) { if (requestGen === highscoreGen) notify(error.message); }
+      };
       if ($('importHighscores')) $('importHighscores').onclick = async () => { const path = await nativePickFolder('Choose a MAME high score folder'); if (!path) return; try { const result = await api('/api/highscores/import',{method:'POST',body:JSON.stringify({id:game.id,path})}); notify(`${result.restored.length} high score file(s) imported`); } catch(error) { notify(error.message); } };
       if ($('showInFolderButton')) $('showInFolderButton').onclick = () => nativeReveal(game.path);
       $('removeGameButton').onclick = () => removeGame(game.id,game.name);
@@ -2493,7 +2515,6 @@ function markFilterAria() {
       if ($('loadAchievements')) $('loadAchievements').onclick = () => loadAchievements(game.id);
       if ($('downloadTrailer')) $('downloadTrailer').onclick = async () => { try { await api('/api/metadata/trailer',{method:'POST',body:JSON.stringify({id:game.id,game_id:game.game_id})}); await refresh(); renderDetails(); notify(t('notify.library.steam_trailer_downloaded')); } catch(error) { notify(error.message); } };
       if ($('downloadGogMedia')) $('downloadGogMedia').onclick = async () => { try { await api('/api/metadata/gog',{method:'POST',body:JSON.stringify({id:game.id,game_id:game.game_id})}); await refresh(); renderDetails(); notify(t('notify.library.gog_media_downloaded')); } catch(error) { notify(error.message); } };
-      if ($('openBrowser')) $('openBrowser').onclick = () => { const url = game.wikipedia_url || `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(game.name)}`; nativeOpenExternal(url); };
       if ($('backupSaves')) {
         $('backupSaves').onclick = () => backupSaves(game.id);
         loadBackups(game.id);
@@ -2558,6 +2579,38 @@ function markFilterAria() {
       if (!granted) return '';
       return `<div class="doctor-row" style="border-left:3px solid var(--focus);padding:var(--space-sm);margin:var(--space-sm) 0;background:var(--surface-card)"><div>${escapeHtml(t('library.grant.granted', {folder: granted.folder}))}</div><div style="margin-top:var(--space-xs)"><button type="button" class="icon-button" data-fix="revoke-access" data-app="${escapeHtml(granted.app_id)}" data-folder="${escapeHtml(granted.folder)}" style="border:1px solid var(--focus);color:var(--focus)">${escapeHtml(t('library.grant.revoke'))}</button></div></div>`;
     }
+    // FE-70: the install route queues a facade job (`INSTALLS[app_id]`) and only
+    // `/api/emulators` reports how it ended, which is exactly what the Emulators
+    // panel polls. The Launch Doctor install button now reports that outcome in
+    // place instead of leaving a permanent "Installing …" toast.
+    async function watchDoctorEmulatorInstall(appId, button, { timeoutMs = 10 * 60 * 1000, intervalMs = 2000 } = {}) {
+      if (button) setButtonBusy(button, true, t('notify.library.installing', {app: appId}));
+      const deadline = Date.now() + timeoutMs;
+      try {
+        for (;;) {
+          const emulator = await api('/api/emulators')
+            .then(result => (result.emulators || []).find(item => item.app_id === appId) || null)
+            .catch(() => null);
+          const state = emulator?.job?.state || '';
+          if (state === 'done') {
+            notify(t('notify.library.emulator_installed', {app: appId}));
+            await refresh();
+            return;
+          }
+          if (state === 'error') {
+            notify(emulator?.job?.error || t('notify.library.emulator_install_failed', {app: appId}));
+            return;
+          }
+          if (Date.now() >= deadline) {
+            notify(t('notify.library.emulator_install_timeout', {app: appId}));
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, intervalMs));
+        }
+      } finally {
+        if (button) setButtonBusy(button, false);
+      }
+    }
     function renderDoctorChecks(container, preflight, game) {
       const checks = preflight.checks || [];
       const card = $('doctorCard');
@@ -2614,7 +2667,14 @@ function markFilterAria() {
       container.querySelectorAll('[data-fix="flatpak"]').forEach(btn => btn.onclick = async () => {
         const app = btn.dataset.app;
         if (!app) return;
-        try { await api('/api/emulators/install', {method:'POST', body: JSON.stringify({app_id: app})}); notify(t('notify.library.installing', {app})); } catch (e) { notify(e.message); }
+        try {
+          await api('/api/emulators/install', {method:'POST', body: JSON.stringify({app_id: app})});
+          notify(t('notify.library.installing', {app}));
+        } catch (e) { notify(e.message); return; }
+        // FE-70: `/api/emulators/install` only queues a facade job, so the button
+        // stopped at "Installing …" whether the install worked or failed. Watch the
+        // facade record the Emulators panel watches and report the real outcome.
+        await watchDoctorEmulatorInstall(app, btn);
       });
       container.querySelectorAll('[data-fix="reveal"]').forEach(btn => btn.onclick = () => {
         const p = btn.dataset.path;
@@ -2627,14 +2687,18 @@ function markFilterAria() {
         try {
           const g = AppState.games.find(x => String(x.game_id) === String(gid));
           if (!g) return notify(t('notify.library.game_not_found'));
-          await api('/api/game', {method:'POST', body: JSON.stringify({id: g.id, game_id: g.game_id, game: {...g, platform}})} );
+          // FE-67: `{...g, platform}` posted the whole record to /api/game, which
+          // re-validates `path` and rewrites structured `notes`/`progress`. The bulk
+          // patch sends only the field that changed.
+          await api('/api/v2/games/bulk', {method:'POST', body: JSON.stringify({ids: [g.id], changes: {platform}})} );
           await refresh();
           notify(t('notify.library.platform_set', {platform}));
         } catch (e) { notify(e.message); }
       });
       container.querySelectorAll('[data-fix="pick"]').forEach(btn => btn.onclick = () => {
-        // Open profiles/emulator catalog for picking
-        try { document.getElementById('profilesDialog')?.showModal(); } catch (e) { notify(t('notify.library.open_profiles')); }
+        // FE-70: a raw showModal() left the Profiles dialog empty (no profile list,
+        // no emulator catalog) for anyone who had not opened it before.
+        try { openProfiles(); } catch (e) { notify(t('notify.library.open_profiles')); }
       });
       container.querySelectorAll('[data-fix="pick-core"]').forEach(btn => btn.onclick = () => {
         openCorePicker(game, btn.dataset.core || '', fresh => loadDoctor(fresh, beginDetailsRequest()));
@@ -2801,6 +2865,62 @@ function markFilterAria() {
         } catch(error) { notify(error.message); }
       });
     }
+    // FE-60: both backlog dialogs are built once and reused per game, so every
+    // translated label is refilled from `t()` -- when a dialog is built and again
+    // whenever the language changes -- instead of freezing the first open's copy.
+    function playtimeDialogMarkup() {
+      return `<form method="dialog"><div class="dialog-head"><h2 id="playtimeTitle">${escapeHtml(t('backlog.log_playtime'))}</h2><button type="button" id="closePlaytime" aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="form-grid">
+          <label class="field"><span id="playtimeHoursLabel">${escapeHtml(t('backlog.hours'))}</span><input id="playtimeHours" type="number" min="0" max="24"></label>
+          <label class="field"><span id="playtimeMinutesLabel">${escapeHtml(t('backlog.minutes'))}</span><input id="playtimeMinutes" type="number" min="0" max="59"></label>
+          <label class="field"><span id="playtimeDateLabel">${escapeHtml(t('backlog.date'))}</span><input id="playtimeDate" type="date"></label>
+          <label class="field wide"><span id="playtimeNoteLabel">${escapeHtml(t('backlog.note'))}</span><input id="playtimeNote" maxlength="200"></label>
+        </div><div class="dialog-actions"><button type="button" class="icon-button" id="cancelPlaytime">${escapeHtml(t('backlog.cancel'))}</button><button class="primary" id="savePlaytime">${escapeHtml(t('backlog.save'))}</button></div></form>`;
+    }
+
+    function noteDialogMarkup() {
+      return `<form method="dialog"><div class="dialog-head"><h2 id="noteTitle">${escapeHtml(t('backlog.add_note'))}</h2><button type="button" id="closeNote" aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="form-grid">
+          <label class="field wide"><span id="noteTextLabel">${escapeHtml(t('backlog.note'))}</span><textarea id="noteText" maxlength="2000" rows="4"></textarea></label>
+        </div><div class="dialog-actions"><button type="button" class="icon-button" id="cancelNote">${escapeHtml(t('backlog.cancel'))}</button><button class="primary" id="saveNote">${escapeHtml(t('backlog.save'))}</button></div></form>`;
+    }
+
+    function retitleBacklogDialogs() {
+      const playtime = $('playtimeDialog');
+      if (playtime) {
+        const labels = {
+          playtimeTitle: 'backlog.log_playtime',
+          playtimeHoursLabel: 'backlog.hours',
+          playtimeMinutesLabel: 'backlog.minutes',
+          playtimeDateLabel: 'backlog.date',
+          playtimeNoteLabel: 'backlog.note',
+          cancelPlaytime: 'backlog.cancel',
+          savePlaytime: 'backlog.save',
+          closePlaytime: 'common.close',
+        };
+        Object.entries(labels).forEach(([id, key]) => {
+          const element = playtime.querySelector(`#${id}`);
+          if (!element) return;
+          if (id === 'closePlaytime') element.setAttribute('aria-label', t(key));
+          else element.textContent = t(key);
+        });
+      }
+      const note = $('noteDialog');
+      if (note) {
+        const labels = {
+          noteTitle: 'backlog.add_note',
+          noteTextLabel: 'backlog.note',
+          cancelNote: 'backlog.cancel',
+          saveNote: 'backlog.save',
+          closeNote: 'common.close',
+        };
+        Object.entries(labels).forEach(([id, key]) => {
+          const element = note.querySelector(`#${id}`);
+          if (!element) return;
+          if (id === 'closeNote') element.setAttribute('aria-label', t(key));
+          else element.textContent = t(key);
+        });
+      }
+    }
+
     // Manual playtime log/edit dialog. One shared <dialog> reused per game.
     function openPlaytimeDialog(game, editIndex = null) {
       const sessions = game.manual_sessions || [];
@@ -2809,35 +2929,33 @@ function markFilterAria() {
       if (!dialog) {
         dialog = document.createElement('dialog');
         dialog.id = 'playtimeDialog';
-        dialog.innerHTML = `<form method="dialog"><div class="dialog-head"><h2>${escapeHtml(t('backlog.log_playtime'))}</h2><button type="button" id="closePlaytime" aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="form-grid">
-          <label class="field"><span>${escapeHtml(t('backlog.hours'))}</span><input id="playtimeHours" type="number" min="0" max="24"></label>
-          <label class="field"><span>${escapeHtml(t('backlog.minutes'))}</span><input id="playtimeMinutes" type="number" min="0" max="59"></label>
-          <label class="field"><span>${escapeHtml(t('backlog.date'))}</span><input id="playtimeDate" type="date"></label>
-          <label class="field wide"><span>${escapeHtml(t('backlog.note'))}</span><input id="playtimeNote" maxlength="200"></label>
-        </div><div class="dialog-actions"><button type="button" class="icon-button" id="cancelPlaytime">${escapeHtml(t('backlog.cancel'))}</button><button class="primary" id="savePlaytime">${escapeHtml(t('backlog.save'))}</button></div></form>`;
+        dialog.innerHTML = playtimeDialogMarkup();
         document.body.append(dialog);
       }
+      retitleBacklogDialogs();
       const seconds = Number(existing.seconds || 0);
       $('playtimeHours').value = Math.floor(seconds / 3600);
       $('playtimeMinutes').value = Math.floor((seconds % 3600) / 60);
       $('playtimeDate').value = existing.date || new Date().toISOString().slice(0, 10);
       $('playtimeNote').value = existing.note || '';
-      $('closePlaytime').onclick = () => dialog.close();
-      $('cancelPlaytime').onclick = () => dialog.close();
+      $('closePlaytime').onclick = () => closeDialog(dialog);
+      $('cancelPlaytime').onclick = () => closeDialog(dialog);
       $('savePlaytime').onclick = async event => {
         event.preventDefault();
         const total = Number($('playtimeHours').value || 0) * 3600 + Number($('playtimeMinutes').value || 0) * 60;
         if (!(total >= 1 && total <= 86400)) return notify(t('backlog.playtime_range'));
-        const body = { id: game.id, date: $('playtimeDate').value, seconds: total, note: $('playtimeNote').value };
+        // FE-60: `id` is only an array index, so a row shift between render and
+        // save could write the session into a different game. The stable id wins.
+        const body = { id: game.id, game_id: game.game_id, date: $('playtimeDate').value, seconds: total, note: $('playtimeNote').value };
         if (editIndex !== null) body.index = editIndex;
         try {
           await api(editIndex === null ? '/api/v2/library/playtime/log' : '/api/v2/library/playtime/update', { method: 'POST', body: JSON.stringify(body) });
-          dialog.close();
+          closeDialog(dialog);
           await backlogRefresh();
           notify(t('backlog.playtime_saved'));
         } catch(error) { notify(error.message); }
       };
-      dialog.showModal();
+      openDialog(dialog);
     }
     // Dated note add/edit dialog.
     function openNoteDialog(game, editIndex = null) {
@@ -2846,26 +2964,26 @@ function markFilterAria() {
       if (!dialog) {
         dialog = document.createElement('dialog');
         dialog.id = 'noteDialog';
-        dialog.innerHTML = `<form method="dialog"><div class="dialog-head"><h2>${escapeHtml(t('backlog.add_note'))}</h2><button type="button" id="closeNote" aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="form-grid">
-          <label class="field wide"><span>${escapeHtml(t('backlog.note'))}</span><textarea id="noteText" maxlength="2000" rows="4"></textarea></label>
-        </div><div class="dialog-actions"><button type="button" class="icon-button" id="cancelNote">${escapeHtml(t('backlog.cancel'))}</button><button class="primary" id="saveNote">${escapeHtml(t('backlog.save'))}</button></div></form>`;
+        dialog.innerHTML = noteDialogMarkup();
         document.body.append(dialog);
       }
+      retitleBacklogDialogs();
       $('noteText').value = existing;
-      $('closeNote').onclick = () => dialog.close();
-      $('cancelNote').onclick = () => dialog.close();
+      $('closeNote').onclick = () => closeDialog(dialog);
+      $('cancelNote').onclick = () => closeDialog(dialog);
       $('saveNote').onclick = async event => {
         event.preventDefault();
         try {
-          const body = { id: game.id, text: $('noteText').value };
+          // FE-60: same stable-id rule as the playtime dialog.
+          const body = { id: game.id, game_id: game.game_id, text: $('noteText').value };
           if (editIndex !== null) body.index = editIndex;
           await api(editIndex === null ? '/api/v2/library/notes/add' : '/api/v2/library/notes/update', { method: 'POST', body: JSON.stringify(body) });
-          dialog.close();
+          closeDialog(dialog);
           await backlogRefresh();
           notify(t('backlog.note_saved'));
         } catch(error) { notify(error.message); }
       };
-      dialog.showModal();
+      openDialog(dialog);
     }
 
     // ── End backlog management ─────────────────────────────────────────
@@ -2908,16 +3026,24 @@ function markFilterAria() {
       bindBigBoxHiddenControls();
     }
     async function renderPlatformDetails(platformName) {
+      // FE-63: the documents fetch is `await`ed, so quickly switching platforms let
+      // a slow response paint the previous platform's pane over the newly selected
+      // one. Each call takes a ticket; a stale one drops its result.
+      const gen = ++platformDetailsGen;
       const count = AppState.games.filter(game => (game.platform || 'Unspecified') === platformName).length;
       const items = AppState.games.filter(game => (game.platform || 'Unspecified') === platformName);
       let documents = [];
       try {
         const result = await api(`/api/platform/documents?platform=${encodeURIComponent(platformName)}`);
+        if (gen !== platformDetailsGen) return;
         documents = result.documents || [];
       } catch(error) {
+        if (gen !== platformDetailsGen) return;
         documents = AppState.appSettings.platform_documents?.[platformName] || [];
       }
-      const platformVideoUrl = apiPath(`/api/platform/video?platform=${encodeURIComponent(platformName)}&token=${encodeURIComponent(token)}`);
+      // FE-69: a freshly picked video needs a URL the browser has not cached yet,
+      // otherwise the new <video> replays the previous file (or a stale 404).
+      const platformVideoUrl = apiPath(`/api/platform/video?platform=${encodeURIComponent(platformName)}&v=${encodeURIComponent(String(platformVideoEpoch))}&token=${encodeURIComponent(token)}`);
       const platformVideo = AppState.appSettings.platform_videos?.[platformName]
         ? `<div class="detail-card"><h3>Platform video</h3><video class="platform-video" controls preload="metadata" src="${platformVideoUrl}"></video></div>`
         : '';
@@ -3001,7 +3127,10 @@ function markFilterAria() {
         try {
           const result = await api('/api/platform/videos', { method: 'POST', body: JSON.stringify({ platform: platformName, path }) });
           AppState.appSettings.platform_videos = { ...(AppState.appSettings.platform_videos || {}), [platformName]: result.path };
-          if ($('platformVideoStatus')) $('platformVideoStatus').textContent = 'A platform video is configured.';
+          platformVideoEpoch += 1;
+          // FE-69: the pick only updated the status line, so the new video got no
+          // <video> card until the user left the platform and came back.
+          await renderPlatformDetails(platformName);
           notify(t('notify.app.platform_video_saved'));
         } catch (error) { notify(error.message); }
       };
@@ -3011,7 +3140,9 @@ function markFilterAria() {
           const map = { ...(AppState.appSettings.platform_videos || {}) };
           delete map[platformName];
           AppState.appSettings.platform_videos = map;
-          if ($('platformVideoStatus')) $('platformVideoStatus').textContent = 'No platform video configured.';
+          platformVideoEpoch += 1;
+          // FE-69: the card kept the cleared file playing until the pane was rebuilt.
+          await renderPlatformDetails(platformName);
         } catch (error) { notify(error.message); }
       };
       if (items.length) $('platformRandom').onclick = () => launch(items[Math.floor(Math.random() * items.length)].id);
@@ -3213,6 +3344,9 @@ function markFilterAria() {
       _continueLocaleGen += 1;
       invalidateContinueShelfCache();
       ensureTrashViewOption();
+      // FE-60: the backlog dialogs are built once per session, so a language
+      // change has to relabel them in place.
+      retitleBacklogDialogs();
       render();
     });
     $('sidebarSearch').oninput = () => {
@@ -3516,6 +3650,9 @@ const ARTWORK_ISSUE_KEYS = {
 let artworkDoctorDialog = null;
 let artworkDoctorReport = null;
 let artworkDoctorJobId = '';
+// FE-65: trips when the dialog closes so a background fix job stops redrawing a
+// pane the user has already dismissed.
+let artworkDoctorAbort = null;
 
 function artworkIssueLabel(issue) {
   return t(ARTWORK_ISSUE_KEYS[issue] || 'artwork_doctor.issue_unknown');
@@ -3535,8 +3672,14 @@ function ensureArtworkDoctorDialog() {
   artworkDoctorDialog.setAttribute('aria-modal', 'true');
   artworkDoctorDialog.innerHTML = `<div class="dialog-head"><h2>${escapeHtml(t('artwork_doctor.title'))}</h2><button type="button" class="icon-button" data-artwork-close aria-label="${escapeHtml(t('common.cancel'))}">×</button></div><div class="artwork-doctor-body" id="artworkDoctorBody"><p class="description">${escapeHtml(t('artwork_doctor.scanning'))}</p></div><div class="extras artwork-doctor-actions"><button type="button" class="icon-button" id="artworkDoctorRefresh">${escapeHtml(t('artwork_doctor.rescan'))}</button><button type="button" class="primary" id="artworkDoctorFix">${escapeHtml(t('artwork_doctor.fix_all'))}</button><button type="button" class="icon-button" id="artworkDoctorUndo">${escapeHtml(t('artwork_doctor.undo'))}</button></div>`;
   document.body.appendChild(artworkDoctorDialog);
-  artworkDoctorDialog.querySelector('[data-artwork-close]').onclick = () => artworkDoctorDialog.close();
+  // FE-65: the close button and Escape must share one path, or the button skips the
+  // focus restore closeDialog() performs.
+  artworkDoctorDialog.querySelector('[data-artwork-close]').onclick = () => closeDialog(artworkDoctorDialog);
   artworkDoctorDialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog(artworkDoctorDialog); });
+  artworkDoctorDialog.addEventListener('close', () => {
+    artworkDoctorAbort?.abort();
+    artworkDoctorAbort = null;
+  });
   $('artworkDoctorRefresh').onclick = () => renderArtworkDoctor();
   $('artworkDoctorFix').onclick = () => startArtworkFix();
   $('artworkDoctorUndo').onclick = () => undoArtworkBatch();
@@ -3575,18 +3718,24 @@ async function renderArtworkDoctor() {
   body.innerHTML = renderArtworkReport(artworkDoctorReport);
 }
 
-async function pollArtworkJob(jobId, {timeoutMs = 120000} = {}) {
-  // Poll the job list until the fix job leaves queued/running. Progress
-  // frames update the counter; the terminal frame carries result/error.
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const page = await api('/api/v2/jobs?limit=100');
-    const job = (page.jobs || []).find(entry => entry.job_id === jobId) || null;
-    if (job && !isJobActive(job)) return job;
-    const status = $('artworkDoctorProgress') || $('artworkDoctorStatus');
-    if (status && job) status.textContent = t('artwork_doctor.fixing', {done: job.current ?? 0, total: job.total ?? 0});
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for job ${jobId}`);
-    await new Promise(resolve => setTimeout(resolve, 500));
+// FE-68: `interrupted` (server restarted mid-batch) and `partial` (some entries
+// failed) are terminal job states too. The old `state === 'error'` test reported
+// both as a clean success with 0 applied.
+function artworkFixOutcome(job) {
+  const applied = job?.result?.applied ?? 0;
+  switch (job?.state) {
+    case 'cancelled':
+    case 'cancelling':
+      return ['warning', t('artwork_doctor.cancelled')];
+    case 'interrupted':
+      return ['error', t('artwork_doctor.interrupted')];
+    case 'partial':
+      return ['warning', t('artwork_doctor.partial', {count: applied})];
+    case 'error':
+    case 'missing':
+      return ['error', t('artwork_doctor.fix_failed')];
+    default:
+      return ['success', t('artwork_doctor.fixed', {count: applied})];
   }
 }
 
@@ -3595,6 +3744,11 @@ async function startArtworkFix() {
   const status = $('artworkDoctorStatus');
   if (status) status.textContent = t('artwork_doctor.scanning');
   setButtonBusy(button, true, t('artwork_doctor.fixing', {done: 0, total: 0}));
+  // FE-65: one controller per run, aborted by the dialog's `close` handler, so a
+  // dismissed Artwork Doctor stops polling instead of writing into a dead pane.
+  const controller = new AbortController();
+  artworkDoctorAbort?.abort();
+  artworkDoctorAbort = controller;
   try {
     const queued = await api('/api/v2/steamgrid/hygiene/fix', {method: 'POST', body: JSON.stringify({fields: ['cover']})});
     artworkDoctorJobId = queued.job_id;
@@ -3602,15 +3756,27 @@ async function startArtworkFix() {
     $('artworkDoctorCancel')?.addEventListener('click', async () => {
       try { await api('/api/v2/jobs/cancel', {method: 'POST', body: JSON.stringify({job_id: artworkDoctorJobId})}); } catch { /* job may have finished */ }
     });
-    const job = await pollArtworkJob(queued.job_id);
-    if (job?.state === 'cancelled') notify('warning', t('artwork_doctor.cancelled'));
-    else if (job?.state === 'error') notify('error', t('artwork_doctor.fix_failed'));
-    else notify('success', t('artwork_doctor.fixed', {count: job?.result?.applied ?? 0}));
+    // FE-65: the shared watcher pages through `/api/v2/jobs` (a 100-row page hid
+    // the job on a busy queue) and honours the abort signal.
+    const job = await waitForJob(queued.job_id, {
+      signal: controller.signal,
+      onProgress: progress => {
+        const el = $('artworkDoctorProgress') || $('artworkDoctorStatus');
+        if (el) el.textContent = t('artwork_doctor.fixing', {done: progress?.current ?? 0, total: progress?.total ?? 0});
+      },
+    });
+    if (job?.aborted || controller.signal.aborted) return;
+    notify(...artworkFixOutcome(job));
     await refresh();
+    // The user may have closed the pane while the library refreshed; reopening it
+    // here would undo the dismissal.
+    if (controller.signal.aborted) return;
     await renderArtworkDoctor();
   } catch (error) {
+    if (controller.signal.aborted) return;
     notify('error', error?.message || String(error));
   } finally {
+    if (artworkDoctorAbort === controller) artworkDoctorAbort = null;
     setButtonBusy(button, false);
   }
 }

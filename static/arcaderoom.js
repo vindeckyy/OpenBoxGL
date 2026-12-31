@@ -275,6 +275,20 @@ class TextureCache {
     return entry.promise;
   }
 
+  /**
+   * Pause every cached <video> without dropping it.
+   *
+   * FE-78: `drawTexture()` calls `play()` on every visible snap, but nothing ever
+   * called `pause()`, so up to 48 looping decoders kept running off-screen after
+   * a zone change and forever after `close()`. Drawing a video resumes it.
+   */
+  pauseVideos() {
+    for (const entry of this.entries.values()) {
+      if (entry?.kind !== 'video' || !entry.texture) continue;
+      try { entry.texture.pause?.(); } catch { /* stale media */ }
+    }
+  }
+
   clear() {
     for (const entry of this.entries.values()) this._disposeEntry(entry);
     this.entries.clear();
@@ -710,6 +724,9 @@ class ArcadeRoom {
     this.exitMuseumMode({ schedule: false });
     this.opened = false;
     this.stopAnimation();
+    // FE-78: nothing paused the cached snaps, so closing the room left every
+    // visible <video loop> decoding behind the library.
+    this.textureCache.pauseVideos();
     this.gamepadState = {};
     this.clearIdleTimer();
     if (this.root && this.ownsRoot) this.root.hidden = true;
@@ -981,8 +998,11 @@ class ArcadeRoom {
     const zoneIndex = this.zones.findIndex(zone => zone.games.some(game => sameGame(game, target)));
     if (zoneIndex < 0) return;
     const cabinetIndex = this.zones[zoneIndex].games.findIndex(game => sameGame(game, target));
+    const zoneChanged = this.zoneIndex !== zoneIndex;
     this.zoneIndex = zoneIndex;
     this.cabinetIndex = Math.max(0, cabinetIndex);
+    // FE-78: a jump to another zone also has to stop the videos it left behind.
+    if (zoneChanged) this.textureCache.pauseVideos();
     if (this.museum) this.exitMuseumMode();
     this.render();
   }
@@ -990,6 +1010,7 @@ class ArcadeRoom {
   move(delta, axis = 'cabinet') {
     if (!this.zones.length) return false;
     const change = delta < 0 ? -1 : 1;
+    const zoneBefore = this.zoneIndex;
     if (axis === 'zone') {
       this.zoneIndex = (this.zoneIndex + change + this.zones.length) % this.zones.length;
       const zone = this.currentZone;
@@ -1005,6 +1026,9 @@ class ArcadeRoom {
         this.cabinetIndex = change > 0 ? 0 : Math.max(0, (target?.games?.length || 1) - 1);
       } else this.cabinetIndex = next;
     }
+    // FE-78: the zones that scrolled out of the drawn window kept looping; only
+    // the ones `drawTexture()` renders again resume.
+    if (this.zoneIndex !== zoneBefore) this.textureCache.pauseVideos();
     this.render();
     return true;
   }

@@ -357,7 +357,10 @@ window.addEventListener('DOMContentLoaded', () => {
       } catch(error) { notify(error.message); }
     };
     $('scanAllSaves').onclick = async () => { try { await api('/api/saves/scan/apply',{method:'POST',body:'{}'}); notify('info', t('notify.app.save_scan_queued')); } catch(error) { notify(error.message); } };
-    $('bigBoxPause').onclick = event => { if (event.target === $('bigBoxPause')) $('bigBoxPause').hidden = true; };
+    // FE-71: closing through `closeBigBoxPause()` (not `hidden = true`) keeps the
+    // shared path -- last-input stamp and focus back on the Big Box stage -- so a
+    // backdrop click cannot leave the pad/keys pointing at a vanished panel.
+    $('bigBoxPause').onclick = event => { if (event.target === $('bigBoxPause')) closeBigBoxPause(); };
     $('loadStorefrontCatalog').onclick = loadStorefrontCatalog;
     $('importStorefrontInstalled').onclick = () => importStorefrontCatalog(false);
     $('importStorefrontUninstalled').onclick = () => importStorefrontCatalog(true);
@@ -753,7 +756,11 @@ window.addEventListener('DOMContentLoaded', () => {
       } catch { /* the center reports its own errors when opened */ }
     }
     Promise.all([refresh(),loadTheme(),primeNotifications()]).then(async () => {
-      applyFontFamily();
+      // FE-61: `refresh()` above has loaded `AppState.appSettings`, so the saved
+      // `font_family` is available here -- but it was never passed, so
+      // `settings?.font_family` was always undefined and every page load used the
+      // system stack until Settings was opened and the family re-picked.
+      applyFontFamily(AppState.appSettings);
       if (AppState.startupErrors.length) {
         $('startupErrorText').textContent = AppState.startupErrors.join(' ');
         $('startupErrorBanner').hidden = false;

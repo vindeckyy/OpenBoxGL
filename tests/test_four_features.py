@@ -121,7 +121,15 @@ class WebhookTests(unittest.TestCase):
             clock=clock,
             max_workers=1,
         )
-        with mock.patch("automation.time.sleep") as sleep, mock.patch.object(automation.LOGGER, "warning"):
+        waits = []
+        real_wait = WebhookDispatcher._wait_before_retry
+
+        def recording_wait(instance, attempt_index, retry_after=None):
+            waits.append(attempt_index)
+            return real_wait(instance, attempt_index, retry_after)
+
+        with mock.patch.object(WebhookDispatcher, "_wait_before_retry", recording_wait), \
+                mock.patch.object(automation.LOGGER, "warning"):
             self.assertTrue(dispatcher.enqueue(
                 [{"id": "w1", "url": "https://example.com/hook", "events": ["library.changed"], "enabled": True, "attempts": 2, "timeout": 1, "secret": ""}],
                 build_event("library.changed", {"action": "add", "count": 1}),
@@ -138,9 +146,124 @@ class WebhookTests(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(len(results), 1, "one terminal on_result per envelope")
-        # The injected clock must have been read around the retry sleep.
-        self.assertTrue(calls, "injected clock must be exercised")
-        self.assertTrue(sleep.called, "retry backoff must sleep")
+        # The injected clock must have been read around the retry wait, and the
+        # wait must go through the interruptible helper rather than time.sleep.
+        self.assertGreaterEqual(len(calls), 2, "the retry wait must bracket the injected clock")
+        self.assertEqual(waits, [0], "retryable responses must back off exactly once here")
+
+    def _dispatcher(self, opener, results, *, attempts=2, clock=None):
+        from automation import WebhookDispatcher
+        dispatcher = WebhookDispatcher(
+            on_result=lambda *args: results.append(args),
+            opener=opener,
+            resolver=lambda host: ["93.184.216.34"],
+            clock=clock or time.monotonic,
+            max_workers=1,
+        )
+        dispatcher.enqueue(
+            [{"id": "w1", "url": "https://example.com/hook", "events": ["library.changed"],
+              "enabled": True, "attempts": attempts, "timeout": 1, "secret": ""}],
+            build_event("library.changed", {"action": "add", "count": 1}),
+        )
+        return dispatcher
+
+    def _run_until_result(self, dispatcher, results, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not results and time.monotonic() < deadline:
+            time.sleep(0.01)
+        dispatcher.shutdown(wait_seconds=2)
+        for _ in range(500):
+            if results:
+                break
+            time.sleep(0.01)
+        return results
+
+    def test_a_transport_error_backs_off_before_retrying(self):
+        # OSError/TimeoutError used to `continue` straight into the next
+        # attempt, turning the configured backoff into a tight retry loop.
+        from automation import WebhookDispatcher
+        responses = [OSError("connection reset")]
+
+        def opener(request, timeout=0):
+            if responses:
+                raise responses.pop(0)
+            return type("Response", (), {
+                "status": 200,
+                "headers": {},
+                "__enter__": lambda self: self,
+                "__exit__": lambda self, *_: False,
+            })()
+
+        results = []
+        dispatcher = self._dispatcher(opener, results)
+        waits = []
+        real_wait = WebhookDispatcher._wait_before_retry
+
+        def recording_wait(instance, attempt_index, retry_after=None):
+            waits.append((attempt_index, retry_after))
+            return real_wait(instance, attempt_index, retry_after)
+
+        with mock.patch.object(WebhookDispatcher, "_wait_before_retry", recording_wait):
+            dispatcher.start()
+            self._run_until_result(dispatcher, results)
+        self.assertEqual(waits, [(0, None)], "a transport failure must back off before the retry")
+        self.assertEqual(len(results), 1)
+        status, error, _sent_at, terminal = results[0][2], results[0][3], results[0][4], results[0][5]
+        self.assertEqual(status, 200, "the retry succeeded and must be reported as such")
+        self.assertEqual(error, "")
+        self.assertIs(terminal, True)
+
+    def test_a_failed_attempt_does_not_inherit_the_previous_status(self):
+        # attempt 1 -> retryable 503, attempt 2 -> socket error. The report used
+        # to say "503" for a request that never got a response.
+        def opener(request, timeout=0):
+            if opener.calls == 0:
+                opener.calls += 1
+                return type("Response", (), {
+                    "status": 503,
+                    "headers": {"Retry-After": ""},
+                    "__enter__": lambda self: self,
+                    "__exit__": lambda self, *_: False,
+                })()
+            opener.calls += 1
+            raise OSError("connection reset by peer")
+
+        opener.calls = 0
+        results = []
+        dispatcher = self._dispatcher(opener, results)
+        with mock.patch.object(automation, "_attempt_delay", return_value=0.0):
+            dispatcher.start()
+            self._run_until_result(dispatcher, results)
+        self.assertEqual(len(results), 1)
+        status, error = results[0][2], results[0][3]
+        self.assertIsNone(status, "a socket error must not be reported with the previous HTTP status")
+        self.assertIn("connection reset", error)
+
+    def test_a_non_list_events_value_does_not_match_every_event(self):
+        dispatcher = automation.WebhookDispatcher(on_result=lambda *args: None, max_workers=1)
+        self.assertTrue(dispatcher.enqueue(
+            [{"id": "w1", "url": "https://example.com/hook", "events": "library.changed", "enabled": True}],
+            build_event("library.changed", {"action": "add", "count": 1}),
+        ))
+        self.assertEqual(dispatcher._queue.qsize(), 0, "a non-list events value must match nothing")
+
+    def test_shutdown_interrupts_a_retry_wait(self):
+        # A 30 s Retry-After used to stall shutdown for its whole duration.
+        def opener(request, timeout=0):
+            raise OSError("connection reset")
+
+        results = []
+        dispatcher = self._dispatcher(opener, results, attempts=3)
+        with mock.patch.object(automation, "_attempt_delay", return_value=30.0):
+            dispatcher.start()
+            deadline = time.monotonic() + 5
+            while not dispatcher._queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)  # let the worker enter its backoff wait
+            started = time.monotonic()
+            dispatcher.shutdown(wait_seconds=5)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0, f"shutdown waited {elapsed:.1f}s for a retry sleep")
 
     def test_private_and_mixed_dns_answers_are_rejected(self):
         config = {"url": "https://webhook.example", "events": [EVENT_TYPES[0]]}

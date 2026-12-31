@@ -111,7 +111,80 @@ def test():
             raise AssertionError("401 should fail")
         except ValueError as error:
             assert "credentials" in str(error).casefold()
+    _null_api_fields_and_byte_swaps()
     print("RetroAchievements self-test: ok")
+
+
+def _null_api_fields_and_byte_swaps():
+    """PC-70: JSON nulls validate, and N64 swaps do not explode memory."""
+    import retroachievements
+
+    # Every numeric field can arrive as null; int(None) used to raise.
+    def null_fetch(endpoint, params, credentials):
+        assert endpoint == "API_GetGameInfoAndUserProgress.php"
+        return {
+            "Title": None,
+            "NumAchievements": None,
+            "NumAwardedToUser": None,
+            "NumAwardedToUserHardcore": None,
+            "NumAwardedToUserBeaten": None,
+            "UserCompletion": None,
+            "Achievements": {"1": {"Title": None, "Description": None, "BadgeName": None, "Points": None}},
+        }
+
+    progress = game_progress(1, {"username": "player", "api_key": "key"}, null_fetch)
+    assert progress["earned"] == 0 and progress["earned_hardcore"] == 0
+    assert progress["total"] == 1, progress["total"]  # falls back to the achievement count
+    assert progress["title"] == "" and progress["completion"] == "0%"
+    assert progress["achievements"][0]["title"] == ""
+    assert progress["achievements"][0]["badge"] == ""
+    assert progress["mastered"] is False
+
+    # A non-dict response and a non-dict achievement entry must not crash.
+    progress = game_progress(1, {"username": "u", "api_key": "k"}, lambda *args: {"Achievements": [None, {"ID": 2}]})
+    assert [item["id"] for item in progress["achievements"]] == [2]
+
+    # A game-list entry whose ID is null reports the unusable-id message.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        rom = root / "game.nes"
+        rom.write_bytes(b"NES\x1a" + b"\0" * 12 + b"rom bytes")
+        digest = hashlib.md5(b"rom bytes").hexdigest()
+
+        def fetch(endpoint, params, credentials):
+            if endpoint == "API_GetConsoleIDs.php":
+                return [{"ID": 7, "Name": "Nintendo Entertainment System"}]
+            return [{"ID": None, "Hashes": [digest]}]
+
+        try:
+            match_game({"path": str(rom), "platform": "NES"}, {"username": "u", "api_key": "k"}, root / "cache", fetch)
+            raise AssertionError("a null game ID must be refused")
+        except ValueError as error:
+            assert "unusable" in str(error), error
+
+    # Byte swaps keep their result but allocate one buffer instead of one object
+    # per word (a 32 MiB .v64 ROM meant ~16M temporaries).
+    assert retroachievements._swap_word_order(b"\x01\x02\x03\x04", 2) == b"\x02\x01\x04\x03"
+    assert retroachievements._swap_word_order(b"\x01\x02\x03\x04\x05", 4) == b"\x04\x03\x02\x01\x05"
+    assert retroachievements._swap_word_order(b"", 4) == b""
+    rom_bytes = bytes(range(256)) * 16
+    assert retroachievements._swap_word_order(rom_bytes, 2) == b"".join(
+        rom_bytes[index:index + 2][::-1] for index in range(0, len(rom_bytes), 2)
+    )
+
+    # An archive reader that returns None is reported, not a TypeError.
+    try:
+        retroachievements._as_rom_bytes(None)
+        raise AssertionError("a null archive payload must be refused")
+    except ValueError as error:
+        assert "ROM data" in str(error), error
+
+    # A null username reaches the "required" message instead of .strip().
+    try:
+        save_credentials(Path("."), None, None, lambda *args: {"User": "x"})
+        raise AssertionError("null credentials must be refused")
+    except ValueError as error:
+        assert "required" in str(error), error
 
 
 if __name__ == "__main__":

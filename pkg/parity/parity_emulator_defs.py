@@ -56,48 +56,228 @@ ROOT = _repo_root()
 DEFS_DIR = ROOT / "emulator_defs"
 
 
+def _strip_yaml_comment(line):
+    """Drop an unquoted ``#`` comment from one line, keeping quoted ``#`` literal."""
+    out = []
+    quote = None
+    escaped = False
+    for char in line:
+        if quote is not None:
+            out.append(char)
+            if quote == '"' and not escaped and char == "\\":
+                escaped = True
+                continue
+            if not escaped and char == quote:
+                quote = None
+            escaped = False
+        elif char in "\"'":
+            quote = char
+            escaped = False
+            out.append(char)
+        elif char == "#":
+            break
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _unquote_yaml(raw):
+    """Strip YAML quoting from a scalar, honouring ``\\"``/``\\n``/``\\t`` escapes.
+
+    An escape a strict loader would reject (``\\c`` in a Windows path, say) keeps
+    its backslash, exactly like the Rust parser, so the fallback stays tolerant of
+    the spelling PyYAML refuses.
+    """
+    trimmed = str(raw).strip()
+    if len(trimmed) >= 2 and trimmed[0] == '"' and trimmed[-1] == '"':
+        inner = trimmed[1:-1]
+        out = []
+        index = 0
+        while index < len(inner):
+            char = inner[index]
+            if char == "\\" and index + 1 < len(inner):
+                escape = inner[index + 1]
+                out.append({'\"': '"', "\\": "\\", "n": "\n", "t": "\t"}.get(escape, "\\" + escape))
+                index += 2
+                continue
+            out.append(char)
+            index += 1
+        return "".join(out)
+    if len(trimmed) >= 2 and trimmed[0] == "'" and trimmed[-1] == "'":
+        return trimmed[1:-1].replace("''", "'")
+    return trimmed
+
+
+def _split_unquoted_once(text, delimiter):
+    """Split on the first *delimiter* outside quotes, or return ``None``."""
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if quote == '"' and not escaped and char == "\\":
+                escaped = True
+                continue
+            if not escaped and char == quote:
+                quote = None
+            escaped = False
+        elif char in "\"'":
+            quote = char
+            escaped = False
+        elif char == delimiter:
+            return text[:index], text[index + 1:]
+    return None
+
+
+def _split_unquoted_commas(inner):
+    """Split an inline collection's body on commas outside quotes."""
+    parts = []
+    current = []
+    quote = None
+    escaped = False
+    for char in inner:
+        if quote is not None:
+            current.append(char)
+            if quote == '"' and not escaped and char == "\\":
+                escaped = True
+                continue
+            if not escaped and char == quote:
+                quote = None
+            escaped = False
+        elif char in "\"'":
+            quote = char
+            escaped = False
+            current.append(char)
+        elif char == ",":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def _parse_inline_list(raw):
+    """``[a, b]`` -> ``["a", "b"]``; ``None`` when *raw* is not a flow sequence."""
+    trimmed = str(raw).strip()
+    if not (trimmed.startswith("[") and trimmed.endswith("]")):
+        return None
+    inner = trimmed[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    for part in _split_unquoted_commas(inner):
+        item = _unquote_yaml(part)
+        if item:
+            items.append(item)
+    return items
+
+
+def _parse_inline_map(raw):
+    """``{a: b}`` -> ``{"a": "b"}``; ``None`` when *raw* is not a flow mapping."""
+    trimmed = str(raw).strip()
+    if not (trimmed.startswith("{") and trimmed.endswith("}")):
+        return None
+    inner = trimmed[1:-1].strip()
+    out = {}
+    if not inner:
+        return out
+    for part in _split_unquoted_commas(inner):
+        split = _split_unquoted_once(part, ":")
+        if split is None:
+            continue
+        key = _unquote_yaml(split[0].strip())
+        if key:
+            out[key] = _parse_yaml_scalar(split[1])
+    return out
+
+
+def _parse_yaml_scalar(raw):
+    """A YAML scalar, inline list, or inline map — the value shapes the defs use."""
+    trimmed = str(raw).strip()
+    if not trimmed or trimmed in ("null", "~"):
+        return None
+    if trimmed == "true":
+        return True
+    if trimmed == "false":
+        return False
+    inline_list = _parse_inline_list(trimmed)
+    if inline_list is not None:
+        return inline_list
+    inline_map = _parse_inline_map(trimmed)
+    if inline_map is not None:
+        return inline_map
+    if not trimmed.startswith(('"', "'")):
+        try:
+            return int(trimmed)
+        except ValueError:
+            pass
+    return _unquote_yaml(trimmed)
+
+
 def _parse_yaml(text):
+    """Parse an emulator definition: PyYAML when present, otherwise this subset.
+
+    The fallback is the parser the AppImage and Windows zip actually run (the
+    runtime ships no PyYAML), so it mirrors ``crates/openbox-emulators/src/defs.rs``
+    ``parse_yaml_def``: unquoted ``#`` comments are stripped, ``[]``/``{}`` flow
+    collections and ``- item`` lists are read, and one level of nested mapping
+    (including lists under a nested key, e.g. ``state.template``) is supported.
+    """
     if yaml is not None:
         return yaml.safe_load(text)
     data = {}
     current = None
-    for line in text.splitlines():
-        if not line.strip() or line.strip().startswith("#"):
+    current_sub = None
+    for raw_line in str(text).splitlines():
+        line = _strip_yaml_comment(raw_line)
+        trimmed = line.strip()
+        if not trimmed:
             continue
-        if not line.startswith((" ", "\t")):
-            if line.endswith(":"):
-                current = line[:-1].strip()
-                data[current] = None
-            elif ":" in line:
-                key, value = line.split(":", 1)
-                data[key.strip()] = value.strip().strip('"').strip("'")
+        indent = len(line) - len(line.lstrip(" \t"))
+        if indent == 0:
+            current_sub = None
+            if trimmed.endswith(":"):
+                key = _unquote_yaml(trimmed[:-1].strip())
+                data[key] = None
+                current = key
+                continue
+            split = _split_unquoted_once(trimmed, ":")
+            if split is not None:
+                data[_unquote_yaml(split[0].strip())] = _parse_yaml_scalar(split[1])
                 current = None
             continue
         if current is None:
             continue
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            item = stripped[2:].strip().strip('"').strip("'")
-        elif ":" in stripped:
-            # One-level nested mapping, e.g. the ``state:`` block's
-            # ``kind:``/``template:`` scalars. Nested lists under a mapping
-            # key are intentionally unsupported — keep values scalar.
-            key, value = stripped.split(":", 1)
-            if not isinstance(data.get(current), dict):
-                data[current] = {}
-            if isinstance(data[current], dict):
-                data[current][key.strip()] = value.strip().strip('"').strip("'")
+        if trimmed.startswith("- "):
+            item = _parse_yaml_scalar(trimmed[2:])
+            holder = data.get(current) if current_sub is None else None
+            if current_sub is not None and isinstance(data.get(current), dict):
+                holder = data[current].get(current_sub)
+                if isinstance(holder, list):
+                    holder.append(item)
+                else:
+                    data[current][current_sub] = [item]
+                continue
+            if current_sub is not None:
+                # A subkey list under a top-level scalar: nothing to append to.
+                continue
+            if isinstance(holder, list):
+                holder.append(item)
+            else:
+                data[current] = [item]
             continue
-        else:
-            item = stripped.strip('"').strip("'")
-        if not item:
+        split = _split_unquoted_once(trimmed, ":")
+        if split is None:
             continue
-        if data[current] is None:
-            data[current] = [item]
-        elif isinstance(data[current], list):
-            data[current].append(item)
+        subkey = _unquote_yaml(split[0].strip())
+        if not isinstance(data.get(current), dict):
+            data[current] = {}
+        if split[1].strip():
+            data[current][subkey] = _parse_yaml_scalar(split[1])
+            current_sub = None
         else:
-            data[current] = [data[current], item]
+            data[current][subkey] = None
+            current_sub = subkey
     return data
 
 
@@ -187,11 +367,15 @@ RETROARCH_CORE_CHOICE_KEY = "retroarch_core"
 # A definition names its core once, in ``retroarch_core``, and puts this token where the
 # core's path goes. The builder fills in the path for the install mode (system or Flatpak).
 RETROARCH_CORE_TOKEN = "{retroarch_core}"
-_CORE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*_libretro\.(?:so|dylib)")
+_CORE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*_libretro\.(?:so|dylib|dll)")
 
 
 def valid_core_name(name) -> bool:
-    """A RetroArch core file name such as snes9x_libretro.so: no folder part, nothing to traverse."""
+    """A RetroArch core file name such as snes9x_libretro.so: no folder part, nothing to traverse.
+
+    Windows RetroArch cores are ``.dll`` (``snes9x_libretro.dll``), so the suffix
+    set matches Rust ``defs.rs`` rather than POSIX alone.
+    """
     return bool(_CORE_FILE.fullmatch(str(name or "")))
 
 

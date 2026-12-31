@@ -229,6 +229,42 @@ class WebAppTicksAndHooksTests(unittest.TestCase):
             res_d = worker_d(mock.Mock(is_set=lambda: False))
             self.assertEqual(res_d["polled"], 1)
 
+    def test_startup_runs_the_hourly_ticks_once(self):
+        """PC-52: a session shorter than an hour still runs the due checks.
+
+        Both workers wait a full hour before their first pass, so before this a
+        short session never produced an automatic backup, a scheduled Save Vault
+        snapshot, or a daily/weekly health rescan.
+        """
+        server = mock.Mock()
+        server.server_address = ("127.0.0.1", 54321)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        with mock.patch.object(web_app, "handle_cli", return_value=None), \
+             mock.patch.object(web_app, "update_state"), \
+             mock.patch.object(web_app, "load_state", return_value={"settings": {}}), \
+             mock.patch.object(web_app, "reconcile_sessions_on_startup", return_value=([], [])), \
+             mock.patch.object(web_app, "ensure_stock_themes"), \
+             mock.patch.object(web_app, "threading"), \
+             mock.patch.object(web_app, "OpenBoxServer", return_value=server), \
+             mock.patch.object(web_app, "run_configured_commands"), \
+             mock.patch.object(web_app, "emit_plugin_event"), \
+             mock.patch.object(web_app, "secure_text_write"), \
+             mock.patch.object(web_app, "bigbox_launch_url", side_effect=lambda url: url), \
+             mock.patch.object(web_app, "is_gamescope_guest", return_value=False), \
+             mock.patch.object(web_app, "shutdown_webhooks"), \
+             mock.patch.object(web_app, "JOB_MANAGER"), \
+             mock.patch.object(web_app, "_capsule_unlock_tick"), \
+             mock.patch.object(web_app, "_deals_auto_tick"), \
+             mock.patch.object(web_app, "_auto_backup_tick") as backup, \
+             mock.patch.object(web_app, "_save_vault_auto_tick") as vault, \
+             mock.patch.object(web_app, "_health_rescan_tick") as rescan, \
+             mock.patch("sys.argv", ["web_app.py", "--no-browser"]):
+            web_app.main()
+        backup.assert_called_once()
+        vault.assert_called_once()
+        rescan.assert_called_once()
+        print("  startup runs the hourly ticks: ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -959,17 +959,38 @@ def _make_conflict_row(key: str, field: str, alternatives: list[dict[str, Any]],
 
 
 def _merge_remote_heads(key: str, head_ids: list[str], events: dict[str, dict[str, Any]],
-                        choices: Any = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Merge every concurrent remote head, retaining each conflict alternative."""
-    if not head_ids:
+                        choices: Any = None, *, local_catalog: dict[str, Any] | None = None
+                        ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Merge every concurrent remote head, retaining each conflict alternative.
+
+    ``local_catalog`` leads the candidate list when the local device has edits
+    but no event head (an unsynced game). Including it here keeps exactly one
+    conflict row per field, written in one vocabulary; pairwise-reducing the
+    local game against the already-merged heads instead produced a second row
+    for the same field whose "local" and "remote" meant different things.
+    """
+    if not head_ids and local_catalog is None:
         return None, []
     head_ids = list(dict.fromkeys(head_ids))
     candidates = []
+    if local_catalog is not None:
+        candidates.append({
+            "event_id": "",
+            "choice": "local",
+            "value": copy.deepcopy(local_catalog),
+            "present": True,
+        })
     for index, head_id in enumerate(head_ids):
-        event = events[head_id]
+        # A head the caller passed but the event map does not hold (a compacted
+        # or half-applied journal) used to raise KeyError out of the preview.
+        event = events.get(head_id)
+        if not isinstance(event, dict):
+            continue
         candidates.append({
             "event_id": head_id,
-            "choice": "local" if index == 0 else ("remote" if index == 1 else f"alternative:{index}"),
+            "choice": ("remote" if index == 0 else f"alternative:{index}")
+            if local_catalog is not None
+            else ("local" if index == 0 else ("remote" if index == 1 else f"alternative:{index}")),
             "value": _event_catalog(event),
             "present": not bool(event.get("tombstone")),
         })
@@ -1025,8 +1046,12 @@ def _merge_remote_heads(key: str, head_ids: list[str], events: dict[str, dict[st
             if any(item["present"] != base_item["present"] or item["value"] != base_item["value"]
                    for base_item in base_values)
         ]
-        if len(changed) == 1 and len(changed) < len(values):
-            chosen = changed[0]
+        # Two of three concurrent heads can make the exact same edit. Counting
+        # list *entries* treated that as a three-way disagreement and raised a
+        # conflict whose choices were indistinguishable.
+        distinct_changed = _alternative_values(changed)
+        if len(distinct_changed) == 1 and len(changed) < len(values):
+            chosen = distinct_changed[0]
             if chosen["present"]:
                 merged[field] = copy.deepcopy(chosen["value"])
             continue
@@ -1054,7 +1079,8 @@ def _conflict_choice(conflicts: Any, key: str, field: str) -> str | None:
 
 
 def _merge_catalogs(key: str, local: dict[str, Any] | None, remote: dict[str, Any] | None,
-                    base: dict[str, Any], conflicts: Any = None, *, local_deleted: bool = False
+                    base: dict[str, Any], conflicts: Any = None, *, local_deleted: bool = False,
+                    skip_fields: Any = None
                     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     # Resolve whole-record add/delete decisions before reconciling fields from
     # an ambiguous criss-cross base.  A remote tombstone must remain a
@@ -1092,7 +1118,13 @@ def _merge_catalogs(key: str, local: dict[str, Any] | None, remote: dict[str, An
                     canonical_base[field] = values[0]
             else:
                 uncertain_fields.add(field)
-        merged, rows = _merge_catalogs(key, local, remote, canonical_base, conflicts, local_deleted=local_deleted)
+        # `skip_fields` keeps the recursion out of the uncertain fields: absent
+        # from `canonical_base`, they look like a both-sides edit and the
+        # recursion emitted a second conflict row for every one of them.
+        merged, rows = _merge_catalogs(
+            key, local, remote, canonical_base, conflicts,
+            local_deleted=local_deleted, skip_fields=uncertain_fields,
+        )
         if merged is None:
             merged = copy.deepcopy(local)
         for field in sorted(uncertain_fields):
@@ -1117,7 +1149,8 @@ def _merge_catalogs(key: str, local: dict[str, Any] | None, remote: dict[str, An
         return merged, rows
     merged = copy.deepcopy(local)
     conflict_rows = []
-    for field in sorted(set(base) | set(local) | set(remote)):
+    skip = set(skip_fields or ())
+    for field in sorted((set(base) | set(local) | set(remote)) - skip):
         local_value = local.get(field)
         remote_value = remote.get(field)
         base_value = base.get(field)
@@ -1186,13 +1219,18 @@ def preview_sync(state: dict[str, Any], incoming: Iterable[dict[str, Any]], *, c
             mode = "conflict" if conflict_rows else ("delete" if remote_catalog is None else ("add" if local_game is None else "update"))
         elif local_id and all(_is_ancestor(ident, local_id, combined) for ident in remote_ids):
             continue
-        elif local_id and len(remote_ids) > 1:
-            # Reduce a divergent local head together with every concurrent
+        elif len(remote_ids) > 1 and (local_id or local_catalog is not None):
+            # Reduce a divergent local record together with every concurrent
             # remote head in one pass.  Pairwise reduction would turn three
             # alternatives into changing local/remote pairs and make a UI
-            # choice depend on which earlier choice happened to be applied.
-            candidate_ids = list(dict.fromkeys([local_id, *remote_ids]))
-            merged, conflict_rows = _merge_remote_heads(key, candidate_ids, combined, conflicts)
+            # choice depend on which earlier choice happened to be applied;
+            # with no local head it also emitted two contradictory rows for the
+            # same field.  A local game with no event head still belongs here.
+            candidate_ids = list(dict.fromkeys(([local_id] if local_id else []) + list(remote_ids)))
+            merged, conflict_rows = _merge_remote_heads(
+                key, candidate_ids, combined, conflicts,
+                local_catalog=local_catalog if local_id is None else None,
+            )
             mode = "conflict" if conflict_rows else ("delete" if merged is None else ("add" if local_game is None else "merge"))
         else:
             base = _common_base(local_id, remote_ids[0], combined) if local_id else {}

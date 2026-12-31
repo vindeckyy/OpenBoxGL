@@ -2,7 +2,7 @@
 // fixed. Run with: node --test tests/js/   (CI runs this in the gate job).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { progressScore, importedCount, formatHours, formatMoney, nextRetryDelay, stableIdFor, cycleFilterState, sourceFilterMatches, firstEdge, wheelStepAllowed, matchesKey, integerScale, screenSaverStats, clampAngle, facetCounts } from '../../static/pure.js';
+import { progressScore, importedCount, formatHours, formatMoney, nextRetryDelay, stableIdFor, cycleFilterState, sourceFilterMatches, firstEdge, wheelStepAllowed, matchesKey, integerScale, screenSaverStats, clampAngle, facetCounts, readerPageHashSupported } from '../../static/pure.js';
 
 test('formatMoney formats cents and falls back for an invalid currency', () => {
   assert.equal(formatMoney(1999, 'USD', 'en-US'), '$19.99');
@@ -157,4 +157,28 @@ test('facetCounts survives an empty or malformed library', () => {
   assert.deepEqual(facetCounts([], {}), { platform: {}, platform_category: {} });
   assert.deepEqual(facetCounts(null, {}), { platform: {}, platform_category: {} });
   assert.deepEqual(facetCounts([null, 'nonsense'], {}), { platform: {}, platform_category: {} });
+});
+
+// FE-72: the reader only appends `#page=N` for documents whose viewer honours it.
+// `.pdf` alone missed the media-manual route, and `/api/v2/document` alone missed
+// `/api/platform/document`, so those documents paged visually but never jumped.
+test('readerPageHashSupported covers every PDF document route', () => {
+  assert.equal(readerPageHashSupported('/api/v2/document?id=3&index=0&token=t'), true);
+  assert.equal(readerPageHashSupported('/api/document?id=3&index=0&token=t'), true);
+  assert.equal(readerPageHashSupported('/api/platform/document?platform=NES&index=1&token=t'), true);
+  assert.equal(readerPageHashSupported('/api/v2/platform/document?platform=NES&index=1&token=t'), true);
+  assert.equal(readerPageHashSupported('/media/NES/Quake/manual.pdf?token=t'), true);
+  // Game manuals and platform documents are served through the media route.
+  assert.equal(readerPageHashSupported('/api/media?id=7&kind=manual&index=0&v=2&token=t'), true);
+  assert.equal(readerPageHashSupported('/api/v2/media?id=7&kind=manual&token=t'), true);
+});
+
+test('readerPageHashSupported leaves non-PDF documents alone', () => {
+  assert.equal(readerPageHashSupported('/api/media?id=1&kind=video&index=0&token=t'), false);
+  assert.equal(readerPageHashSupported('/api/v2/media?id=1&kind=cover&token=t'), false);
+  assert.equal(readerPageHashSupported('https://example.test/notes.txt'), false);
+  // A query value that mentions a pdf must not change the viewer.
+  assert.equal(readerPageHashSupported('/api/media?id=1&kind=cover&name=box.pdf'), false);
+  assert.equal(readerPageHashSupported(''), false);
+  assert.equal(readerPageHashSupported(null), false);
 });

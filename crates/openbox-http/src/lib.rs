@@ -260,6 +260,15 @@ mod tests {
                 .unwrap();
             if i < 10 {
                 assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+                // 403 bodies are RFC 9457 problems too: they must carry `code` and the
+                // per-request correlation id instead of serializing `request_id: ""`.
+                let body = body_json(resp).await;
+                assert_eq!(body["code"], json!("UNAUTHORIZED"));
+                assert_eq!(body["instance"], json!("/api/v2/jobs"));
+                assert!(
+                    body["request_id"].as_str().is_some_and(|id| !id.is_empty()),
+                    "403 must echo a request_id, got {body}"
+                );
             } else {
                 assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert!(resp.headers().contains_key("retry-after"));
@@ -1271,6 +1280,280 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn never_decisions_surface_a_failed_state_write() {
+        // RH-117: a `never` decision is a promise. When persisting it fails the route
+        // must say so instead of answering 200 with the rejection dropped.
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {"game_id": "g-nev", "name": "Alpha", "platform": "NES", "path": "/roms/a.nes"},
+        ]);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        // Keep the preview store writable while the library is read-only, so the
+        // decision write itself is what fails.
+        let previews = dir.path().join("preview-store");
+        std::fs::create_dir_all(&previews).unwrap();
+        let link = app.data_dir.join("match_previews");
+        if !link.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&previews, &link).unwrap();
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&link).unwrap();
+        }
+        let preview_doc = |pid: &str| {
+            json!({
+                "preview_id": pid,
+                "revision": 1,
+                "expires_at": "2999-01-01T00:00:00Z",
+                "state": "ready",
+                "cancelled": false,
+                "job_id": Value::Null,
+                "scope": "library",
+                "target_count": 1,
+                "game_ids": ["g-nev"],
+                "import_batch_id": "",
+                "counts": {"auto_applied": 0, "exact_review": 0, "likely": 1, "possible": 0, "unmatched": 0},
+                "items": {
+                    "g-nev": {
+                        "game_id": "g-nev",
+                        "class": "likely",
+                        "score": {"title_similarity": 0.95, "token_overlap": 0.9, "platform_exact": true, "reasons": []},
+                        "current": {"title": "Alpha", "platform": "NES"},
+                        "proposed": {"database_id": "4242", "title": "Alpha", "platform": "NES"},
+                        "alternatives": [],
+                    },
+                },
+                "decisions": {},
+                "auto_applied": [],
+            })
+        };
+        openbox_metadata::lbdb::save_match_preview(&app.data_dir, &preview_doc("pv-ok")).unwrap();
+        let decisions = json!({
+            "preview_id": "pv-ok",
+            "revision": 1,
+            "items": [{"game_id": "g-nev", "action": "never", "database_id": null}],
+        });
+        let (ok_status, ok_body) = post_json(
+            &router,
+            tok,
+            "/api/v2/metadata/matches/decisions",
+            &decisions,
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        assert_eq!(
+            app.load_state().unwrap()["games"][0]["rejected_launchbox_ids"],
+            json!(["4242"])
+        );
+
+        // Reset the rejection list, then make the library unwritable.
+        let mut st = app.load_state().unwrap();
+        st["games"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("rejected_launchbox_ids");
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+        openbox_metadata::lbdb::save_match_preview(&app.data_dir, &preview_doc("pv-ro")).unwrap();
+        let data_dir = app.data_dir.clone();
+        app.load_state().unwrap();
+        let (status, body) = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+            }
+            let out = post_json(
+                &router,
+                tok,
+                "/api/v2/metadata/matches/decisions",
+                &json!({
+                    "preview_id": "pv-ro",
+                    "revision": 1,
+                    "items": [{"game_id": "g-nev", "action": "never", "database_id": null}],
+                }),
+            )
+            .await;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            out
+        };
+        #[cfg(unix)]
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "a dropped `never` rejection must not answer 200: {body}"
+        );
+        let _ = (status, body);
+    }
+
+    #[tokio::test]
+    async fn picker_rejects_non_string_choices_instead_of_defaulting_them() {
+        // RH-121: Python stringifies the value and then rejects it, so `{"mood": 123}`
+        // and `{"scope": null}` are 400s, never a silent "any"/"all".
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {"game_id": "g-p1", "name": "Chrono Trigger", "platform": "SNES", "path": "/roms/ct.sfc"},
+        ]);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        for body in [
+            json!({"mood": 123}),
+            json!({"familiarity": true}),
+            json!({"scope": null}),
+            json!({"mood": ["chill"]}),
+        ] {
+            let (status, out) = post_json(&router, tok, "/api/v2/library/pick", &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body {body} -> {out}");
+        }
+
+        // Valid values (and omitted keys) still work.
+        let (ok_status, ok_body) = post_json(
+            &router,
+            tok,
+            "/api/v2/library/pick",
+            &json!({"mood": "Chill", "scope": "all"}),
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+    }
+
+    #[tokio::test]
+    async fn auto_scrape_rejects_a_malformed_media_types_selection() {
+        // RH-119: a supplied `media_types` must be a list of names; a string or an
+        // object used to fall back to the defaults and answer 200.
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+        let mut st = openbox_core::default_state();
+        st["settings"]["scrape_after_import"] = json!(true);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        for media in [
+            json!("cover"),
+            json!({"cover": true}),
+            json!([{"cover": 1}]),
+        ] {
+            let (status, out) = post_json(
+                &router,
+                tok,
+                "/api/v2/metadata/auto-scrape",
+                &json!({"import_batch_id": "batch-1", "media_types": media}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "media {media} -> {out}");
+            assert_eq!(out["error"], json!("Invalid media type selection."));
+        }
+    }
+
+    #[tokio::test]
+    async fn moments_reject_a_non_string_trigger() {
+        // RH-120: `{"trigger": 123}` used to be accepted as an automatic `manual`
+        // capture instead of MOMENT_TRIGGER_INVALID.
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {"game_id": "g-m1", "name": "Chrono Trigger", "platform": "SNES", "path": "/roms/ct.sfc"},
+        ]);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        for trigger in [json!(123), json!(true), json!("  ")] {
+            let (status, out) = post_json(
+                &router,
+                tok,
+                "/api/v2/moments",
+                &json!({"game_id": "g-m1", "trigger": trigger, "capture": false}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "trigger {trigger} -> {out}"
+            );
+            assert_eq!(out["code"], json!("MOMENT_TRIGGER_INVALID"));
+        }
+    }
+
+    #[tokio::test]
+    async fn milestones_mark_seen_surfaces_a_failed_state_write() {
+        // RH-122: `mark_seen=true` is a write. When the library cannot be written the
+        // route must report it instead of a 200 that claims the milestones were seen.
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = "test-token-123";
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {
+                "game_id": "g-mile-1",
+                "name": "Long Game",
+                "platform": "SNES",
+                "path": "/roms/long.sfc",
+                "playtime_seconds": 40000,
+            },
+        ]);
+        app.store.save(&st).unwrap();
+        app.invalidate_caches();
+
+        // Happy path records the seen ids.
+        let (ok_status, ok_body) =
+            get_json(&router, tok, "/api/v2/insights/milestones?mark_seen=true").await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        assert!(!ok_body["unlocked"].as_array().unwrap().is_empty());
+        let seen = app.load_state().unwrap()["ui_state"]["milestones_seen"].clone();
+        assert!(!seen.as_array().unwrap().is_empty());
+
+        // Drop the recorded ids, warm the cache, then make the library unwritable.
+        let mut st = openbox_core::default_state();
+        st["games"] = json!([
+            {
+                "game_id": "g-mile-1",
+                "name": "Long Game",
+                "platform": "SNES",
+                "path": "/roms/long.sfc",
+                "playtime_seconds": 40000,
+            },
+        ]);
+        app.store.save(&st).unwrap();
+        let data_dir = app.data_dir.clone();
+        app.load_state().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let (status, body) =
+            get_json(&router, tok, "/api/v2/insights/milestones?mark_seen=true").await;
+        #[cfg(unix)]
+        {
+            assert!(
+                status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::CONFLICT,
+                "a failed mark_seen write must not answer 200: {status} {body}"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (status, body);
+    }
+
+    #[tokio::test]
     async fn progress_set_invalidates_discovery_cache_and_omits_empty_discovery_names() {
         let dir = tempfile::tempdir().unwrap();
         let (router, app) = test_router(dir.path());
@@ -1370,5 +1653,225 @@ mod tests {
             .collect();
         assert_eq!(dcp, vec![0]);
         assert!(dbody.get("discovery_names").is_none());
+    }
+
+    /// RH-102: a non-text `pin` is rejected, and it conflicts with `clear` instead of
+    /// silently leaving the stored PIN untouched.
+    #[tokio::test]
+    async fn arcade_kiosk_pin_rejects_non_string_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/arcade/kiosk/pin",
+            &json!({"pin": 1234}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], json!("ARCADE_INVALID_PIN"));
+        assert!(body["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/arcade/kiosk/pin",
+            &json!({"pin": 1234, "clear": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], json!("ARCADE_INVALID_REQUEST"));
+
+        // A text PIN still round-trips.
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/arcade/kiosk/pin",
+            &json!({"pin": "4321"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body: {body}");
+        assert_eq!(body["pin_set"], json!(true));
+    }
+
+    /// RH-105/RH-109: raw `json_response` errors and the backup `keep` parse must both
+    /// carry a correlation id, and a bad `keep` is a 400 instead of keep=0.
+    #[tokio::test]
+    async fn health_backup_errors_carry_request_id_and_validate_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let (st, body) = get_json(&router, &tok, "/api/v2/backup/diff").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], json!("archive parameter required"));
+        assert!(
+            body["request_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "missing request_id in {body}"
+        );
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/backup/create",
+            &json!({"keep": "bad"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], json!("BAD_REQUEST"));
+
+        // A numeric string is accepted (`int(payload.get("keep", 0))`).
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/backup/create",
+            &json!({"keep": "1"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "body: {body}");
+        assert_eq!(body["state"], json!("queued"));
+    }
+
+    /// RH-108: scan-config validation happens before the library lock and reports a
+    /// clean 400.
+    #[tokio::test]
+    async fn emulator_scan_config_validates_before_locking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let (st, body) =
+            post_json(&router, &tok, "/api/v2/emulators/scan-configs", &json!({})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"], json!("Folder and emulator id are required."));
+        assert_eq!(body["code"], json!("BAD_REQUEST"));
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/emulators/scan-configs",
+            &json!({"folder": "/tmp/roms", "emulator_id": "retroarch", "auto_update": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body: {body}");
+        assert_eq!(body["config"]["folder"], json!("/tmp/roms"));
+
+        let (st, body) = get_json(&router, &tok, "/api/v2/emulators/scan-configs").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["configs"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// RH-112: an empty strategy takes the default, a non-string is a 400.
+    #[tokio::test]
+    async fn itinerary_plan_strategy_type_handling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/itinerary/plan",
+            &json!({"strategy": ""}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body: {body}");
+        // Not ITINERARY_INVALID_STRATEGY: the empty string became "quick-wins".
+        assert_eq!(body["code"], json!("ITINERARY_NO_GAMES"));
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/itinerary/plan",
+            &json!({"strategy": 123}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], json!("ITINERARY_INVALID_STRATEGY"));
+    }
+
+    /// RH-114: `ids` is validated element by element instead of silently dropping the
+    /// bad ones; numeric strings stay accepted like Python's `int(value)`.
+    #[tokio::test]
+    async fn duplicate_merge_ids_are_strictly_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+        let mut state = openbox_core::default_state();
+        state["games"] = json!([
+            {"game_id": "dup-a", "name": "Doom", "platform": "PC"},
+            {"game_id": "dup-b", "name": "Doom", "platform": "PC"}
+        ]);
+        app.store.save(&state).unwrap();
+        app.cache.invalidate_all();
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/library/duplicates/preview",
+            &json!({"ids": [0, "bad"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(
+            body["error"],
+            json!("ids must be a list of non-negative game indexes.")
+        );
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/library/duplicates/preview",
+            &json!({"ids": [0, -1]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+
+        let (st, body) = post_json(
+            &router,
+            &tok,
+            "/api/v2/library/duplicates/preview",
+            &json!({"ids": [0, "1"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body: {body}");
+        assert!(body["primary"].as_object().is_some() || body["plan"].is_object());
+    }
+
+    /// RH-115: a freshly scanned library with zero deductions reports `scanned: true`
+    /// on both health endpoints.
+    #[tokio::test]
+    async fn library_health_reports_scanned_for_zero_issue_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, app) = test_router(dir.path());
+        let tok = app.token.clone();
+        let mut state = openbox_core::default_state();
+        state["games"] = json!([{"game_id": "healthy-1", "name": "Tetris", "platform": "GB"}]);
+        openbox_sync::library_health::store_health_cache(
+            &mut state,
+            &json!({
+                "score": 100,
+                "deductions": [],
+                "game_count": 1,
+                "dimensions": {},
+                "computed_at": "2024-01-01T00:00:00Z",
+                "dirty": false,
+                "full": true,
+            }),
+        );
+        app.store.save(&state).unwrap();
+        app.cache.invalidate_all();
+
+        let (st, body) = get_json(&router, &tok, "/api/v2/library/health/issues").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["scanned"], json!(true), "body: {body}");
+        assert_eq!(body["issues"].as_array().map(Vec::len), Some(0));
+
+        let (st, body) = get_json(&router, &tok, "/api/v2/library/health").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["scanned"], json!(true), "body: {body}");
+        assert_eq!(body["score"], json!(100));
     }
 }

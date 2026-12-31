@@ -351,6 +351,30 @@ class MaterializeTests(unittest.TestCase):
         self.assertLessEqual(len(tm._AS_OF_CACHE), tm.AS_OF_CACHE_SIZE)
 
 
+class CorruptJournalShapeTests(unittest.TestCase):
+    """A hand-edited journal row may hold any JSON type where an id belongs."""
+
+    def _state(self):
+        return {
+            "games": [],
+            "settings": {"library_journal_enabled": True},
+            "library_sync": {
+                "journal": {
+                    "events": [
+                        {"event_id": "e1", "created_at": _ts(10), "sync_key": ["bad"], "catalog": {"name": "A"}},
+                        {"event_id": "e2", "created_at": _ts(10), "sync_key": 7, "catalog": {"name": "B"}},
+                        {"event_id": "e3", "created_at": _ts(10), "sync_key": {"nested": 1}, "catalog": {"name": "C"}},
+                    ]
+                }
+            },
+        }
+
+    def test_a_non_string_sync_key_does_not_crash_the_fold(self):
+        result = tm.materialize_as_of(self._state())
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["unknown_keys"], [])
+
+
 class ListEventsTests(unittest.TestCase):
     def _journal(self):
         state = {"games": [], "settings": {"library_journal_enabled": True}}
@@ -392,6 +416,21 @@ class ListEventsTests(unittest.TestCase):
         only_g1 = tm.list_events(state, game_id="g1")
         self.assertEqual(only_g1["total"], 2)
         self.assertTrue(all(row["game_id"] == "g1" for row in only_g1["events"]))
+
+    def test_days_is_bounded_instead_of_overflowing(self):
+        """`timedelta(days=1e12)` raises OverflowError, which escaped as HTTP 500."""
+        state = self._journal()
+        for days in ("1e12", 1e12, 1e9):
+            with self.subTest(days=days), self.assertRaises(tm.SyncValidationError):
+                tm.list_events(state, days=days)
+        # The bound is far past any journal but inside `timedelta`/`date` range.
+        self.assertEqual(tm.list_events(state, days=tm.MAX_EVENT_DAYS - 1)["total"], 5)
+
+    def test_a_naive_now_does_not_raise_on_comparison(self):
+        """A naive `now` used to meet an aware `created_at` and raise TypeError."""
+        state = self._journal()
+        naive = (EPOCH + timedelta(seconds=40)).replace(tzinfo=None)
+        self.assertEqual(tm.list_events(state, days=0.0001, now=naive)["total"], 1)
 
     def test_days_filter_and_pagination(self):
         state = self._journal()

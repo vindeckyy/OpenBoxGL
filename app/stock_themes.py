@@ -57,11 +57,27 @@ def ensure_stock_themes(destination, root=None):
         target = destination / source.name
         if target.exists() and not is_stock_theme(target):
             continue
-        if target.exists() and _stock_version(target) >= _stock_version(source):
+        if target.exists():
+            # Both versions can be None: `_stock_version` returns it when the
+            # file cannot be read at all, and an unreadable target used to
+            # reach the comparison below as None, aborting startup with
+            # `TypeError: '>=' not supported between 'NoneType' and 'int'`.
+            # An unreadable *target* is refreshed; an unreadable *source*
+            # cannot be copied, so it is left alone.
+            source_version = _stock_version(source)
+            if source_version is None:
+                continue
+            target_version = _stock_version(target)
+            if target_version is not None and target_version >= source_version:
+                continue
+        try:
+            shutil.copy2(source, target)
+            sidecar = source.with_suffix(".json")
+            if sidecar.is_file():
+                shutil.copy2(sidecar, target.with_suffix(".json"))
+        except OSError:
+            # A theme the user cannot overwrite (read-only install, permission
+            # denied) is a cosmetic miss, not a reason to abort startup.
             continue
-        shutil.copy2(source, target)
-        sidecar = source.with_suffix(".json")
-        if sidecar.is_file():
-            shutil.copy2(sidecar, target.with_suffix(".json"))
         installed.append(target.stem)
     return installed

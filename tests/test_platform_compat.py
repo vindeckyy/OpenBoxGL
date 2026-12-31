@@ -628,6 +628,101 @@ class FinderTests(unittest.TestCase):
             self.assertEqual(pc.find_pids_in_folder("Z:/no/such/folder"), [])
 
 
+class LinkComponentTests(unittest.TestCase):
+    """PC-60: a link a user could have made covers junctions, not just symlinks."""
+
+    def test_a_symlink_component_is_a_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "real"
+            target.mkdir()
+            link = root / "link"
+            link.symlink_to(target)
+            self.assertTrue(pc.is_link_component(link))
+            self.assertFalse(pc.is_link_component(target))
+
+    def test_windows_junctions_are_recognized_without_is_junction_support(self):
+        # Path.is_symlink() is False for an NTFS junction, and Path.is_junction()
+        # only exists from Python 3.12. A junction has to count as a link on
+        # every supported interpreter, so the probe must not rely on it alone.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "real"
+            target.mkdir()
+            junction = root / "junction"
+            junction.symlink_to(target)
+            with (
+                mock.patch.object(pc, "IS_WINDOWS", True),
+                mock.patch.object(Path, "is_symlink", return_value=False),
+                mock.patch.object(Path, "is_junction", lambda self: self.name == "junction", create=True),
+            ):
+                self.assertTrue(pc.is_link_component(junction))
+                self.assertFalse(pc.is_link_component(target))
+                self.assertEqual(pc.user_symlink_component(junction / "save.dat"), junction)
+
+    def test_a_user_link_inside_a_path_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "real"
+            target.mkdir()
+            link = root / "link"
+            link.symlink_to(target)
+            self.assertEqual(pc.user_symlink_component(link / "Game" / "save.dat"), link)
+            self.assertIsNone(pc.user_symlink_component(target / "Game"))
+
+
+class ProcessTreeWalkTests(unittest.TestCase):
+    """PC-59: the whole tree is walked, and every process is attempted."""
+
+    def test_every_level_of_the_tree_is_visited(self):
+        table = {1: [2, 3], 2: [4], 4: [5]}
+        self.assertEqual(sorted(pc._walk_descendants(1, lambda pid: table.get(pid, ()))), [2, 3, 4, 5])
+
+    def test_a_reported_cycle_does_not_loop(self):
+        table = {1: [2], 2: [1, 3]}
+        self.assertEqual(sorted(pc._walk_descendants(1, lambda pid: table.get(pid, ()))), [2, 3])
+
+    def test_grandchildren_of_a_real_process_are_found(self):
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            text=True,
+            **pc.launch_kwargs(),
+        )
+        try:
+            line = parent.stdout.readline().strip()
+            self.assertTrue(line.isdigit(), line)
+            grandchild = int(line)
+            deadline = time.monotonic() + 10
+            found = []
+            while grandchild not in found and time.monotonic() < deadline:
+                found = pc._walk_descendants(parent.pid, pc.child_pids)
+                time.sleep(0.05)
+            self.assertIn(grandchild, found, "the walk must reach grandchildren, not just direct children")
+        finally:
+            parent.stdout.close()
+            pc.terminate_process_tree(parent.pid, force=True, pgid=parent.pid)
+            parent.kill()
+            parent.wait(timeout=10)
+
+    def test_every_process_is_attempted_even_after_a_refusal(self):
+        attempted = []
+
+        def operation(item):
+            attempted.append(item)
+            return item != 2
+
+        self.assertFalse(pc._attempt_each([1, 2, 3], operation))
+        self.assertEqual(attempted, [1, 2, 3], "a refusal must not leave the rest of the tree untouched")
+        self.assertTrue(pc._attempt_each([], operation))
+
+
 class OpenerTests(unittest.TestCase):
     @unittest.skipIf(pc.IS_WINDOWS, "POSIX desktop openers shell out to xdg-open")
     def test_open_path_uses_the_platform_opener(self):

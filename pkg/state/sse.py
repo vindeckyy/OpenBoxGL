@@ -767,6 +767,10 @@ def session_recap_from_history(state=None):
     if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
         return None
     entry = history[-1]
+    if isinstance(entry, dict) and entry.get("recap_suppressed"):
+        # The newest session ran with recaps off: there is no recap for it, and an
+        # older row must never be served in its place (RH-124).
+        return None
     data_parent = _ns("DATA", DATA).parent
     from pkg.state.launch import resolve_library_game
     resolver = _ns("resolve_library_game", resolve_library_game)

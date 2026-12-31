@@ -782,36 +782,50 @@ pub fn validate_record_set(
 }
 
 fn check_record_dag(records: &HashMap<String, Value>) -> Result<(), SyncError> {
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    fn visit(
-        id: &str,
-        records: &HashMap<String, Value>,
-        visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
-    ) -> Result<(), SyncError> {
-        if visiting.contains(id) {
-            return Err(SyncError::Validation(
-                "Household record DAG contains a cycle.".to_owned(),
-            ));
+    // An explicit stack, not recursion: a long parent chain overflows the
+    // thread stack in the middle of a request, and MAX_RECORDS allows 10,000
+    // links. `state` is 0 unvisited, 1 on the current path, 2 finished.
+    let parents_of: HashMap<&str, Vec<&str>> = records
+        .iter()
+        .map(|(key, record)| {
+            let parents = record["parents"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<&str>>())
+                .unwrap_or_default();
+            (key.as_str(), parents)
+        })
+        .collect();
+    let mut state: HashMap<&str, u8> = records.keys().map(|k| (k.as_str(), 0u8)).collect();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
+    for root in records.keys() {
+        if state.get(root.as_str()).copied().unwrap_or(0) == 2 {
+            continue;
         }
-        if visited.contains(id) {
-            return Ok(());
-        }
-        visiting.insert(id.to_owned());
-        if let Some(r) = records.get(id)
-            && let Some(ps) = r["parents"].as_array()
-        {
-            for p in ps.iter().filter_map(Value::as_str) {
-                visit(p, records, visiting, visited)?;
+        state.insert(root.as_str(), 1);
+        stack.push((root.as_str(), 0));
+        while let Some(&(ident, index)) = stack.last() {
+            let parents = parents_of.get(ident).map(Vec::as_slice).unwrap_or(&[]);
+            if index < parents.len() {
+                let parent = parents[index];
+                if let Some(entry) = stack.last_mut() {
+                    entry.1 = index + 1;
+                }
+                match state.get(parent).copied().unwrap_or(2) {
+                    1 => {
+                        return Err(SyncError::Validation(
+                            "Household record DAG contains a cycle.".to_owned(),
+                        ));
+                    }
+                    2 => continue,
+                    _ => {}
+                }
+                state.insert(parent, 1);
+                stack.push((parent, 0));
+            } else {
+                state.insert(ident, 2);
+                stack.pop();
             }
         }
-        visiting.remove(id);
-        visited.insert(id.to_owned());
-        Ok(())
-    }
-    for id in records.keys() {
-        visit(id, records, &mut visiting, &mut visited)?;
     }
     Ok(())
 }
@@ -2494,4 +2508,80 @@ pub fn household_state_token(state: &Value) -> Result<String, SyncError> {
         "records": keys,
         "stats_sharing": stats_sharing_enabled(state),
     })))
+}
+
+#[cfg(test)]
+mod dag_depth_tests {
+    use super::*;
+
+    // RC-22: the DAG walk was recursive while MAX_RECORDS allows 10,000 links,
+    // so a long edit chain overflowed the thread stack mid-request.
+    #[test]
+    fn a_long_record_chain_is_walked_without_recursion() {
+        let payload = |name: &str| {
+            json!({
+                "member_id": "m1",
+                "display_name": name,
+                "avatar_color": "#ffffff",
+            })
+        };
+        let mut chain: Vec<Value> = Vec::new();
+        let mut parents: Vec<String> = Vec::new();
+        for sequence in 1..=2_000 {
+            let record = make_record(
+                "member",
+                "device-a",
+                sequence,
+                "member:m1",
+                Some(&payload(&format!("M{sequence}"))),
+                &parents,
+                false,
+                Some("2026-01-01T00:00:00+00:00"),
+            )
+            .expect("record");
+            parents = vec![record["event_id"].as_str().unwrap_or("").to_owned()];
+            chain.push(record);
+        }
+        let validated = validate_record_set(&chain, &[]).expect("a deep chain must validate");
+        assert_eq!(validated.len(), 2_000);
+    }
+
+    // A true cycle cannot survive content addressing (a record's ID hashes its
+    // parents), so the walk's own cycle guard is exercised directly as
+    // defence in depth.
+    #[test]
+    fn a_record_cycle_is_still_rejected() {
+        let record = |id: &str, parent: &str| {
+            json!({
+                "event_id": id,
+                "sync_key": "member:m1",
+                "parents": [parent],
+            })
+        };
+        let mut values: HashMap<String, Value> = HashMap::new();
+        values.insert("aaa".to_owned(), record("aaa", "bbb"));
+        values.insert("bbb".to_owned(), record("bbb", "aaa"));
+        let err = check_record_dag(&values).expect_err("a cycle must be rejected");
+        assert!(err.to_string().contains("cycle"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn an_acyclic_record_graph_is_accepted() {
+        let record = |id: &str, parents: Value| {
+            json!({
+                "event_id": id,
+                "sync_key": "member:m1",
+                "parents": parents,
+            })
+        };
+        let mut values: HashMap<String, Value> = HashMap::new();
+        values.insert("root".to_owned(), record("root", json!([])));
+        values.insert("left".to_owned(), record("left", json!(["root"])));
+        values.insert("right".to_owned(), record("right", json!(["root"])));
+        values.insert(
+            "head".to_owned(),
+            record("head", json!(["left", "right", "gone"])),
+        );
+        check_record_dag(&values).expect("an acyclic graph must be accepted");
+    }
 }

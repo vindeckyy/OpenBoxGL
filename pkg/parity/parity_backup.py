@@ -337,7 +337,10 @@ def create_backup(
     archive = backup_path(root, prefix=prefix, folder=folder)
     manifest = {
         "items": selected,
-        "created": datetime.now().isoformat(timespec="seconds"),
+        # UTC with an explicit offset. A naive local stamp here made a backup
+        # written by one backend look older than the live library to the other
+        # one in any non-zero UTC offset, which blocked the restore.
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "redacted_secrets": True,
     }
     if format_version == 2:
@@ -729,7 +732,7 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
                     archived_settings = json.loads(
                         _read_zip_limited(package, "settings.json", MAX_BACKUP_JSON_BYTES)
                     )
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
                     raise ValueError("Backup settings are invalid.") from error
                 if not isinstance(archived_settings, dict):
                     raise ValueError("Backup settings are invalid.")
@@ -782,13 +785,13 @@ def restore_backup(archive_path, data_dir, items=None, running_map=None, force=F
             # budget (RC-14).
             used = {"bytes": 0}
             if restored_state is not None:
-                if manifest.get("redacted_secrets"):
-                    data = json.dumps(restored_state, indent=2).encode("utf-8")
-                    atomic_copy_stream(io.BytesIO(data), library_file, mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
-                else:
-                    with package.open("library.json") as source:
-                        atomic_copy_stream(source, library_file, mode=0o600, max_bytes=_restore_budget(used))
-                    _account_restored(used, library_file)
+                # Always write the *merged* state. Copying the raw member for a
+                # non-redacted archive discarded both the archived-settings merge
+                # above and every default_state() key, so a restore could leave
+                # behind a library missing the settings it had just merged.
+                data = json.dumps(restored_state, indent=2).encode("utf-8")
+                atomic_copy_stream(io.BytesIO(data), library_file, mode=0o600, max_bytes=MAX_BACKUP_MEMBER_BYTES)
+                _account_restored(used, library_file)
             if archived_settings is not None:
                 if manifest.get("redacted_secrets"):
                     data = json.dumps(archived_settings, indent=2).encode("utf-8")
@@ -887,6 +890,10 @@ def diff_manifests(current_state, archive_path, limit=DIFF_PREVIEW_LIMIT):
             manifest = _load_backup_manifest(package)
             names = set(package.namelist())
             backup_games, backup_settings = ({}, {})
+            # Whether the archive carries settings *at all*. A media-only backup
+            # carries none, and comparing against an empty block would report
+            # every live key as a change.
+            backup_carries_settings = False
             if "library.json" in names:
                 try:
                     backup_state = json.loads(
@@ -894,7 +901,23 @@ def diff_manifests(current_state, archive_path, limit=DIFF_PREVIEW_LIMIT):
                     )
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     backup_state = None
+                if isinstance(backup_state, dict) and isinstance(backup_state.get("settings"), dict):
+                    backup_carries_settings = True
                 backup_games, backup_settings = _library_index(backup_state)
+            # A settings-only backup has no library.json settings block: its
+            # payload is settings.json, which restore_backup() lays over the
+            # library's settings. Reading only library.json reported "no
+            # settings change" for exactly the backup that changes settings.
+            if "settings.json" in names:
+                try:
+                    archived_settings = json.loads(
+                        _read_zip_limited(package, "settings.json", MAX_BACKUP_JSON_BYTES)
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    archived_settings = None
+                if isinstance(archived_settings, dict):
+                    backup_settings = archived_settings
+                    backup_carries_settings = True
     except zipfile.BadZipFile as error:
         raise ValueError("Backup archive is invalid.") from error
 
@@ -910,8 +933,11 @@ def diff_manifests(current_state, archive_path, limit=DIFF_PREVIEW_LIMIT):
     for gid in sorted(current_ids & backup_ids):
         cur = current_games.get(gid) or {}
         bak = backup_games.get(gid) or {}
+        # `from` is what the user has now, `to` is what the restore leaves
+        # behind; the preview renders them as `current -> backup`. Emitting
+        # `bak -> cur` showed the inverse of what the restore would do.
         fields = {
-            field: {"from": bak.get(field), "to": cur.get(field)}
+            field: {"from": cur.get(field), "to": bak.get(field)}
             for field in DIFF_FIELDS
             if cur.get(field) != bak.get(field)
         }
@@ -922,14 +948,25 @@ def diff_manifests(current_state, archive_path, limit=DIFF_PREVIEW_LIMIT):
                 "fields": fields,
             })
 
-    settings_changed = bool(current_settings) and bool(backup_settings) and current_settings != backup_settings
+    # A redacted archive stores settings with the credential keys removed and
+    # every webhook secret rewritten to ``secret_set``, so comparing the live
+    # settings against it directly always reports a change and names the
+    # credential keys. Redact the live copy the same way first.
+    if manifest.get("redacted_secrets"):
+        current_settings = redact_settings(current_settings)
+    # No `bool(...)` guard on either side: a settings block that is empty on one
+    # side is a real difference (that is how a restore deletes, or adds, every
+    # key), and the guard used to hide it.
+    settings_changed = backup_carries_settings and current_settings != backup_settings
     settings_keys = []
-    if current_settings and backup_settings:
+    if backup_carries_settings:
         settings_keys = sorted(
             key for key in set(current_settings) | set(backup_settings)
             if current_settings.get(key) != backup_settings.get(key)
         )
-    manifest_items = [str(item) for item in (manifest.get("items") or []) if isinstance(item, str)]
+    # A legacy archive may carry no `items` list; restore_backup() then defaults
+    # to library+settings, so the preview has to describe the same restore.
+    manifest_items = _resolve_restore_items(manifest, None)
     # `library.json` is a whole-state export, so it carries a settings block even
     # for a library-only backup. Comparing it is legitimate -- that is what
     # `differs` means -- but it says nothing about what a *restore* would write,

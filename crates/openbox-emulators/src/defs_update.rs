@@ -10,7 +10,7 @@ use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use flate2::read::GzDecoder;
 use openbox_core::APP_VERSION;
-use openbox_io::{atomic_write_text, build_public_http_client};
+use openbox_io::{atomic_write_text, build_public_http_client, read_bounded_body};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tar::Archive;
@@ -25,6 +25,11 @@ pub const PACK_ARCHIVE: &str =
     "https://github.com/vindeckyy/OpenBoxGL/releases/download/emulator-defs/community-defs.tar.gz";
 pub const MAX_PACK_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DEFINITION_BYTES: usize = 256 * 1024;
+/// The detached Ed25519 signature is a small JSON document; 64 KiB is generous.
+pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+/// Total decompressed tar bytes accepted from a pack, so skipping non-`.yaml`
+/// members cannot stream an unbounded gzip payload (RH-128).
+pub const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DEFINITIONS: usize = 400;
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 pub const STATE_FILE: &str = "emulator_defs_update.json";
@@ -133,8 +138,19 @@ pub fn verify_ed25519_artifact(
 }
 
 pub fn read_pack(archive_bytes: &[u8]) -> Result<BTreeMap<String, String>, DefsUpdateError> {
+    read_pack_with_limit(archive_bytes, MAX_TOTAL_DECOMPRESSED_BYTES as u64)
+}
+
+/// `read_pack` with the decompressed-byte cap spelled out, so the cap is testable.
+fn read_pack_with_limit(
+    archive_bytes: &[u8],
+    max_decompressed: u64,
+) -> Result<BTreeMap<String, String>, DefsUpdateError> {
+    // `take` bounds the decompressed stream: entries that are not `.yaml` are
+    // skipped with `continue`, which would otherwise let a gzip bomb expand without
+    // limit while `tar` walks it (RH-128).
     let gz = GzDecoder::new(Cursor::new(archive_bytes));
-    let mut tar = Archive::new(gz);
+    let mut tar = Archive::new(gz.take(max_decompressed));
     let mut defs: BTreeMap<String, String> = BTreeMap::new();
     let entries = tar
         .entries()
@@ -388,15 +404,16 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
             archive_resp.status().as_u16()
         )));
     }
-    let archive_bytes = archive_resp
-        .bytes()
+    // Bounded while streaming: the previous `bytes().await` buffered the whole body
+    // before the size check could reject it (RH-128).
+    let archive_bytes = read_bounded_body(archive_resp, MAX_PACK_BYTES)
         .await
-        .map_err(|e| DefsUpdateError::Definition(e.to_string()))?;
-    if archive_bytes.len() > MAX_PACK_BYTES {
-        return Err(DefsUpdateError::Definition(
-            "The definition pack is larger than the allowed size.".to_owned(),
-        ));
-    }
+        .map_err(|e| match e {
+            openbox_io::BoundedBodyError::TooLarge => DefsUpdateError::Definition(
+                "The definition pack is larger than the allowed size.".to_owned(),
+            ),
+            openbox_io::BoundedBodyError::Transport(msg) => DefsUpdateError::Definition(msg),
+        })?;
     let sig_resp = client
         .get(format!("{PACK_ARCHIVE}.sig"))
         .header("User-Agent", &ua)
@@ -409,7 +426,17 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
             sig_resp.status().as_u16()
         )));
     }
-    let sig_text = sig_resp.text().await.map_err(|_| {
+    let sig_bytes = read_bounded_body(sig_resp, MAX_SIGNATURE_BYTES)
+        .await
+        .map_err(|e| match e {
+            openbox_io::BoundedBodyError::TooLarge => DefsUpdateError::Signature(
+                "The pack signature is larger than the allowed size.".to_owned(),
+            ),
+            openbox_io::BoundedBodyError::Transport(msg) => {
+                DefsUpdateError::Signature(format!("Could not fetch signature: {msg}"))
+            }
+        })?;
+    let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
         DefsUpdateError::Signature("The pack signature is not valid UTF-8.".to_owned())
     })?;
 
@@ -555,6 +582,50 @@ mod tests {
     fn write_def(dir: &Path, name: &str) {
         fs::create_dir_all(dir).expect("defs dir");
         fs::write(dir.join(name), "emulator_id: test\n").expect("definition");
+    }
+
+    /// Build a `.tar.gz` holding `members` as `(name, contents)`.
+    fn tar_gz(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in members {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, body.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn read_pack_caps_the_decompressed_stream() {
+        // RH-128: non-`.yaml` members are skipped with `continue`, so the gzip stream
+        // was walked without any total-decompressed bound (a gzip bomb).
+        let pack = tar_gz(&[
+            ("padding.bin", vec![0u8; 256 * 1024]),
+            ("community.yaml", b"emulator_id: test\n".to_vec()),
+        ]);
+        let parsed = read_pack(&pack).expect("a small pack still parses");
+        assert!(parsed.contains_key("community.yaml"));
+
+        let err = read_pack_with_limit(&pack, 4096)
+            .expect_err("a pack larger than the decompressed cap must be refused");
+        assert!(
+            matches!(err, DefsUpdateError::Definition(_)),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

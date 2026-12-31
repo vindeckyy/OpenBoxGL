@@ -96,6 +96,19 @@ def extraction_dir(archive, cache_root):
     return cache_root / digest
 
 
+def _zip_entry_is_dir(info) -> bool:
+    """True for a directory member, whichever separator the writer used.
+
+    ``ZipInfo.is_dir()`` only recognizes a trailing ``/``. Archives built on
+    Windows routinely mark directories with a trailing backslash instead, so
+    such an entry used to be extracted as a regular *file* -- and then blocked
+    every member below it.
+    """
+    if info.is_dir():
+        return True
+    return str(info.filename).replace("\\", "/").endswith("/")
+
+
 def safe_zip_extract(
     archive,
     destination,
@@ -138,7 +151,7 @@ def safe_zip_extract(
         for info in infos:
             relative = Path(info.filename.replace("\\", "/"))
             target = destination / relative
-            if info.is_dir():
+            if _zip_entry_is_dir(info):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             if user_symlink_component(target) is not None:
@@ -159,7 +172,12 @@ def _read_7z_listing(extractor, archive):
     supports select() on sockets, never on pipes.
     """
     process = subprocess.Popen(
-        [extractor, "l", "-slt", str(archive)],
+        # ``-p-`` answers the password prompt with an empty password and a
+        # closed stdin keeps 7z from reading the terminal: without either, an
+        # encrypted archive hangs the listing until the timeout, holding a slot
+        # in the launch path.
+        [extractor, "l", "-slt", "-p-", str(archive)],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -314,8 +332,12 @@ def extract_game(archive_path, cache_root, member=""):
         raise ValueError("Archive source is a symlink.")
     destination = extraction_dir(archive, Path(cache_root))
     complete = destination / ".complete"
-    if destination.is_symlink():
-        raise ValueError("Archive cache destination is a symlink.")
+    # Check every component, not just the final one: the 7z branch extracts with
+    # an external command that follows a symlinked parent on its own, so a link
+    # anywhere in the cache path put the extracted files outside the cache.
+    link = user_symlink_component(destination)
+    if link is not None:
+        raise ValueError(f"Archive cache destination contains a symlink: {link}")
     if not complete.is_file():
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.extracting-", dir=destination.parent))
@@ -343,8 +365,10 @@ def extract_game(archive_path, cache_root, member=""):
                     raise FileNotFoundError("7z or 7zz is required to extract this archive.")
                 validate_7z_paths(extractor, snapshot)
                 subprocess.run(
-                    [extractor, "x", "-y", "-snl-", "-snh-", f"-o{staging}", str(snapshot)],
-                    check=True, capture_output=True, timeout=300,
+                    # See _read_7z_listing: -p- plus a closed stdin so an
+                    # encrypted archive fails instead of waiting on a prompt.
+                    [extractor, "x", "-y", "-snl-", "-snh-", "-p-", f"-o{staging}", str(snapshot)],
+                    check=True, capture_output=True, timeout=300, stdin=subprocess.DEVNULL,
                 )
             _validate_extracted_tree(staging)
             (staging / ".complete").touch()

@@ -334,8 +334,32 @@ pub fn needs_data_dir_mask(data_posix: &str) -> bool {
 static SANDBOX_PROBE_CACHE: LazyLock<parking_lot::Mutex<Option<(PathBuf, bool)>>> =
     LazyLock::new(|| parking_lot::Mutex::new(None));
 
+/// The program the availability probe runs inside the sandbox.
+///
+/// Probing `/usr/bin/true` reported "bubblewrap unavailable" on hosts that do
+/// not ship it (NixOS) and told us nothing about the interpreter the sandbox is
+/// about to run, so every plugin was skipped on a working host. Prefer a real
+/// Python interpreter: the same one `sandboxed_command` resolves from `PATH`.
+pub(crate) fn sandbox_probe_program() -> Option<(PathBuf, Vec<&'static str>)> {
+    for name in ["python3", "python"] {
+        if let Some(path) = which(name) {
+            return Some((path, vec!["-c", ""]));
+        }
+    }
+    for candidate in ["/usr/bin/true", "/bin/true"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some((path, Vec::new()));
+        }
+    }
+    None
+}
+
 fn sandbox_available() -> bool {
     let Some(bwrap) = which("bwrap") else {
+        return false;
+    };
+    let Some((program, program_args)) = sandbox_probe_program() else {
         return false;
     };
     {
@@ -354,8 +378,9 @@ fn sandbox_available() -> bool {
             "--ro-bind",
             "/",
             "/",
-            "/usr/bin/true",
         ])
+        .arg(&program)
+        .args(&program_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -454,6 +479,31 @@ fn is_python_entry(entry: &Path) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+}
+
+/// `--ro-bind` triples that put a masked interpreter directory back in view.
+///
+/// The sandbox masks [`SANDBOX_MASKED_PREFIXES`] with tmpfs, which hides an
+/// interpreter installed there (pyenv under `/home`, a venv in `/tmp`). The
+/// directory holding the interpreter is mounted again after the masks so the
+/// sandboxed command can actually start; a `/usr/bin` interpreter is already
+/// visible through the `--ro-bind / /` and gets no extra mount.
+pub(crate) fn interpreter_binds(python: &Path) -> Vec<String> {
+    let python_real = fs::canonicalize(python).unwrap_or_else(|_| python.to_path_buf());
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for dir in [python.parent(), python_real.parent()]
+        .into_iter()
+        .flatten()
+    {
+        let posix = path_to_posix(dir);
+        if !needs_data_dir_mask(&posix) && seen.insert(posix.clone()) {
+            out.push("--ro-bind".to_owned());
+            out.push(posix.clone());
+            out.push(posix);
+        }
+    }
+    out
 }
 
 pub fn sandboxed_command(
@@ -566,6 +616,11 @@ pub fn sandboxed_command(
                     "Python 3 is required on PATH to run .py plugins.".to_owned(),
                 )
             })?;
+        // A Python below a masked path (pyenv under /home, a venv in /tmp) is
+        // hidden by the tmpfs entries above, so the sandbox would start and
+        // immediately fail to find the interpreter. Re-expose just the
+        // directory that holds it, after the masks.
+        command.extend(interpreter_binds(&python));
         command.extend([
             "--chdir".to_owned(),
             "/tmp".to_owned(),
@@ -1743,7 +1798,23 @@ pub fn set_plugin_trust(
     Ok(trusted)
 }
 
+/// Permissions the user granted *and* the installed manifest still declares.
+///
+/// The grant is stored by plugin id, so a grant recorded for an earlier version
+/// used to keep applying after the manifest dropped the permission -- a plugin
+/// that no longer declares `network` still got host network access.
 pub fn plugin_permission_grants(directory: &Path, plugin_id: &str) -> Vec<String> {
+    let Ok((_, manifest)) = resolve_plugin_dir(directory, plugin_id) else {
+        return Vec::new();
+    };
+    let declared: HashSet<&str> = manifest
+        .get("permissions")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if declared.is_empty() {
+        return Vec::new();
+    }
     let state = load_plugin_state(directory);
     let mut out = BTreeSet::new();
     if let Some(arr) = state
@@ -1755,6 +1826,7 @@ pub fn plugin_permission_grants(directory: &Path, plugin_id: &str) -> Vec<String
         for item in arr {
             if let Some(s) = item.as_str()
                 && PERMISSIONS.contains(&s)
+                && declared.contains(s)
             {
                 out.insert(s.to_owned());
             }

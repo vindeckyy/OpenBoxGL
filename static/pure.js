@@ -245,3 +245,23 @@ export function itineraryWeekFor(cumulativeBefore, weeklyHours, maxWeeks) {
   const before = Math.max(0, Number(cumulativeBefore) || 0);
   return Math.min(safeMax, Math.floor(before / safeWeekly) + 1);
 }
+
+// FE-72: which reader documents understand a `#page=N` fragment.
+//
+// Only a PDF viewer honours `#page=`. The reader used to test `.pdf` and the
+// `/api/v2/document` path alone, so game manuals (`/api/media?...kind=manual`)
+// and platform documents (`/api/platform/document`) paged visually but never
+// asked the viewer to jump. `apiPath()` rewrites `/api/...` to `/api/v2/...`, so
+// both spellings have to match.
+const READER_PDF_PATH = /\/(?:platform\/)?document$/;
+
+export function readerPageHashSupported(url) {
+  const value = String(url || '');
+  if (!value) return false;
+  // Match the path only: a `path=`/`name=` query value must not decide the viewer.
+  const path = value.split(/[?#]/, 1)[0];
+  if (path.toLowerCase().endsWith('.pdf')) return true;
+  if (READER_PDF_PATH.test(path)) return true;
+  // Manuals and any other media document are served through /api/media.
+  return /\/media$/.test(path) && /[?&]kind=manual(?:&|$)/.test(value);
+}

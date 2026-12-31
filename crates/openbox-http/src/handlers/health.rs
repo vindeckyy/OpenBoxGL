@@ -201,7 +201,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             if archive_name.is_empty() {
                 return Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "archive parameter required"}),
+                    &json!({"error": "archive parameter required", "request_id": ctx.request_id}),
                     ctx.instance,
                 ));
             }
@@ -210,14 +210,14 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 Err((404, msg)) => {
                     return Some(json_response(
                         StatusCode::NOT_FOUND,
-                        &json!({"error": msg}),
+                        &json!({"error": msg, "request_id": ctx.request_id}),
                         ctx.instance,
                     ));
                 }
                 Err((_, msg)) => {
                     return Some(json_response(
                         StatusCode::BAD_REQUEST,
-                        &json!({"error": msg}),
+                        &json!({"error": msg, "request_id": ctx.request_id}),
                         ctx.instance,
                     ));
                 }
@@ -230,7 +230,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 Ok(res) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
                 Err(err) => Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": err.message}),
+                    &json!({"error": err.message, "request_id": ctx.request_id}),
                     ctx.instance,
                 )),
             }
@@ -286,7 +286,40 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Some(Value::String(s)) => vec![s.clone()],
                 _ => vec!["library".to_owned(), "settings".to_owned()],
             };
-            let keep = payload.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // Accept integer or integer-string (`int(payload.get("keep", 0))` in
+            // `handlers/health.py:156`): a string "5" from an HTML input used to become
+            // keep=0, which silently disabled retention pruning (RH-109).
+            let keep = match payload.get("keep") {
+                None | Some(Value::Null) => 0usize,
+                Some(Value::Bool(flag)) => usize::from(*flag),
+                Some(Value::Number(n)) => match n.as_i64() {
+                    Some(v) if v >= 0 => v as usize,
+                    _ => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request("Backup keep must be a non-negative integer."),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                },
+                Some(Value::String(text)) => match text.trim().parse::<i64>() {
+                    Ok(v) if v >= 0 => v as usize,
+                    _ => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request("Backup keep must be a non-negative integer."),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                },
+                _ => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Backup keep must be a non-negative integer."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             let format_version = match payload.get("format") {
                 None | Some(Value::Null) => 2i64,
                 Some(Value::Number(n)) => match n.as_i64() {
@@ -480,7 +513,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 let err = CloudSyncError::library_sync_unavailable();
                 return Some(json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"error": err.message, "code": err.code}),
+                    &json!({"error": err.message, "code": err.code, "request_id": ctx.request_id}),
                     ctx.instance,
                 ));
             }
@@ -491,7 +524,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if !sync_enabled(&state) {
                 return Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "Enable library synchronization before publishing.", "code": "SYNC_NOT_ENABLED"}),
+                    &json!({"error": "Enable library synchronization before publishing.", "code": "SYNC_NOT_ENABLED", "request_id": ctx.request_id}),
                     ctx.instance,
                 ));
             }
@@ -581,7 +614,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let err = CloudSyncError::library_sync_unavailable();
             Some(json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"error": err.message, "code": err.code}),
+                &json!({"error": err.message, "code": err.code, "request_id": ctx.request_id}),
                 ctx.instance,
             ))
         }
@@ -593,7 +626,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if !sync_enabled(&state) {
                 return Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "Enable library synchronization before reviewing changes.", "code": "SYNC_NOT_ENABLED"}),
+                    &json!({"error": "Enable library synchronization before reviewing changes.", "code": "SYNC_NOT_ENABLED", "request_id": ctx.request_id}),
                     ctx.instance,
                 ));
             }
@@ -610,7 +643,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     Err(err) => {
                         return Some(json_response(
                             StatusCode::BAD_REQUEST,
-                            &json!({"error": err.to_string(), "code": "SYNC_INVALID"}),
+                            &json!({"error": err.to_string(), "code": "SYNC_INVALID", "request_id": ctx.request_id}),
                             ctx.instance,
                         ));
                     }
@@ -620,7 +653,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(plan) => Some(json_response(StatusCode::OK, &plan, ctx.instance)),
                 Err(err) => Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": err.to_string(), "code": "SYNC_INVALID"}),
+                    &json!({"error": err.to_string(), "code": "SYNC_INVALID", "request_id": ctx.request_id}),
                     ctx.instance,
                 )),
             }
@@ -633,7 +666,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if !sync_enabled(&state) {
                 return Some(json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "Enable library synchronization before applying changes.", "code": "SYNC_NOT_ENABLED"}),
+                    &json!({"error": "Enable library synchronization before applying changes.", "code": "SYNC_NOT_ENABLED", "request_id": ctx.request_id}),
                     ctx.instance,
                 ));
             }

@@ -44,7 +44,12 @@ fn locale_for(state: &Value) -> String {
 }
 
 fn state_signature(app: &AppState) -> Option<Value> {
-    app.store.signature().map(|s| json!([s.mtime_ns, s.size]))
+    // Python's `JsonStateStore.signature()` is `(st_mtime_ns, st_size, st_ino)`
+    // (`app/state_store.py:891-900`); a 2-tuple never matches an index written by the
+    // Python backend, so every backend switch forced a full rebuild (RH-106).
+    app.store
+        .signature()
+        .map(|s| json!([s.mtime_ns, s.size, s.ino]))
 }
 
 pub fn reconcile_index(
@@ -127,7 +132,9 @@ pub fn submit_rebuild_job(app: &Arc<AppState>, reason: &str) -> Result<Value, St
                         *df.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
                     }
                 }
-                jctx.progress(json!({"current": end, "total": total}));
+                // Clients (and `handlers/discovery.py:102`) read `processed`; `current`
+                // is kept for older callers (RH-107).
+                jctx.progress(json!({"processed": end, "current": end, "total": total}));
                 start = end;
             }
             let count = merged.len();
@@ -462,5 +469,40 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             )),
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-106: the DNA index signature is Python's `(mtime_ns, size, ino)` 3-tuple, so
+    /// an index written by either backend validates on the other.
+    #[test]
+    fn state_signature_is_python_three_tuple() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("dna-token".to_owned()),
+        );
+        app.store.save(&openbox_core::default_state()).unwrap();
+        let signature = state_signature(&app).expect("library.json exists");
+        let parts = signature.as_array().expect("signature is a JSON array");
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected (mtime_ns, size, ino), got {signature}"
+        );
+        let store_sig = app.store.signature().expect("signature");
+        assert_eq!(parts[1].as_u64(), Some(store_sig.size));
+        assert_eq!(parts[2].as_u64(), Some(store_sig.ino));
+        assert!(
+            openbox_discovery::dna::signature_matches(
+                &json!({"state_signature": signature.clone()}),
+                Some(&signature)
+            ),
+            "a freshly built index must match its own signature"
+        );
     }
 }

@@ -170,6 +170,20 @@ def wait_for_exit(process, game, settings, max_tracking_duration=3600):
     return WaitResult(exit_code=process.wait(), timed_out=False)
 
 
+def _spawn_reaped(argv):
+    """Start a short-lived helper and reap it on a daemon thread.
+
+    Dropping the ``Popen`` handle left the finished helper unreaped (a zombie)
+    until some later ``Popen`` happened to clean it up (RH-133).
+    """
+    import subprocess
+    import threading
+
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=proc.wait, name="openbox-reap-store", daemon=True).start()
+    return proc
+
+
 def close_store_client(game, settings):
     if not settings.get("auto_close_store_clients"):
         return
@@ -178,13 +192,21 @@ def close_store_client(game, settings):
     if not entry:
         return
     binary, flatpak_id = entry
+    import os
     import shutil
-    import subprocess
+    import signal
+
     if shutil.which(binary):
-        subprocess.Popen([binary, "-shutdown"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if binary == "steam":
+            # Steam's CLI is the only store client that understands ``-shutdown``.
+            # Heroic and Lutris took the flag as a new launch instead of closing,
+            # so they get a graceful signal (RH-133).
+            _spawn_reaped([binary, "-shutdown"])
+        else:
+            for pid in find_pids_by_name(binary):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
     elif shutil.which("flatpak"):
-        subprocess.Popen(
-            ["flatpak", "kill", flatpak_id],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _spawn_reaped(["flatpak", "kill", flatpak_id])

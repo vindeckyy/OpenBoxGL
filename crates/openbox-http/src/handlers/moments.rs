@@ -112,20 +112,36 @@ fn clean_title(val: Option<&Value>, trigger: &str) -> Result<String, ApiError> {
     }
 }
 
+/// Every suffix of `name`, the way Python's `Path.suffixes` joins them.
+///
+/// A compressed save state is `game.state.gz`, and `Path::extension` would keep
+/// only `.gz`; the snapshot must carry the whole `.state.gz` so the emulator still
+/// recognises it (RH-120). A leading dot belongs to the stem, not a suffix.
+fn joined_suffixes(name: &str) -> String {
+    let start = usize::from(name.starts_with('.'));
+    match name[start..].find('.') {
+        Some(pos) => name[start + pos..].to_owned(),
+        None => String::new(),
+    }
+}
+
 fn clean_trigger(val: Option<&Value>) -> Result<String, ApiError> {
-    let raw = val
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("manual")
-        .trim()
-        .to_lowercase()
-        .replace('-', "_");
+    let invalid = || ApiError::new(400, "MOMENT_TRIGGER_INVALID", "Unknown moment trigger.");
+    // Python does `str(value or "manual")`: only a falsy value means "manual",
+    // everything else is stringified and then validated. Defaulting on the wrong
+    // JSON type accepted `{"trigger": 123}` as an auto capture (RH-120).
+    let raw = match val {
+        None | Some(Value::Null) => "manual".to_owned(),
+        Some(Value::String(s)) if s.is_empty() => "manual".to_owned(),
+        Some(Value::String(s)) => s.trim().to_lowercase().replace('-', "_"),
+        Some(Value::Bool(false)) => "manual".to_owned(),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => "manual".to_owned(),
+        Some(Value::Array(a)) if a.is_empty() => "manual".to_owned(),
+        Some(Value::Object(o)) if o.is_empty() => "manual".to_owned(),
+        Some(_) => return Err(invalid()),
+    };
     if !ALL_TRIGGERS.contains(&raw.as_str()) {
-        return Err(ApiError::new(
-            400,
-            "MOMENT_TRIGGER_INVALID",
-            "Unknown moment trigger.",
-        ));
+        return Err(invalid());
     }
     Ok(raw)
 }
@@ -395,7 +411,13 @@ fn evaluate_moment_resume_availability(
     {
         return (false, "missing-snapshot".to_owned());
     }
-    let (Ok(resolved), Ok(root)) = (fs::canonicalize(&cand), fs::canonicalize(&sdir)) else {
+    // The snapshot lives under `moments/`; `moments/../other.state` passes the
+    // `moments/` prefix check above, so containment is measured from that folder
+    // (matching `cleanup_owned_snapshot_file`) and not from the whole state dir (RH-120).
+    let (Ok(resolved), Ok(root)) = (
+        fs::canonicalize(&cand),
+        fs::canonicalize(sdir.join("moments")),
+    ) else {
         return (false, "missing-snapshot".to_owned());
     };
     if !resolved.starts_with(&root) || !resolved.is_file() {
@@ -529,9 +551,10 @@ fn resume_link_snapshot(
         return fail();
     }
     let suffix = source_resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{e}"))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(joined_suffixes)
+        .filter(|s| !s.is_empty() && s != ".")
         .unwrap_or_else(|| ".state".to_owned());
     let snap_dir = sdir.join("moments");
     if fs::create_dir_all(&snap_dir).is_err() {
@@ -1094,5 +1117,44 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn joined_suffixes_keeps_every_extension_like_python() {
+        // RH-120: `Path::extension` kept only `.gz`, so a compressed save state lost
+        // its `.state` marker on the snapshot copy.
+        assert_eq!(joined_suffixes("game.state.gz"), ".state.gz");
+        assert_eq!(joined_suffixes("game.state"), ".state");
+        assert_eq!(joined_suffixes("mk2.0.sta"), ".0.sta");
+        assert_eq!(joined_suffixes("noext"), "");
+        // A leading dot belongs to the stem, not a suffix.
+        assert_eq!(joined_suffixes(".hidden"), "");
+        assert_eq!(joined_suffixes(".hidden.state"), ".state");
+    }
+
+    #[test]
+    fn clean_trigger_rejects_non_string_values() {
+        // RH-120: Python does `str(value or "manual")` and then validates, so a
+        // number or bool is never a trigger.
+        assert_eq!(clean_trigger(None).unwrap(), "manual");
+        assert_eq!(clean_trigger(Some(&Value::Null)).unwrap(), "manual");
+        assert_eq!(clean_trigger(Some(&json!(""))).unwrap(), "manual");
+        assert_eq!(clean_trigger(Some(&json!("Hotkey"))).unwrap(), "hotkey");
+        assert_eq!(
+            clean_trigger(Some(&json!("ra-unlock"))).unwrap(),
+            "ra_unlock"
+        );
+
+        for bad in [json!(123), json!(true), json!("  "), json!("nonsense")] {
+            let err = clean_trigger(Some(&bad)).expect_err("must be rejected");
+            assert_eq!(err.code, "MOMENT_TRIGGER_INVALID", "value {bad}");
+            assert_eq!(err.status, 400);
+        }
     }
 }

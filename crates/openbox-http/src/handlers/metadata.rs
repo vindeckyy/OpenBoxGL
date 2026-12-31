@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use crate::handlers::projection::{
     find_game_index_in_state as find_game_index, find_game_index_in_state_strict,
 };
-use crate::handlers::shared::{RequestCtx, bool_field, parse_limit, str_field};
+use crate::handlers::shared::{RequestCtx, bool_field, parse_limit, str_field, with_game_mut};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
 static METADATA_JOB: LazyLock<Mutex<Map<String, Value>>> = LazyLock::new(|| Mutex::new(Map::new()));
@@ -202,12 +202,18 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 Ok(g) => g,
                 Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let title = ctx.query_first("q").unwrap_or_else(|| {
-                game.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            });
+            // `?q=` parses to an empty value, but Python's `parse_qs` drops blank
+            // parameters (`keep_blank_values=False`), so a blank `q` falls back to
+            // the game's own name instead of searching for nothing (RH-119).
+            let title = ctx
+                .query_first("q")
+                .filter(|q| !q.is_empty())
+                .unwrap_or_else(|| {
+                    game.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                });
             let platform = game.get("platform").and_then(Value::as_str).unwrap_or("");
             let results = match search_games(&db_path, &title, platform, 20) {
                 Ok(r) => r,
@@ -389,20 +395,24 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            if let Err(e) = ctx.app.transact_state(|st| {
-                if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
-                    && let Some(g) = games
-                        .iter_mut()
-                        .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
-                    && let Some(m) = g.as_object_mut()
-                {
+            let found = match ctx.app.transact_state(|st| {
+                Ok(with_game_mut(st, &gid, |m| {
                     for (k, v) in &target {
                         m.insert(k.clone(), v.clone());
                     }
-                }
-                Ok(())
+                }))
             }) {
-                return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                Ok((_, found)) => found,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            if !found {
+                // The game was deleted between the read and the commit; the write did
+                // not happen, so a 200 would claim it did (RH-118).
+                return Some(api_error_response(
+                    &ApiError::game_not_found("Game not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
             }
             ctx.app.bump_media_epoch();
             Some(json_response(
@@ -738,20 +748,22 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             }
             let updated_keys: Vec<String> = changes.keys().cloned().collect();
-            if let Err(e) = ctx.app.transact_state(|st| {
-                if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
-                    && let Some(g) = games
-                        .iter_mut()
-                        .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
-                    && let Some(m) = g.as_object_mut()
-                {
+            let found = match ctx.app.transact_state(|st| {
+                Ok(with_game_mut(st, &gid, |m| {
                     for (k, v) in &changes {
                         m.insert(k.clone(), v.clone());
                     }
-                }
-                Ok(())
+                }))
             }) {
-                return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                Ok((_, found)) => found,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            if !found {
+                return Some(api_error_response(
+                    &ApiError::game_not_found("Game not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
             }
             ctx.app.bump_media_epoch();
             Some(json_response(
@@ -795,24 +807,27 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let mut game_name = String::new();
-            if let Err(e) = ctx.app.transact_state(|st| {
-                if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
-                    && let Some(g) = games
-                        .iter_mut()
-                        .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
-                    && let Some(m) = g.as_object_mut()
-                {
+            let (found, game_name) = match ctx.app.transact_state(|st| {
+                let mut game_name = String::new();
+                let found = with_game_mut(st, &gid, |m| {
                     apply_igdb_metadata(m, &metadata);
                     game_name = m
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                }
-                Ok(())
+                });
+                Ok((found, game_name))
             }) {
-                return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                Ok((_, out)) => out,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            if !found {
+                return Some(api_error_response(
+                    &ApiError::game_not_found("Game not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
             }
             Some(json_response(
                 StatusCode::OK,
@@ -883,13 +898,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             }
-            if let Err(e) = ctx.app.transact_state(|st| {
-                if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
-                    && let Some(g) = games
-                        .iter_mut()
-                        .find(|x| x.get("game_id").and_then(Value::as_str) == Some(&gid))
-                    && let Some(m) = g.as_object_mut()
-                {
+            let found = match ctx.app.transact_state(|st| {
+                Ok(with_game_mut(st, &gid, |m| {
                     for key in APPLY_FIELDS {
                         if let Some(v) = target.get(*key) {
                             let empty = v.is_null()
@@ -921,10 +931,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     {
                         m.insert("metadata_provider".into(), Value::String(prov.to_owned()));
                     }
-                }
-                Ok(())
+                }))
             }) {
-                return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                Ok((_, found)) => found,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            if !found {
+                return Some(api_error_response(
+                    &ApiError::game_not_found("Game not found"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
             }
             Some(json_response(
                 StatusCode::OK,
@@ -1369,7 +1386,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
                 };
             if !rejections.is_empty() {
-                let _ = ctx.app.transact_state(|st| {
+                // `never` decisions are a promise the user made; a frozen or
+                // unwritable library must surface as an error rather than a 200 that
+                // quietly forgot them (RH-117).
+                if let Err(e) = ctx.app.transact_state(|st| {
                     if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) {
                         for (gid, db_id) in &rejections {
                             if let Some(g) = games.iter_mut().find(|x| {
@@ -1400,7 +1420,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                     }
                     Ok(())
-                });
+                }) {
+                    return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                }
             }
             if let Some(m) = result.as_object_mut() {
                 m.insert("preview_id".into(), Value::String(pid.to_owned()));
@@ -1613,12 +1635,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
+            // A supplied `media_types` must be a list of media type names, exactly as
+            // Python's `queue_auto_scrape` requires: `None` means "use the settings",
+            // while anything else is coerced like Python's `str(kind)` and then
+            // validated, so `{"media_types": "cover"}` is a 400 instead of the
+            // defaults silently coming back (RH-119).
             let media_types: Vec<String> = match payload.get("media_types") {
-                Some(Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect(),
-                _ => state
+                None | Some(Value::Null) => state
                     .get("settings")
                     .and_then(|s| s.get("auto_import_media_types"))
                     .and_then(Value::as_array)
@@ -1634,6 +1657,30 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             .map(|s| (*s).to_owned())
                             .collect()
                     }),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            Value::String(s) => out.push(s.clone()),
+                            Value::Number(n) => out.push(n.to_string()),
+                            _ => {
+                                return Some(api_error_response(
+                                    &ApiError::bad_request("Invalid media type selection."),
+                                    ctx.request_id,
+                                    ctx.instance,
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Invalid media type selection."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
             };
             if !media_types
                 .iter()

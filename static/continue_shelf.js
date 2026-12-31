@@ -351,6 +351,23 @@ export function isBookmarkSnapshotLoadable({ momentPayload = null, resumeStatus 
 }
 
 /**
+ * The Approved Moment's `screenshot_index` as a usable index, or `null` when the
+ * bookmark has no screenshot.
+ *
+ * `Number(null)` is `0` and `Number('')` is `0`, so the old inline
+ * `Number.isInteger(Number(item.screenshot_index)) && >= 0` guard in both shelves
+ * treated a note-only bookmark as "screenshot 0" and swapped the game's cover for
+ * an unrelated screenshot (or a 404). Absence has to be checked before coercion.
+ */
+export function momentScreenshotIndex(item) {
+  const raw = item?.screenshot_index;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const index = Number(raw);
+  return Number.isInteger(index) && index >= 0 ? index : null;
+}
+
+/**
  * Compare bookmark capture time against the latest rolling checkpoint capture
  * time. Returns true when both timestamps parse and the bookmark is strictly
  * older than the latest checkpoint.

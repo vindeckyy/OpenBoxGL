@@ -3,15 +3,15 @@
 
 use std::env;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use openbox_platform::{
     IS_LINUX, IS_MACOS, IS_WINDOWS, browser_application_commands, child_pids,
     external_open_disabled, open_path, resolve_browser_application, spawn_detached_pid, which,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
 
 pub const OPENBOX_STEAM_GAME_ID: u64 = 413_091_001;
 
@@ -213,11 +213,23 @@ fn custom_preset_args(preset: &Value) -> Vec<String> {
     {
         args.push("-b".into());
     }
-    if let Some(extra) = preset.get("extra_args").and_then(Value::as_array) {
-        for a in extra {
-            let s = a.as_str().unwrap_or("").trim();
-            if !s.is_empty() && s != "--" {
-                args.push(s.to_owned());
+    if let Some(extra) = preset.get("extra_args") {
+        // `extra_args` can be a list or one string. A string is split on
+        // whitespace rather than iterated: a char-per-entry reading of "-f"
+        // would emit `-` and `f`. `--` is dropped because gamescope stops
+        // parsing there, which would hand the rest to the nested command.
+        let parts: Vec<String> = match extra {
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .collect(),
+            Value::String(text) => text.split_whitespace().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        for part in parts {
+            if !part.is_empty() && part != "--" {
+                args.push(part);
             }
         }
     }
@@ -273,22 +285,46 @@ pub fn list_gamescope_presets(custom: Option<&Value>) -> Vec<Value> {
     items
 }
 
+/// The `STEAM_GAME` app id for a library game: its Steam id, or a synthetic one.
+///
+/// The synthetic id is derived exactly like `parity_gamescope.steam_game_id_for`,
+/// so the controller profile Gamescope reads is the same whichever backend
+/// launches the game. It also accepts a numeric `steam_app_id`, which importers
+/// store as a JSON integer (RH-131).
 pub fn steam_game_id_for(game: &Value) -> u64 {
-    if let Some(raw) = game.get("steam_app_id").and_then(Value::as_str)
-        && let Ok(id) = raw.trim().parse::<u64>()
+    if !game.is_object() {
+        return OPENBOX_STEAM_GAME_ID;
+    }
+    let raw = match game.get("steam_app_id") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if let Ok(id) = raw.parse::<u64>()
         && id > 0
     {
         return id;
     }
-    let key = format!(
-        "{}|{}|{}",
-        game.get("platform").and_then(Value::as_str).unwrap_or(""),
-        game.get("name").and_then(Value::as_str).unwrap_or(""),
-        game.get("path").and_then(Value::as_str).unwrap_or(""),
-    );
-    let digest = Sha256::digest(key.as_bytes());
-    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
-    u64::from(n.max(1000))
+    // Python builds the seed with `str(game.get(key) or "")`, so a numeric
+    // `lutris_id`/`heroic_app_id` still contributes its digits.
+    let text = |key: &str| match game.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let seed = [
+        text("source"),
+        text("heroic_app_id"),
+        text("lutris_id"),
+        text("gameyfin_id"),
+        text("path"),
+        text("name"),
+    ]
+    .join("|");
+    let digest = hex::encode(Sha1::digest(seed.as_bytes()));
+    // Keep out of Steam's reserved low range; stay below signed 32-bit.
+    let n = u32::from_str_radix(&digest[..8], 16).unwrap_or(0);
+    700_000_000 + u64::from(n % 200_000_000)
 }
 
 pub fn wrap_launch_command(args: &[String], game: &Value, settings: &Value) -> Vec<String> {
@@ -367,38 +403,18 @@ pub fn bigbox_launch_url(url: &str, argv: &[String]) -> String {
     }
 }
 
-fn run_bounded_stdout(mut cmd: Command, timeout: Duration) -> Option<String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = String::new();
-                if let Some(out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.take(65_536).read_to_string(&mut buf);
-                }
-                return Some(buf);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return None,
-        }
+/// Run `cmd`, returning its stdout when it exits successfully within `timeout`.
+///
+/// `run_command_timeout` drains the child's pipes on helper threads while it
+/// waits. Polling `try_wait` and only reading stdout afterwards deadlocked:
+/// `flatpak list`/`wmctrl`/`xdotool` output past the ~64 KiB pipe buffer blocks
+/// the child in `write()`, so it never exits and is killed at the deadline (RH-129).
+fn run_bounded_stdout(cmd: Command, timeout: Duration) -> Option<String> {
+    let out = openbox_platform::run_command_timeout(cmd, timeout, 65_536).ok()?;
+    if !out.status.success() {
+        return None;
     }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn resolve_kiosk_browser() -> Option<Vec<String>> {
@@ -585,9 +601,12 @@ pub fn mark_process_windows(pid: u32, app_id: u64, window_class: Option<&str>) -
     let wmctrl = which("wmctrl");
     let mut marked = Vec::new();
     let app_str = app_id.to_string();
-    let pids = child_pids(pid as i32);
 
     for _ in 0..8 {
+        // Re-read the child tree each attempt: launchers, Steam/Proton wrappers and
+        // kiosk browsers fork the window-owning renderer after t=0, so a snapshot
+        // taken once before the loop never contains it (RH-130).
+        let pids = child_pids(pid as i32);
         let mut candidates = Vec::new();
         if let Some(ref xd) = xdotool {
             for p in &pids {
@@ -662,6 +681,43 @@ pub fn mark_process_windows(pid: u32, app_id: u64, window_class: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_game_id_accepts_json_numbers_and_matches_python_synthetic_ids() {
+        // RH-131: importers store `steam_app_id` as a JSON integer.
+        assert_eq!(steam_game_id_for(&json!({"steam_app_id": 440})), 440);
+        assert_eq!(steam_game_id_for(&json!({"steam_app_id": "440"})), 440);
+        // Zero/absent ids fall through to the synthetic id.
+        assert_ne!(steam_game_id_for(&json!({"steam_app_id": 0})), 0);
+
+        // Synthetic ids are pinned to `parity_gamescope.steam_game_id_for`, so the
+        // controller profile Gamescope reads is identical from either backend.
+        assert_eq!(steam_game_id_for(&json!({})), 785_322_117);
+        assert_eq!(
+            steam_game_id_for(&json!({"name": "Celeste", "path": "/games/celeste/Celeste"})),
+            835_248_282
+        );
+        assert_eq!(
+            steam_game_id_for(&json!({
+                "source": "Epic",
+                "heroic_app_id": "abc123",
+                "name": "Control",
+                "path": "/games/control",
+            })),
+            852_560_272
+        );
+        assert_eq!(
+            steam_game_id_for(&json!({
+                "source": "Lutris",
+                "lutris_id": 42,
+                "name": "Wine Game",
+                "path": "/games/wine.exe",
+            })),
+            853_658_680
+        );
+        // A non-object game is the OpenBox shelf itself.
+        assert_eq!(steam_game_id_for(&json!(null)), OPENBOX_STEAM_GAME_ID);
+    }
 
     #[test]
     fn gamescope_urls_and_kiosk_command_building() {

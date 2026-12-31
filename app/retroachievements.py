@@ -83,7 +83,9 @@ def load_credentials(directory):
 
 
 def save_credentials(directory, username, api_key, fetch=api_get):
-    credentials = {"username": username.strip(), "api_key": api_key.strip()}
+    # The values arrive from an HTTP form; ``null`` used to raise AttributeError
+    # from ``.strip()`` before the "required" message could run.
+    credentials = {"username": str(username or "").strip(), "api_key": str(api_key or "").strip()}
     if not all(credentials.values()):
         raise ValueError("RetroAchievements username and web API key are required.")
     profile = fetch("API_GetUserProfile.php", {"u": credentials["username"]}, credentials)
@@ -97,12 +99,28 @@ def save_credentials(directory, username, api_key, fetch=api_get):
 MAX_ROM_BYTES = 512 * 1024 * 1024
 
 
+def _as_rom_bytes(data, *, source="archive"):
+    """Coerce ROM bytes from an archive reader into ``bytes``.
+
+    A 7z reader can hand back ``None`` (empty entry) or a stream object, and
+    ``len(data)``/``data.startswith(...)`` on either raised TypeError out of
+    matching instead of reporting an unusable ROM.
+    """
+    if isinstance(data, str):
+        raise ValueError(f"The {source} produced text instead of ROM data.")
+    if isinstance(data, (bytearray, memoryview)):
+        return bytes(data)
+    if not isinstance(data, bytes):
+        raise ValueError(f"The {source} produced no usable ROM data.")
+    return data
+
+
 def rom_data(path):
     from pkg.parity.parity_premium import archive_rom_bytes
 
     path = Path(path)
     if path.suffix.casefold() in {".zip", ".7z"}:
-        data = archive_rom_bytes(path)
+        data = _as_rom_bytes(archive_rom_bytes(path))
         if len(data) > MAX_ROM_BYTES:
             raise ValueError("ROM file is too large for hashing.")
         return data
@@ -283,6 +301,7 @@ def game_hash(game):
         data = _chd_data(path)
     else:
         data = rom_data(path)
+    data = _as_rom_bytes(data, source="ROM")
     if platform in {"nes", "nintendo entertainment system"} and data.startswith(b"NES\x1a"):
         data = data[16:]
     elif platform in {"snes", "super nintendo entertainment system"} and len(data) % 8192 == 512:
@@ -294,9 +313,9 @@ def game_hash(game):
     elif platform in {"pc engine", "turbografx-16"} and len(data) % (128 * 1024) == 512:
         data = data[512:]
     elif platform == "nintendo 64" and path.suffix.casefold() == ".v64":
-        data = b"".join(data[index:index + 2][::-1] for index in range(0, len(data), 2))
+        data = _swap_word_order(data, 2)
     elif platform == "nintendo 64" and path.suffix.casefold() == ".n64":
-        data = b"".join(data[index:index + 4][::-1] for index in range(0, len(data), 4))
+        data = _swap_word_order(data, 4)
     elif platform not in RAW_MD5 and platform not in {"arcade", "nintendo 64"}:
         raise ValueError("Automatic matching is unavailable for this platform. Enter a RetroAchievements Game ID in Edit metadata.")
     return hashlib.md5(data).hexdigest()
@@ -353,7 +372,35 @@ def match_game(game, credentials, cache_directory, fetch=api_get):
     match = next((item for item in games if isinstance(item, dict) and digest in (item.get("Hashes") or [])), None)
     if not match:
         raise ValueError("This ROM hash is not linked to a RetroAchievements game.")
-    return int(match["ID"]), digest
+    # ``ID`` is a remote field: a null or a non-numeric value used to escape as
+    # TypeError/ValueError from int() instead of the "unusable" message.
+    matched_id = _int_field(match.get("ID"))
+    if matched_id <= 0:
+        raise ValueError("RetroAchievements returned an unusable game ID.")
+    return matched_id, digest
+
+
+def _swap_word_order(data, width):
+    """Byte-swap each *width*-byte word in place and return ``bytes``.
+
+    ``b"".join(data[i:i + w][::-1] for i in range(0, len(data), w))`` built one
+    bytes object per word: a 32 MiB N64 ROM meant ~16 million temporaries and
+    roughly 2 GB of peak RSS. One ``bytearray`` allocation does the same work.
+    """
+    swapped = bytearray(data)
+    for index in range(0, len(swapped) - width + 1, width):
+        swapped[index:index + width] = swapped[index:index + width][::-1]
+    return bytes(swapped)
+
+
+def _int_field(value, default=0):
+    """Coerce a numeric API field; a JSON ``null`` used to reach ``int()``."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def game_progress(game_id, credentials, fetch=api_get):
@@ -362,33 +409,35 @@ def game_progress(game_id, credentials, fetch=api_get):
         {"g":game_id, "u":credentials["username"], "a":1},
         credentials,
     )
-    achievements = data.get("Achievements", {})
+    if not isinstance(data, dict):
+        data = {}
+    achievements = data.get("Achievements") or {}
     if isinstance(achievements, dict):
         achievements = list(achievements.values())
-    earned = int(data.get("NumAwardedToUser", 0))
-    earned_hardcore = int(data.get("NumAwardedToUserHardcore", 0))
-    total = int(data.get("NumAchievements", len(achievements)))
+    elif not isinstance(achievements, list):
+        achievements = []
+    achievements = [item for item in achievements if isinstance(item, dict)]
+    earned = _int_field(data.get("NumAwardedToUser"))
+    earned_hardcore = _int_field(data.get("NumAwardedToUserHardcore"))
+    total = _int_field(data.get("NumAchievements"), len(achievements))
     beaten = data.get("Beaten")
     if beaten in (None, ""):
         beaten = data.get("NumAwardedToUserBeaten")
-    try:
-        beaten_count = int(beaten or 0)
-    except (TypeError, ValueError):
-        beaten_count = 0
+    beaten_count = _int_field(beaten)
     return {
-        "title": data.get("Title", ""),
+        "title": data.get("Title") or "",
         "earned": earned,
         "earned_hardcore": earned_hardcore,
         "total": total,
-        "completion": data.get("UserCompletion", "0%"),
+        "completion": data.get("UserCompletion") or "0%",
         "beaten": beaten_count,
         "mastered": bool(earned_hardcore >= total > 0),
         "achievements": [{
             "id": item.get("ID"),
-            "title": item.get("Title", ""),
-            "description": item.get("Description", ""),
-            "points": item.get("Points", 0),
-            "badge": re.sub(r"[^A-Za-z0-9_-]", "", str(item.get("BadgeName", ""))),
+            "title": item.get("Title") or "",
+            "description": item.get("Description") or "",
+            "points": item.get("Points") or 0,
+            "badge": re.sub(r"[^A-Za-z0-9_-]", "", str(item.get("BadgeName") or "")),
             "earned": bool(item.get("DateEarned") or item.get("DateEarnedHardcore")),
             "hardcore": bool(item.get("DateEarnedHardcore")),
             "date_earned": item.get("DateEarned") or None,

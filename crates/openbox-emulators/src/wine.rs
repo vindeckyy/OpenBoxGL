@@ -8,10 +8,11 @@ use std::process::Command;
 use openbox_platform::{IS_LINUX, expand_user, split_command, which};
 use serde_json::{Value, json};
 
+/// Lutris keeps its *runners* under `lutris/runners/wine`; a runner is not a
+/// prefix, so that path belongs only in `DEFAULT_PROTON_ROOTS` below.
 pub const DEFAULT_PREFIX_ROOTS: &[&str] = &[
     "~/.wine",
     "~/.local/share/wineprefixes",
-    "~/.local/share/lutris/runners/wine",
     "~/.config/faugus-launcher/prefixes",
     "~/.local/share/bottles/bottles",
     "~/Games",
@@ -149,12 +150,12 @@ pub fn list_proton_versions(search_roots: Option<&[&str]>) -> Vec<Value> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let lower = name.to_ascii_lowercase();
+            // A runner directory has to actually hold a runner: a version name
+            // alone (or a stray folder named "wine-notes") is not one.
             let has_proton = child.join("proton").is_file()
                 || child.join("files/bin/wine").is_file()
                 || child.join("dist/bin/wine").is_file()
-                || lower.contains("proton")
-                || lower.contains("wine");
+                || child.join("bin/wine").is_file();
             if has_proton {
                 let key = fs::canonicalize(&child)
                     .unwrap_or_else(|_| child.clone())

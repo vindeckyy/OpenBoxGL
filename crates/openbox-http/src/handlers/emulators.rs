@@ -667,20 +667,42 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let folder = str_field(payload, "folder").to_owned();
             let emulator_id = str_field(payload, "emulator_id").to_owned();
             let auto_update = bool_field(payload, "auto_update");
+            // Validate before taking the cross-process `library.json` lock: a bad
+            // request must not stall every other writer (`handlers/emulators.py:371-375`)
+            // (RH-108).
+            if folder.trim().is_empty() || emulator_id.trim().is_empty() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("Folder and emulator id are required."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            // Handler validation aborts the transaction with `Corrupt`; the typed
+            // message travels beside it so only real store failures become 409/503.
+            let mut save_error: Option<String> = None;
+            let error_slot = &mut save_error;
             match ctx.app.transact_state(move |st| {
-                save_scan_config(st, &folder, &emulator_id, auto_update)
-                    .map_err(openbox_store::StateError::Corrupt)
+                match save_scan_config(st, &folder, &emulator_id, auto_update) {
+                    Ok(entry) => Ok(entry),
+                    Err(message) => {
+                        *error_slot = Some(message);
+                        Err(openbox_store::StateError::Corrupt("scan config".into()))
+                    }
+                }
             }) {
                 Ok((_, entry)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"config": entry}),
                     ctx.instance,
                 )),
-                Err(e) => Some(api_error_response(
-                    &ApiError::bad_request(e.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => match save_error {
+                    Some(message) => Some(api_error_response(
+                        &ApiError::bad_request(message),
+                        ctx.request_id,
+                        ctx.instance,
+                    )),
+                    None => Some(state_error_response(&err, ctx.request_id, ctx.instance)),
+                },
             }
         }
         "/api/v2/emulators/scan" => {

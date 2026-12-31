@@ -111,20 +111,26 @@ class MameCommandTests(unittest.TestCase):
             "trackball": False,
         })
         effect = str(settings.APP_ROOT / "assets" / "mame" / "scanlines.png")
+        # MAME has no `-borderless` (a borderless window is `-window -nomaximize`)
+        # and `-screen` takes a display name, not a bare index.
         self.assertEqual(
             argv,
-            ["mame", "-screen", "2", "-borderless", "-effect", effect,
-             "-lightgun", "-notrackball", "rom.zip"],
+            ["mame", "-screen", "\\\\.\\DISPLAY2", "-window", "-nomaximize",
+             "-effect", effect, "-lightgun", "rom.zip"],
         )
         self.assertEqual(env, {})
         self.assertEqual(meta["warnings"], [])
         self.assertEqual(meta["created_files"], [])
 
-    def test_defaults_emit_the_disabled_flags(self):
+    def test_defaults_add_no_flags(self):
+        """First monitor, fullscreen, no inputs: MAME needs no extra flag at all."""
         argv, _env, _meta = self._apply({})
-        self.assertEqual(
-            argv, ["mame", "-screen", "1", "-nolightgun", "-notrackball", "rom.zip"]
-        )
+        self.assertEqual(argv, ["mame", "rom.zip"])
+
+    def test_trackball_is_the_mame_mouse_flag(self):
+        """MAME drives a mouse with `-mouse`; `-trackball` is not an option."""
+        argv, _env, _meta = self._apply({"trackball": True})
+        self.assertEqual(argv, ["mame", "-mouse", "rom.zip"])
 
     def test_missing_effect_asset_is_a_warning_not_a_flag(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -292,7 +298,7 @@ class ResolveLaunchSettingsTests(unittest.TestCase):
             result = resolve_launch(game, {}, data_dir=temporary, state=state)
         self.assertEqual(
             result["args"],
-            ["mame", "-screen", "1", "-borderless", "-lightgun", "-notrackball", str(rom)],
+            ["mame", "-window", "-nomaximize", "-lightgun", str(rom)],
         )
 
     def test_unmanaged_emulator_keeps_the_original_command(self):

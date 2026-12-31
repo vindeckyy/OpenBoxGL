@@ -586,12 +586,26 @@ class JobManager:
                 LOGGER.exception("Job observer failed")
 
     def snapshot(self, name):
-        with self._lock:
-            job = dict(self._jobs.get(name, {}))
-        if job.get("job_id"):
+        # The job record and the operation row are two documents that the worker
+        # writes in order -- terminal job fields first, then the operation's
+        # `finish` -- but reading them takes two separate locks. A caller that
+        # copied the job while it was still "running" and then read the already
+        # finished operation got a snapshot that claimed "done" while missing
+        # every result field, which is exactly the shape a poller acts on. Take
+        # a fresh copy when the state moved under us and merge that instead.
+        for _ in range(4):
+            with self._lock:
+                job = dict(self._jobs.get(name, {}))
+            if not job.get("job_id"):
+                return job
             operation = self._operation_for_job(job["job_id"])
-            return legacy_snapshot_fields(job, operation)
-        return job
+            with self._lock:
+                latest = self._jobs.get(name)
+                if latest is None or latest.get("job_id") != job.get("job_id"):
+                    break
+                if latest.get("state") == job.get("state"):
+                    break
+        return legacy_snapshot_fields(job, operation)
 
     def snapshots(self):
         with self._lock:

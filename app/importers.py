@@ -100,7 +100,10 @@ def steam_libraries(root):
 def import_steam(home=None, errors=None):
     home = home or Path.home()
     try:
-        executable, command = steam_command()
+        # ``home`` reaches Steam discovery: without it a caller-supplied home
+        # (tests, a secondary install) resolved the launch path from the real
+        # user's install roots instead.
+        executable, command = steam_command(home=home)
     except FileNotFoundError:
         # Steam is not installed on this host. The library is still worth
         # importing; the launch command is the URL form, which works as soon
@@ -133,7 +136,12 @@ def import_steam(home=None, errors=None):
                             if not app_id or not name or app_id in seen:
                                 continue
                             seen.add(app_id)
-                            install_dir = library / "steamapps/common" / values.get("installdir", "")
+                            # An appmanifest without ``installdir`` used to
+                            # resolve to ``steamapps/common`` itself, which
+                            # always exists: the game was reported as installed
+                            # and pointed at every other Steam game's folder.
+                            installdir = str(values.get("installdir") or "").strip()
+                            install_dir = library / "steamapps/common" / installdir if installdir else None
                             games.append({
                                 "name": name,
                                 "platform": "PC",
@@ -142,8 +150,8 @@ def import_steam(home=None, errors=None):
                                 "path": executable,
                                 "launch": command,
                                 "steam_app_id": app_id,
-                                "install_dir": str(install_dir),
-                                "store_installed": install_dir.is_dir(),
+                                "install_dir": str(install_dir) if install_dir is not None else "",
+                                "store_installed": install_dir is not None and install_dir.is_dir(),
                                 "store_catalog": False,
                             })
             except OSError as error:
@@ -206,7 +214,10 @@ def _heroic_windows_executable(record, install_dir):
 def import_heroic(home=None):
     if IS_MACOS:
         raise FileNotFoundError("Heroic import is not available on macOS.")
-    if IS_WINDOWS and home is None:
+    if IS_WINDOWS:
+        # A caller-supplied home is a normal import case on Windows too; only
+        # taking this branch for ``home is None`` sent Windows imports down the
+        # POSIX path, which built an xdg-open Heroic URL that cannot launch.
         return _import_heroic_windows(home)
     home = home or Path.home()
     opener = url_opener_command()
@@ -237,7 +248,9 @@ def import_heroic(home=None):
                 "source": source,
                 "collection": source,
                 "path": opener,
-                "launch": f"xdg-open heroic://launch/{runner}/{{heroic_app_id}}",
+                # ``xdg-open`` was hardcoded; the resolved opener is the
+                # platform's (xdg-open on Linux, open on macOS).
+                "launch": join_command(url_open_command(f"heroic://launch/{runner}/{{heroic_app_id}}", opener=opener)),
                 "heroic_app_id": app_id,
                 "install_dir": str(record.get("install_path") or record.get("installPath") or record.get("path") or ""),
             })
@@ -329,15 +342,39 @@ def _lutris_command(home, run, which):
     raise FileNotFoundError("Lutris or the Lutris Flatpak is required to import Lutris games.")
 
 
+def _extract_json_document(output):
+    """Parse the JSON document inside Lutris output that also carries log lines.
+
+    ``output.find("[")`` picked up the bracket of a leading ``[INFO]`` log line,
+    so the slice between the first ``[`` and the last ``]`` was not JSON at all
+    and the whole import failed. Parse the text as-is first, then try each line
+    that starts a document, newest first.
+    """
+    text = str(output or "").strip()
+    if not text:
+        raise ValueError("Lutris returned an invalid game list.")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    lines = text.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        if not lines[index].lstrip().startswith(("[", "{")):
+            continue
+        try:
+            return json.loads("\n".join(lines[index:]).strip())
+        except json.JSONDecodeError:
+            continue
+    raise ValueError("Lutris returned an invalid game list.")
+
+
 def _load_lutris_records(command, run):
     """Query Lutris and normalize the JSON game list."""
     result = run(
         command + ["--list-games", "--installed", "--json"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=30,
     )
-    output = result.stdout.strip()
-    start, end = output.find("["), output.rfind("]")
-    records = json.loads(output[start:end + 1] if start >= 0 and end > start else output)
+    records = _extract_json_document(result.stdout)
     if isinstance(records, dict):
         records = records.get("games", [])
     if not isinstance(records, list):

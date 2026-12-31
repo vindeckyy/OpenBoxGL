@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use openbox_core::MACHINES;
 use openbox_store::OperationService;
@@ -1094,6 +1094,26 @@ impl JobManager {
             flag.store(true, Ordering::Release);
         }
     }
+
+    /// Wait until every in-flight job has left the worker set, or `timeout`
+    /// elapses. Returns `true` when the queue drained.
+    ///
+    /// [`shutdown`](Self::shutdown) only flips the cancel flags. A job that is
+    /// already inside a `spawn_blocking` body (a save-vault snapshot, a backup
+    /// restore) keeps writing files until it polls the flag, so exiting the
+    /// runtime immediately abandons it mid-write and leaves its locks behind.
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.inner.lock().inflight.is_empty() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1163,6 +1183,42 @@ mod tests {
         assert_eq!(bounded.get("result_truncated"), Some(&Value::Bool(true)));
         assert!(bounded.get("counts").is_none());
         assert!(bounded.get("error").is_some());
+    }
+
+    // RC-31: `shutdown()` only flipped the cancel flags, so `main` exited the
+    // runtime while a save/backup job was still writing files.
+    #[tokio::test]
+    async fn drain_waits_for_an_in_flight_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(OperationService::new(dir.path()));
+        let jm = JobManager::new(Arc::clone(&ops));
+        assert!(
+            jm.drain(std::time::Duration::from_secs(1)).await,
+            "an idle manager drains immediately"
+        );
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_w = Arc::clone(&started);
+        jm.submit("slow-shutdown-job", false, None, None, move |ctx| {
+            started_w.notify_one();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !ctx.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(json!({"ok": true}))
+        })
+        .unwrap();
+        started.notified().await;
+
+        jm.shutdown();
+        assert!(
+            jm.drain(std::time::Duration::from_secs(10)).await,
+            "drain must wait for the running job to leave the worker set"
+        );
+        assert!(
+            jm.inner.lock().inflight.is_empty(),
+            "the job must be gone from `inflight` once drain returns"
+        );
     }
 
     #[tokio::test]

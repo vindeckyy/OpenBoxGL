@@ -105,7 +105,10 @@ pub fn default_probe(path: &str, file_only: bool) -> bool {
     if path.is_empty() {
         return false;
     }
-    let p = Path::new(path);
+    // Settings, imports and hand-edited state can hold a literal `~`; a bare
+    // `Path::new("~/games")` never exists, so every such game looked missing.
+    let expanded = crate::saves::expand_user_path(path);
+    let p = expanded.as_path();
     if file_only { p.is_file() } else { p.exists() }
 }
 
@@ -453,6 +456,51 @@ pub fn detect_issues(games: &[Value], state: &Value, probe: Option<ProbeFn<'_>>)
     issues
 }
 
+fn is_duplicate_row(row: &Value) -> bool {
+    row.get("dimension").and_then(Value::as_str) == Some("duplicates")
+        && row.get("code").and_then(Value::as_str) == Some("duplicate")
+}
+
+/// Every duplicate deduction the current library implies, in game order.
+fn expected_duplicate_deductions(
+    games: &[Value],
+    dup_index: &HashMap<String, String>,
+) -> Vec<Value> {
+    let mut first_by_identity: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for (idx, game) in games.iter().enumerate() {
+        if !game.is_object() {
+            continue;
+        }
+        let ident = game_identity_str(game, dup_index);
+        match first_by_identity.get(&ident) {
+            Some(&first) => {
+                let match_name = games
+                    .get(first)
+                    .and_then(|g| g.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let det = format!("Matches {match_name}; identity {ident}");
+                let issue = make_issue(
+                    "duplicates",
+                    "duplicate",
+                    idx,
+                    game,
+                    DEDUCT_DUPLICATE,
+                    &det,
+                    "Duplicate entry",
+                    Some(json!({"type": "Duplicate", "detail": det})),
+                );
+                out.push(issue_to_deduction(&issue));
+            }
+            None => {
+                first_by_identity.insert(ident, idx);
+            }
+        }
+    }
+    out
+}
+
 fn issue_to_deduction(issue: &Value) -> Value {
     let gid = issue.get("game_id").cloned().unwrap_or_else(|| json!(""));
     let src = issue
@@ -601,12 +649,15 @@ pub fn merge_incremental(
     let default_fn = default_probe;
     let probe_fn: &dyn Fn(&str, bool) -> bool = probe.unwrap_or(&default_fn);
     let dup_index = build_dup_index(games);
+    // Seed the identity map from the clean games without probing them: the
+    // probes are ~20 `stat()` calls per game, so running the full detector over
+    // an untouched 10k-game catalog on a single edit did ~200,000 syscalls.
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (idx, g) in games.iter().enumerate() {
         if !g.is_object() || dirty.contains(&game_key(g, idx)) {
             continue;
         }
-        let _ = detect_for_game(g, idx, games, state, &dup_index, &mut seen, probe_fn);
+        seen.entry(game_identity_str(g, &dup_index)).or_insert(idx);
     }
     let mut fresh = Vec::new();
     for gid in &dirty {
@@ -616,7 +667,19 @@ pub fn merge_incremental(
             ));
         }
     }
-    kept.extend(fresh.iter().map(issue_to_deduction));
+    // The duplicates dimension depends on the whole catalog, not on the dirty
+    // set: when the first member of a pair is deleted or renamed, its non-dirty
+    // partner keeps a stale "duplicate" deduction (and a renamed game can make
+    // two untouched games collide). Rebuild that dimension in memory from the
+    // identities the library actually has, instead of patching it per game.
+    kept.retain(|d| !is_duplicate_row(d));
+    kept.extend(
+        fresh
+            .iter()
+            .filter(|issue| !is_duplicate_row(issue))
+            .map(issue_to_deduction),
+    );
+    kept.extend(expected_duplicate_deductions(games, &dup_index));
     let (sources, source_counts) = compute_source_counts(games, &kept);
     let mut out = rescore(kept, games.len());
     out.insert("computed_at".into(), Value::String(utcnow_iso()));
@@ -756,6 +819,30 @@ pub fn normalize_rescan_setting(raw: &str) -> &'static str {
     }
 }
 
+/// Parse a timestamp written by either implementation.
+///
+/// `Timestamp` only accepts an offset form, so a naive `2026-01-01T00:00:00`
+/// (what a naive Python `datetime.isoformat()` writes) failed to parse and
+/// forced a rescan on every tick. Read the naive forms as UTC.
+fn parse_health_timestamp(raw: &str) -> Option<Timestamp> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = text.parse::<Timestamp>() {
+        return Some(ts);
+    }
+    if let Ok(dt) = text.parse::<jiff::civil::DateTime>() {
+        return jiff::tz::TimeZone::UTC.to_timestamp(dt).ok();
+    }
+    if let Ok(date) = text.parse::<jiff::civil::Date>() {
+        return jiff::tz::TimeZone::UTC
+            .to_timestamp(date.at(0, 0, 0, 0))
+            .ok();
+    }
+    None
+}
+
 pub fn rescan_due(settings: &Value) -> bool {
     let mode = normalize_rescan_setting(
         settings
@@ -774,9 +861,168 @@ pub fn rescan_due(settings: &Value) -> bool {
     if last.is_empty() {
         return true;
     }
-    let Ok(last_ts) = last.parse::<Timestamp>() else {
+    let Some(last_ts) = parse_health_timestamp(last) else {
         return true;
     };
     let days = if mode == "daily" { 1 } else { 7 };
     (Timestamp::now().as_second() - last_ts.as_second()) >= days * 86400
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Probe that reports everything present except the paths it is told about.
+    fn probe_missing(missing: &[&'static str]) -> impl Fn(&str, bool) -> bool {
+        move |path: &str, _file_only: bool| {
+            if path.is_empty() {
+                // Artwork fields are probed with an empty path and count as missing.
+                return false;
+            }
+            !missing.contains(&path)
+        }
+    }
+
+    fn game(id: &str, name: &str, path: &str, extra: Value) -> Value {
+        let mut obj = json!({
+            "game_id": id,
+            "name": name,
+            "platform": "PC",
+            "path": path,
+            "source": "Local",
+        });
+        if let (Some(target), Some(src)) = (obj.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        obj
+    }
+
+    fn library() -> Vec<Value> {
+        vec![
+            // Two games that collide by steam_app_id: `g1` is the second member,
+            // so it is the one that carries the duplicate deduction.
+            game(
+                "g0",
+                "Hades",
+                "/games/hades.exe",
+                json!({"steam_app_id": "1145360"}),
+            ),
+            game(
+                "g1",
+                "Hades (copy)",
+                "/games/hades2.exe",
+                json!({"steam_app_id": "1145360"}),
+            ),
+            game(
+                "g2",
+                "Celeste",
+                "/games/celeste.exe",
+                json!({"cover": "/media/c.png"}),
+            ),
+            game("g3", "Tunic", "/games/tunic.exe", json!({"genre": ""})),
+        ]
+    }
+
+    // RC-35.2: a non-dirty duplicate partner kept its duplicate deduction after
+    // the first member was removed, so the incremental merge disagreed with a
+    // full recompute.
+    #[test]
+    fn an_incremental_merge_matches_a_full_recompute() {
+        let state = json!({"profiles": {}});
+        let mut games = library();
+        let missing = ["/games/hades2.exe"];
+        let probe = probe_missing(&missing);
+        let full = score_library(&games, &state, Some(&probe));
+        assert_eq!(full["dimensions"]["duplicates"]["issues"], json!(1));
+
+        // The first member of the pair is deleted and only it is dirty: `g1`
+        // keeps its now-meaningless duplicate deduction.
+        games.remove(0);
+        let probe = probe_missing(&missing);
+        let expected = score_library(&games, &state, Some(&probe));
+        assert_eq!(expected["dimensions"]["duplicates"]["issues"], json!(0));
+        let merged = merge_incremental(&full, &games, &state, &["g0".to_owned()], Some(&probe));
+        assert_eq!(
+            merged["dimensions"], expected["dimensions"],
+            "the stale duplicate deduction was kept: {merged}"
+        );
+        assert_eq!(
+            merged["score"], expected["score"],
+            "score drifted after an incremental merge"
+        );
+        assert_eq!(
+            merged["deductions"].as_array().map(Vec::len),
+            expected["deductions"].as_array().map(Vec::len)
+        );
+    }
+
+    // RC-35.1: every non-dirty game ran the full detector (probes and all) just
+    // to populate the seen-set.
+    #[test]
+    fn a_merge_only_probes_the_dirty_games() {
+        let state = json!({"profiles": {}});
+        let games = library();
+        let snapshot = json!({"deductions": [], "full": true});
+        let probed = std::sync::Mutex::new(Vec::new());
+        let probe = |path: &str, file_only: bool| {
+            probed.lock().unwrap().push((path.to_owned(), file_only));
+            false
+        };
+        merge_incremental(&snapshot, &games, &state, &["g2".to_owned()], Some(&probe));
+        let seen = probed.lock().unwrap();
+        assert!(
+            seen.iter().all(|(path, _)| {
+                path.is_empty() || path == "/games/celeste.exe" || path == "/media/c.png"
+            }),
+            "clean games were probed: {seen:?}"
+        );
+    }
+
+    // RC-35.3: `Path::new("~/x")` never exists, so a tilde path looked missing.
+    #[test]
+    fn a_tilde_path_is_expanded_before_probing() {
+        let home = openbox_platform::expand_user(Path::new("~"));
+        let real = home.join(".openbox-health-probe-test");
+        std::fs::write(&real, b"x").expect("write probe file");
+        let tilde = format!("~/{}", real.file_name().unwrap().to_string_lossy());
+        assert!(
+            default_probe(&tilde, true),
+            "a `~` path must be expanded before probing"
+        );
+        assert!(!default_probe("~/definitely-not-a-real-file-openbox", true));
+        let _ = std::fs::remove_file(&real);
+    }
+
+    // RC-35.4: a naive ISO timestamp failed to parse, forcing a rescan per tick.
+    #[test]
+    fn a_naive_last_rescan_timestamp_is_read_as_utc() {
+        let recent = now_naive_iso(1);
+        let settings = json!({"health_rescan": "weekly", "last_health_rescan": recent});
+        assert!(
+            !rescan_due(&settings),
+            "a naive timestamp one day old must not force a weekly rescan"
+        );
+        let stale = now_naive_iso(30);
+        let settings = json!({"health_rescan": "weekly", "last_health_rescan": stale});
+        assert!(rescan_due(&settings));
+        assert!(rescan_due(
+            &json!({"health_rescan": "weekly", "last_health_rescan": "nonsense"})
+        ));
+    }
+
+    fn now_naive_iso(days_ago: i64) -> String {
+        let ts = Timestamp::now() - jiff::SignedDuration::from_hours(days_ago * 24);
+        let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            dt.year(),
+            dt.month() as i32,
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        )
+    }
 }

@@ -21,6 +21,20 @@ let spun = false;
 let spinning = false;
 let currentRotation = 0;
 let keyHandler = null;
+// FE-79: the spin's settle timer and its ticket. The id used to be dropped, so
+// closing Party, rebuilding the queue, or starting the next round mid-spin let the
+// old timeout fire into the new view and overwrite `spinning`/`spun`.
+let spinTimer = 0;
+let spinGeneration = 0;
+
+function cancelWheelSpin() {
+  spinGeneration += 1;
+  if (spinTimer) {
+    window.clearTimeout(spinTimer);
+    spinTimer = 0;
+  }
+  spinning = false;
+}
 
 function partyOverlayOpen() {
   return Boolean($('partyOverlay') && !$('partyOverlay').hidden && !$('bigBox').hidden);
@@ -52,8 +66,8 @@ function openParty() {
   queue = [];
   queueIndex = 0;
   queueGames = [];
+  cancelWheelSpin();
   spun = false;
-  spinning = false;
   $('partyOverlay').hidden = false;
   renderSetup();
   loadDecks().then(() => {
@@ -69,6 +83,7 @@ function openParty() {
 }
 
 function closeParty() {
+  cancelWheelSpin();
   if ($('partyOverlay')) $('partyOverlay').hidden = true;
   if (keyHandler) {
     document.removeEventListener('keydown', keyHandler, true);
@@ -329,9 +344,12 @@ function wheelGradient() {
 }
 
 function renderWheel() {
+  // FE-79: a rebuild replaces the wheel element, so any settle still queued would
+  // spin a wheel that no longer exists.
+  cancelWheelSpin();
   $('partyOverlay').innerHTML = wheelHtml();
   $('closeParty').onclick = closeParty;
-  $('partyRebuild').onclick = () => { queue = []; renderSetup(); };
+  $('partyRebuild').onclick = () => { cancelWheelSpin(); queue = []; spun = false; renderSetup(); };
   $('partyNext').onclick = () => nextRound();
   $('partyPrimary').onclick = () => primaryAction();
   const seedElement = $('partySeed');
@@ -418,7 +436,12 @@ function spinWheel() {
   // Force style recalc so the transition runs from the current angle.
   void wheel.offsetWidth;
   wheel.style.transform = `rotate(${target.toFixed(2)}deg)`;
-  window.setTimeout(() => {
+  const spinGen = ++spinGeneration;
+  spinTimer = window.setTimeout(() => {
+    spinTimer = 0;
+    // FE-79: the overlay may have closed or restarted the wheel while the
+    // transition ran; a stale settle must not claim the spin.
+    if (spinGen !== spinGeneration || !partyOverlayOpen()) { spinning = false; return; }
     spinning = false;
     spun = true;
     renderWinner();
@@ -433,6 +456,9 @@ function launchWinner() {
 
 async function nextRound() {
   if (spinning || isSetupView()) return;
+  // FE-79: a settle still queued from the previous round would run after this one
+  // re-indexed the queue and re-rendered the wheel.
+  cancelWheelSpin();
   spinning = true;
   try {
     const result = await api('/api/v2/party/next', { method: 'POST' });

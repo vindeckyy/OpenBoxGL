@@ -79,6 +79,39 @@ class FallbackParserTests(unittest.TestCase):
             parsed = defs._parse_yaml(text)
         self.assertEqual(parsed["state"], {"kind": "bios", "template": "{EmulatorDir}"})
 
+    def test_fallback_strips_unquoted_inline_comments(self):
+        """``key: 2 # note`` is a scalar 2, not the string ``"2 # note"``."""
+        text = "schema_version: 2 # bumped in 2.0\nextensions: []\n"
+        with mock.patch.object(defs, "yaml", None):
+            parsed = defs._parse_yaml(text)
+        self.assertEqual(parsed["schema_version"], 2)
+        self.assertEqual(parsed["extensions"], [])
+        # A `#` inside quotes is part of the value, not a comment.
+        with mock.patch.object(defs, "yaml", None):
+            quoted = defs._parse_yaml('label: "a # b"  # trailing note\n')
+        self.assertEqual(quoted["label"], "a # b")
+
+    def test_fallback_reads_inline_lists_and_maps(self):
+        """A flow collection must not reach the normalizer as the string ``"[]"``."""
+        text = "extensions: [iso, cso]\nstate: {kind: bios, template: \"{x}\"}\n"
+        with mock.patch.object(defs, "yaml", None):
+            parsed = defs._parse_yaml(text)
+        self.assertEqual(parsed["extensions"], ["iso", "cso"])
+        self.assertEqual(parsed["state"], {"kind": "bios", "template": "{x}"})
+
+    def test_fallback_reads_a_list_under_a_nested_key(self):
+        text = 'state:\n  kind: bios\n  template:\n    - "{a}"\n    - "{b}"\n'
+        with mock.patch.object(defs, "yaml", None):
+            parsed = defs._parse_yaml(text)
+        self.assertEqual(parsed["state"], {"kind": "bios", "template": ["{a}", "{b}"]})
+
+    def test_fallback_keeps_an_escape_pyyaml_rejects(self):
+        """The shipped Windows spelling must survive the fallback unchanged."""
+        text = 'startup_args_windows:\n  - "{EmulatorDir}\\cores\\mame_libretro.dll"\n'
+        with mock.patch.object(defs, "yaml", None):
+            parsed = defs._parse_yaml(text)
+        self.assertEqual(parsed["startup_args_windows"], ["{EmulatorDir}\\cores\\mame_libretro.dll"])
+
 
 class BundledDefinitionsLoadThroughTheFallbackTests(unittest.TestCase):
     def test_every_bundled_definition_loads_with_required_keys(self):

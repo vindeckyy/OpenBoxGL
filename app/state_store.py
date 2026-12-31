@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import hashlib
 import json
@@ -261,6 +262,18 @@ def _persistable(state: dict[str, Any]) -> dict[str, Any]:
         if games is not state.get("games"):
             result = {**result, "games": games}
     return result
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush *path*'s data to the disk before a following ``os.replace``.
+
+    ``shutil.copy2`` writes through the page cache and never flushes, so the
+    rename that publishes the copy can reach the disk while the copy's data
+    has not. A power loss then leaves a zero-length or truncated file behind a
+    name the recovery path trusts.
+    """
+    with open(path, "rb+") as handle:
+        os.fsync(handle.fileno())
 
 
 def read_sessions_file(data_dir: Path) -> list[dict[str, Any]]:
@@ -870,6 +883,10 @@ class JsonStateStore:
         self._coalesce_pending_state: dict[str, Any] | None = None
         self._coalesce_timer: threading.Timer | None = None
         self._coalesce_last_flush: float = 0.0
+        # Signature of the file the pending batch was built from. A flush whose
+        # file no longer matches is looking at another writer's newer commit.
+        self._coalesce_base_signature: tuple[int, int, int] | None = None
+        self._exit_flush_registered = False
 
     def _signature(self) -> tuple[int, int, int] | None:
         try:
@@ -1220,6 +1237,7 @@ class JsonStateStore:
             try:
                 shutil.copy2(temporary, backup_tmp)
                 os.chmod(backup_tmp, 0o600)
+                _fsync_file(backup_tmp)
                 os.replace(backup_tmp, self.backup_path)
                 os.chmod(self.backup_path, 0o600)
             finally:
@@ -1236,6 +1254,7 @@ class JsonStateStore:
             # back.
             with self._coalesce_lock:
                 self._coalesce_pending_state = None
+                self._coalesce_base_signature = None
             os.chmod(self.path, 0o600)
             fsync_directory(self.path.parent)
             self._rotate_snapshots()
@@ -1369,11 +1388,46 @@ class JsonStateStore:
         with self._thread_lock, self._file_lock(True):
             with self._coalesce_lock:
                 state = self._coalesce_pending_state
+                base_signature = self._coalesce_base_signature
                 self._coalesce_pending_state = None
+                self._coalesce_base_signature = None
                 self._coalesce_timer = None
                 self._coalesce_last_flush = time.monotonic()
-            if state is not None:
-                self._write_unlocked(state, adopt=True)
+            if state is None:
+                return
+            if self._signature() != base_signature:
+                # Another writer committed while this batch was pending. Its
+                # commit is newer than this snapshot, which was built from the
+                # older file and does not contain it; writing would silently
+                # roll that commit back. The drop is intended (ADR 0007,
+                # "the coalesced-write lock"), and the cache is discarded so
+                # the next read observes the file instead of the dropped state.
+                LOGGER.info(
+                    "Dropping a stale coalesced library snapshot: %s changed after it was built.",
+                    self.path,
+                )
+                self._clear_cache()
+                return
+            self._write_unlocked(state, adopt=True)
+
+    def _register_exit_flush(self) -> None:
+        """Arrange a last-chance flush of the pending batch at interpreter exit.
+
+        The coalesce timer is a daemon thread, so an exit inside the window
+        used to discard the batch the caller had already been told succeeded.
+        """
+        if self._exit_flush_registered:
+            return
+        self._exit_flush_registered = True
+        atexit.register(self._flush_pending_at_exit)
+
+    def _flush_pending_at_exit(self) -> None:
+        if self._coalesce_pending_state is None:
+            return
+        try:
+            self._flush_coalesced()
+        except Exception:  # noqa: BLE001 - a shutdown flush must never raise
+            LOGGER.warning("A pending coalesced library write could not be flushed at exit.")
 
     def flush_coalesced(self) -> None:
         """For testing: immediately flush any pending coalesced write.
@@ -1398,8 +1452,19 @@ class JsonStateStore:
         return result
 
     def _coalesced_apply(self, mutator: Callable[[dict[str, Any]], Any]) -> tuple[Any, dict[str, Any]]:
-        with self._thread_lock:
-            self._ensure_loaded()
+        with self._thread_lock, self._file_lock(True):
+            # The mutation and the publication of its snapshot both happen under
+            # the cross-process lock, against a cache proven current, so a batch
+            # is never built on a base another process already replaced. This is
+            # the same read the full-write path does in update_with_result; the
+            # file lock is taken once here rather than through _ensure_loaded(),
+            # whose own _file_lock() would deadlock on POSIX flock.
+            signature = self._signature()
+            if self._cached_state is None or signature != self._cached_signature:
+                loaded, changed = self._load_unlocked()
+                if changed:
+                    self._write_unlocked(loaded)
+                self._remember(loaded)
             try:
                 # mutator works on the cached state directly (like update_with_result)
                 result = mutator(self._cached_state)
@@ -1415,7 +1480,11 @@ class JsonStateStore:
             # a full commit cannot land between this mutation and its
             # publication and then be overwritten by it at flush time.
             with self._coalesce_lock:
+                if self._coalesce_pending_state is None:
+                    # The file this batch is built from; see _flush_coalesced.
+                    self._coalesce_base_signature = self._signature()
                 self._coalesce_pending_state = pending
+                self._register_exit_flush()
                 if self._coalesce_timer is None or not self._coalesce_timer.is_alive():
                     # schedule flush after window
                     self._coalesce_timer = threading.Timer(self._coalesce_window, self._flush_coalesced)

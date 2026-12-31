@@ -25,7 +25,21 @@ DATA = APP_DIR / "library.json"
 LEGACY_DATA = (Path(os.environ.get("USERPROFILE") or os.path.expanduser("~")) / ".local" / "share" / "launchbox-linux" / "library.json")
 if not CUSTOM_DATA_DIR and not DATA.exists() and LEGACY_DATA.is_file():
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(LEGACY_DATA, DATA)
+    # The legacy import is the one write where a torn copy is unrecoverable:
+    # the partial file then exists, so the copy is never retried and every
+    # later load fails on the truncated JSON. Copy through a temp file, publish
+    # atomically, and give it the owner-only mode every other state write uses.
+    from backend_io import atomic_copy_stream
+
+    try:
+        with LEGACY_DATA.open("rb") as legacy:
+            atomic_copy_stream(legacy, DATA, mode=0o600)
+    except OSError:
+        # A failed import must not take the whole app down: the legacy file is
+        # untouched, so the user can fix the cause and relaunch.
+        logging.getLogger("openbox.state").warning(
+            "Could not import the legacy library from %s.", LEGACY_DATA
+        )
 
 STATE_STORE = JsonStateStore(DATA)
 
@@ -170,57 +184,82 @@ def _sync_wrapped_mutator(mutator):
     return wrapped
 
 
-def _library_event_snapshot():
+def _library_event_snapshot(state=None):
     """Snapshot the library for plugin game_added/removed/updated diffs.
 
-    Returns None when the state cannot be read; the diff is then skipped.
-    The import is local: plugins.py must stay importable without openbox.
+    ``state`` is the in-transaction state when the caller already holds it;
+    without it the snapshot is read from the store. Returns None when the state
+    cannot be read; the diff is then skipped. The import is local: plugins.py
+    must stay importable without openbox.
     """
     try:
         from plugins import snapshot_library
-        return snapshot_library(load_state_readonly())
+        return snapshot_library(state if state is not None else load_state_readonly())
     except Exception:
         return None
 
 
-def _emit_library_diff(before):
+def _snapshot_before(mutator, captured):
+    """Wrap *mutator* so the pre-transaction library is captured under the lock.
+
+    The snapshot has to come from the state handed to the mutator, not from a
+    read taken before the transaction: two concurrent writers both read the
+    same "before" outside the lock and then each diffed it against its own
+    committed "after", so the same game_added/game_updated/game_removed events
+    were emitted twice.
+    """
+    def capturing(state):
+        captured["before"] = _library_event_snapshot(state)
+        return mutator(state)
+
+    # The local-only marker is read off the wrapped callable by
+    # _sync_wrapped_mutator; keep the caller's opt-out intact.
+    if getattr(mutator, "_openbox_catalog_unchanged", False):
+        capturing._openbox_catalog_unchanged = True
+    return capturing
+
+
+def _emit_library_diff(before, after_state=None):
     """Emit plugin lifecycle events for games added/removed/updated.
 
     Runs after the transaction commits — never inside the state lock — and
     never raises: event fan-out must not break the mutation that triggered it.
+    ``after_state`` is the committed state when the caller has it.
     """
     if before is None:
         return
     try:
         from plugins import emit_library_diff
-        emit_library_diff(DATA.parent / "plugins", before, _library_event_snapshot())
+        after = _library_event_snapshot(after_state)
+        emit_library_diff(DATA.parent / "plugins", before, after)
     except Exception:
         logging.getLogger("openbox.state").exception("Plugin library diff failed")
 
 
 def update_state(mutator):
     """Apply one state mutation under the cross-process transaction lock."""
-    wrapped = _sync_wrapped_mutator(mutator)
-    before = _library_event_snapshot()
+    captured = {}
+    wrapped = _sync_wrapped_mutator(_snapshot_before(mutator, captured))
     if isinstance(STATE_STORE, JsonStateStore):
-        result = STATE_STORE.update(wrapped, isolate=False)
+        committed = STATE_STORE.update(wrapped, isolate=False)
     # Keep lightweight test doubles and embedding adapters compatible with the
     # original one-argument store protocol.
     else:
-        result = STATE_STORE.update(wrapped)
-    _emit_library_diff(before)
-    return result
+        committed = STATE_STORE.update(wrapped)
+    _emit_library_diff(captured.get("before"), committed if isinstance(committed, dict) else None)
+    return committed
 
 
 def update_state_with_result(mutator):
     """Apply a mutation and return both the committed state and callback result."""
-    wrapped = _sync_wrapped_mutator(mutator)
-    before = _library_event_snapshot()
+    captured = {}
+    wrapped = _sync_wrapped_mutator(_snapshot_before(mutator, captured))
     if isinstance(STATE_STORE, JsonStateStore):
         result = STATE_STORE.update_with_result(wrapped, isolate=False)
     else:
         result = STATE_STORE.update_with_result(wrapped)
-    _emit_library_diff(before)
+    committed = result[0] if isinstance(result, tuple) and result else None
+    _emit_library_diff(captured.get("before"), committed if isinstance(committed, dict) else None)
     return result
 
 

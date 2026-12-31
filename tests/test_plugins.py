@@ -285,13 +285,19 @@ def test_sandbox_plugin_error_carries_plugin_id():
         root = Path(directory)
         _make_plugin(root, "err.plugin",
                      "import sys\ndef before_launch(p):\n    sys.exit(3)\n")
+        # A plugin can still corrupt the protocol by writing to fd 1 directly;
+        # print() goes to stderr now, so it no longer does (see print.plugin).
         _make_plugin(root, "json.plugin",
-                     "def before_launch(p):\n    print('not json{{')\n    return p\n")
+                     "import os\ndef before_launch(p):\n    os.write(1, b'not json{\\n')\n    return p\n")
+        _make_plugin(root, "print.plugin",
+                     "def before_launch(p):\n    print('a friendly log line')\n    p['printed'] = True\n    return p\n")
         logger, handler, old_level = _capture_plugin_logs()
         try:
             with mock.patch.dict(os.environ, {"OPENBOX_ALLOW_UNSANDBOXED_PLUGINS": "1"}, clear=True):
                 result = run_plugins(root, "before_launch", {"args": []})
-            assert result == {"args": []}, "failed plugins must not alter the payload"
+            assert result == {"args": [], "printed": True}, (
+                "failed plugins must not alter the payload, and print() must not corrupt the protocol"
+            )
             warnings = _plugin_warnings(handler)
             assert any("err.plugin" in message and "status 3" in message
                        for message in warnings), warnings

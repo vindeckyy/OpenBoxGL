@@ -2,6 +2,7 @@
 //! and duplicate detection/merge handlers (`handlers/library_health.py`, `handlers/library.py`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -168,21 +169,46 @@ pub fn run_health_scan_for(app: &Arc<AppState>) -> Result<Value, String> {
     Ok(json!({"score": score, "game_count": game_count}))
 }
 
-fn index_by_game_id(games: &[Value]) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
+/// Every record index each game id resolves to, in library order.
+///
+/// A single index per id hid the case that matters most for a merge: two
+/// duplicate rows that share one `game_id`. The lookup then produced `[i, i]`,
+/// which `apply_merge` de-duplicated to a one-element list and refused, so the
+/// fix silently skipped the group.
+fn index_by_game_id(games: &[Value]) -> HashMap<String, Vec<usize>> {
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, g) in games.iter().enumerate() {
         if let Some(gid) = g
             .get("game_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            map.insert(gid.to_owned(), idx);
+            map.entry(gid.to_owned()).or_default().push(idx);
         }
         if let Some(id_n) = g.get("id").and_then(Value::as_i64) {
-            map.insert(id_n.to_string(), idx);
+            map.entry(id_n.to_string()).or_default().push(idx);
         }
     }
     map
+}
+
+/// Resolve game ids to distinct record indexes, consuming each occurrence once.
+fn members_for_ids(by_id: &HashMap<String, Vec<usize>>, ids: &[String]) -> Vec<usize> {
+    let mut taken: HashMap<&str, usize> = HashMap::new();
+    let mut members: Vec<usize> = Vec::new();
+    for gid in ids {
+        let Some(indexes) = by_id.get(gid) else {
+            continue;
+        };
+        let position = taken.entry(gid.as_str()).or_insert(0);
+        if let Some(&idx) = indexes.get(*position) {
+            *position += 1;
+            if !members.contains(&idx) {
+                members.push(idx);
+            }
+        }
+    }
+    members
 }
 
 fn select_issues(deductions: &[Value], dimension: &str, issue_ids: Option<&Value>) -> Vec<Value> {
@@ -219,6 +245,30 @@ fn select_issues(deductions: &[Value], dimension: &str, issue_ids: Option<&Value
     }
 }
 
+/// Parse an `ids` array of game indexes strictly.
+///
+/// `[0, 1, "bad"]` used to drop the bad element and merge the remaining subset, so a
+/// caller that sent a broken list silently merged the wrong games. Every element must
+/// be a non-negative integer (numbers and numeric strings, as Python's `int(value)`
+/// accepts) (RH-114).
+fn parse_game_indexes(arr: &[Value]) -> Result<Vec<usize>, ApiError> {
+    let mut indexes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let parsed = match item {
+            Value::Number(number) => number.as_u64().map(|v| v as usize),
+            Value::String(text) => text.trim().parse::<u64>().ok().map(|v| v as usize),
+            _ => None,
+        };
+        let Some(index) = parsed else {
+            return Err(ApiError::bad_request(
+                "ids must be a list of non-negative game indexes.",
+            ));
+        };
+        indexes.push(index);
+    }
+    Ok(indexes)
+}
+
 fn plan_duplicates(state: &Value, issues: &[Value]) -> Vec<Value> {
     let games = state
         .get("games")
@@ -247,10 +297,7 @@ fn plan_duplicates(state: &Value, issues: &[Value]) -> Vec<Value> {
         if !g_ids.iter().any(|gid| wanted.contains(gid)) {
             continue;
         }
-        let members: Vec<usize> = g_ids
-            .iter()
-            .filter_map(|gid| by_id.get(gid).copied())
-            .collect();
+        let members = members_for_ids(&by_id, &g_ids);
         if members.len() < 2 {
             continue;
         }
@@ -307,10 +354,7 @@ fn execute_duplicates(state: &mut Value, issues: &[Value]) -> Value {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let by_id = index_by_game_id(games_cur);
-        let members: Vec<usize> = g_ids
-            .iter()
-            .filter_map(|gid| by_id.get(gid).copied())
-            .collect();
+        let members = members_for_ids(&by_id, &g_ids);
         if members.len() < 2 {
             continue;
         }
@@ -333,16 +377,45 @@ fn execute_duplicates(state: &mut Value, issues: &[Value]) -> Value {
     json!({"merged": merged, "trash_ids": new_ids})
 }
 
-fn plan_file_integrity(state: &Value, issues: &[Value], folder: &str) -> Result<Value, String> {
-    if folder.is_empty() {
-        return Ok(json!({"needs_folder": true}));
-    }
+/// Resolve `folder` and walk it once for candidate save files.
+///
+/// The recursive walk is the expensive half of an integrity plan, so callers run it
+/// outside `transact_state` and pass the result to [`plan_file_integrity_with`]
+/// (RH-116).
+fn file_integrity_candidates(folder: &str) -> Result<(PathBuf, Vec<Value>), String> {
     let folder_path = resolve_folder(folder)?;
     let candidates = scan_candidates(
         &folder_path.to_string_lossy(),
         MAX_CANDIDATES,
         MAX_FOLDER_DEPTH,
     )?;
+    Ok((folder_path, candidates))
+}
+
+fn plan_file_integrity(state: &Value, issues: &[Value], folder: &str) -> Result<Value, String> {
+    if folder.is_empty() {
+        return Ok(json!({"needs_folder": true}));
+    }
+    let (folder_path, candidates) = file_integrity_candidates(folder)?;
+    Ok(plan_file_integrity_with(
+        state,
+        issues,
+        &folder_path,
+        &candidates,
+    ))
+}
+
+/// Build a file-integrity plan from candidates that were already scanned.
+///
+/// Only the state-dependent missing-path scan runs here, so calling this inside
+/// `transact_state` no longer repeats the folder walk while holding the library lock
+/// (RH-116).
+fn plan_file_integrity_with(
+    state: &Value,
+    issues: &[Value],
+    folder_path: &Path,
+    candidates: &[Value],
+) -> Value {
     let scan = scan_missing_paths(state, true, MAX_SCAN_ITEMS, None);
     let wanted_ids: HashSet<String> = issues
         .iter()
@@ -368,14 +441,14 @@ fn plan_file_integrity(state: &Value, issues: &[Value], folder: &str) -> Result<
                     .is_some_and(|i| wanted_idxs.contains(&i))
         })
         .collect();
-    let mut plan = plan_repair(&items, &candidates, None);
+    let mut plan = plan_repair(&items, candidates, None);
     if let Some(m) = plan.as_object_mut() {
         m.insert(
             "folder".into(),
             Value::String(folder_path.to_string_lossy().into_owned()),
         );
     }
-    Ok(plan)
+    plan
 }
 
 fn build_fix_plan(
@@ -967,21 +1040,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
                 "file_integrity" => {
                     let folder = str_field(payload, "folder");
-                    let pre = match plan_file_integrity(&state, &issues, folder) {
-                        Ok(p) => p,
-                        Err(msg) => {
-                            return Some(api_error_response(
-                                &ApiError::bad_request(msg),
-                                ctx.request_id,
-                                ctx.instance,
-                            ));
-                        }
-                    };
-                    if pre
-                        .get("needs_folder")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
+                    if folder.trim().is_empty() {
                         return Some(api_error_response(
                             &ApiError::bad_request(
                                 "file_integrity fixes need a folder: preview with one first.",
@@ -990,11 +1049,22 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             ctx.instance,
                         ));
                     }
+                    // Walk the folder once, before taking the cross-process
+                    // `library.json` lock, and reuse the candidates inside the
+                    // transaction (RH-116).
+                    let (folder_path, candidates) = match file_integrity_candidates(folder) {
+                        Ok(found) => found,
+                        Err(msg) => {
+                            return Some(api_error_response(
+                                &ApiError::bad_request(msg),
+                                ctx.request_id,
+                                ctx.instance,
+                            ));
+                        }
+                    };
                     let res = match ctx.app.transact_state(|cur| {
-                        let live = match plan_file_integrity(cur, &issues, folder) {
-                            Ok(p) => p,
-                            Err(e) => return Ok(Err(e)),
-                        };
+                        let live =
+                            plan_file_integrity_with(cur, &issues, &folder_path, &candidates);
                         let matches = live
                             .get("matches")
                             .and_then(Value::as_array)
@@ -1506,10 +1576,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             };
-            let indexes: Vec<usize> = arr
-                .iter()
-                .filter_map(|v| v.as_u64().map(|n| n as usize))
-                .collect();
+            let indexes = match parse_game_indexes(arr) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
             let state = match ctx.app.load_state_view() {
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
@@ -1531,10 +1601,10 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             };
-            let indexes: Vec<usize> = arr
-                .iter()
-                .filter_map(|v| v.as_u64().map(|n| n as usize))
-                .collect();
+            let indexes = match parse_game_indexes(arr) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            };
             if indexes.len() < 2 {
                 return Some(api_error_response(
                     &ApiError::bad_request("A merge needs at least two game indexes."),

@@ -184,7 +184,19 @@ class HealthHandlers:
         force = bool(payload.get("force"))
 
         def worker(_cancel_event):
-            result = restore_backup(archive, DATA.parent, items=items, running_map=RUNNING, force=force)
+            # The restore overwrites library.json out of band, so it has to own
+            # the state lock for its whole duration: a concurrent writer that
+            # read the old state would otherwise save it back over the restore.
+            from pkg.state.cache import SQLITE_READ_MODEL, STATE_LOCK, invalidate_state_cache
+
+            with STATE_LOCK:
+                result = restore_backup(archive, DATA.parent, items=items, running_map=RUNNING, force=force)
+            # library.json changed behind every cache's back; without this every
+            # read keeps answering from the pre-restore state (Rust calls
+            # `app.invalidate_caches()` for the same reason).
+            invalidate_state_cache()
+            SQLITE_READ_MODEL.invalidate()
+            SQLITE_READ_MODEL.schedule_rebuild()
             restored = result["items"]
             if "media" in restored:
                 bump_media_epoch()

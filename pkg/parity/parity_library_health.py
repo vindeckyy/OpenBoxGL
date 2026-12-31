@@ -88,6 +88,11 @@ def _game_key(game: dict[str, Any], index: int) -> str:
 
 
 def _default_probe(path: str, *, file_only: bool = False) -> bool:
+    value = str(path or "")
+    # Settings, imports and hand-edited state can hold a literal `~`; `os.stat`
+    # does not expand it, so every such game looked missing.
+    if value.startswith("~"):
+        value = str(Path(value).expanduser())
     try:
         from pkg.state.media_probe import probe_path
     except ImportError:
@@ -100,7 +105,7 @@ def _default_probe(path: str, *, file_only: bool = False) -> bool:
             return os.path.exists(value)
         except OSError:
             return False
-    return bool(probe_path(path, file_only=file_only))
+    return bool(probe_path(value, file_only=file_only))
 
 
 def _identity_helpers():
@@ -153,6 +158,70 @@ def _issue(dimension, code, index, game, *, points, detail="", reason="", legacy
     }
 
 
+def _identity_for(game, helpers):
+    """The duplicate identity of *game*, mirroring the old ``health()`` expression."""
+    gid = game.get("game_id") or game.get("id")
+    if helpers:
+        identity = helpers["dup_index"].get(gid)
+        if not identity:
+            identity = (
+                helpers["cross_source_identity"](game)
+                or helpers["normalize_identity"](game)
+                or helpers["legacy_identity"](game)
+            )
+        return identity
+    try:
+        from pkg.state.imports import game_identity as legacy_identity
+    except ImportError:
+        def legacy_identity(game):  # noqa: D103 - minimal fallback
+            return ("path", str(Path(game.get("path", "")).expanduser()))
+    return legacy_identity(game)
+
+
+def _issue_to_deduction(issue: dict[str, Any]) -> dict[str, Any]:
+    """Flatten one detected issue into a snapshot deduction row."""
+    return {
+        "dimension": issue["dimension"],
+        "points": issue["points"],
+        "reason": issue["reason"],
+        "game_id": issue["game_id"],
+        "game_ids": [issue["game_id"]],
+        "code": issue["code"],
+        "detail": issue["detail"],
+        "index": issue["index"],
+        "name": issue["name"],
+        "source": issue.get("source", "Local"),
+        "source_label": issue.get("source_label") or issue.get("source", "Local"),
+    }
+
+
+def _is_duplicate_row(row: dict[str, Any]) -> bool:
+    return row.get("dimension") == "duplicates" and row.get("code") == "duplicate"
+
+
+def _expected_duplicate_deductions(games, helpers) -> list[dict[str, Any]]:
+    """Every duplicate deduction the current library implies, in game order."""
+    first_by_identity: dict[Any, int] = {}
+    out: list[dict[str, Any]] = []
+    for index, game in enumerate(games):
+        if not isinstance(game, dict):
+            continue
+        identity = _identity_for(game, helpers)
+        first = first_by_identity.get(identity)
+        if first is None:
+            first_by_identity[identity] = index
+            continue
+        match_name = games[first].get("name", "")
+        detail = f"Matches {match_name}; identity {identity}"
+        out.append(_issue_to_deduction(_issue(
+            "duplicates", "duplicate", index, game, points=DEDUCT_DUPLICATE,
+            detail=detail,
+            reason="Duplicate entry",
+            legacy={"type": "Duplicate", "detail": detail},
+        )))
+    return out
+
+
 def _detect_for_game(game, index, ctx) -> list[dict[str, Any]]:
     """Detect every health issue for one game. Order mirrors the old health()."""
     issues: list[dict[str, Any]] = []
@@ -163,22 +232,7 @@ def _detect_for_game(game, index, ctx) -> list[dict[str, Any]]:
     games = ctx["games"]
 
     # ── Duplicates (seen-set logic, byte-identical to the old health()) ──
-    gid = game.get("game_id") or game.get("id")
-    if helpers:
-        identity = helpers["dup_index"].get(gid)
-        if not identity:
-            identity = (
-                helpers["cross_source_identity"](game)
-                or helpers["normalize_identity"](game)
-                or helpers["legacy_identity"](game)
-            )
-    else:
-        try:
-            from pkg.state.imports import game_identity as legacy_identity
-        except ImportError:
-            def legacy_identity(game):  # noqa: D103 - minimal fallback
-                return ("path", str(Path(game.get("path", "")).expanduser()))
-        identity = legacy_identity(game)
+    identity = _identity_for(game, helpers)
     if identity in seen:
         match_name = games[seen[identity]].get("name", "")
         issues.append(_issue(
@@ -414,10 +468,14 @@ def merge_incremental(snapshot, games, state, dirty_ids, *, probe: Callable | No
         "games": games,
     }
     # Rebuild the seen-set from clean games so duplicate flags stay consistent.
+    # Identity bookkeeping only: running the full detector over untouched games
+    # costs ~20 stat() calls per game across the whole catalog on a single edit.
     for index, game in enumerate(games):
         if not isinstance(game, dict) or _game_key(game, index) in dirty:
             continue
-        _detect_for_game(game, index, ctx)
+        identity = _identity_for(game, helpers)
+        if identity not in ctx["seen"]:
+            ctx["seen"][identity] = index
     fresh: list[dict[str, Any]] = []
     for gid in dirty:
         entry = by_id.get(gid)
@@ -427,22 +485,16 @@ def merge_incremental(snapshot, games, state, dirty_ids, *, probe: Callable | No
         # Remove this game's own contribution from seen before re-detecting it,
         # so a dirty game never flags itself as its own duplicate.
         fresh.extend(_detect_for_game(game, index, ctx))
-    deductions = kept + [
-        {
-            "dimension": issue["dimension"],
-            "points": issue["points"],
-            "reason": issue["reason"],
-            "game_id": issue["game_id"],
-            "game_ids": [issue["game_id"]],
-            "code": issue["code"],
-            "detail": issue["detail"],
-            "index": issue["index"],
-            "name": issue["name"],
-            "source": issue.get("source", "Local"),
-            "source_label": issue.get("source_label") or issue.get("source", "Local"),
-        }
-        for issue in fresh
+    # The duplicates dimension depends on the whole catalog, not on the dirty
+    # set: when the first member of a pair is deleted or renamed, its non-dirty
+    # partner keeps a stale "duplicate" deduction (and a rename can make two
+    # untouched games collide). Rebuild that dimension from the identities the
+    # library actually has instead of patching it per game.
+    deductions = [row for row in kept if not _is_duplicate_row(row)]
+    deductions += [
+        _issue_to_deduction(issue) for issue in fresh if not _is_duplicate_row(issue)
     ]
+    deductions += _expected_duplicate_deductions(games, helpers)
     snapshot_out = _rescore(deductions, len(games))
     sources = sorted({str(game.get("source") or "Local") for game in games if isinstance(game, dict)})
     source_counts = {source: {"games": 0, "issues": 0, "points": 0} for source in sources}

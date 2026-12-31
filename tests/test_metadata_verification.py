@@ -136,5 +136,69 @@ class SyncVerificationTests(unittest.TestCase):
             self.assertTrue(destination.is_file())
 
 
+class SyncGuardAndResetTests(unittest.TestCase):
+    """PC-61: the hashing opener still goes through the SSRF guard, and a
+    stale trust-on-first-use digest has a recovery path."""
+
+    def test_the_default_opener_is_still_guarded(self):
+        # Wrapping urlopen for hashing made download_file skip its guard
+        # (use_guard is `opener is urlopen`), so the database fetch could be
+        # redirected anywhere.
+        payload = _package_bytes()
+        calls = []
+
+        def guarded(request, timeout=0, **kwargs):
+            calls.append((request.full_url, kwargs))
+            return Response(payload)
+
+        with _temp_dir() as folder, \
+             mock.patch.object(metadata, "DATABASE_SHA256", hashlib.sha256(payload).hexdigest()), \
+             mock.patch.object(metadata, "guarded_urlopen", side_effect=guarded) as guard:
+            destination = Path(folder) / "metadata.db"
+            metadata.sync_database(destination)  # default opener == urlopen
+            self.assertTrue(destination.is_file())
+        self.assertTrue(guard.called, "the default opener must go through guarded_urlopen")
+        self.assertEqual(calls[0][0], metadata.DATABASE_URL)
+        self.assertIs(calls[0][1].get("https_only"), True)
+
+    def test_a_recorded_digest_can_be_forgotten(self):
+        payload = _package_bytes()
+        rebuilt = _package_bytes("Rebuilt Game")
+        recorded = hashlib.sha256(payload).hexdigest()
+
+        def opener(request, timeout=0):
+            return Response(rebuilt)
+
+        with _temp_dir() as folder, mock.patch.object(metadata, "DATABASE_SHA256", ""):
+            destination = Path(folder) / "metadata.db"
+            checksum = Path(folder) / metadata.METADATA_SHA_FILE
+            checksum.write_text(recorded + "\n", encoding="utf-8")
+            # The recorded digest no longer matches the published database.
+            with self.assertRaises(ValueError) as caught:
+                metadata.sync_database(destination, opener=opener, sleep=lambda _seconds: None, checksum_path=checksum)
+            self.assertIn("checksum reset", str(caught.exception))
+            self.assertFalse(destination.exists())
+            # The opt-in reset forgets it and the next download re-records.
+            metadata.sync_database(destination, opener=opener, checksum_path=checksum, reset_checksum=True)
+            self.assertTrue(destination.is_file())
+            self.assertEqual(
+                checksum.read_text(encoding="utf-8").strip(),
+                hashlib.sha256(rebuilt).hexdigest(),
+            )
+
+    def test_a_pinned_digest_is_never_forgotten(self):
+        with _temp_dir() as folder, mock.patch.object(metadata, "DATABASE_SHA256", "1" * 64):
+            destination = Path(folder) / "metadata.db"
+            checksum = Path(folder) / metadata.METADATA_SHA_FILE
+            checksum.write_text("2" * 64 + "\n", encoding="utf-8")
+            self.assertFalse(metadata.reset_metadata_checksum(destination, checksum_path=checksum))
+            self.assertTrue(checksum.is_file(), "a build-pinned digest must survive a reset request")
+            self.assertFalse(metadata.reset_metadata_checksum(destination, checksum_path=Path(folder) / "missing"))
+
+    def test_reset_requires_a_destination_or_a_checksum_path(self):
+        with self.assertRaises(ValueError):
+            metadata.reset_metadata_checksum()
+
+
 if __name__ == "__main__":
     unittest.main()

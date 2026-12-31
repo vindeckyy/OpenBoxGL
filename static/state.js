@@ -598,11 +598,15 @@ try {
         showErrorBanner(event.reason);
       }
     });
-    function setButtonBusy(button, busy) {
+    // `label` names the action that is actually running: the launch buttons keep
+    // the "Starting game" default, while every other caller (Artwork Doctor's
+    // "Fix all", Launch Doctor's install) passes its own, because a fixed
+    // "Starting game" aria-label on an artwork button announced the wrong action.
+    function setButtonBusy(button, busy, label = 'Starting game') {
       if (!button) return;
       button.disabled = busy;
       button.toggleAttribute('aria-busy', busy);
-      if (busy) button.setAttribute('aria-label', 'Starting game');
+      if (busy) button.setAttribute('aria-label', label);
       else button.removeAttribute('aria-label');
     }
     let profilesFetched = false;

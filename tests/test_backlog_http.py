@@ -140,6 +140,48 @@ class BacklogRoutesTest(unittest.TestCase):
             self._call("_api_post_api_v2_library_notes_add",
                        {"game_id": "game-1", "text": "x" * 2001})
 
+    # FE-60: the backlog dialogs now send `game_id` next to the numeric `id`.
+    # `id` is only a position in the games array, so a re-sort between render and
+    # save used to write the entry into whichever game now sat at that index.
+    def test_stable_game_id_wins_over_a_shifted_index(self):
+        openbox.STATE_STORE.save({
+            "schema_version": 6,
+            "games": [
+                {"game_id": "game-a", "name": "A", "progress": "", "rating": 0},
+                {"game_id": "game-b", "name": "B", "progress": "", "rating": 0},
+            ],
+            "settings": {}, "profiles": {},
+        })
+        # The dialog was opened for A while it was index 0; the library re-sorted,
+        # so index 1 now names B and both identifiers travel in the payload.
+        code, body = self._call("_api_post_api_v2_library_playtime_log",
+                                {"id": 1, "game_id": "game-a", "date": "2026-02-03",
+                                 "seconds": 600, "note": ""})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["game_id"], "game-a")
+        games = openbox.STATE_STORE.load()["games"]
+        self.assertEqual(games[0]["manual_playtime_seconds"], 600)
+        self.assertEqual(games[0]["manual_sessions"],
+                         [{"date": "2026-02-03", "seconds": 600, "note": ""}])
+        self.assertNotIn("manual_sessions", games[1])
+
+        self._call("_api_post_api_v2_library_notes_add",
+                   {"id": 1, "game_id": "game-a", "text": "note on A"})
+        games = openbox.STATE_STORE.load()["games"]
+        self.assertEqual([entry["text"] for entry in games[0]["notes"]], ["note on A"])
+        self.assertNotIn("notes", games[1])
+
+    def test_unknown_stable_game_id_is_refused_not_retargeted(self):
+        # A stable id that matches nothing must never fall back to the index.
+        openbox.STATE_STORE.save({
+            "schema_version": 6,
+            "games": [{"game_id": "game-1", "name": "Game", "progress": "", "rating": 0}],
+            "settings": {}, "profiles": {},
+        })
+        with self.assertRaises(IndexError):
+            self._call("_api_post_api_v2_library_notes_add",
+                       {"id": 0, "game_id": "game-gone", "text": "nope"})
+
     def test_routes_registered_on_v2_surface(self):
         from routes import POST_TABLE
         for path, name in [

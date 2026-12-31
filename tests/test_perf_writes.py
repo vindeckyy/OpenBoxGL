@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -587,7 +588,11 @@ class WriteCoalesceTests(unittest.TestCase):
                 store.coalesced_update(lambda s: s["games"].append({"game_id": "g2", "name": "B"}))
                 time.sleep(0.07)
                 store.flush_coalesced()
-                self.assertEqual(m_fsync.call_count, 1, "two rapid coalesced writes should result in single fsync")
+                # One committed write flushes the primary temp file and the
+                # backup copy it is about to publish (the backup used to be
+                # renamed without an fsync, which could leave it truncated).
+                # Two separately-flushed batches would double this.
+                self.assertEqual(m_fsync.call_count, 2, "two rapid coalesced writes should result in single commit (primary + backup fsync)")
                 self.assertEqual(m_fdir.call_count, 1)
                 # data should be persisted
                 reloaded = store.load()
@@ -602,14 +607,14 @@ class WriteCoalesceTests(unittest.TestCase):
                 store.coalesced_update(lambda s: s["games"].append({"game_id": "g1", "name": "A"}))
                 time.sleep(0.07)
                 store.flush_coalesced()
-                # first batch flushed
-                self.assertEqual(m_fsync.call_count, 1)
+                # first batch flushed: primary + backup fsync
+                self.assertEqual(m_fsync.call_count, 2)
                 m_fsync.reset_mock()
                 m_fdir.reset_mock()
                 store.coalesced_update(lambda s: s["games"].append({"game_id": "g2", "name": "B"}))
                 time.sleep(0.07)
                 store.flush_coalesced()
-                self.assertEqual(m_fsync.call_count, 1, "second batch after window should be separate fsync")
+                self.assertEqual(m_fsync.call_count, 2, "second batch after window should be a separate commit")
                 reloaded = store.load()
                 self.assertEqual(len(reloaded["games"]), 2)
 
@@ -736,6 +741,103 @@ class SnapshotRotationTieTests(unittest.TestCase):
             fresh = (kept - {newest}).pop()
             self.assertGreater(fresh, newest, "the snapshot taken by this rotation is the newest and must be kept")
             self.assertEqual(store.snapshots()[0]["name"], fresh, "snapshots() lists the newest kept snapshot first")
+
+
+class CoalesceDurabilityTests(unittest.TestCase):
+    """PC-53/PC-54: the backup is flushed, and a coalesced batch is not lost."""
+
+    BASE = {"games": [], "profiles": {}, "history": [], "settings": {}, "playlists": []}
+
+    def test_backup_copy_is_fsynced_before_it_replaces_the_backup(self):
+        import state_store
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "library.json", snapshot_debounce=0)
+            store.save(json.loads(json.dumps(self.BASE)))
+            flushed = []
+            real = state_store._fsync_file
+
+            def recording(path):
+                flushed.append((Path(path).name, Path(path).read_bytes()))
+                return real(path)
+
+            with mock.patch.object(state_store, "_fsync_file", side_effect=recording):
+                store.update(lambda s: s["games"].append({"game_id": "g1", "name": "A"}))
+            self.assertEqual(len(flushed), 1, "the backup copy must be flushed exactly once per commit")
+            name, payload = flushed[0]
+            self.assertTrue(name.startswith(".library.json.bak."), name)
+            self.assertTrue(name.endswith(".tmp"), name)
+            self.assertEqual(json.loads(payload)["games"][0]["name"], "A")
+            self.assertEqual(
+                json.loads(store.backup_path.read_text(encoding="utf-8"))["games"][0]["name"], "A"
+            )
+
+    def test_a_coalesced_batch_survives_an_immediate_process_exit(self):
+        # The coalesce timer is a daemon thread, so before this the batch the
+        # caller was told succeeded vanished when the process exited inside the
+        # window. The window is widened so the timer cannot cover for it.
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "library.json"
+            script = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(root)!r})\n"
+                f"sys.path.insert(0, {str(root / 'app')!r})\n"
+                "from pathlib import Path\n"
+                "from state_store import JsonStateStore\n"
+                f"store = JsonStateStore(Path({str(path)!r}), snapshot_debounce=0)\n"
+                "store.save({'games': []})\n"
+                "store._coalesce_window = 60.0\n"
+                "store.coalesced_update(lambda s: s['games'].append({'game_id': 'g1', 'name': 'A'}))\n"
+                "print('committed')\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-B", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("committed", completed.stdout)
+            fresh = JsonStateStore(path, snapshot_debounce=0)
+            self.assertEqual([game["game_id"] for game in fresh.load()["games"]], ["g1"])
+
+    def test_a_coalesced_snapshot_does_not_overwrite_another_writers_commit(self):
+        # The batch is built from one file state; when another process commits
+        # before the flush, writing the snapshot would roll that commit back.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "library.json"
+            store = JsonStateStore(path, snapshot_debounce=0)
+            store.save(json.loads(json.dumps(self.BASE)))
+            store._coalesce_window = 60.0
+            store.coalesced_update(lambda s: s["games"].append({"game_id": "g1", "name": "A"}))
+            other = JsonStateStore(path, snapshot_debounce=0)
+            other.update(lambda s: s["games"].append({"game_id": "g2", "name": "B"}))
+            store.flush_coalesced()
+            fresh = JsonStateStore(path, snapshot_debounce=0)
+            self.assertEqual(
+                [game["game_id"] for game in fresh.load()["games"]],
+                ["g2"],
+                "a stale coalesced snapshot must be dropped, not written over a newer commit",
+            )
+
+    def test_coalesced_mutation_is_locked_against_other_processes(self):
+        # The mutation, not just the flush, has to run under the file lock: a
+        # base read outside it let another writer's commit be overwritten.
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "library.json", snapshot_debounce=0)
+            store.save(json.loads(json.dumps(self.BASE)))
+            store._coalesce_window = 60.0
+            held = []
+            real = store._file_lock
+
+            def recording(exclusive):
+                held.append(exclusive)
+                return real(exclusive)
+
+            with mock.patch.object(store, "_file_lock", recording):
+                store.coalesced_update(lambda s: s["games"].append({"game_id": "g1", "name": "A"}))
+            self.assertEqual(held, [True], "the coalesced mutation must hold the exclusive file lock")
 
 
 if __name__ == "__main__":

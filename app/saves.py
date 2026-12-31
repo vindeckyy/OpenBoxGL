@@ -32,59 +32,26 @@ def _reject_symlink_components(path):
         raise ValueError(f"Save path may not contain symlinks: {component}")
 
 
-def _manifest_entries(roots):
-    """Describe every regular file before archiving: size, mode, mtime, hash.
-
-    Symlinks are rejected by the caller; recording the target instead would let
-    a later restore create a link the user never approved.
-    """
-    entries = []
-    for index, source in enumerate(roots):
-        if source.is_file():
-            candidates = [(source, source.name)]
-        else:
-            _reject_symlink_components(source)
-            candidates = []
-            for file in source.rglob("*"):
-                if file.is_symlink():
-                    raise ValueError(f"Save backup source contains a symlink: {file}")
-                if file.is_file():
-                    candidates.append((file, str(file.relative_to(source))))
-        for file, relative in candidates:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(file, flags)
-            try:
-                info = os.fstat(descriptor)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError(f"Save backup source is not a regular file: {file}")
-                digest = hashlib.sha256()
-                with os.fdopen(os.dup(descriptor), "rb") as input_file:
-                    for chunk in iter(lambda: input_file.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            finally:
-                os.close(descriptor)
-            entries.append({
-                "root": index,
-                "relative": relative,
-                "archive": f"roots/{index}/{relative}" if not source.is_file() else f"roots/{index}/{source.name}",
-                "size": info.st_size,
-                "mode": stat.S_IMODE(info.st_mode),
-                "mtime": int(info.st_mtime),
-                "sha256": digest.hexdigest(),
-            })
-    return entries
-
-
 def _write_archive_file(package, source, archive_name):
-    """Copy a file opened without following a symlink into a ZIP member."""
+    """Copy a file opened without following a symlink into a ZIP member.
+
+    Returns the member's ``size``, ``mode``, ``mtime`` and ``sha256`` measured
+    from the very descriptor that produced the archived bytes. Hashing the file
+    in a separate earlier pass described whatever the file held then: an
+    emulator writing its save between the two passes produced an archive whose
+    checksum did not match its own contents.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(source, flags)
     except OSError as error:
         raise ValueError(f"Save backup source could not be opened safely: {source}") from error
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Save backup source is not a regular file: {source}")
+        digest = hashlib.sha256()
+        size = 0
         with os.fdopen(descriptor, "rb") as input_file:
             descriptor = -1
             with package.open(archive_name, "w") as output:
@@ -92,7 +59,15 @@ def _write_archive_file(package, source, archive_name):
                     chunk = input_file.read(1024 * 1024)
                     if not chunk:
                         break
+                    digest.update(chunk)
+                    size += len(chunk)
                     output.write(chunk)
+        return {
+            "size": size,
+            "mode": stat.S_IMODE(info.st_mode),
+            "mtime": int(info.st_mtime),
+            "sha256": digest.hexdigest(),
+        }
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -491,20 +466,35 @@ def backup_saves(game, root, label="manual", *, allow_empty=False, emulator_id=N
             "slot": str(slot or "")[:64],
             "roots": [{"path":str(path), "file":path.is_file()} for path in roots],
         }
-        manifest["entries"] = _manifest_entries(roots)
 
         def populate(package):
-            package.writestr("manifest.json", json.dumps(manifest))
+            # Manifest entries are produced while each member is streamed, in
+            # one pass per file: a second hashing pass over the same path
+            # recorded a different save than the one in the archive whenever the
+            # emulator flushed in between.
+            entries = []
+
+            def record(index, relative, archive_name, source):
+                entries.append({
+                    "root": index,
+                    "relative": relative,
+                    "archive": archive_name,
+                    **_write_archive_file(package, source, archive_name),
+                })
+
             for index, source in enumerate(roots):
                 if source.is_file():
-                    _write_archive_file(package, source, f"roots/{index}/{source.name}")
+                    archive_name = f"roots/{index}/{source.name}"
+                    record(index, source.name, archive_name, source)
                 else:
                     _reject_symlink_components(source)
                     for file in source.rglob("*"):
                         if file.is_symlink():
                             raise ValueError(f"Save backup source contains a symlink: {file}")
                         if file.is_file():
-                            _write_archive_file(package, file, f"roots/{index}/{file.relative_to(source)}")
+                            relative = str(file.relative_to(source))
+                            record(index, relative, f"roots/{index}/{relative}", file)
+            package.writestr("manifest.json", json.dumps({**manifest, "entries": entries}))
 
         _write_private_archive(archive, populate)
         return archive
@@ -613,7 +603,7 @@ def preview_restore(game, root, backup_name, selected=None):
             manifest = _load_save_manifest(package)
             roots = _match_save_roots(manifest, save_roots(game))
             destinations = _compute_save_destinations(infos, roots)
-            archive_names = {info.filename for info, _destination, _base in destinations}
+            archive_names = {info.filename for info, *_rest in destinations}
             manifest_entries = manifest.get("entries", []) if isinstance(manifest, dict) else []
             if not isinstance(manifest_entries, list):
                 manifest_entries = []
@@ -632,7 +622,7 @@ def preview_restore(game, root, backup_name, selected=None):
             add = []
             overwrite = []
             unchanged = 0
-            for info, destination, _base in destinations:
+            for info, destination, *_rest in destinations:
                 entry = entries_by_archive.get(info.filename, {})
                 backup_sha = entry.get("sha256") if isinstance(entry.get("sha256"), str) else ""
                 if not destination.exists() or not destination.is_file():
@@ -777,21 +767,25 @@ def _compute_save_destinations(infos, roots):
         raw_destination = base / Path(*parts[2:])
         if raw_destination.is_symlink() or any(parent.is_symlink() for parent in raw_destination.parents if parent != base):
             raise ValueError("Save restore destination contains a symlink.")
-        destinations.append((info, destination, base))
+        destinations.append((info, destination, base, raw_destination))
     return destinations
 
 
 def _write_save_restores(package, destinations):
-    for info, destination, base in destinations:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        # Re-validate after mkdir: a planted symlink must not redirect the restore write.
-        resolved = destination.resolve()
+    for info, _destination, base, raw_destination in destinations:
+        raw_destination.parent.mkdir(parents=True, exist_ok=True)
+        # Re-validate after mkdir against the *unresolved* path. The previous
+        # check looked at the resolved destination, whose final component is by
+        # definition not a symlink, so it could never fire -- while mkdir itself
+        # is happy to create directories through a symlink planted in between.
+        link = user_symlink_component(raw_destination)
+        if link is not None:
+            raise ValueError(f"Save restore destination contains a symlink: {link}")
+        resolved = raw_destination.resolve()
         if resolved != base and base not in resolved.parents:
             raise ValueError("Save backup contains an unsafe path.")
-        if resolved.is_symlink() or any(parent.is_symlink() for parent in resolved.parents if parent != base):
-            raise ValueError("Save restore destination contains a symlink.")
         with package.open(info) as source:
-            atomic_copy_stream(source, destination, mode=0o600, max_bytes=MAX_SAVE_ARCHIVE_MEMBER_BYTES)
+            atomic_copy_stream(source, resolved, mode=0o600, max_bytes=MAX_SAVE_ARCHIVE_MEMBER_BYTES)
 
 
 def inspect_save_backup(game, root, backup_name):
@@ -810,7 +804,7 @@ def inspect_save_backup(game, root, backup_name):
         roots = _match_save_roots(manifest, configured)
         destinations = _compute_save_destinations(infos, roots)
         entries = []
-        for info, destination, _base in destinations:
+        for info, destination, *_rest in destinations:
             entries.append({"archive": info.filename, "path": str(destination), "size": info.file_size})
         return {"archive": archive.name, "game": manifest.get("game", ""), "files": entries, "manifest": manifest}
 
@@ -835,13 +829,13 @@ def restore_saves(game, root, backup_name, selected=None, dry_run=False):
             if selected is not None:
                 if not isinstance(selected, list) or not selected or len(selected) > MAX_SAVE_ARCHIVE_MEMBERS:
                     raise ValueError("Select at least one save file to restore.")
-                available = {info.filename for info, _destination, _base in destinations}
+                available = {info.filename for info, *_rest in destinations}
                 wanted = {str(name) for name in selected}
                 if not wanted or not wanted <= available:
                     raise ValueError("Save selection does not match the backup.")
                 destinations = [item for item in destinations if item[0].filename in wanted]
             if dry_run:
-                return {"archive": archive.name, "dry_run": True, "files": [{"archive": info.filename, "path": str(destination)} for info, destination, _base in destinations]}
+                return {"archive": archive.name, "dry_run": True, "files": [{"archive": info.filename, "path": str(destination)} for info, destination, *_rest in destinations]}
             # A missing save tree is exactly when a restore is needed; the
             # safety backup is skipped instead of aborting the restore.
             configured_paths = game.get("save_paths") if isinstance(game.get("save_paths"), list) else []

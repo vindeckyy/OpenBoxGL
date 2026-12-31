@@ -160,6 +160,12 @@ def safe_filename_component(value, *, field: str = "filename") -> str:
         raise UnsafeIdentifier(f"{field} is longer than {MAX_FILENAME_COMPONENT} characters")
     if "/" in text or "\\" in text:
         raise UnsafeIdentifier(f"{field} must not contain a path separator")
+    if ":" in text:
+        # A colon moves the write without containing a separator. Windows
+        # reads ``name.txt:stream`` as an NTFS alternate data stream and
+        # ``C:name.txt`` as a drive-relative path, so both land somewhere
+        # other than the intended destination.
+        raise UnsafeIdentifier(f"{field} must not contain a colon")
     if text in {".", ".."} or text.startswith(".."):
         raise UnsafeIdentifier(f"{field} must not be a relative path component")
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
@@ -425,6 +431,42 @@ def try_file_lock(path):
 # ---------------------------------------------------------------------------
 
 
+def process_is_zombie(pid) -> bool:
+    """Return True when *pid* names an exited-but-unreaped process.
+
+    macOS keeps a zombie in the process table: ``os.kill(pid, 0)`` still
+    succeeds there and ``proc_pidinfo`` still reports its start time, so a
+    liveness-only check treats an unreaped game child as running forever.
+    ``SZOMB`` is state 5 in ``<sys/proc.h>`` and ``pbi_status`` is the second
+    ``uint32_t`` of ``struct proc_bsdinfo``.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:  # pragma: no cover - Windows has no zombie state
+        return False
+    if IS_MACOS:  # pragma: no cover - macOS branch exercised on the macOS CI job
+        raw = _darwin_bsd_info(pid)
+        if raw is None:
+            return False
+        import struct
+
+        return int(struct.unpack_from("<I", raw, _PROC_BSDINFO_STATUS_OFFSET)[0]) == 5
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return False
+    try:
+        after_comm = raw[raw.rindex(b")") + 1:].split(None, 1)
+    except ValueError:
+        return False
+    return bool(after_comm) and after_comm[0] in (b"Z", b"X", b"x")
+
+
 def process_alive(pid) -> bool:
     """Return True when *pid* still names a live process.
 
@@ -518,7 +560,7 @@ def suspend_process_tree(pid, *, pgid=None) -> bool:
     if pid <= 1:
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
-        return all(_windows_suspend_resume(item, suspend=True) for item in [pid, *child_pids(pid)])
+        return _windows_suspend_resume_tree(pid, suspend=True)
     else:  # pragma: no cover if IS_WINDOWS
         target = _group_target(pid, pgid)
         if target is not None:
@@ -547,7 +589,7 @@ def resume_process_tree(pid, *, pgid=None) -> bool:
     if pid <= 1:
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
-        return all(_windows_suspend_resume(item, suspend=False) for item in [pid, *child_pids(pid)])
+        return _windows_suspend_resume_tree(pid, suspend=False)
     else:  # pragma: no cover if IS_WINDOWS
         target = _group_target(pid, pgid)
         if target is not None:
@@ -782,6 +824,50 @@ def child_pids(pid) -> list[int]:
         return children
 
 
+def _walk_descendants(root, children_of) -> list[int]:
+    """Return every descendant of *root*, including grandchildren.
+
+    *children_of* is called once per visited process and must return that
+    process's direct children. The walk is breadth-first, depth-capped and
+    cycle-safe: a PID reused mid-walk (or a table that reports a parent as its
+    own ancestor) must not loop forever.
+    """
+    try:
+        root = int(root)
+    except (TypeError, ValueError):
+        return []
+    found: list[int] = []
+    seen = {root}
+    frontier = [root]
+    for _ in range(32):
+        queued: list[int] = []
+        for parent in frontier:
+            for child in children_of(parent) or ():
+                try:
+                    child = int(child)
+                except (TypeError, ValueError):
+                    continue
+                if child in seen:
+                    continue
+                seen.add(child)
+                found.append(child)
+                queued.append(child)
+        if not queued:
+            break
+        frontier = queued
+    return found
+
+
+def _attempt_each(items, operation) -> bool:
+    """Run *operation* for every item and report the combined result.
+
+    Every item is attempted even after one fails: a caller that stops at the
+    first refusal leaves the remainder of a process tree in the opposite state.
+    """
+    results = [bool(operation(item)) for item in items]
+    return all(results)
+
+
 def find_pids_by_name(pattern: str) -> list[int]:
     """Return PIDs whose process name contains *pattern*."""
     needle = str(pattern or "").casefold()
@@ -797,6 +883,8 @@ def find_pids_by_name(pattern: str) -> list[int]:
     if IS_MACOS:  # pragma: no cover - macOS branch exercised on the macOS CI job
         matches = []
         for candidate in _darwin_pid_list():
+            if process_is_zombie(candidate):
+                continue
             path = _darwin_pid_path(candidate)
             if not path:
                 continue
@@ -815,6 +903,8 @@ def find_pids_by_name(pattern: str) -> list[int]:
             if not name.isdigit():
                 continue
             pid = int(name)
+            if process_is_zombie(pid):
+                continue
             if needle in process_name(pid).casefold():
                 matches.append(pid)
         return matches
@@ -844,6 +934,8 @@ def find_pids_in_folder(folder) -> list[int]:
         folder_fold = path_identity_fold(str(resolved))
         folder_prefix = folder_fold.rstrip(os.sep) + os.sep
         for candidate in _darwin_pid_list():
+            if process_is_zombie(candidate):
+                continue
             cwd = _darwin_process_cwd(candidate)
             if cwd:
                 cwd_fold = path_identity_fold(cwd)
@@ -873,6 +965,8 @@ def find_pids_in_folder(folder) -> list[int]:
             if not name.isdigit():
                 continue
             pid = int(name)
+            if process_is_zombie(pid):
+                continue
             cwd = process_cwd(pid)
             if cwd == folder_str or cwd.startswith(folder_str + os.sep):
                 matches.append(pid)
@@ -895,6 +989,7 @@ _PROC_PIDVNODEPATHINFO = 9
 _PROC_BSDINFO_SIZE = 136
 _PROC_VNODEPATHINFO_SIZE = 2352
 _PROC_PIDPATHINFO_MAXSIZE = 4096
+_PROC_BSDINFO_STATUS_OFFSET = 4
 _PROC_BSDINFO_PID_OFFSET = 12
 _PROC_BSDINFO_PPID_OFFSET = 16
 _PROC_BSDINFO_COMM_OFFSET = 48
@@ -1659,21 +1754,49 @@ def _macos_system_link(component) -> bool:
     return resolved.startswith(MACOS_SYSTEM_LINK_ROOTS)
 
 
+def is_link_component(component) -> bool:
+    """True when *component* is a symlink or a Windows directory junction.
+
+    ``Path.is_symlink()`` reports False for an NTFS junction, and a junction
+    redirects a write exactly like a symlink does. ``Path.is_junction()`` only
+    exists from Python 3.12, so it is probed with ``getattr``; on older
+    Windows interpreters ``os.readlink`` still resolves a junction (Python 3.8
+    added mount-point support), so a successful read is a junction.
+    """
+    try:
+        if component.is_symlink():
+            return True
+    except OSError:
+        return False
+    is_junction = getattr(component, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    if not IS_WINDOWS:  # pragma: no cover - POSIX: is_symlink() is definitive
+        return False
+    try:  # pragma: no cover - Windows branch exercised on windows CI
+        os.readlink(component)
+    except OSError:
+        return False
+    return True
+
+
 def user_symlink_component(path) -> Path | None:
     """Return the first symlink component of *path* a user could have made.
 
     Returns None when the path holds no user-created symlink. System
     symlinks that the operating system itself installs (macOS: /var, /tmp,
-    /etc, /home) do not count.
+    /etc, /home) do not count. A Windows directory junction counts: it moves
+    the write just as far as a symlink does.
     """
     candidate = Path(os.path.abspath(os.fspath(path)))
     parts = candidate.parts
     for index in range(1, len(parts)):
         component = Path(*parts[: index + 1])
-        try:
-            if not component.is_symlink():
-                continue
-        except OSError:
+        if not is_link_component(component):
             continue
         if index == 1 and _macos_system_link(component):
             continue
@@ -2003,3 +2126,22 @@ if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
             return status == 0
         finally:
             _kernel32.CloseHandle(handle)
+
+    def _windows_descendant_pids(pid: int) -> list[int]:
+        """Return every live descendant of *pid* from one process-table snapshot."""
+        children: dict[int, list[int]] = {}
+        for entry in _windows_process_table():
+            child = int(entry.get("pid") or 0)
+            if child:
+                children.setdefault(int(entry.get("parent") or 0), []).append(child)
+        return _walk_descendants(pid, lambda parent: children.get(int(parent), ()))
+
+    def _windows_suspend_resume_tree(pid: int, *, suspend: bool) -> bool:
+        # Suspending only the direct children left grandchildren running, and
+        # ``all(...)`` short-circuited on the first refusal, so one locked-down
+        # PID left the rest of the tree in the opposite state. Walk every
+        # descendant and attempt all of them before reporting the result.
+        return _attempt_each(
+            [int(pid), *_windows_descendant_pids(pid)],
+            lambda item: _windows_suspend_resume(item, suspend=suspend),
+        )

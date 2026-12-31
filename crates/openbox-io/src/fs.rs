@@ -133,6 +133,43 @@ impl Default for DownloadOptions<'_> {
     }
 }
 
+/// Why a bounded body read stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedBodyError {
+    /// The body exceeded the caller's cap (declared or as it streamed in).
+    #[error("The response is too large.")]
+    TooLarge,
+    /// The transfer failed; the message is the transport error.
+    #[error("{0}")]
+    Transport(String),
+}
+
+/// Read a response body, refusing anything larger than `max_bytes`.
+///
+/// `Response::bytes()` buffers the entire body before the caller can check its
+/// length, so a hostile or compromised upstream (or redirect target) could
+/// exhaust memory. Streaming keeps the cap enforced while the bytes arrive (RH-128).
+pub async fn read_bounded_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(BoundedBodyError::TooLarge);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| BoundedBodyError::Transport(e.to_string()))?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge);
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
 /// Download a public URL atomically to `destination` with content-type, size-limit, and SHA-256 verification.
 pub async fn download_file(
     url: &str,

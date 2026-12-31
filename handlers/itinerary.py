@@ -90,6 +90,10 @@ def itinerary_plan(handler, payload):
                 cancel_event=ctx,
                 progress_cb=lambda current, total: ctx.progress(current=current, total=total),
             )
+            # A cancelled job must not overwrite state["itinerary"] with a plan built
+            # from partial IGDB estimates.
+            if ctx.is_cancelled():
+                return {"cancelled": True}
             _, result = transact_state(lambda current: _store_plan(
                 current, horizon, minutes, strategy, platforms, data_dir,
             ))

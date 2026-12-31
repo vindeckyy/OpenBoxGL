@@ -110,8 +110,10 @@ def test_changed_rows_report_from_and_to_per_field():
 
         assert result["restore"]["will_change"]["total"] == 2
         by_id = {row["game_id"]: row for row in result["restore"]["will_change"]["rows"]}
-        assert by_id["game-0000"]["fields"]["play_count"] == {"from": 0, "to": 41}
-        assert by_id["game-0001"]["fields"]["platform"] == {"from": "PC", "to": "Switch"}
+        # `from` is the live value, `to` is what the backup would leave behind:
+        # the preview renders `from -> to`, so the backup is the destination.
+        assert by_id["game-0000"]["fields"]["play_count"] == {"from": 41, "to": 0}
+        assert by_id["game-0001"]["fields"]["platform"] == {"from": "Switch", "to": "PC"}
         # A field that did not move is not in the row, and neither is a field
         # outside the compared set.
         assert "platform" not in by_id["game-0000"]["fields"]
@@ -199,6 +201,53 @@ def test_a_library_only_backup_does_not_claim_settings_move():
         assert result["settings_changed"] is True
 
 
+def test_a_settings_only_backup_reports_the_settings_it_would_move():
+    """A settings-only archive carries no `library.json` settings block.
+
+    Its payload is `settings.json`, which `restore_backup()` lays over the
+    library's settings. Reading only `library.json` reported "no settings
+    change" for exactly the backup whose purpose is to change settings.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = _archive(tmp, _state(0, settings={"locale": "fr"}), items=("settings",))
+        result = diff_manifests(_state(0, settings={"locale": "en"}), archive)
+        assert result["settings"]["restored"] is True
+        assert result["settings"]["would_change"] is True, result["settings"]
+        assert result["settings"]["keys_changed"] == ["locale"]
+        assert result["settings_changed"] is True
+
+
+def test_a_manifest_without_an_items_list_previews_the_default_restore():
+    """Legacy archives name no items; `restore_backup()` then defaults to
+    library+settings, so the preview must describe that same restore."""
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = _archive(tmp, _state(2, settings={"locale": "fr"}), items=("library", "settings"))
+        stripped = Path(tmp) / "no-items.zip"
+        with zipfile.ZipFile(archive) as source, zipfile.ZipFile(stripped, "w") as target:
+            for item in source.infolist():
+                payload = source.read(item.filename)
+                if item.filename == "manifest.json":
+                    import json
+
+                    document = json.loads(payload.decode("utf-8"))
+                    document.pop("items", None)
+                    payload = json.dumps(document).encode("utf-8")
+                target.writestr(item, payload)
+        result = diff_manifests(_state(2, settings={"locale": "en"}), stripped)
+        assert result["settings"]["restored"] is True, result["settings"]
+        assert result["settings"]["would_change"] is True
+
+
+def test_an_archive_with_no_settings_at_all_is_not_a_settings_diff():
+    """A media-only backup carries no settings, so nothing is comparable."""
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = _archive(tmp, _state(2), items=("media",))
+        result = diff_manifests(_state(2, settings={"locale": "en"}), archive)
+        assert result["settings"]["differs"] is False, result["settings"]
+        assert result["settings"]["keys_changed"] == []
+        assert result["settings_changed"] is False
+
+
 def test_a_manifest_that_promises_settings_without_the_file_is_reported():
     """A truncated or half-written archive lists settings and has none. Restore
     would act on the manifest, so the preview has to say the payload is missing
@@ -274,7 +323,9 @@ def test_every_compared_field_is_reported_when_they_all_differ():
             f"only {sorted(row['fields'])} reported, expected all of {sorted(DIFF_FIELDS)}"
         )
         for field, values in row["fields"].items():
-            assert values["to"] == f"changed-{field}"
+            # The live library holds `changed-*`; the restore overwrites it with
+            # the archive's value, so `from` is the live one.
+            assert values["from"] == f"changed-{field}"
             assert values["from"] != values["to"]
 
 

@@ -179,6 +179,43 @@ def test_diff_settings_unchanged():
         assert result["settings_changed"] is False
 
 
+def _state_with_credentials(n=10):
+    state = _make_state(n)
+    state["settings"].update({
+        "igdb_client_secret": "live-secret",
+        "igdb_client_id": "live-client",
+        "integration_tokens": {"igdb": "token"},
+        "webhooks": [{
+            "id": "w1",
+            "url": "https://example.com/hook",
+            "secret": "live-hook-secret",
+            "events": ["session.started"],
+        }],
+    })
+    return state
+
+
+def test_diff_redacted_backup_does_not_invent_settings_changes():
+    """RC-26: a redacted archive strips credentials, so comparing it raw always lied."""
+    with tempfile.TemporaryDirectory() as tmp:
+        backup_state = _state_with_credentials(10)
+        archive = create_backup(Path(tmp), backup_state, ["library", "settings"], keep=0)
+
+        # Diffing the same state the backup was just taken from must be clean.
+        result = diff_manifests(backup_state, archive)
+        assert result["settings"]["redacted_secrets"] is True
+        assert result["settings_changed"] is False, result["settings"]
+        assert result["settings"]["differs"] is False, result["settings"]
+        assert result["settings"]["keys_changed"] == [], result["settings"]
+
+        # A genuine settings change is still reported, and only for that key.
+        changed = _state_with_credentials(10)
+        changed["settings"]["locale"] = "es"
+        result = diff_manifests(changed, archive)
+        assert result["settings_changed"] is True, result["settings"]
+        assert result["settings"]["keys_changed"] == ["locale"], result["settings"]
+
+
 def test_auto_backup_due_disabled():
     """auto_backup_due() should be False unless the weekly backup is enabled."""
     assert auto_backup_due({}) is False
@@ -281,6 +318,7 @@ def run_all_tests():
         test_diff_handler_exists,
         test_diff_settings_changed,
         test_diff_settings_unchanged,
+        test_diff_redacted_backup_does_not_invent_settings_changes,
         test_auto_backup_due_disabled,
         test_auto_backup_due_first_run,
         test_auto_backup_due_weekly,
