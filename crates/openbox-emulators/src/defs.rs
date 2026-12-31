@@ -349,13 +349,12 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
             // Split on the first unquoted `:` *before* deciding whether this is a block
             // key: `label: RetroArch:` is a scalar whose value happens to end with a
             // colon, and `strip_suffix(':')` used to swallow it as a nested block key.
-            if let Some((k, v)) = split_unquoted_once(trimmed, ':') {
-                let key = unquote_yaml(k.trim());
+            if let Some((key, v)) = split_yaml_block_mapping(trimmed) {
                 if v.trim().is_empty() {
                     data.insert(key.clone(), Value::Null);
                     current_key = Some(key);
                 } else {
-                    data.insert(key, parse_yaml_scalar(v));
+                    data.insert(key, parse_yaml_scalar(&v));
                     current_key = None;
                 }
             }
@@ -383,8 +382,7 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
                     }
                 }
             }
-        } else if let Some((sk, sv)) = split_unquoted_once(trimmed, ':') {
-            let subkey = unquote_yaml(sk.trim());
+        } else if let Some((subkey, sv)) = split_yaml_block_mapping(trimmed) {
             if !data.get(top).is_some_and(Value::is_object) {
                 data.insert(top.clone(), Value::Object(Map::new()));
             }
@@ -393,7 +391,7 @@ pub fn parse_yaml_def(text: &str) -> Result<Map<String, Value>, String> {
                     map.insert(subkey.clone(), Value::Null);
                     current_subkey = Some(subkey);
                 } else {
-                    map.insert(subkey, parse_yaml_scalar(sv));
+                    map.insert(subkey, parse_yaml_scalar(&sv));
                     current_subkey = None;
                 }
             }

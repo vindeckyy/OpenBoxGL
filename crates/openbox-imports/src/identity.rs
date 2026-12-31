@@ -382,6 +382,8 @@ mod tests {
     #[test]
     fn a_root_path_keeps_its_separator_in_its_identity() {
         let root = normalize_path_identity("/");
+        // On Windows "/" canonicalizes to the current drive root (\\?\d:\\).
+        #[cfg(not(windows))]
         assert_eq!(root, "/");
         assert!(!root.is_empty());
         assert_eq!(strip_trailing_separators("/tmp/"), "/tmp");

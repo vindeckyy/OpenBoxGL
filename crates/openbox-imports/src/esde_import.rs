@@ -1137,7 +1137,11 @@ mod tests {
 
     #[test]
     fn path_key_keeps_non_ascii_paths_intact() {
+        // On Windows the rooted path gains a drive prefix and folds to lower case.
+        #[cfg(not(windows))]
         assert!(path_key("/roms/日本語/Pokémon.sfc").ends_with("/roms/日本語/Pokémon.sfc"));
+        #[cfg(windows)]
+        assert!(path_key("/roms/日本語/Pokémon.sfc").ends_with("/roms/日本語/pokémon.sfc"));
         assert!(path_key("a日本語.sfc").ends_with("a日本語.sfc"));
         assert!(
             path_key("C:/Roms/Pokémon/日本.sfc")
