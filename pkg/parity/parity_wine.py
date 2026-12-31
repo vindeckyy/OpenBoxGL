@@ -71,6 +71,11 @@ def list_wine_prefixes(search_roots=None):
                 # Bottles nests one deeper: Bottles/<bottle>/drive_c
                 try:
                     for grand in child.iterdir():
+                        # Depth 1 already skips symlinks; depth 2 must too, or a
+                        # symlinked grandchild pulls a prefix from outside the scan
+                        # root into the list (RH-183).
+                        if grand.is_symlink() or not grand.is_dir():
+                            continue
                         if (grand / "drive_c").is_dir():
                             candidates.append(grand)
                 except OSError:
@@ -127,8 +132,14 @@ def list_proton_versions(search_roots=None):
             if result.returncode == 0:
                 for line in result.stdout.splitlines():
                     app = line.strip()
+                    # `flatpak list` reports the same app for --user and --system
+                    # installs; native runners are deduplicated, so Flatpak entries
+                    # must be too (RH-183).
                     if "wine" in app.lower() or "proton" in app.lower() or "faugus" in app.lower():
-                        versions.append({"name": app, "path": f"flatpak:{app}", "source": "flatpak"})
+                        key = f"flatpak:{app}"
+                        if key not in seen_paths:
+                            seen_paths.add(key)
+                            versions.append({"name": app, "path": key, "source": "flatpak"})
         except Exception:
             pass
     # Scan known Proton roots for version directories containing proton or wine binary

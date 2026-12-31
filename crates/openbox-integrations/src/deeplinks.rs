@@ -95,11 +95,35 @@ fn loopback_request(
     })
 }
 
+/// Strip `prefix` from `text` when it matches case-insensitively.
+///
+/// RFC 3986 §3.1 makes URI schemes case-insensitive, so `OPENBOX://bigbox` must parse
+/// exactly like `openbox://bigbox` (RH-186). Only the ASCII form is folded: the scheme
+/// itself is ASCII, so slicing by its byte length stays on a char boundary.
+fn strip_scheme<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        text.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Percent-decode one URI path segment and trim surrounding whitespace.
+fn decode_id(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .trim()
+        .to_owned()
+}
+
 pub fn parse_uri(uri: &str) -> Map<String, Value> {
     let mut text = uri.trim().to_owned();
     let prefix_slashes = format!("{SCHEME}://");
     let prefix_colon = format!("{SCHEME}:");
-    if let Some(rest) = text.strip_prefix(&prefix_slashes) {
+    let slashed_rest = strip_scheme(&text, &prefix_slashes).map(str::to_owned);
+    let colon_rest = strip_scheme(&text, &prefix_colon).map(str::to_owned);
+    if let Some(rest) = slashed_rest {
         if let Some((authority, path)) = rest.split_once('/') {
             let bare = authority.to_lowercase();
             if !matches!(bare.as_str(), "" | "localhost" | "openbox")
@@ -128,8 +152,8 @@ pub fn parse_uri(uri: &str) -> Map<String, Value> {
                 authority.to_owned()
             };
         }
-    } else if let Some(rest) = text.strip_prefix(&prefix_colon) {
-        text = rest.to_owned();
+    } else if let Some(rest) = colon_rest {
+        text = rest;
     }
     let trimmed = text.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -146,7 +170,9 @@ pub fn parse_uri(uri: &str) -> Map<String, Value> {
     payload.insert("action".into(), json!(action));
     match action.as_str() {
         "showgame" | "game" => {
-            payload.insert("id".into(), json!(remainder.trim()));
+            // Percent-decode every id like `launch` does: `build_launch_url` re-quotes
+            // the value, so an undecoded id double-encodes (`%20` -> `%2520`) (RH-186).
+            payload.insert("id".into(), json!(decode_id(remainder)));
         }
         "search" => {
             let decoded = percent_encoding::percent_decode_str(remainder)
@@ -155,14 +181,10 @@ pub fn parse_uri(uri: &str) -> Map<String, Value> {
             payload.insert("query".into(), json!(decoded));
         }
         "launch" => {
-            let decoded = percent_encoding::percent_decode_str(remainder)
-                .decode_utf8_lossy()
-                .trim()
-                .to_owned();
-            payload.insert("id".into(), json!(decoded));
+            payload.insert("id".into(), json!(decode_id(remainder)));
         }
         "resume" | "moment" | "clip" => {
-            payload.insert("id".into(), json!(remainder.trim()));
+            payload.insert("id".into(), json!(decode_id(remainder)));
         }
         "bigbox" | "fullscreen" => {
             payload.insert("mode".into(), json!("bigbox"));
@@ -277,7 +299,10 @@ pub fn dispatch_uri(uri: &str, data_dir: &Path, open_browser: bool) -> Option<i3
         .and_then(Value::as_str)
         .unwrap_or("start");
     if action == "start" {
-        if token.is_empty() || port == 0 {
+        // Stale `server.port`/`server.token` files outlive a crashed server, so a start
+        // link must prove the server answers before opening a dead tab. Returning `None`
+        // boots the server instead (RH-186).
+        if token.is_empty() || port == 0 || !server_responds(host, port, &token) {
             return None;
         }
         if open_browser {
@@ -311,8 +336,13 @@ pub fn dispatch_uri(uri: &str, data_dir: &Path, open_browser: bool) -> Option<i3
                 eprintln!("Game id is required.");
                 return Some(1);
             }
+            // An all-digit id that overflows `i64` must not silently become index 0,
+            // which launched the wrong game; fall back to the stable-id form (RH-186).
             let body = if id.chars().all(|c| c.is_ascii_digit()) {
-                json!({"id": id.parse::<i64>().unwrap_or(0)})
+                match id.parse::<i64>() {
+                    Ok(n) => json!({"id": n}),
+                    Err(_) => json!({"game_id": id}),
+                }
             } else {
                 json!({"game_id": id})
             };
@@ -364,6 +394,10 @@ pub fn dispatch_uri(uri: &str, data_dir: &Path, open_browser: bool) -> Option<i3
         }
     }
 }
+
+/// Upper bound on how long the picker may stay open, mirroring the Python launcher's
+/// `subprocess` timeout.
+const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn run_keyboard_launcher(app_root: &Path) -> i32 {
     let picker = ["rofi", "wofi", "dmenu"]
@@ -422,23 +456,73 @@ pub fn run_keyboard_launcher(app_root: &Path) -> i32 {
         use std::io::Write;
         let _ = stdin.write_all(menu.as_bytes());
     }
-    let Ok(out) = child.wait_with_output() else {
+    // Drain stdout on its own thread so a picker that writes more than a pipe buffer
+    // cannot deadlock the bounded wait below.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+    // A picker left open (no tty, hung dmenu) must not hang the launcher forever; the
+    // Python launcher bounds it at 30s too (RH-186).
+    let deadline = Instant::now() + LAUNCHER_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break None;
+            }
+        }
+    };
+    let selection = reader.join().unwrap_or_default().trim().to_owned();
+    let Some(status) = status else {
         return 0;
     };
-    if !out.status.success() {
+    if !status.success() {
         return 0;
     }
-    let selection = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if selection.starts_with("#bigbox") {
         println!("openbox://bigbox");
     } else if selection.starts_with("#settings") {
         println!("openbox://settings");
+    } else if selection.starts_with("/search") {
+        // Without this branch the menu entry printed its raw "#search<TAB>label" line,
+        // which is not a deeplink (RH-186). Mirrors parity_deeplinks.py.
+        let query = read_search_query();
+        if !query.is_empty() {
+            println!("openbox://search/{}", quote_path(&query));
+        }
     } else if selection.starts_with("/refresh") {
         println!("openbox://start");
     } else if !selection.is_empty() {
         println!("{selection}");
     }
     0
+}
+
+/// Ask for a search query on stdin, or return `""` when stdin is not a terminal.
+fn read_search_query() -> String {
+    use std::io::{BufRead, Write};
+    print!("Search: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => String::new(),
+        Ok(_) => line.trim().to_owned(),
+    }
 }
 
 pub fn launcher_menu_items(games: &[Value]) -> Vec<Value> {

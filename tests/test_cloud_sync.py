@@ -233,6 +233,58 @@ def main():
         remote_payload = json.loads(target.read_text(encoding="utf-8"))
         assert remote_payload["generated_at"] == "2026-07-01T00:00:00"
 
+        # PC-114: an empty generated_at is replaced, not copied back forever.
+        empty_stamp = {"name": "Stamp", "path": "/games/stamp.rom"}
+        empty_state = {"games": [empty_stamp], "settings": {}, "notifications": []}
+        target.write_text(json.dumps({"format": 1, "generated_at": "", "games": {}}), encoding="utf-8")
+        sync_statistics(empty_state, directory, "2026-08-01T00:00:00")
+        assert json.loads(target.read_text(encoding="utf-8"))["generated_at"] == "2026-08-01T00:00:00"
+
+        # PC-114: a merged record defaults favorite to False, not the string "".
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        assert payload["games"][game_key(empty_stamp)]["favorite"] is False
+
+        # PC-114: a failed remote write leaves the caller's games untouched.
+        untouched = {"name": "Untouched", "path": "/games/untouched.rom", "play_count": 0}
+        failing_state = {"games": [untouched], "settings": {}, "notifications": []}
+        target.write_text(
+            json.dumps({"generated_at": "2026-01-01T00:00:00", "games": {game_key(untouched): {"play_count": 7}}}),
+            encoding="utf-8",
+        )
+        real_write = cloud_sync.atomic_write_text
+
+        def failing_write(*args, **kwargs):
+            raise OSError("cloud folder went away")
+
+        cloud_sync.atomic_write_text = failing_write
+        try:
+            try:
+                sync_statistics(failing_state, directory, "2026-09-01T00:00:00")
+                raise AssertionError("expected OSError from the remote write")
+            except OSError:
+                pass
+        finally:
+            cloud_sync.atomic_write_text = real_write
+        assert untouched["play_count"] == 0, "a failed write must not merge stats into the live state"
+        assert "last_cloud_sync" not in failing_state["settings"]
+
+        # PC-114: a pre-1970 timestamp is epoch 0, not an OSError (Windows).
+        class _PreEpoch:
+            def timestamp(self):
+                raise OSError("pre-1970 not supported")
+
+        class _FakeDatetime:
+            @staticmethod
+            def fromisoformat(_value):
+                return _PreEpoch()
+
+        saved_datetime = cloud_sync.datetime
+        cloud_sync.datetime = _FakeDatetime
+        try:
+            assert cloud_sync._timestamp("1960-01-01T00:00:00") == 0.0
+        finally:
+            cloud_sync.datetime = saved_datetime
+
     print("cloud-sync self-test: ok")
 
 

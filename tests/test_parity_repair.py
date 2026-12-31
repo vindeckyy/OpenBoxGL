@@ -114,6 +114,30 @@ class RepairPureTests(unittest.TestCase):
         self.assertEqual(plan["counts"]["matched"], 1)
         self.assertEqual(Path(plan["matches"][0]["path"]).name, "quake.iso")
 
+    def test_a_directory_based_game_record_is_not_reported_missing(self):
+        """A macOS `.app` bundle or folder dump is a directory, not a file."""
+        bundle = self.root / "Game.app"
+        bundle.mkdir()
+        state = {"games": [{"game_id": "g1", "name": "Bundle", "platform": "macOS", "path": str(bundle)}]}
+        self.assertEqual(scan_missing_paths(state)["count"], 0)
+        # Media fields still have to name an actual file.
+        state["games"][0]["cover"] = str(bundle)
+        fields = [item["field"] for item in scan_missing_paths(state)["items"]]
+        self.assertEqual(fields, ["cover"])
+
+    def test_an_exact_filename_match_is_not_made_ambiguous_by_a_shared_stem(self):
+        folder = self.root / "found"
+        folder.mkdir()
+        (folder / "game.sfc").write_bytes(b"rom")
+        (folder / "game.srm").write_bytes(b"srm")
+        (folder / "game.png").write_bytes(b"png")
+        items = [{"id": 0, "game_id": "g1", "name": "Game", "platform": "SNES",
+                  "field": "path", "path": str(self.root / "gone" / "game.sfc"), "kind": KIND_GAME}]
+        plan = plan_repair(items, scan_candidates(folder))
+        self.assertEqual(plan["counts"]["matched"], 1)
+        self.assertEqual(plan["counts"]["ambiguous"], 0)
+        self.assertEqual(Path(plan["matches"][0]["path"]).name, "game.sfc")
+
     def test_scan_candidates_is_bounded_and_skips_hidden(self):
         folder = self.root / "tree"
         folder.mkdir()

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,6 +16,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
 
 import web_app  # noqa: E402
+import handlers.health as health_module  # noqa: E402
+from handlers.health import BACKUP_MANIFEST_MAX_BYTES  # noqa: E402
 from openbox import DATA  # noqa: E402
 
 
@@ -49,6 +55,36 @@ class BackupDiffRouteTest(unittest.TestCase):
         h = make_handler()
         h._api_get_api_v2_backup_diff(urlparse("/api/v2/backup/diff"))
         self.assertEqual(h.responses[0][0], 400)
+
+
+class BackupsListingTest(unittest.TestCase):
+    def test_an_oversized_manifest_is_listed_as_invalid(self):
+        """RH-176: `ZipFile.read` decompressed the whole entry into memory first."""
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "library.json"
+            backups = data.parent / "backups"
+            backups.mkdir(parents=True)
+            archive = backups / "OpenBoxBackup-huge.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+                package.writestr(
+                    "manifest.json",
+                    json.dumps({"items": [], "pad": "a" * (BACKUP_MANIFEST_MAX_BYTES + 16)}),
+                )
+            # A normal manifest still lists with its items.
+            small = backups / "OpenBoxBackup-small.zip"
+            with zipfile.ZipFile(small, "w", zipfile.ZIP_DEFLATED) as package:
+                package.writestr("manifest.json", json.dumps({"created": "now", "items": ["a"]}))
+
+            with mock.patch.object(health_module, "DATA", data):
+                handler = make_handler()
+                handler._api_get_api_backups(urlparse("/api/backups"))
+
+        status, payload = handler.responses[0]
+        self.assertEqual(status, 200)
+        by_name = {entry["name"]: entry for entry in payload["backups"]}
+        self.assertTrue(by_name["OpenBoxBackup-huge.zip"]["invalid"])
+        self.assertEqual(by_name["OpenBoxBackup-small.zip"]["items"], ["a"])
+        self.assertFalse(by_name["OpenBoxBackup-small.zip"]["invalid"])
 
 
 if __name__ == "__main__":

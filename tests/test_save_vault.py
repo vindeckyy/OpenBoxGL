@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import json
 import sys
 import tempfile
 import unittest
@@ -204,6 +205,38 @@ class SaveVaultUnitTests(unittest.TestCase):
         evil_link.symlink_to(self.tmp / "outside.txt")
         with self.assertRaises(VaultPathEscape):
             sv.create_snapshot(self.data_dir, self.game, trigger="manual")
+
+    def test_manifest_records_bytes_actually_copied_not_the_scanned_size(self):
+        # A save that grows between the scan and the copy must not make the
+        # manifest (and the index total) claim the stale, smaller size.
+        real_collect = sv._collect_root_files
+
+        def grow_after_scan(roots):
+            items = real_collect(roots)
+            (self.save_dir / "slot1.srm").write_bytes(b"S" * 4096)
+            return items
+
+        with mock.patch.object(sv, "_collect_root_files", side_effect=grow_after_scan):
+            created = sv.create_snapshot(self.data_dir, self.game, trigger="manual")
+        snapshot_id = created["snapshot_id"]
+        row = next(r for r in sv.list_snapshots(self.data_dir) if r["id"] == snapshot_id)
+        folder = sv._safe_snapshot_dir(sv.vault_dir_for(self.data_dir), sv.game_vault_key(self.game), row["folder"])
+        manifest = json.loads((folder / sv.SNAPSHOT_FILE_NAME).read_text(encoding="utf-8"))
+        sizes = {f["relpath"]: f["size"] for f in manifest["files"]}
+        self.assertEqual(sizes["slot1.srm"], 4096)
+        self.assertEqual(manifest["bytes"], sum(sizes.values()))
+        self.assertEqual(sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and p.name != sv.SNAPSHOT_FILE_NAME), manifest["bytes"])
+
+    def test_copy_with_sha256_caps_the_copy_and_reports_bytes_written(self):
+        src = self.save_dir / "slot1.srm"
+        src.write_bytes(b"ALPHA")
+        dest = self.tmp / "copied.srm"
+        digest, written = sv._copy_with_sha256(src, dest)
+        self.assertEqual(written, 5)
+        self.assertEqual(len(digest), 64)
+        with self.assertRaises(VaultLimitExceeded):
+            sv._copy_with_sha256(src, self.tmp / "capped.srm", 4)
+        self.assertEqual(sv._copy_with_sha256(src, self.tmp / "exact.srm", 5)[1], 5)
 
     def test_size_and_file_count_bounds_and_warning_flag(self):
         with mock.patch.object(sv, "MAX_SNAPSHOT_BYTES", 5):

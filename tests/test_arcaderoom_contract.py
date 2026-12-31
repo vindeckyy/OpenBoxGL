@@ -77,7 +77,10 @@ def test_room_virtualizes_zones_and_cabinets():
     assert "CABINET_WINDOW_RADIUS" in text
     assert "ZONE_WINDOW_RADIUS" in text
     assert "visibleWindow(zone.games.length" in text
-    assert "for (let offset = -ZONE_WINDOW_RADIUS" in text
+    # FE-129: same ±ZONE_WINDOW_RADIUS window, walked nearest-first so a library
+    # with one or two zones cannot wrap onto itself and draw duplicate shelves.
+    assert "for (let step = 1; step <= ZONE_WINDOW_RADIUS; step += 1) zoneOffsets.push(-step, step);" in text
+    assert "if (drawnZones.has(index)) continue;" in text
 
 
 def test_empty_and_missing_art_fallbacks_are_real_render_paths():

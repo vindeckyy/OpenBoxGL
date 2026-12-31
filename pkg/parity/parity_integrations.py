@@ -443,9 +443,14 @@ def find_latest_recording(directory, since=None):
     extensions = {".mp4", ".mkv", ".mov", ".flv", ".webm"}
     candidates = []
     for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.casefold() not in extensions:
-            continue
+        # `is_file()` raises PermissionError/OSError for some entries (an
+        # unreadable directory, a dangling link chain), so the whole probe used to
+        # turn into a 500 instead of "no recording found" (PP-249).
         try:
+            if not path.is_file():
+                continue
+            if path.suffix.casefold() not in extensions:
+                continue
             modified = path.stat().st_mtime
         except OSError:
             continue

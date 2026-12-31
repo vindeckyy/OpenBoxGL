@@ -363,12 +363,23 @@ def _load_ra_cache_entries(data_dir: Path | str | None) -> list[dict[str, Any]]:
 def _collect_session_events(
     state: dict[str, Any],
     eligible_games: list[dict[str, Any]],
-) -> tuple[dict[str, list[tuple[date, int]]], list[tuple[date, int]], list[tuple[date, int]]]:
-    """Build per-game seconds, library seconds, and library count session timelines."""
+    excluded_ids: Any = (),
+    excluded_names: Any = (),
+) -> tuple[dict[str, list[tuple[date, int]]], list[tuple[date, int]], list[tuple[date, int]], int]:
+    """Build per-game seconds, library seconds, and library count session timelines.
+
+    ``excluded_ids`` / ``excluded_names`` are the hidden and trashed games: their
+    sessions must not reach the library-wide totals, the streak, or the session
+    milestone (PP-271). Returns the timelines plus the number of counted history
+    rows.
+    """
     per_game: dict[str, list[tuple[date, int]]] = {}
     all_seconds: list[tuple[date, int]] = []
     all_counts: list[tuple[date, int]] = []
+    history_total = 0
 
+    skip_ids = {str(item) for item in excluded_ids or () if str(item or "")}
+    skip_names = {str(item) for item in excluded_names or () if str(item or "")}
     eligible_ids = {str(g.get("game_id") or "") for g in eligible_games if g.get("game_id")}
     name_to_gid = {
         str(g.get("name") or ""): str(g.get("game_id") or "")
@@ -381,12 +392,20 @@ def _collect_session_events(
             continue
         gid = str(entry.get("game_id") or "").strip()
         if not gid and entry.get("game"):
-            gid = name_to_gid.get(str(entry["game"]), "")
+            name = str(entry["game"])
+            gid = name_to_gid.get(name, "")
+            if not gid and name in skip_names:
+                continue
+        if gid and gid in skip_ids:
+            continue
         day = _parse_date_prefix(entry.get("started") or entry.get("ended") or entry.get("date"))
         try:
             secs = max(0, int(entry.get("seconds") or 0))
         except (TypeError, ValueError):
             secs = 0
+        # Counted before the date guard: the session milestone counts rows, not
+        # parseable dates, and has always included undated rows.
+        history_total += 1
         if day is None:
             continue
         all_counts.append((day, 1))
@@ -412,7 +431,7 @@ def _collect_session_events(
             if gid:
                 per_game.setdefault(gid, []).append((day, secs))
 
-    return per_game, all_seconds, all_counts
+    return per_game, all_seconds, all_counts, history_total
 
 
 def _fallback_date_for_game(game: dict[str, Any], today_str: str) -> str:
@@ -484,7 +503,25 @@ def compute_milestones(
     ui_state = state.get("ui_state") if isinstance(state.get("ui_state"), dict) else {}
     seen_ids = {str(x) for x in ui_state.get("milestones_seen") or [] if x}
 
-    per_game_events, all_seconds, all_counts = _collect_session_events(state, games)
+    hidden_ids = {
+        str(g.get("game_id") or "")
+        for g in state.get("games") or []
+        if isinstance(g, dict) and g.get("hidden") and g.get("game_id")
+    }
+    # Hidden/trashed games are filtered out of `games`; their history rows must be
+    # filtered out too, or their sessions still inflated the library totals,
+    # streak and session count (PP-271).
+    excluded_ids = trashed_ids | hidden_ids
+    excluded_names = {
+        str(g.get("name") or "")
+        for g in state.get("games") or []
+        if isinstance(g, dict)
+        and g.get("name")
+        and (g.get("hidden") or str(g.get("game_id") or "") in trashed_ids)
+    }
+    per_game_events, all_seconds, all_counts, history_total = _collect_session_events(
+        state, games, excluded_ids, excluded_names
+    )
     ra_entries = _load_ra_cache_entries(data_dir)
     ra_by_gid = {entry["game_id"]: entry["data"] for entry in ra_entries}
     latest_date = _latest_known_date(games, all_seconds, today_str)
@@ -619,7 +656,6 @@ def compute_milestones(
 
     # 4. sessions
     manual_total = sum(len(g.get("manual_sessions") or []) for g in games)
-    history_total = len([e for e in state.get("history") or [] if isinstance(e, dict)])
     total_sessions = history_total + manual_total
     next_sessions = None
     for count in SESSION_MILESTONES:

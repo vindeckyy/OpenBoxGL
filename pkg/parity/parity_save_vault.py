@@ -419,11 +419,18 @@ def load_index(data_dir: Path | str) -> dict[str, Any]:
         }
 
 
-def _copy_with_sha256(src: Path, dest: Path) -> str:
-    """Stream *src* (opened O_NOFOLLOW) to *dest* (0600) and return SHA-256 hex digest."""
+def _copy_with_sha256(src: Path, dest: Path, max_bytes: int = MAX_SNAPSHOT_BYTES) -> tuple[str, int]:
+    """Stream *src* (opened O_NOFOLLOW) to *dest* (0600); return (digest, bytes written).
+
+    *max_bytes* caps the copy so a save file that grew between the scan in
+    ``_collect_root_files`` and this copy cannot push the snapshot past
+    ``MAX_SNAPSHOT_BYTES``; the returned byte count (not the stale scanned size)
+    is what callers record in the manifest.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     digest = hashlib.sha256()
+    written = 0
     fd = os.open(src, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -438,6 +445,11 @@ def _copy_with_sha256(src: Path, dest: Path) -> str:
                         chunk = reader.read(1024 * 1024)
                         if not chunk:
                             break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise VaultLimitExceeded(
+                                "Save Vault snapshot exceeds the 512 MiB per-snapshot limit."
+                            )
                         digest.update(chunk)
                         writer.write(chunk)
                     writer.flush()
@@ -448,7 +460,7 @@ def _copy_with_sha256(src: Path, dest: Path) -> str:
     finally:
         if fd >= 0:
             os.close(fd)
-    return digest.hexdigest()
+    return digest.hexdigest(), written
 
 
 def _prune_game_snapshots_locked(vault_dir: Path, index: dict[str, Any], game_key: str, keep: int) -> int:
@@ -527,13 +539,19 @@ def create_snapshot(
                 if cancel_event is not None and cancel_event.is_set():
                     raise Conflict("Save Vault snapshot was cancelled before commit.", code="JOB_CANCELLED")
                 dest = staging_dir / item["archive_rel"]
-                digest = _copy_with_sha256(item["source_path"], dest)
-                total_bytes += item["size"]
+                digest, copied = _copy_with_sha256(
+                    item["source_path"],
+                    dest,
+                    max_bytes=max(0, MAX_SNAPSHOT_BYTES - total_bytes),
+                )
+                # Record what was actually written: the scanned ``size`` predates
+                # the copy and goes stale if the save grew or shrank in between.
+                total_bytes += copied
                 manifest_files.append({
                     "root": item["root"],
                     "relpath": item["relpath"],
                     "archive_rel": item["archive_rel"],
-                    "size": item["size"],
+                    "size": copied,
                     "mtime": item["mtime"],
                     "mode": item["mode"],
                     "sha256": digest,
@@ -1053,7 +1071,7 @@ def restore_snapshot(
                 os.close(fd)
                 tmp_path = Path(tmp_name)
                 try:
-                    _copy_with_sha256(src, tmp_path)
+                    _copy_with_sha256(src, tmp_path, MAX_SNAPSHOT_BYTES)
                     mode = int(item.get("mode") or 0o600) & 0o777
                     os.chmod(tmp_path, mode or 0o600)
                     os.replace(tmp_path, dest)

@@ -25,7 +25,14 @@ def validate_token(token):
     return value
 
 
-def clean_tokens(value):
+def clean_tokens(value, *, strict=False):
+    """Normalize a ``{provider: token}`` mapping, dropping unusable entries.
+
+    ``strict`` re-raises instead of silently skipping one: a save handler that
+    kept the tolerant default answered ``200`` for a token it then dropped, so
+    the integration looked configured when it was not (PP-233). Legacy state
+    migration keeps the tolerant default on purpose.
+    """
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -36,6 +43,8 @@ def clean_tokens(value):
             key = validate_provider(provider)
             clean[key] = validate_token(token)
         except ValueError:
+            if strict:
+                raise
             continue
     return clean
 

@@ -782,6 +782,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
     }
 }
 
+/// Largest `manifest.json` a backup may carry before it is treated as invalid.
+///
+/// `read_zip_manifest` feeds `GET /api/v2/backups`; a corrupt or crafted archive with a
+/// hugely-compressed manifest must not be able to grow the server's heap without bound
+/// (RH-176).
+const MAX_MANIFEST_BYTES: u64 = 1_048_576;
+
 fn read_zip_manifest(path: &std::path::Path) -> Value {
     let Ok(file) = std::fs::File::open(path) else {
         return json!({"items": [], "invalid": true});
@@ -793,8 +800,58 @@ fn read_zip_manifest(path: &std::path::Path) -> Value {
         return json!({});
     };
     let mut text = String::new();
-    if entry.read_to_string(&mut text).is_err() {
+    // Read one byte past the cap so an oversized manifest is detected rather than
+    // silently truncated into confusing JSON.
+    if entry
+        .by_ref()
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return json!({"items": [], "invalid": true});
+    }
+    if text.len() as u64 > MAX_MANIFEST_BYTES {
         return json!({"items": [], "invalid": true});
     }
     serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"items": [], "invalid": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-176: a manifest past the cap is reported invalid instead of being decompressed
+    /// into memory without bound.
+    #[test]
+    fn an_oversized_zip_manifest_is_invalid() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let huge = dir.path().join("huge.zip");
+        let file = std::fs::File::create(&huge).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .expect("entry");
+        let pad = "a".repeat((MAX_MANIFEST_BYTES as usize) + 16);
+        zip.write_all(format!("{{\"items\": [], \"pad\": \"{pad}\"}}").as_bytes())
+            .expect("write");
+        zip.finish().expect("finish");
+        assert_eq!(
+            read_zip_manifest(&huge),
+            json!({"items": [], "invalid": true})
+        );
+
+        // A normal manifest still lists.
+        let small = dir.path().join("small.zip");
+        let file = std::fs::File::create(&small).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .expect("entry");
+        zip.write_all(br#"{"created": "now", "items": ["a"]}"#)
+            .expect("write");
+        zip.finish().expect("finish");
+        let parsed = read_zip_manifest(&small);
+        assert_eq!(parsed["items"], json!(["a"]));
+        assert_eq!(parsed["created"], json!("now"));
+    }
 }

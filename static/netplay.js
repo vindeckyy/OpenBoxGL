@@ -1,24 +1,36 @@
 import { $, escapeHtml } from './util.js';
 import { api, notify } from './state.js';
-import { openDialog } from './dialogs.js';
+import { openDialog, closeDialog } from './dialogs.js';
 import { t } from './i18n.js';
 
+// FE-140: ticket for the lobby request, so a stale reply cannot repaint the dialog.
+let lobbySeq = 0;
+
 function address(row) {
-  return `${row.host}:${row.port}`;
+  const host = String(row.host || '');
+  // FE-140: an IPv6 literal has to be bracketed, or `host:port` is unreadable --
+  // `2001:db8::1:55435` looks like one long address with no port at all, and it
+  // is not a form RetroArch accepts either.
+  const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `${bracketed}:${row.port}`;
 }
 
 async function openNetplay() {
   const dialog = $('netplayDialog');
   const target = $('netplayLobby');
-  target.innerHTML = '<p class="description">Loading the RetroArch lobby…</p>';
+  // FE-140: two opens (the Big Box menu button and the Tools entry) can be in
+  // flight at once and the slower reply used to paint over the newer one.
+  const request = ++lobbySeq;
+  target.innerHTML = `<p class="description">${escapeHtml(t('netplay.loading'))}</p>`;
   if (!dialog.open) openDialog(dialog);
   try {
     const result = await api('/api/v2/netplay/lobby');
+    if (request !== lobbySeq) return;
     if (!result.available) {
-      target.innerHTML = `<p class="description">${escapeHtml(result.error || 'Online play is unavailable.')}</p>`;
+      target.innerHTML = `<p class="description">${escapeHtml(result.error || t('netplay.unavailable'))}</p>`;
       return;
     }
-    target.innerHTML = result.rows.length ? result.rows.map(row => `<div class="storefront-row"><div><strong>${escapeHtml(row.game || 'Netplay room')}</strong><small>${escapeHtml(row.nick || '')} · ${escapeHtml(row.core || '')} · ${Number(row.players) || 0} player(s)</small></div><span><code>${escapeHtml(address(row))}</code> <button type="button" class="icon-button" data-netplay-copy="${escapeHtml(address(row))}">Copy</button></span></div>`).join('') : '<p class="description">No netplay rooms are listed right now.</p>';
+    target.innerHTML = result.rows.length ? result.rows.map(row => `<div class="storefront-row"><div><strong>${escapeHtml(row.game || t('netplay.room'))}</strong><small>${escapeHtml(row.nick || '')} · ${escapeHtml(row.core || '')} · ${escapeHtml(t('netplay.players', { count: Number(row.players) || 0 }))}</small></div><span><code>${escapeHtml(address(row))}</code> <button type="button" class="icon-button" data-netplay-copy="${escapeHtml(address(row))}">${escapeHtml(t('netplay.copy'))}</button></span></div>`).join('') : `<p class="description">${escapeHtml(t('netplay.empty'))}</p>`;
     target.querySelectorAll('[data-netplay-copy]').forEach(button => button.onclick = async () => {
       try {
         await navigator.clipboard.writeText(button.dataset.netplayCopy);
@@ -26,6 +38,7 @@ async function openNetplay() {
       } catch (error) { notify(error.message); }
     });
   } catch (error) {
+    if (request !== lobbySeq) return;
     target.innerHTML = `<p class="description">${escapeHtml(error.message)}</p>`;
   }
 }
@@ -40,7 +53,7 @@ function bindNetplay() {
     openNetplay();
   };
   const close = $('closeNetplay');
-  if (close) close.onclick = () => $('netplayDialog').close();
+  if (close) close.onclick = () => closeDialog($('netplayDialog'));
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindNetplay, { once: true });

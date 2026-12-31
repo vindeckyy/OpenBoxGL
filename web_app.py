@@ -462,7 +462,7 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
             dispatch_get(self, parsed)
         except ApiError:
             raise
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, json.JSONDecodeError, GameyfinError, FileNotFoundError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, GameyfinError, FileNotFoundError, RuntimeError, subprocess.SubprocessError) as error:
             LOGGER.warning("Request %s failed: %s", parsed.path, error)
             raise BadRequest(_sanitize_error_message(error)) from None
 
@@ -627,7 +627,7 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
             dispatch_post(self, route, payload)
         except ApiError:
             raise
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, json.JSONDecodeError, GameyfinError, FileNotFoundError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, GameyfinError, FileNotFoundError, RuntimeError, subprocess.SubprocessError) as error:
             LOGGER.warning("Request %s failed: %s", urlparse(self.path).path, error)
             raise BadRequest(_sanitize_error_message(error)) from None
 
@@ -883,6 +883,20 @@ def reap_sessions_for_shutdown():
         LOGGER.exception("Graceful shutdown session cleanup failed")
 
 
+def _cli_flag_value(args, flag):
+    """Return the argument after ``flag``, or refuse with a usage error.
+
+    ``args[args.index(flag) + 1]`` raised a bare IndexError for ``--items``/``--keep``/
+    ``--restore-backup`` at the end of the command line, which printed a traceback
+    instead of naming the missing value.
+    """
+    index = args.index(flag)
+    if index + 1 >= len(args) or args[index + 1].startswith("--"):
+        print(f"{flag} needs a value. Run openbox --help for usage.", file=sys.stderr)
+        raise SystemExit(2)
+    return args[index + 1]
+
+
 def main():
     if sys.version_info < (3, 11):
         running = ".".join(str(part) for part in sys.version_info[:3])
@@ -915,15 +929,23 @@ def main():
         items = []
         keep = 0
         if "--items" in args:
-            items = args[args.index("--items") + 1].split(",")
+            items = [item.strip() for item in _cli_flag_value(args, "--items").split(",") if item.strip()]
         if "--keep" in args:
-            keep = int(args[args.index("--keep") + 1])
+            raw_keep = _cli_flag_value(args, "--keep")
+            try:
+                keep = int(raw_keep)
+            except ValueError:
+                print(f"--keep needs a whole number, got {raw_keep!r}.", file=sys.stderr)
+                raise SystemExit(2) from None
+            if keep < 0:
+                print("--keep cannot be negative.", file=sys.stderr)
+                raise SystemExit(2)
         state = load_state()
         archive = create_backup(DATA.parent, state, items or ["library", "settings"], keep=keep, running_map=RUNNING)
         print(archive)
         return
     if "--restore-backup" in args:
-        archive = approved_backup_file(args[args.index("--restore-backup") + 1])
+        archive = approved_backup_file(_cli_flag_value(args, "--restore-backup"))
         # A restore rewrites library.json and media/ in place. `--repair-library`
         # and `--migrate-library` already refuse while a server is live; this
         # path used to overwrite the data underneath it.
@@ -1111,10 +1133,19 @@ def main():
         emit_plugin_event(DATA.parent / "plugins", "app_shutdown", {})
         shutdown_webhooks(wait_seconds=2.0)
 
+    shutting_down = threading.Event()
+
     def request_shutdown(_signum, _frame):
         # Serve_forever is running in this thread; raise so the finally block
         # runs the graceful teardown. The host sends SIGTERM after POSTing
         # /api/shutdown, so this is the backstop, not the primary path.
+        # Teardown is not re-entrant: a second signal (the host escalates, or the
+        # user presses Ctrl-C again) used to raise KeyboardInterrupt inside
+        # `finally` and skip the token/port unlink and shutdown_commands.
+        if shutting_down.is_set():
+            LOGGER.warning("Shutdown is already in progress; ignoring signal %s", _signum)
+            return
+        shutting_down.set()
         raise KeyboardInterrupt
 
     previous_sigterm = signal.signal(signal.SIGTERM, request_shutdown)
@@ -1124,6 +1155,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # The primary path (POST /api/shutdown) returns from serve_forever without
+        # a signal, so arm the guard here too: the host's follow-up SIGTERM lands
+        # while this block is still unlinking state and running shutdown_commands.
+        shutting_down.set()
         stop()
         WATCH_STOP.set()
         JOB_MANAGER.cancel("auto-import")

@@ -546,12 +546,39 @@ class AvgLenGuardTests(unittest.TestCase):
         self.assertGreaterEqual(index["avg_len"], 0.0)
         self.assertGreater(dna._avg_doc_len(index), 0.0)
 
+    def test_first_upsert_into_an_empty_index_matches_a_rebuild(self):
+        """RH-198: the seeded `avg_len = 1.0` must not be added as a document."""
+        game = {"game_id": "g1", "name": "Super Mario World", "platform": "SNES",
+                "genre": "Platformer", "description": "jump and run"}
+        index = dna.rebuild_index([], "en", None)
+        self.assertEqual(index["doc_count"], 0)
+        self.assertEqual(index["avg_len"], 1.0)
+        dna.note_game_upserted(index, game, "en")
+        rebuilt = dna.rebuild_index([game], "en", None)
+        self.assertAlmostEqual(index["avg_len"], rebuilt["avg_len"])
+        self.assertEqual(index["doc_count"], rebuilt["doc_count"])
+
     def test_negative_cached_avg_len_is_recomputed(self):
         games = [{"game_id": "g1", "name": "Super Mario World", "platform": "SNES",
                   "genre": "Platformer"}]
         index = dna.rebuild_index(games, "en", None)
         index["avg_len"] = -50.0
         self.assertGreater(dna._avg_doc_len(index), 0.0)
+
+class DnaIncrementalLocaleTests(unittest.TestCase):
+    """PP-272: the incremental hook must tokenize with the configured locale."""
+
+    def test_the_library_hook_passes_the_configured_locale(self):
+        from handlers import library as library_handlers
+
+        index = {"df": {}, "games": {}}
+        state = {"settings": {"locale": "de"}}
+        with mock.patch.object(dna, "load_index", return_value=index), \
+                mock.patch.object(dna, "note_game_upserted", return_value=index) as note, \
+                mock.patch.object(dna, "save_index_atomic"):
+            with mock.patch.object(library_handlers, "load_state_readonly", return_value=state):
+                library_handlers._dna_note_upserted([{"game_id": "g1", "name": "Spiel"}])
+        self.assertEqual(note.call_args.args[2], "de", note.call_args)
 
 
 if __name__ == "__main__":

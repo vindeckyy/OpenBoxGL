@@ -20,6 +20,22 @@ pub struct RunningServer {
     pub http_state: Arc<HttpState>,
 }
 
+/// Write a native-host discovery file, logging (never swallowing) failures.
+///
+/// `server.port`, `server.token`, and `native-host-flags` are how native hosts find the
+/// running server; a silent failure leaves them on a stale file from a previous run
+/// (RH-173). Serving continues either way, so this is a warning rather than a hard error.
+fn publish_secure_text(path: &std::path::Path, value: &str) {
+    if let Err(err) = secure_text_write(path, value) {
+        tracing::warn!(
+            "failed to publish {}: {err}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        );
+    }
+}
+
 pub async fn bind_loopback(
     app: Arc<AppState>,
     requested_port: u16,
@@ -35,9 +51,11 @@ pub async fn bind_loopback(
         .port();
     app.set_port(port);
 
-    // Publish server.port, server.token, and native-host-flags with 0600 permissions
-    let _ = secure_text_write(&app.data_dir.join("server.port"), &port.to_string());
-    let _ = secure_text_write(&app.data_dir.join("server.token"), &app.token);
+    // Publish server.port, server.token, and native-host-flags with 0600 permissions.
+    // Failing silently here leaves native hosts reading a stale port/token from a
+    // previous run, so every publication failure is logged (RH-173).
+    publish_secure_text(&app.data_dir.join("server.port"), &port.to_string());
+    publish_secure_text(&app.data_dir.join("server.token"), &app.token);
     let (tray, min_tray) = app
         .load_state_view()
         .ok()
@@ -54,7 +72,7 @@ pub async fn bind_loopback(
             (i32::from(t), i32::from(m))
         })
         .unwrap_or((0, 0));
-    let _ = secure_text_write(
+    publish_secure_text(
         &app.data_dir.join("native-host-flags"),
         &format!("{tray} {min_tray}\n"),
     );

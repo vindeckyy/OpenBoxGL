@@ -44,12 +44,58 @@ fn valid_id(raw: &str) -> String {
     }
 }
 
+/// Expand Windows `%NAME%` environment placeholders in a registry value.
+///
+/// The GOG/EA/Ubisoft install paths are `REG_EXPAND_SZ`, so the registry holds
+/// `%ProgramFiles%\EA Games` rather than the real path. `os.path.expandvars`
+/// does this for `pkg/parity/parity_storefront_windows.py`; without it every
+/// such entry failed `is_absolute() && is_dir()` and was dropped silently. An
+/// unknown placeholder is left alone, matching `expandvars`.
+fn expand_env_vars(raw: &str) -> String {
+    expand_env_vars_with(raw, |name| std::env::var(name).ok())
+}
+
+/// `expand_env_vars` with the environment lookup injected, so the placeholder
+/// rules can be tested without mutating the process environment.
+fn expand_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        match lookup(name) {
+            Some(value) if !name.is_empty() => out.push_str(&value),
+            _ => {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Expand `%NAME%` placeholders and a leading `~` in a registry path.
+fn expand_registry_path(raw: &str) -> PathBuf {
+    expand_user(Path::new(&expand_env_vars(raw)))
+}
+
 fn valid_dir(raw: &str) -> Option<PathBuf> {
     let text = raw.trim().trim_matches('"');
     if text.is_empty() {
         return None;
     }
-    let path = expand_user(Path::new(text));
+    let path = expand_registry_path(text);
     if path.is_absolute() && path.is_dir() {
         Some(path)
     } else {
@@ -142,7 +188,7 @@ pub fn import_gog(errors: &mut Vec<String>) -> Vec<Value> {
             }
             let install_dir = values.get("path").and_then(|v| valid_dir(v)).or_else(|| {
                 values.get("exe").and_then(|v| {
-                    let p = expand_user(Path::new(v.trim().trim_matches('"')));
+                    let p = expand_registry_path(v.trim().trim_matches('"'));
                     if p.is_absolute() && p.is_file() {
                         p.parent().map(Path::to_path_buf)
                     } else {
@@ -333,8 +379,9 @@ pub fn import_ea(errors: &mut Vec<String>) -> Vec<Value> {
                 .or_else(|| values.get("Path"))
             {
                 // Registry values are quoted often enough that the quotes reached
-                // `Path`; a relative value is not a usable root at all.
-                let candidate = PathBuf::from(dir.trim().trim_matches('"'));
+                // `Path`; a relative value is not a usable root at all. The value
+                // is `REG_EXPAND_SZ`, so `%ProgramFiles%` must be expanded first.
+                let candidate = PathBuf::from(expand_env_vars(dir.trim().trim_matches('"')));
                 if candidate.is_absolute() {
                     roots.push(candidate);
                 }
@@ -374,6 +421,13 @@ pub fn import_ea(errors: &mut Vec<String>) -> Vec<Value> {
                 continue;
             }
             let game_id = content_ids[0].clone();
+            // A drive root has no `file_name`, so fall back to the content id
+            // instead of shipping an unnamed game (PP-243).
+            let game_name = if game_name.is_empty() {
+                format!("EA {game_id}")
+            } else {
+                game_name
+            };
             if !seen.insert(game_id.clone()) {
                 continue;
             }
@@ -434,6 +488,32 @@ pub fn import_ubisoft(errors: &mut Vec<String>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_placeholders_are_expanded_like_expandvars() {
+        // PP-196: the store paths are `REG_EXPAND_SZ`, so a `%VAR%` placeholder
+        // made the whole entry fail `is_absolute() && is_dir()`.
+        let lookup = |name: &str| match name {
+            "ProgramFiles" => Some(r"C:\Program Files".to_owned()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars_with(r"%ProgramFiles%\EA Games", lookup),
+            r"C:\Program Files\EA Games"
+        );
+        // A set-but-empty variable expands to nothing, like `os.environ`.
+        assert_eq!(expand_env_vars_with("a%EMPTY%b", lookup), "ab");
+        // Unknown placeholders survive verbatim.
+        assert_eq!(
+            expand_env_vars_with(r"%ProgramFilesX86%\EA Games", lookup),
+            r"%ProgramFilesX86%\EA Games"
+        );
+        // A lone or empty `%` pair is not a placeholder.
+        assert_eq!(expand_env_vars_with("/games/100%", lookup), "/games/100%");
+        assert_eq!(expand_env_vars_with("a%%b", lookup), "a%%b");
+        assert_eq!(expand_env_vars_with("", lookup), "");
+    }
 
     #[test]
     fn a_play_task_path_stays_relative_to_the_install_dir() {

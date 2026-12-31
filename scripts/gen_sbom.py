@@ -3,12 +3,13 @@
 
 The AppImage bundles a full Python stdlib plus the OpenBox runtime modules.
 This script inventories the runtime modules from runtime_modules.txt, the
-bundled data files, and (optionally) the contents of a built AppDir, so a
-release can answer "what is inside this artifact" with zero new runtime
-dependencies.
+bundled data files, and (optionally) the contents of a built AppDir or a macOS
+``OpenBox.app``, so a release can answer "what is inside this artifact" with
+zero new runtime dependencies.
 
 Usage:
   python3 scripts/gen_sbom.py --version 1.16.0 --appdir build/OpenBox.AppDir --out sbom.json
+  python3 scripts/gen_sbom.py --version 1.16.0 --appdir build/macos/OpenBox.app --out sbom.json
 """
 
 import argparse
@@ -83,6 +84,12 @@ def cargo_lock_components():
 
 
 def artifact_components(appdir, version):
+    """Inventory a built artifact tree: an AppDir, or a macOS ``OpenBox.app``.
+
+    Pass the bundle itself rather than ``Contents/Resources/openbox`` for a
+    macOS build: the Mach-O binaries live in ``Contents/MacOS``, and an
+    inventory that starts below the bundle root silently omits them.
+    """
     root = Path(appdir).expanduser()
     if not root.is_dir():
         raise ValueError(f"AppDir does not exist: {root}")
@@ -226,7 +233,10 @@ def main():
     parser.add_argument("--version", default=DEFAULT_VERSION)
     parser.add_argument("--out", default=None)
     parser.add_argument("--no-stdlib", action="store_true")
-    parser.add_argument("--appdir", type=Path, help="include every file and symlink from a built AppDir")
+    parser.add_argument(
+        "--appdir", type=Path,
+        help="include every file and symlink from a built AppDir or a macOS OpenBox.app",
+    )
     args = parser.parse_args()
     out_path = args.pos_out or args.out or "sbom.json"
     out_file = Path(out_path)

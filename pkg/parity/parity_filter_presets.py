@@ -311,13 +311,22 @@ def _matches_text_fields(game, rules):
     return True
 
 
+def _notes_text(game):
+    """Joined note text; one implementation with `parity_query._notes_text`."""
+    # Lazy: `parity_query` imports this module, so a module-level import would
+    # be circular.
+    from pkg.parity.parity_query import _notes_text as query_notes_text
+
+    return query_notes_text(game)
+
+
 def _matches_query(game, rules):
     query = str(rules.get("query", "")).strip().casefold()
     if query:
         haystack = " ".join(
-            str(game.get(field, "")) for field in (
-                "name", "sort_title", "platform", "genre", "developer", "publisher", "series", "notes",
-            )
+            [str(game.get(field, "")) for field in (
+                "name", "sort_title", "platform", "genre", "developer", "publisher", "series",
+            )] + [_notes_text(game)]
         ).casefold()
         if query in haystack:
             return True
@@ -450,8 +459,13 @@ def explorer_facets(games, field, limit=40):
 # Visual chip builder for Smart Collections (1.7.2)
 # ---------------------------------------------------------------------------
 
+# One label per `PRESET_RULE_KEYS` entry: a rule the chip builder cannot label is
+# invisible in the Smart Collection editor, and `chips_to_rules` rejects it, so
+# saving silently dropped `platform_category`, `source`,
+# `achievements_source`, `region` and `exclude` (PP-257).
 CHIP_LABELS = {
     "platform": "Platform",
+    "platform_category": "Category",
     "genre": "Genre",
     "view": "View",
     "esrb": "ESRB",
@@ -465,10 +479,41 @@ CHIP_LABELS = {
     "has_achievements": "Has achievements",
     "has_missing_media": "Missing media",
     "has_highscores": "Has high scores",
+    "source": "Source",
+    "achievements_source": "Achievements source",
+    "region": "Region",
     "vertical": "Vertical",
     "requires_chd": "Requires CHD",
     "query": "Search",
+    "exclude": "Excluding",
 }
+BOOL_RULE_FIELDS = (
+    "favorite", "hidden", "has_saves", "has_achievements", "has_missing_media",
+    "has_highscores", "vertical", "requires_chd",
+)
+INSTALLED_RULE_VALUES = {"installed", "uninstalled", "all"}
+
+
+def _chip_display(value):
+    """Human text for a rule value, including the operator/exclusion shapes."""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        operator = str(value.get("op") or "").strip()
+        if operator in TEXT_OPERATORS:
+            values = value.get("values") if isinstance(value.get("values"), list) else []
+            joined = ", ".join(str(item) for item in values if str(item or "").strip())
+            if not joined:
+                return ""
+            # `dict.__str__` used to leak `{'op': 'contains_any', ...}` raw JSON
+            # into the chip (PP-257).
+            return f"not any of: {joined}" if operator == "not_contains_any" else f"any of: {joined}"
+        return ", ".join(sorted(str(key) for key in value))
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    return str(value)
 
 
 def rules_to_chips(rules):
@@ -482,13 +527,25 @@ def rules_to_chips(rules):
     for key, value in rules.items():
         if key not in CHIP_LABELS:
             continue
-        label = CHIP_LABELS[key]
-        if isinstance(value, bool):
-            display = "Yes" if value else "No"
-        else:
-            display = str(value)
-        chips.append({"key": key, "label": label, "value": value, "display": display})
+        chips.append({
+            "key": key,
+            "label": CHIP_LABELS[key],
+            "value": value,
+            "display": _chip_display(value),
+        })
     return chips
+
+
+def _chip_bool(value):
+    """Boolean meaning of a chip value: `bool("false")` is `True` (PP-257)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().casefold()
+    return text in {"1", "true", "yes", "on"}
 
 
 def chips_to_rules(chips):
@@ -506,12 +563,22 @@ def chips_to_rules(chips):
         if not key or key not in CHIP_LABELS:
             continue
         value = chip.get("value")
-        if key in ("favorite", "hidden", "has_saves", "has_achievements", "has_missing_media", "has_highscores", "vertical", "requires_chd"):
-            rules[key] = bool(value)
+        if key in BOOL_RULE_FIELDS:
+            rules[key] = _chip_bool(value)
         elif key == "installed":
-            rules[key] = str(value).strip() if value else "all"
+            text = "" if value is None else str(value).strip().casefold()
+            # Anything outside the three known states means "no filter"; a
+            # truthy/garbage value silently became an impossible rule.
+            rules[key] = text if text in INSTALLED_RULE_VALUES else "all"
+        elif isinstance(value, list):
+            items = [str(item).strip() for item in value if str(item or "").strip()]
+            if items:
+                rules[key] = items
+        elif isinstance(value, dict) and str(value.get("op") or "").strip() in TEXT_OPERATORS:
+            rules[key] = value
         else:
-            text = str(value).strip()
+            # `None` rendered as the literal text "None" before (PP-257).
+            text = "" if value is None else str(value).strip()
             if text and text != "all":
                 rules[key] = text
     return rules

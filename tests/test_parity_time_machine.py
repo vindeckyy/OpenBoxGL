@@ -104,6 +104,28 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(1, result["summary"]["removed"])
         self.assertEqual(1, result["summary"]["changed"])
 
+    def test_changed_rows_carry_the_record_so_the_panel_can_name_them(self):
+        """FE-143: rows in `changed` were `{sync_key, fields}` only.
+
+        Every other row carried the record it described, so the Compare panel
+        printed a game name for added/removed and the raw "game:<id>" sync key
+        for changed. The Rust path had the same gap.
+        """
+        state = self._state_with_events()
+        before = [_game("Quake", "g1")]
+        _record(state, [], before, 10)
+        after = [dict(before[0], genre="FPS")]
+        _record(state, before, after, 20)
+
+        result = tm.compare(state, _ts(15), _ts(25))
+        self.assertEqual(1, len(result["changed"]))
+        row = result["changed"][0]
+        self.assertEqual(stable_sync_key(before[0]), row["sync_key"])
+        self.assertEqual("Quake", row["name"])
+        self.assertEqual("Quake", row["record"]["name"])
+        self.assertEqual("FPS", row["record"]["genre"])
+        self.assertEqual({"from": None, "to": "FPS"}, row["fields"]["genre"])
+
     def test_identical_dates_report_nothing(self):
         state = self._state_with_events()
         games = [_game("Quake", "g1")]
@@ -709,6 +731,25 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(view["count"], 1)
         early = tm.materialize_as_of(state, _ts(3))
         self.assertTrue(early["truncated"])
+
+    def test_compact_prunes_reverts_for_dropped_events(self):
+        """RC-42: dropped events left their `journal_reverts` rows behind."""
+        state = self._journal(count=4, start=0, step_days=100)
+        meta = state["library_sync"]
+        now = EPOCH + timedelta(days=10_000)
+        ordered = sorted(
+            meta["events"].items(), key=lambda item: item[1]["created_at"]
+        )
+        old_id = ordered[0][0]
+        live_id = ordered[-1][0]
+        self.assertNotEqual(old_id, live_id)
+        meta["journal_reverts"] = {old_id: {"fields": ["name"]}, live_id: {"fields": ["genre"]}}
+
+        report = tm.compact_journal(state, now=now)
+        self.assertGreaterEqual(report["dropped"], 1)
+        reverts = state["library_sync"]["journal_reverts"]
+        self.assertNotIn(old_id, reverts)
+        self.assertIn(live_id, reverts)
 
     def test_compact_preserves_ancestry_when_sync_enabled(self):
         state = self._journal(count=4, start=0, step_days=100)

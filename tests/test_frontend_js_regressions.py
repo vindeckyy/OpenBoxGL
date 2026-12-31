@@ -303,7 +303,10 @@ def test_fe29_constellation_never_divides_by_zero():
     src = _src("constellation.js")
     start = _between(src, "function startSim() {", "const repel = k * k;")
     assert "!data?.nodes?.length" in start, "an empty graph must not reach the physics step"
-    assert "Math.max(1, Number(canvas.width) * Number(canvas.height) || 0)" in start
+    # FE-125 moved the area to CSS pixels; the guard itself still has to hold, and
+    # the backing store is only the fallback before the first resize is measured.
+    assert "const area = Math.max(1, areaW * areaH);" in start
+    assert "cssW > 0 ? cssW : Number(canvas.width) || 0" in start
     assert "Math.max(1, Math.sqrt(" in start, "k is a divisor: it must never be 0"
     clamp = _between(src, "function clampStep(fx, fy) {", "let alpha")
     assert "!Number.isFinite(len)" in clamp, "a NaN force must not poison node coordinates"
@@ -872,6 +875,406 @@ def test_pp212_moment_resume_ignores_rolling_staleness_and_hardcore():
     assert "hardcore_restricted" in shelf_body, (
         "isBookmarkSnapshotLoadable must not offer a button that 409s"
     )
+
+
+# ── FE-121..FE-140 (frontend P3 batch 1) ────────────────────────────────────
+
+def test_fe121_whats_new_title_uses_i18n_interpolation():
+    src = _src("whatsnew.js")
+    body = _function_body(src, "function titleText()")
+    assert "t('whats_new.title', { version:" in body, (
+        "the title must interpolate through t(), not a hand-rolled .replace"
+    )
+    assert ".replace('{version}'" not in src
+    english = json.loads((ROOT / "locales" / "en.json").read_text(encoding="utf-8"))
+    assert "{version}" in english["whats_new"]["title"]
+    for locale in ("de", "es", "fr", "pt"):
+        data = json.loads((ROOT / "locales" / f"{locale}.json").read_text(encoding="utf-8"))
+        assert "{version}" in data["whats_new"]["title"], f"{locale} lost the placeholder"
+
+
+def test_fe122_whats_new_heading_keeps_its_id():
+    src = _src("whatsnew.js")
+    body = _function_body(src, "function render()")
+    assert '<h2 id="whatsNewDialogTitle">' in body, (
+        "render() rewrites the heading, so it must re-create the aria-labelledby target"
+    )
+    dialogs = _src("dialogs.js")
+    wire = _function_body(dialogs, "function wireDialogFocus(dialog)")
+    assert 'heading.id = `${dialog.id}Title`' in wire, (
+        "the shared wiring names `<dialog id>Title`; render() has to match it"
+    )
+
+
+def _relative_luminance(hex_value):
+    raw = hex_value.lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(char * 2 for char in raw)
+    channels = []
+    for index in (0, 2, 4):
+        scaled = int(raw[index:index + 2], 16) / 255
+        channels.append(scaled / 12.92 if scaled <= 0.03928 else ((scaled + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast(a, b):
+    la, lb = _relative_luminance(a), _relative_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def test_fe123_danger_text_token_is_aa_on_every_surface():
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    root = re.search(r":root\s*\{([^}]*)\}", css, re.S).group(1)
+    tokens = {name: value.strip() for name, value in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", root)}
+    # `--danger` is a fill: it is only ever measured against `--on-danger`.
+    assert _contrast(tokens["on-danger"], tokens["danger"]) >= 4.5
+    for surface in ("bg", "surface-card", "surface-field"):
+        assert _contrast(tokens["danger-fg"], tokens[surface]) >= 4.5, (
+            f"--danger-fg on --{surface} is {_contrast(tokens['danger-fg'], tokens[surface]):.2f}:1"
+        )
+    # Danger *text* rules read the text token; `--danger` itself stays a fill.
+    for selector, rule in re.findall(r"(\.\w[\w .-]*)\s*\{([^}]*)\}", css):
+        if "color:var(--danger)" in rule.replace(" ", ""):
+            raise AssertionError(f"{selector.strip()} paints --danger as text")
+    assert ".danger-button { color:var(--danger-fg);" in css
+    for path in sorted((ROOT / "themes").glob("*.css")):
+        theme = path.read_text(encoding="utf-8")
+        assert "--danger-fg:" in theme, f"{path.name} must redeclare --danger-fg"
+
+
+def test_fe124_pointer_drag_cannot_burst_past_the_deadzone():
+    src = _src("pointer_nav.js")
+    assert "const DRAG_DEADZONE = 10;" in src
+    assert "const MAX_DRAG_STEPS_PER_MOVE = 1;" in src
+    assert "const dragStepSize = Math.max(DRAG_DEADZONE / 2, 12 / scale);" in src, (
+        "a step smaller than half the deadzone fires a burst just for crossing it"
+    )
+    move = _between(src, "const onPointerMove = event => {", "const endDrag = event => {")
+    assert "drag.startX += Math.sign(dx) * DRAG_DEADZONE;" in move, (
+        "the deadzone is a threshold: its travel must not become steps"
+    )
+    assert "Math.min(MAX_DRAG_STEPS_PER_MOVE," in move, "one pointermove, one slot"
+
+
+def test_fe125_constellation_area_is_css_pixels():
+    src = _src("constellation.js")
+    body = _between(src, "let alpha = 1.0;", "const repel = k * k;")
+    assert "cssW > 0 ? cssW : Number(canvas.width) || 0" in body
+    assert "cssH > 0 ? cssH : Number(canvas.height) || 0" in body
+    assert "Number(canvas.width) * Number(canvas.height)" not in src, (
+        "device pixels make the k² repulsion dpr² too strong on HiDPI"
+    )
+
+
+def test_fe126_party_locale_deck_and_gamepad_state():
+    src = _src("party.js")
+    # A language switch relabels; it no longer rebuilds the wheel (which reset the
+    # rotation and put "Spin" back while `spun` said the round was settled).
+    handler = _between(src, "document.addEventListener('localechange'", "});")
+    assert "renderWheelLabels()" in handler and "renderWheel();" not in handler
+    assert "syncPrimary()" in handler
+    assert "function primaryLabel() {" in src
+    assert "if (spun) return t('party.launch');" in src
+    setup = _func_body(src, "function renderSetup()")
+    assert "clearDeckSelection()" in setup
+    assert "$('partyDeleteDeck')) $('partyDeleteDeck').hidden = true;" in setup, (
+        "clearing the deck selection has to hide its Delete button"
+    )
+    gamepad = _func_body(src, "function partyGamepad(edge)")
+    assert "stepMinutes(edge('down') ? 1 : -1);" in gamepad, (
+        "a controller-only setup must be able to change the session length"
+    )
+
+
+def test_fe127_bigbox_resets_the_ra_filter_and_restores_mood_after_closing():
+    src = _src("bigbox.js")
+    open_body = _function_body(src, "function openBigBox()")
+    assert "AppState.bigBoxRaFilter = 'all';" in open_body, (
+        "a remembered RA filter hid games (or emptied Big Box into the setup wizard)"
+    )
+    close_body = _function_body(src, "async function closeBigBox()")
+    hidden = close_body.index("$('bigBox').hidden = true;")
+    mood = close_body.index("applyMoodForGame(game).catch(() => {});")
+    assert hidden < mood, (
+        "applyMoodForGame() reads #bigBox.hidden; restoring the desktop mood first "
+        "took the Big Box branch"
+    )
+
+
+def test_fe128_model_drag_guards_and_idle_gamepad_loop():
+    src = _src("model3d.js")
+    down = _between(src, "model.addEventListener('pointerdown'", "});")
+    assert "if (event.button !== 0) return;" in down, "a right-click must not rotate the model"
+    assert "try { model.setPointerCapture?.(event.pointerId); } catch" in down
+    assert "drag = { id: event.pointerId," in down
+    release = _between(src, "const release = () => {", "};")
+    assert "try { model.releasePointerCapture?.(pointerId); } catch" in release
+    surface = _between(src, "registerGamepadSurface({", "});")
+    assert "wantsLoop: false" in surface, (
+        "the tick returns without a pad, so wanting frames spun a 60 fps rAF loop for nothing"
+    )
+
+
+def test_fe129_arcade_room_motion_pointer_and_zone_duplicates():
+    src = _src("arcaderoom.js")
+    bind = _between(src, "const mq = reducedMotionQuery();", "if (typeof ResizeObserver")
+    assert "if (typeof mq.addEventListener === 'function') mq.addEventListener('change', this._onMotionChange);" in bind
+    assert "else mq.addListener?.(this._onMotionChange);" in bind, (
+        "addListener is the deprecated alias, not a second registration"
+    )
+    assert "mq.addEventListener?.('change', this._onMotionChange);\n        mq.addListener?.(" not in src
+    down = _between(src, "\n  handlePointerDown(event) {", "\n  handlePointerUp(event) {")
+    assert "if (event.button !== 0) return;" in down, "a right-click is not a tap"
+    draw = _between(src, "const zoneOffsets = [0];", "if (this.museum) {")
+    assert "if (drawnZones.has(index)) continue;" in draw, (
+        "fewer than three zones wrapped onto themselves and drew duplicates"
+    )
+    assert "zoneOffsets.push(-step, step);" in draw
+
+
+def test_fe130_battery_falls_back_when_get_battery_rejects():
+    src = _src("battery.js")
+    body = _function_body(src, "export async function readBattery(")
+    reject_branch = _between(body, "if (typeof navigator !== 'undefined' && typeof navigator.getBattery", "if (!result.present)")
+    assert "catch { /* fall through to the native bridge */ }" in reject_branch, (
+        "a rejecting getBattery() used to skip /api/native/battery entirely"
+    )
+    assert "await api('/api/native/battery')" in body
+    assert "if (!result.present)" in body
+
+
+def test_fe131_default_theme_does_not_fetch_the_page_as_css():
+    src = _src("settings.js")
+    body = _function_body(src, "async function loadTheme(")
+    assert "if (href) link.href = href;\n        else link.removeAttribute('href');" in body or (
+        "if (href) link.href = href;" in body and "else link.removeAttribute('href');" in body
+    ), "an empty href resolves to the document URL and fetches / as CSS"
+    assert "link.href = '';" not in body
+    assert "const currentHref = link.getAttribute('href') || '';" in body
+    assert "if (currentHref && motionMs('--dur-base') > 1) {" in body
+
+
+def test_fe132_keyboard_capture_is_disarmed_when_settings_close():
+    src = _src("settings.js")
+    assert "function resetKeyboardCapture() {" in src
+    reset = _function_body(src, "function resetKeyboardCapture()")
+    assert "keyboardCaptureAction = '';" in reset
+    handler = _between(src, "document.addEventListener('keydown', event => {\n      if (!keyboardCaptureAction) return;", "}, true);")
+    assert "resetKeyboardCapture();" in handler
+    close = _between(src, "$('settingsDialog').addEventListener('close', stopControllerBench);", "\n    $('scanWatched')")
+    assert "resetKeyboardCapture" in close, (
+        "closing Settings must disarm the capture listener"
+    )
+
+
+def test_fe133_diagnostic_copy_unwraps_the_report_string():
+    src = _src("settings.js")
+    body = _between(src, "$('copyDiagnosticLog').onclick", "$('syncCloud').onclick")
+    assert "JSON.parse(report)" in body, (
+        "`report` is already-serialised JSON; stringifying the envelope escaped it twice"
+    )
+    assert "const text = JSON.stringify(preview, null, 2);" not in body
+    assert "typeof report === 'string' ? report : JSON.stringify({ ...preview, report }, null, 2)" in body
+    handler = (ROOT / "handlers" / "health.py").read_text(encoding="utf-8")
+    assert 'self.send_json(200, {"report": json.dumps(preview, indent=2)})' in handler
+
+
+def test_fe134_play_queue_and_notification_actions_report_failures():
+    src = _src("settings.js")
+    queue = _between(src, "document.querySelectorAll('[data-queue-remove]').forEach", "} else if (mode === 'tags') {")
+    assert "try {" in queue and "catch (error) { notify(error.message); }" in queue
+    notifications = _between(src, "// FE-134: both buttons awaited a POST", "} else {")
+    assert notifications.count("catch (error) { notify(error.message); }") >= 2, (
+        "mark-read and clear both need a catch"
+    )
+
+
+def test_fe135_artwork_chooser_keeps_the_fallback_kind_and_vets_thumbs():
+    src = _src("metadata.js")
+    chooser = _function_body(src, "async function openArtworkChooser(")
+    assert 'data-kind="${escapeHtml(item.kind || item.type || \'other\')}"' in chooser, (
+        "a candidate that only carries `type` must still apply its kind"
+    )
+    assert 'data-kind="${escapeHtml(item.kind || \'\')}"' not in chooser
+    assert 'const kind = item.kind || item.type || \'other\';' in chooser
+    helper = _function_body(src, "function thumbUrl(item)")
+    assert "HTTP_URL_RE.test(thumb)" in helper, "the thumbnail is an img src: http(s) only"
+    assert 'src="${escapeHtml(thumbUrl(item))}"' in chooser
+
+
+def test_fe136_boolean_enum_collects_from_the_select():
+    src = _src("plugin_form.js")
+    body = _function_body(src, "export function collectPluginSettings(container)")
+    assert "String(input.tagName || '').toUpperCase() === 'SELECT'" in body
+    assert "String(input.value).toLowerCase() === 'true' : Boolean(input.checked)" in body, (
+        "`.checked` on a <select> is undefined, so the setting was never saved"
+    )
+    render = _function_body(src, "export function pluginSettingsFields(")
+    assert "if (field.enum) {" in render, "the enum branch renders a select before the boolean branch"
+
+
+def test_fe137_picker_escapes_opens_and_drops_stale_picks():
+    src = _src("picker.js")
+    assert "import { openDialog, closeDialog } from './dialogs.js';" in src
+    assert "if (!dialog.open) openDialog(dialog);" in src
+    assert "$('pickerDialog').showModal()" not in src
+    assert ".close();" not in src.replace("closeDialog", ""), "raw close() skips the exit animation"
+    assert "let pickSeq = 0;" in src
+    pick = _function_body(src, "async function doPick(surprise = false)")
+    assert "const request = ++pickSeq;" in pick
+    assert pick.count("if (request !== pickSeq) return;") == 2
+    card = _function_body(src, "function showPick(pick)")
+    for key in ("picker.launch", "picker.again", "picker.details"):
+        assert "escapeHtml(t('%s'))" % key in card, f"{key} reached innerHTML unescaped"
+
+
+def test_fe138_labels_dialogs_and_help_tabs():
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    # No <label> may wrap more than one labelable control.
+    assert '<label class="field wide path-field' not in html
+    assert html.count('class="field-label" for="pathField-') >= 27
+    assert '<div class="field wide settings-field settings-panel" data-settings-panel="bigbox" data-setting="hide platforms categories playlists big box">' in html
+    for field_id in ("bigBoxHiddenPlatforms", "bigBoxHiddenCategories", "bigBoxHiddenPlaylists"):
+        assert 'aria-labelledby="bigBoxHiddenLabel"' in html
+        assert f'for="{field_id}"' in html
+    assert '<dialog id="netplayDialog" class="netplay-dialog"' in html
+    assert '<div class="netplay-body">' in html
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    assert ".netplay-body { padding:var(--space-md); max-height:calc(90vh - 8rem); overflow:auto;" in css
+    assert '<canvas id="constellationCanvas" class="constellation-surface"' in html
+    assert ".constellation-surface { display:block; width:100%; height:100%; border:0;" in css
+    help = _src("help.js")
+    tabs = _function_body(help, "function renderHelpTabs()")
+    assert 'tabindex="${active ? \'0\' : \'-1\'}"' in tabs, (
+        "WAI-ARIA tabs need a roving tabindex, not one stop per tab"
+    )
+
+
+def test_fe139_custom_fields_are_dirty_and_prompts_are_translated():
+    src = _src("dialogs.js")
+    snap = _function_body(src, "function snapshotGameForm()")
+    assert "form.querySelectorAll('[data-custom-field]')" in snap, (
+        "FormData skips nameless controls, so custom fields never dirtied the form"
+    )
+    assert "`custom:${input.dataset.customField}=${input.value}`" in snap
+    english = json.loads((ROOT / "locales" / "en.json").read_text(encoding="utf-8"))
+    for key in ("a11y.close_dialog", "a11y.ok", "a11y.choose", "a11y.value", "a11y.choice",
+                "a11y.target", "a11y.consequence", "a11y.retained", "a11y.recovery",
+                "details.back", "netplay.loading", "netplay.unavailable", "netplay.room",
+                "netplay.players", "netplay.players_one", "netplay.empty", "netplay.copy"):
+        node = english
+        for part in key.split("."):
+            node = node[part]
+        assert isinstance(node, str) and node
+    for snippet in ("aria-label=\"Close dialog\"", ">Value<", ">Choice<", ">Choose<"):
+        assert snippet not in src, f"hardcoded {snippet} in dialogs.js"
+    details = _src("details.js")
+    assert "back.textContent = t('details.back');" in details
+    netplay = _src("netplay.js")
+    assert "'Netplay room'" not in netplay and "'Online play is unavailable.'" not in netplay
+
+
+def test_fe140_netplay_brackets_ipv6_and_tickets_requests():
+    src = _src("netplay.js")
+    body = _function_body(src, "function address(row)")
+    assert "host.includes(':') && !host.startsWith('[')" in body, (
+        "an IPv6 literal needs brackets or host:port is ambiguous"
+    )
+    assert "`${bracketed}:${row.port}`" in body
+    assert "let lobbySeq = 0;" in src
+    open_body = _function_body(src, "async function openNetplay()")
+    assert "const request = ++lobbySeq;" in open_body
+    assert open_body.count("if (request !== lobbySeq) return;") == 2
+
+# --- FE-141 through FE-145 (frontend P3 batch 2) ---------------------------------
+
+
+def test_fe141_one_eslint_config_scoped_to_the_worker_script():
+    """FE-141: static/eslint.config.mjs was an unreferenced copy that drifted.
+
+    Nothing used it (check_frontend.py and CI both point at
+    scripts/eslint.config.mjs), it imported globals through a node_modules path
+    instead of the package specifier, and it linted the classic search worker as
+    an ES module. openbox-dom.d.ts was outside the tsc program entirely.
+    """
+    assert not (STATIC / "eslint.config.mjs").exists(), (
+        "the orphaned duplicate must not come back: scripts/eslint.config.mjs is the config"
+    )
+    config = (ROOT / "scripts" / "eslint.config.mjs").read_text(encoding="utf-8")
+    assert "from 'globals'" in config, "import the package specifier, not a node_modules path"
+    assert "from '../scripts/node_modules" not in config, (
+        "the config must resolve globals as a package, not through a relative node_modules path"
+    )
+    assert "'no-unsanitized/method'" not in config, (
+        "the plugin is not a dependency, so the rule entry documented a check that never ran"
+    )
+    assert "sourceType: 'script'" in config and "globals.worker" in config, (
+        "worker.search.js is a classic worker, not a module"
+    )
+    tsconfig = json.loads((ROOT / "scripts" / "tsconfig.json").read_text(encoding="utf-8"))
+    assert "../static/openbox-dom.d.ts" in tsconfig["include"], (
+        "the DOM shim only applies if tsc loads it"
+    )
+
+
+def test_fe142_timeline_closes_the_history_dialog_before_selecting():
+    """FE-142: the selection happened behind the still-open History modal."""
+    src = _src("timeline.js")
+    body = _function_body(src, "function renderTimelineTab(")
+    binding = body[body.index(".timeline-entry"):]
+    assert "el.closest('dialog')" in binding, "close whichever dialog hosts the timeline"
+    assert binding.index("dialog.close()") < binding.index("app:show-game"), (
+        "the dialog must close before the game is selected"
+    )
+    assert "if (!gameId) return;" in binding
+
+
+def test_fe143_compare_rows_prefer_the_record_name():
+    """FE-143: a changed row showed the raw sync key instead of a game name."""
+    body = _function_body(_src("timemachine.js"), "function compareRowName(")
+    assert body.index("entry.record?.name") < body.index("entry.name") < body.index("entry.sync_key"), (
+        "the record name wins; the sync key is only a last resort"
+    )
+
+
+def test_fe144_household_export_revokes_the_blob_url_lazily():
+    """FE-144: a synchronous revoke aborted the download in WebKitGTK."""
+    body = _function_body(_src("household.js"), "function exportRecords(")
+    assert "setTimeout(() => URL.revokeObjectURL(url), 1000)" in body
+    assert "\n  URL.revokeObjectURL(url);" not in body, (
+        "revoking in the same task as link.click() cancels the download in WebKitGTK"
+    )
+
+
+def test_fe145_library_counts_use_the_translated_keys():
+    """FE-145: "${n} game${n === 1 ? '' : 's'}" stayed English in every locale."""
+    src = _src("library.js")
+    assert "game${" not in src, "no hand-rolled English plural may survive in library.js"
+    assert "t('library.games_count', { count: visible.length })" in src
+    assert "t('library.games_in_view', { count: items.length })" in src
+    assert "t('library.games_in_platform_view', { count })" in src
+
+    locales = {}
+    for locale in ("en", "de", "es", "fr", "pt"):
+        locales[locale] = json.loads(
+            (ROOT / "locales" / f"{locale}.json").read_text(encoding="utf-8")
+        )["library"]
+    needed = (
+        "games_count",
+        "games_count_one",
+        "bulk_selected",
+        "bulk_shown",
+        "local_library_meta",
+        "games_in_view",
+        "games_in_view_one",
+        "games_in_platform_view",
+        "games_in_platform_view_one",
+        "platform_delete_message",
+        "platform_delete_message_one",
+    )
+    for key in needed:
+        missing = [locale for locale, strings in locales.items() if key not in strings]
+        assert not missing, f"library.{key} missing from {missing}"
 
 
 if __name__ == "__main__":

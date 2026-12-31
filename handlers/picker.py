@@ -11,6 +11,12 @@ VALID_MOODS = {"any", "action", "chill", "story", "retro", "party"}
 VALID_FAMILIARITIES = {"any", "new", "favorite"}
 VALID_SCOPES = {"all", "platform", "playlist"}
 
+# Largest accepted dna_boost, mirroring MAX_DNA_BOOST in
+# crates/openbox-http/src/handlers/picker.rs. The boost multiplies every pick's
+# score, so an enormous-but-finite value overflowed to ``inf`` and the response
+# carried non-standard bare ``Infinity`` tokens (RH-179).
+MAX_DNA_BOOST = 100.0
+
 class PickerHandlers:
     @route("POST", "/api/v2/library/pick")
     def _api_post_api_v2_library_pick(self, payload):
@@ -70,8 +76,8 @@ class PickerHandlers:
                 raise BadRequest("dna_boost must be a number") from error
             # Reject inf/nan: an infinite boost serialized the pick scores as
             # bare ``Infinity`` tokens, which are not valid JSON for clients.
-            if not math.isfinite(dna_boost) or dna_boost < 0:
-                raise BadRequest("dna_boost must be a finite number >= 0")
+            if not math.isfinite(dna_boost) or not 0 <= dna_boost <= MAX_DNA_BOOST:
+                raise BadRequest("dna_boost must be a finite number between 0 and 100")
 
         state = load_state_readonly()
         # Pass raw game dicts to pick_games (it does safe .get() with
@@ -135,8 +141,12 @@ def _apply_dna_boost(picks, games, seed_query, dna_boost, state):
         pick = dict(pick)
         dna_score = dna_scores.get(str(pick.get("game_id", "")), 0.0)
         if dna_score > 0:
-            pick["score"] = round(pick.get("score", 0) * (1.0 + dna_boost * dna_score / top), 2)
-            pick["dna_seed"] = True
+            boosted_score = round(pick.get("score", 0) * (1.0 + dna_boost * dna_score / top), 2)
+            # dna_boost is bounded, but never emit a non-finite score: it is not
+            # valid JSON and the Rust backend would serialize it as null (RH-179).
+            if math.isfinite(boosted_score):
+                pick["score"] = boosted_score
+                pick["dna_seed"] = True
         boosted.append(pick)
     boosted.sort(key=lambda item: (-item.get("score", 0), str(item.get("game_id", ""))))
     return boosted

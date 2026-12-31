@@ -170,30 +170,35 @@ function ensureA11yDialogHosts() {
   if (a11yHostsReady) return;
   a11yHostsReady = true;
   const wrap = document.createElement('div');
+  // FE-139: these hosts are the prompt/confirm surface every feature goes
+  // through, and their default labels were English no matter the locale. The
+  // placeholders below are replaced again per prompt; what is set here is the
+  // default a caller can leave alone.
+  const closeLabel = escapeHtml(t('a11y.close_dialog'));
   wrap.innerHTML = `
     <dialog id="a11yInputDialog" aria-modal="true" aria-labelledby="a11yInputTitle">
       <form id="a11yInputForm">
-        <div class="dialog-head"><h2 id="a11yInputTitle"></h2><button type="button" id="a11yInputClose" aria-label="Close dialog">×</button></div>
+        <div class="dialog-head"><h2 id="a11yInputTitle"></h2><button type="button" id="a11yInputClose" aria-label="${closeLabel}">×</button></div>
         <div class="form-grid" style="padding:var(--space-md)">
 
           <p class="wide description" id="a11yInputMessage" hidden></p>
-          <label class="field wide"><span id="a11yInputLabel">Value</span><input id="a11yInputField" autocomplete="off"></label>
+          <label class="field wide"><span id="a11yInputLabel">${escapeHtml(t('a11y.value'))}</span><input id="a11yInputField" autocomplete="off"></label>
         </div>
-        <div class="dialog-actions"><button type="button" id="a11yInputCancel">Cancel</button><button type="submit" class="primary" id="a11yInputOk">OK</button></div>
+        <div class="dialog-actions"><button type="button" id="a11yInputCancel">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="primary" id="a11yInputOk">${escapeHtml(t('a11y.ok'))}</button></div>
       </form>
     </dialog>
     <dialog id="a11yChoiceDialog" aria-modal="true" aria-labelledby="a11yChoiceTitle">
       <form id="a11yChoiceForm">
-        <div class="dialog-head"><h2 id="a11yChoiceTitle"></h2><button type="button" id="a11yChoiceClose" aria-label="Close dialog">×</button></div>
+        <div class="dialog-head"><h2 id="a11yChoiceTitle"></h2><button type="button" id="a11yChoiceClose" aria-label="${closeLabel}">×</button></div>
         <div class="form-grid" style="padding:var(--space-md)">
           <p class="wide description" id="a11yChoiceMessage" hidden></p>
-          <label class="field wide"><span id="a11yChoiceLabel">Choice</span><select id="a11yChoiceSelect"></select></label>
+          <label class="field wide"><span id="a11yChoiceLabel">${escapeHtml(t('a11y.choice'))}</span><select id="a11yChoiceSelect"></select></label>
         </div>
-        <div class="dialog-actions"><button type="button" id="a11yChoiceCancel">Cancel</button><button type="submit" class="primary" id="a11yChoiceOk">Choose</button></div>
+        <div class="dialog-actions"><button type="button" id="a11yChoiceCancel">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="primary" id="a11yChoiceOk">${escapeHtml(t('a11y.choose'))}</button></div>
       </form>
     </dialog>
     <dialog id="a11yConfirmDialog" aria-modal="true" aria-labelledby="a11yConfirmTitle">
-        <div class="dialog-head"><h2 id="a11yConfirmTitle"></h2><button type="button" id="a11yConfirmClose" aria-label="Close dialog">×</button></div>
+        <div class="dialog-head"><h2 id="a11yConfirmTitle"></h2><button type="button" id="a11yConfirmClose" aria-label="${closeLabel}">×</button></div>
         <div class="form-grid" style="padding:var(--space-md)">
           <p class="wide description" id="a11yConfirmMessage" hidden></p>
         <p class="wide description" id="a11yConfirmTarget" hidden></p>
@@ -201,7 +206,7 @@ function ensureA11yDialogHosts() {
         <p class="wide description" id="a11yConfirmRetained" hidden></p>
         <p class="wide description" id="a11yConfirmRecovery" hidden></p>
       </div>
-      <div class="dialog-actions"><button type="button" id="a11yConfirmCancel">Cancel</button><button type="button" class="primary" id="a11yConfirmOk">Confirm</button></div>
+      <div class="dialog-actions"><button type="button" id="a11yConfirmCancel">${escapeHtml(t('common.cancel'))}</button><button type="button" class="primary" id="a11yConfirmOk">${escapeHtml(t('common.confirm'))}</button></div>
     </dialog>`;
   document.body.appendChild(wrap);
   // G-D1: lazy hosts get the same focus-restoration wiring as static dialogs.
@@ -222,7 +227,7 @@ function settleDialog(dialog, resolve, value) {
   resolve(value);
 }
 
-function promptInput({ title = 'OpenBox', message = '', label = 'Value', defaultValue = '' } = {}) {
+function promptInput({ title = 'OpenBox', message = '', label = t('a11y.value'), defaultValue = '' } = {}) {
   ensureA11yDialogHosts();
   const dialog = $('a11yInputDialog');
   const field = $('a11yInputField');
@@ -247,7 +252,7 @@ function promptInput({ title = 'OpenBox', message = '', label = 'Value', default
   });
 }
 
-function promptChoice({ title = 'OpenBox', message = '', label = 'Choice', choices = [], defaultValue = '' } = {}) {
+function promptChoice({ title = 'OpenBox', message = '', label = t('a11y.choice'), choices = [], defaultValue = '' } = {}) {
   ensureA11yDialogHosts();
   const dialog = $('a11yChoiceDialog');
   const select = $('a11yChoiceSelect');
@@ -277,13 +282,13 @@ function promptChoice({ title = 'OpenBox', message = '', label = 'Choice', choic
 }
 
 function confirmAction({
-  title = 'Confirm',
+  title = t('common.confirm'),
   message = '',
   target = '',
   consequence = '',
   retained = '',
   recovery = '',
-  confirmLabel = 'Confirm',
+  confirmLabel = t('common.confirm'),
   destructive = false,
   focusTarget = '',
 } = {}) {
@@ -298,10 +303,10 @@ function confirmAction({
     } else el.hidden = true;
   };
   setLine('a11yConfirmMessage', '', message);
-  setLine('a11yConfirmTarget', 'Target', target);
-  setLine('a11yConfirmConsequence', 'Consequence', consequence);
-  setLine('a11yConfirmRetained', 'Retained', retained);
-  setLine('a11yConfirmRecovery', 'Recovery', recovery);
+  setLine('a11yConfirmTarget', t('a11y.target'), target);
+  setLine('a11yConfirmConsequence', t('a11y.consequence'), consequence);
+  setLine('a11yConfirmRetained', t('a11y.retained'), retained);
+  setLine('a11yConfirmRecovery', t('a11y.recovery'), recovery);
   const okBtn = $('a11yConfirmOk');
   okBtn.textContent = confirmLabel;
   // FE-101: `destructive` was accepted and then ignored, so a "Delete 12
@@ -469,7 +474,15 @@ function syncGameEntryType() {
 function snapshotGameForm() {
   const form = $('gameForm');
   if (!form) return '';
-  return [...new FormData(form).entries()].map(([key, value]) => `${key}=${value}`).join('&');
+  const fields = [...new FormData(form).entries()].map(([key, value]) => `${key}=${value}`);
+  // FE-139: custom fields are identified by `data-custom-field` -- the field name
+  // is user-defined, so there is no `name` attribute -- and FormData skips
+  // nameless controls. Editing one left the snapshot unchanged, so the unsaved
+  // prompt never fired and closing the editor threw the edit away silently.
+  form.querySelectorAll('[data-custom-field]').forEach(input => {
+    fields.push(`custom:${input.dataset.customField}=${input.value}`);
+  });
+  return fields.join('&');
 }
 function gameFormDirty() {
   return $('gameDialog')?.open && gameFormSnapshot !== snapshotGameForm();

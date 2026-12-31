@@ -783,6 +783,7 @@ pub fn refresh_trail_progress(
     credentials: &RaCredentials,
     game_ids: Option<&[String]>,
     cancel: Option<&AtomicBool>,
+    mut progress_cb: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Value {
     let ra_dir = data_dir.join("cache").join("retroachievements");
     let _ = fs::create_dir_all(&ra_dir);
@@ -823,6 +824,12 @@ pub fn refresh_trail_progress(
         .unwrap_or_default();
 
     let total = targets.len();
+    // Report the starting point so a watching client sees `total` before the first
+    // platform round trip, matching `ctx.progress(current=..., total=...)` in
+    // handlers/trail.py (RH-180).
+    if let Some(cb) = progress_cb.as_deref_mut() {
+        cb(0, total);
+    }
     let mut refreshed = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for (idx, game) in targets.iter().enumerate() {
@@ -871,6 +878,9 @@ pub fn refresh_trail_progress(
         match res {
             Ok(()) => refreshed += 1,
             Err(e) => errors.push(format!("{name}: {e}")),
+        }
+        if let Some(cb) = progress_cb.as_deref_mut() {
+            cb(idx + 1, total);
         }
         if idx + 1 < total {
             std::thread::sleep(Duration::from_millis(DEFAULT_SPACING_MILLIS));

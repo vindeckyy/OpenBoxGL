@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher as Crc32Hasher;
 use openbox_io::{atomic_write_bytes, fsync_directory};
-use openbox_platform::{expand_user, home_dir};
+use openbox_platform::{
+    IS_WINDOWS, expand_user, home_dir, steam_candidate_roots, steam_install_roots,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -1484,13 +1486,50 @@ pub fn commit_plan(path: &Path, plan: &Value, dry_run: bool) -> Result<Value, St
     Ok(result_plan)
 }
 
+/// Candidate Steam install roots, in the order the platform prefers them.
+/// Always non-empty so callers can use `[0]` as the conventional fallback.
+fn steam_root_candidates(home: &Path) -> Vec<PathBuf> {
+    if IS_WINDOWS {
+        // Windows roots come from `%ProgramFiles%` and the user profile, which
+        // `steam_install_roots()` already resolves. It only returns existing
+        // directories, so fall back to the conventional spellings to keep the
+        // list non-empty for callers that index it.
+        let mut out = steam_install_roots();
+        if out.is_empty() {
+            out.push(home.join("Steam"));
+            out.push(home.join(".steam/steam"));
+        }
+        out
+    } else {
+        steam_candidate_roots(home)
+    }
+}
+
+/// Drop candidate roots that resolve to the same real directory.
+///
+/// `~/.steam/steam` is a symlink to `~/.local/share/Steam` on nearly every
+/// Linux install, so listing both handed every caller each account's
+/// `shortcuts.vdf` (and `grid/` directory) twice. The first spelling wins: it
+/// is the conventional root and stays available as the caller's `[0]` fallback.
+fn dedupe_roots(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for candidate in candidates {
+        let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen.insert(key) {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
 pub fn steam_roots() -> Vec<PathBuf> {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
-    vec![
-        home.join(".local/share/Steam"),
-        home.join(".steam/steam"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ]
+    let mut roots = dedupe_roots(steam_root_candidates(&home));
+    if roots.is_empty() {
+        roots.push(home.join(".local/share/Steam"));
+    }
+    roots
 }
 
 pub fn candidate_shortcuts_paths() -> Vec<PathBuf> {
@@ -1554,6 +1593,37 @@ mod tests {
     /// Steam's real empty `shortcuts.vdf`: the `shortcuts` record and the
     /// implicit root document object each carry their own `TYPE_END` byte.
     const EMPTY_FILE: &[u8] = b"\x00shortcuts\x00\x08\x08";
+
+    #[cfg(unix)]
+    #[test]
+    fn steam_roots_deduplicates_a_symlinked_install() {
+        // RH-195: `~/.steam/steam` links to `~/.local/share/Steam`, so both
+        // spellings listed every account's shortcuts.vdf (and grid dir) twice.
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let home = tmp.path();
+        let real = home.join(".local/share/Steam");
+        fs::create_dir_all(real.join("userdata/42/config")).expect("userdata");
+        fs::create_dir_all(home.join(".steam")).expect(".steam");
+        std::os::unix::fs::symlink(&real, home.join(".steam/steam")).expect("symlink");
+
+        assert_eq!(
+            dedupe_roots(vec![real.clone(), home.join(".steam/steam")]),
+            vec![real.clone()]
+        );
+        // Distinct roots are never collapsed: a flatpak install has no link.
+        let flatpak = home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam");
+        fs::create_dir_all(&flatpak).expect("flatpak root");
+        assert_eq!(
+            dedupe_roots(vec![real.clone(), flatpak.clone()]),
+            vec![real, flatpak]
+        );
+        // A missing root keeps its own path instead of resolving to nothing.
+        let missing = home.join("no-such-steam");
+        assert_eq!(
+            dedupe_roots(vec![missing.clone(), missing.clone()]),
+            vec![missing]
+        );
+    }
 
     fn non_empty_file() -> Vec<u8> {
         let mut raw = Vec::new();

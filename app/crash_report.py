@@ -113,6 +113,10 @@ def package_integrity_facts() -> dict:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"status": "failed", "reason": "manifest_unreadable"}
+    if not isinstance(payload, dict):
+        # A manifest holding a list/string/null is as unreadable as invalid JSON;
+        # ``payload.get`` used to raise AttributeError out of the crash report.
+        return {"status": "failed", "reason": "manifest_unreadable"}
     return {
         "status": "ok",
         "file_count": payload.get("file_count", 0),
@@ -125,13 +129,19 @@ def _library_facts(root: Path) -> tuple[int, int, int]:
         with library_path.open(encoding="utf-8") as source:
             raw = source.read()
         payload = json.loads(raw)
-        games = payload.get("games", [])
-        library_count = len(games) if isinstance(games, list) else 0
-        schema_version = int(payload.get("schema_version", 0))
-        library_bytes = len(raw.encode("utf-8", errors="replace"))
-        return library_count, schema_version, library_bytes
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError):
         return 0, 0, 0
+    library_bytes = len(raw.encode("utf-8", errors="replace"))
+    if not isinstance(payload, dict):
+        # Keep the byte fact; a non-object library.json simply has no counts.
+        return 0, 0, library_bytes
+    games = payload.get("games", [])
+    library_count = len(games) if isinstance(games, list) else 0
+    try:
+        schema_version = int(payload.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        schema_version = 0
+    return library_count, schema_version, library_bytes
 
 
 def recent_request_ids_from_log(data_dir, *, limit=10) -> list[str]:

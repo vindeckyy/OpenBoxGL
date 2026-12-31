@@ -137,7 +137,10 @@ class ConstellationPlatformFamilyTests(unittest.TestCase):
         expected = {
             "Nintendo Switch": "Nintendo",   # eden-switch.yaml
             "Microsoft MS-DOS": "Computer",  # dosbox-staging-dos.yaml
-            "Commodore Amiga": "Commodore",  # retroarch-amiga.yaml
+            "Amiga": "Commodore",            # amiga-whdload.yaml / retroarch-amiga.yaml
+            # The pre-3.2.1 retroarch-amiga.yaml spelling: libraries imported
+            # then still carry it, so it keeps its family.
+            "Commodore Amiga": "Commodore",
             "WiiWare": "Nintendo",           # dolphin-wiiware.yaml
             "Virtual Boy": "Nintendo",       # retroarch-virtualboy.yaml
             "Neo Geo Pocket": "Arcade",      # retroarch-ngp.yaml

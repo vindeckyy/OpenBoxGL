@@ -68,6 +68,42 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(normalize_queue("bad"), [])
         self.assertEqual(normalize_queue([{"game_id": "", "note": "x"}, {"game_id": "g1"}])[0]["game_id"], "g1")
 
+    def test_malformed_queue_arguments_raise_value_error_not_type_error(self):
+        """PC-112: a bare string/int/list-of-non-strings used to reach set()/sorted()/int()."""
+        enqueue(self.state, ["g1", "g2"])
+        for game_ids in ("g1", 5, {"g1": True}, ["g1", 7], [None], [""]):
+            with self.subTest(game_ids=game_ids):
+                with self.assertRaises(ValueError):
+                    enqueue(self.state, game_ids)
+                with self.assertRaises(ValueError):
+                    remove(self.state, game_ids)
+        for ordered in ("g2", 5, ["g1", 7], [{}]):
+            with self.subTest(ordered=ordered):
+                with self.assertRaises(ValueError):
+                    reorder(self.state, ordered)
+        # Nothing was removed by the rejected calls.
+        self.assertEqual([item["game_id"] for item in self.state["queue"]], ["g1", "g2"])
+
+    def test_enqueue_position_refuses_bools_and_non_numbers(self):
+        """PC-112: position=True was index 1, and position="x"/Infinity raised TypeError/OverflowError."""
+        for position in (True, False, "1", "abc", float("inf"), 1.5, [1]):
+            with self.subTest(position=position):
+                with self.assertRaises(ValueError):
+                    enqueue(self.state, ["g1"], position=position)
+        self.assertEqual(self.state["queue"], [])
+        enqueue(self.state, ["g1"], position=0)
+        enqueue(self.state, ["g2"], position=2)
+        self.assertEqual([item["game_id"] for item in self.state["queue"]], ["g1", "g2"])
+
+    def test_remove_with_a_bare_string_does_not_drop_every_prefix_entry(self):
+        """PC-112: remove(state, "g1") iterated the string and deleted by character."""
+        enqueue(self.state, ["g1", "g2", "g3"])
+        with self.assertRaises(ValueError):
+            remove(self.state, "g1")
+        self.assertEqual(len(self.state["queue"]), 3)
+        self.assertEqual(remove(self.state, ["g1"]), 1)
+        self.assertEqual([item["game_id"] for item in self.state["queue"]], ["g2", "g3"])
+
 
 class TagTests(unittest.TestCase):
     def test_normalization_and_case_insensitive_changes(self):

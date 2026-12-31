@@ -21,7 +21,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // Append the suffix to the whole file name. `with_extension` *replaces* the current
+    // extension, so siblings differing only by extension (`state.json` and
+    // `state.state`) collided on the same temporary file (RH-185).
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("controlled-game"));
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
     let _ = fs::write(&tmp, bytes);
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::write(path, bytes);

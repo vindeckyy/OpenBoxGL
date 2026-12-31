@@ -600,7 +600,11 @@ where
                 .filter(|v| v.as_f64().is_some_and(|n| n > 0.0))
                 .cloned()
                 .unwrap_or_else(|| {
-                    json!((estimated_minutes_for_genre(item.genre) / 60.0).round() as i64)
+                    // `.round()` never reaches 0 for half an hour... except that
+                    // it does: 30 minutes rounds to 0.0, so a 30-minute
+                    // puzzle/card/board game advertised "~0h to beat" (PP-258).
+                    let hours = (estimated_minutes_for_genre(item.genre) / 60.0).round() as i64;
+                    json!(hours.max(1))
                 });
             reason_params.insert("stars".into(), json!(item.user_rating));
             reason_params.insert("ttb".into(), ttb_val);
@@ -608,8 +612,16 @@ where
         } else if item.play_count == 0 {
             "picker.reason.never_played"
         } else if is_fav && item.days.is_none_or(|d| d > 14) {
-            reason_params.insert("days".into(), json!(item.days.unwrap_or(0)));
-            "picker.reason.favorite"
+            // A favorite with no stored play timestamp has no "days ago" to
+            // report; `unwrap_or(0)` claimed a session that was never recorded
+            // (PP-258).
+            match item.days {
+                Some(d) => {
+                    reason_params.insert("days".into(), json!(d));
+                    "picker.reason.favorite"
+                }
+                None => "picker.reason.favorite_no_date",
+            }
         } else if let Some(d) = item.days
             && d > 30
         {

@@ -8,6 +8,7 @@ import shlex
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,7 @@ from pkg.platform_compat import (  # noqa: E402
     IS_LINUX,
     IS_MACOS,
     IS_WINDOWS,
+    flatpak_app_installed,
     join_command,
     libretro_core_filename,
     libretro_system_core_dir,
@@ -40,6 +42,11 @@ _REGISTRY_CACHE: dict | None = None
 # _reset_registry_cache(). An RLock because the refresh re-enters _registry()
 # through every snapshot builder.
 _REGISTRY_LOCK = threading.RLock()
+
+#: ``flatpak info`` probes are memoized for this long; see ``_flatpak_installed``.
+FLATPAK_PROBE_TTL_SECONDS = 30.0
+_FLATPAK_PROBE_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_FLATPAK_PROBE_LOCK = threading.Lock()
 
 
 def _repo_root() -> Path:
@@ -1099,6 +1106,32 @@ def find_adapter(adapter_id="", emulator_id=""):
     return None
 
 
+def _flatpak_installed(app_id, flatpak, *, run=None) -> bool:
+    """Whether ``flatpak info <app_id>`` succeeds, memoized for a short window.
+
+    The probe costs one process spawn (~50 ms) and ``detect_adapter_prefix``
+    runs per adapter per launch resolution, so the answer is cached for
+    :data:`FLATPAK_PROBE_TTL_SECONDS`. A Flatpak the user installs while the
+    server runs is seen once that window elapses.
+    """
+    key = (str(flatpak), str(app_id))
+    now = time.monotonic()
+    with _FLATPAK_PROBE_LOCK:
+        cached = _FLATPAK_PROBE_CACHE.get(key)
+    if cached is not None and now - cached[0] < FLATPAK_PROBE_TTL_SECONDS:
+        return cached[1]
+    installed = flatpak_app_installed(app_id, run=run, flatpak=str(flatpak))
+    with _FLATPAK_PROBE_LOCK:
+        _FLATPAK_PROBE_CACHE[key] = (now, installed)
+    return installed
+
+
+def reset_flatpak_probe_cache():
+    """Forget memoized Flatpak install probes (tests, and after an install)."""
+    with _FLATPAK_PROBE_LOCK:
+        _FLATPAK_PROBE_CACHE.clear()
+
+
 def detect_adapter_prefix(adapter, which=None):
     which = which or shutil.which
     if IS_MACOS and adapter.get("native_exe_macos") == "":
@@ -1111,8 +1144,14 @@ def detect_adapter_prefix(adapter, which=None):
         if resolved:
             return [resolved]
     flatpak = adapter.get("flatpak_app_id") or ""
-    if IS_LINUX and flatpak and which("flatpak"):
-        return ["flatpak", "run", flatpak]
+    if IS_LINUX and flatpak:
+        flatpak_bin = which("flatpak")
+        # `which("flatpak")` only proves the tool is installed, not the app:
+        # returning `flatpak run <app>` for an app that is not installed let
+        # `detect_adapter_for_platform` pick it over a later, working adapter
+        # (PP-234).
+        if flatpak_bin and _flatpak_installed(flatpak, flatpak_bin):
+            return ["flatpak", "run", flatpak]
     patterns = list(adapter.get("executable_patterns", []))
     if IS_WINDOWS and adapter.get("native_exe_windows"):
         patterns.insert(0, adapter["native_exe_windows"])
@@ -1545,7 +1584,9 @@ def scan_folder(folder, definitions=None, emulator_id=None, recursive=True):
 def merge_profiles_from_definitions(existing_profiles, defs_dir=None):
     profiles = dict(existing_profiles or {})
     if defs_dir is not None:
-        _reset_registry_cache()
+        # Only the caller's own directory is read here, so the shared registry
+        # cache is left alone: resetting it flushed every other reader's snapshot
+        # and republished ``EMULATORS`` in place from a settings save (PP-235).
         adapters = load_adapters(defs_dir)
     else:
         adapters = _registry()["adapters"]

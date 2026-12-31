@@ -262,6 +262,17 @@
     "all_games": "Alle Spiele",
     "games_count": "{count} Spiele",
     "games_count_one": "{count} Spiel",
+    "bulk_selected": "{count} ausgewählt",
+    "bulk_shown": "{count} angezeigt",
+    "bulk_selected_one": "{count} ausgewählt",
+    "bulk_shown_one": "{count} angezeigt",
+    "local_library_meta": "lokale Bibliothek",
+    "games_in_view": "{count} Spiele in dieser Ansicht.",
+    "games_in_view_one": "{count} Spiel in dieser Ansicht.",
+    "games_in_platform_view": "{count} Spiele in dieser Plattformansicht.",
+    "games_in_platform_view_one": "{count} Spiel in dieser Plattformansicht.",
+    "platform_delete_message": "Dies verschiebt {count} Spiele in den Papierkorb. Gib den Plattformnamen zur Bestätigung ein.",
+    "platform_delete_message_one": "Dies verschiebt {count} Spiel in den Papierkorb. Gib den Plattformnamen zur Bestätigung ein.",
     "local_library": "Lokale Bibliothek",
     "sort_title": "Titel",
     "sort_rating": "Bewertung",
@@ -344,6 +355,15 @@
     "close_details": "Details schließen",
     "dismiss_hero": "Ausblenden",
     "more_actions": "Weitere Aktionen"
+  },
+  "netplay": {
+    "loading": "RetroArch-Lobby wird geladen…",
+    "unavailable": "Online-Spiel ist nicht verfügbar.",
+    "room": "Netplay-Raum",
+    "players": "{count} Spieler",
+    "players_one": "1 Spieler",
+    "empty": "Zurzeit sind keine Netplay-Räume gelistet.",
+    "copy": "Kopieren"
   },
   "dialog": {
     "add_game": "Spiel hinzufügen",
@@ -814,6 +834,17 @@
     "status_complete": "vollständig",
     "status_expired": "abgelaufen"
   },
+  "a11y": {
+    "ok": "OK",
+    "choose": "Auswählen",
+    "value": "Wert",
+    "choice": "Auswahl",
+    "close_dialog": "Dialog schließen",
+    "target": "Ziel",
+    "consequence": "Folge",
+    "retained": "Beibehalten",
+    "recovery": "Wiederherstellung"
+  },
   "arcade": {
     "untitled_game": "Spiel ohne Titel",
     "uncategorized": "Nicht kategorisiert",
@@ -1263,6 +1294,7 @@
       "rated": "Du hast {name} mit {rating} Sternen bewertet.",
       "fits_session": "{name} passt in ca. {minutes} Minuten.",
       "favorite": "{name} ist ein Favorit, den du seit {days} Tagen nicht gespielt hast.",
+      "favorite_no_date": "{name} gehört zu deinen Favoriten.",
       "random": "Eine zufällige Auswahl aus deiner Bibliothek.",
       "rated_backlog": "Du hast {name} mit {stars} Sternen bewertet, nie gestartet – ca. {ttb} Std. bis zum Durchspielen."
     }
@@ -1769,6 +1801,9 @@
   },
   "story": {
     "export_png": "Story als PNG exportieren"
+  },
+  "details": {
+    "back": "Zurück zur Bibliothek"
   },
   "defs": {
     "title": "Emulator-Definitionen",

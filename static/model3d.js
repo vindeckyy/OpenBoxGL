@@ -105,13 +105,18 @@ export function bindCoverModel(root, { rotationLock = '' } = {}) {
     };
   });
   model.addEventListener('pointerdown', event => {
+    // FE-128: a right-click (or middle-click) started a rotation drag, and it
+    // armed pointer capture without the try/catch every other capture site has --
+    // `setPointerCapture` throws NotFoundError for a pointer that is already
+    // gone, which took the whole handler with it.
+    if (event.button !== 0) return;
     if (event.target.closest('button')) return;
-    drag = { x: event.clientX, y: event.clientY, startAngle: readAngle(), startAngleX: readTilt() };
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, startAngle: readAngle(), startAngleX: readTilt() };
     dragged = false;
-    model.setPointerCapture?.(event.pointerId);
+    try { model.setPointerCapture?.(event.pointerId); } catch { /* pointer already gone */ }
   });
   model.addEventListener('pointermove', event => {
-    if (!drag) return;
+    if (!drag || event.pointerId !== drag.id) return;
     if (Math.abs(event.clientX - drag.x) + Math.abs(event.clientY - drag.y) > 4) dragged = true;
     const angle = rotationLock !== 'vertical'
       ? clampAngle(drag.startAngle + (event.clientX - drag.x) * 0.4, 'free', 'y')
@@ -130,7 +135,12 @@ export function bindCoverModel(root, { rotationLock = '' } = {}) {
     event.preventDefault();
     event.stopPropagation();
   }, true);
-  const release = () => { drag = null; };
+  const release = () => {
+    if (!drag) return;
+    const pointerId = drag.id;
+    drag = null;
+    try { model.releasePointerCapture?.(pointerId); } catch { /* capture already released */ }
+  };
   model.addEventListener('pointerup', release);
   model.addEventListener('pointercancel', release);
   model.addEventListener('keydown', event => {
@@ -155,7 +165,8 @@ export function mountCoverModel(selector, game, options = {}) {
 // Fullscreen 3D models keep the gamepad usable without stealing Big Box or
 // library navigation: the surface is active only while the browser reports the
 // model itself as the fullscreen element. Left/right rotate in the same 15°
-// steps as the arrow keys; the bounded loop wakes on fullscreenentry.
+// steps as the arrow keys; the bounded loop wakes on fullscreenentry and on
+// `gamepadconnected`, which is all this surface ever needs.
 let fullscreenPadPrev = {};
 function fullscreenModelElement() {
   const element = typeof document !== 'undefined' ? document.fullscreenElement : null;
@@ -189,7 +200,13 @@ registerGamepadSurface({
   priority: 5,
   isActive: () => Boolean(fullscreenModelElement()),
   tick: pollFullscreenModelGamepad,
-  wantsLoop: true,
+  // FE-128: `wantsLoop: true` kept the shared rAF polling at 60 fps for as long
+  // as a model was fullscreen, and `pollFullscreenModelGamepad` returns on its
+  // first line when no pad is connected -- so the loop burned a frame callback
+  // forever for a surface that could not do anything with it. Pad presence
+  // already drives the loop (`loopWanted()`), `gamepadconnected` and
+  // `fullscreenchange` both call `syncGamepadLoop()`, so nothing is lost.
+  wantsLoop: false,
 });
 if (typeof document !== 'undefined') {
   document.addEventListener('fullscreenchange', () => {

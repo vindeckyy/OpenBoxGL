@@ -6,6 +6,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::{Value, json};
 
+use crate::discovery::item_rating;
 use crate::query::parse_query;
 
 pub const PARTY_QUEUE_LIMIT: usize = 50;
@@ -429,7 +430,11 @@ pub fn build_party_queue(
         candidates
             .into_iter()
             .map(|g| {
-                let rating = g.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+                // `rating` is stored as a number *or* a numeric string depending
+                // on the import source; `as_f64` silently scored every string
+                // rating as 0.0, so a `"4.5"` game sorted below an unrated one
+                // (RH-199).
+                let rating = item_rating(g);
                 (-rating, rng.r#gen::<f64>(), stable_id(g))
             })
             .collect()
@@ -438,7 +443,11 @@ pub fn build_party_queue(
         candidates
             .into_iter()
             .map(|g| {
-                let rating = g.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+                // `rating` is stored as a number *or* a numeric string depending
+                // on the import source; `as_f64` silently scored every string
+                // rating as 0.0, so a `"4.5"` game sorted below an unrated one
+                // (RH-199).
+                let rating = item_rating(g);
                 (-rating, rng.r#gen::<f64>(), stable_id(g))
             })
             .collect()

@@ -174,6 +174,21 @@ pub fn generate_m3u(disc_paths: &[PathBuf], output_path: &Path) -> std::io::Resu
     Ok(output_path.to_path_buf())
 }
 
+/// Does the playlist at `path` already list exactly these discs?
+///
+/// Both sides go through `sheet_reference`/`canonical_or_resolve`, so relative entries,
+/// absolute entries, and Windows-style separators compare equal to the scanned paths.
+fn playlist_covers(path: &Path, group: &[PathBuf]) -> bool {
+    let listed = parse_m3u(path);
+    if listed.len() != group.len() {
+        return false;
+    }
+    let expected: Vec<PathBuf> = group.iter().map(|p| canonical_or_resolve(p)).collect();
+    listed
+        .iter()
+        .all(|entry| expected.iter().any(|want| want == entry))
+}
+
 fn write_m3u_playlist(
     group: &[PathBuf],
     base: &str,
@@ -188,11 +203,19 @@ fn write_m3u_playlist(
     }
     let generated = data_dir.join("generated");
     if !targets.contains(&generated) {
-        targets.push(generated);
+        targets.push(generated.clone());
     }
     for dir in targets {
         let candidate = dir.join(format!("{base}.m3u"));
         if candidate.exists() {
+            // `data_dir/generated` is ours: when the ROM folder is read-only that is
+            // where the playlist landed, and the next scan (which only walks the ROM
+            // folder) finds the same discs again. Reusing the playlist keeps the
+            // imported path stable; returning `None` fell back to Disc 1 and imported
+            // the game a second time (RH-192).
+            if dir == generated && playlist_covers(&candidate, group) {
+                return Some(candidate);
+            }
             return None;
         }
         if fs::create_dir_all(&dir).is_ok()
@@ -298,6 +321,44 @@ pub fn parse_cue(cue_path: &Path) -> Vec<PathBuf> {
     entries
 }
 
+/// Sort key ordering `Disk 2` before `Disk 10`.
+///
+/// Numeric runs compare by value and text runs by their lowercased text, so
+/// `Game (Disc 10).cue` never jumps ahead of `Game (Disc 2).cue` (PP-240).
+fn natural_sort_key(name: &str) -> Vec<(u8, u64, String)> {
+    let mut key: Vec<(u8, u64, String)> = Vec::new();
+    let mut digits = String::new();
+    let mut text = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_digit() {
+            if !text.is_empty() {
+                key.push((1, 0, std::mem::take(&mut text)));
+            }
+            digits.push(ch);
+            continue;
+        }
+        if !digits.is_empty() {
+            let run = std::mem::take(&mut digits);
+            match run.parse::<u64>() {
+                Ok(value) => key.push((0, value, String::new())),
+                // A run longer than u64 keeps comparing as text.
+                Err(_) => text.push_str(&run),
+            }
+        }
+        text.push(ch);
+    }
+    if !digits.is_empty() {
+        match digits.parse::<u64>() {
+            Ok(value) => key.push((0, value, String::new())),
+            Err(_) => text.push_str(&digits),
+        }
+    }
+    if !text.is_empty() {
+        key.push((1, 0, text));
+    }
+    key
+}
+
 fn disc_match_start(stem: &str) -> Option<usize> {
     let m = DISC_RE.find(stem)?;
     let matched = m.as_str();
@@ -361,11 +422,10 @@ pub fn group_multi_disc(paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
     for key in group_order {
         if let Some(mut items) = groups.remove(&key) {
             if items.len() > 1 {
-                items.sort_by_key(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_lowercase()
+                // Natural order: `Disk 10` sorted before `Disk 2`, so a 10+ disc
+                // set's playlist listed the discs out of order (PP-240).
+                items.sort_by_cached_key(|p| {
+                    natural_sort_key(p.file_name().and_then(|n| n.to_str()).unwrap_or(""))
                 });
                 result.push(items);
             } else {
@@ -426,7 +486,11 @@ fn scan_directory(
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if ft.is_dir() {
+            // `file_type()` describes the link itself, so a symlinked subdirectory
+            // (`roms/snes -> /mnt/nas/snes`) was skipped while symlinked *files* were
+            // followed. `seen_dirs` already canonicalizes, so following it is loop-safe
+            // (RH-192).
+            if ft.is_dir() || (ft.is_symlink() && path.is_dir()) {
                 // `recursive == false` is "Top level only": the Setup Center asks
                 // and sends the answer, so a subfolder must not be queued at all.
                 if !recursive {
@@ -1279,6 +1343,97 @@ pub fn discover_profiles(root_dir: &Path, data_dir: &Path) -> BTreeMap<String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PP-240: a 10+ disc set keeps its disc order in the generated playlist.
+    #[test]
+    fn multi_disc_groups_sort_discs_naturally() {
+        let dir = Path::new("/roms");
+        let paths = vec![
+            dir.join("Game (Disc 10).cue"),
+            dir.join("Game (Disc 2).cue"),
+            dir.join("Game (Disc 1).cue"),
+        ];
+        let groups = group_multi_disc(&paths);
+        let names: Vec<String> = groups[0]
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Game (Disc 1).cue".to_owned(),
+                "Game (Disc 2).cue".to_owned(),
+                "Game (Disc 10).cue".to_owned(),
+            ]
+        );
+    }
+
+    /// RH-192: a symlinked ROM subdirectory is walked (loop-safely) instead of skipped.
+    #[cfg(unix)]
+    #[test]
+    fn scan_directory_follows_symlinked_subdirectories() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roms = dir.path().join("roms");
+        fs::create_dir_all(&roms).expect("roms");
+        let shared = dir.path().join("shared/snes");
+        fs::create_dir_all(&shared).expect("shared");
+        fs::write(shared.join("game.sfc"), b"rom").expect("rom file");
+        fs::write(roms.join("top.sfc"), b"rom").expect("top rom");
+        symlink(dir.path().join("shared/snes"), roms.join("snes")).expect("symlink");
+        // A self-referential link must not loop.
+        symlink(&roms, roms.join("loop")).expect("loop symlink");
+
+        let ext: HashSet<String> = ["sfc".to_owned()].into_iter().collect();
+        let found = scan_directory(&roms, &ext, true).expect("scan");
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"game.sfc".to_owned()), "{names:?}");
+        assert!(names.contains(&"top.sfc".to_owned()), "{names:?}");
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    /// RH-192: a playlist we generated because the ROM folder is read-only is reused,
+    /// so a re-import keeps the same row path instead of falling back to Disc 1.
+    #[test]
+    fn an_existing_generated_playlist_for_the_same_discs_is_reused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("data");
+        let roms = dir.path().join("roms");
+        fs::create_dir_all(&roms).expect("roms");
+        let discs = vec![
+            roms.join("Game (Disc 1).chd"),
+            roms.join("Game (Disc 2).chd"),
+        ];
+        for disc in &discs {
+            fs::write(disc, b"disc").expect("disc");
+        }
+
+        // A plain file where the playlist directory should be: the ROM folder rejects
+        // the write exactly like a read-only mount does, so the generated copy wins.
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").expect("blocker");
+        let unwritable = blocked.join("nested");
+
+        let first =
+            write_m3u_playlist(&discs, "game", Some(&unwritable), &data_dir).expect("first write");
+        assert_eq!(first, data_dir.join("generated/game.m3u"));
+        let second =
+            write_m3u_playlist(&discs, "game", Some(&unwritable), &data_dir).expect("reuse");
+        assert_eq!(second, first);
+
+        // A playlist that names different discs is never handed back as ours.
+        let other = vec![roms.join("Other (Disc 1).chd")];
+        for disc in &other {
+            fs::write(disc, b"disc").expect("disc");
+        }
+        assert_eq!(
+            write_m3u_playlist(&other, "game", Some(&unwritable), &data_dir),
+            None
+        );
+    }
 
     /// A minimal `PARAM.SFO` (format `\x00PSF`, UTF-8 keys and values).
     fn sfo_bytes(entries: &[(&str, &str)]) -> Vec<u8> {

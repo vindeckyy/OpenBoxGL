@@ -2949,46 +2949,110 @@ fn state_suffix(path: &Path) -> String {
         .unwrap_or_else(|| ".state".to_owned())
 }
 
+/// Thumbnail image suffixes a library media path may have.
+const THUMBNAIL_SUFFIXES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"];
+
+/// `Super.Mario.World.state.auto` -> `Super.Mario.World`.
+///
+/// Only the known capture suffixes are stripped. Trimming the last dotted
+/// segment instead turned `Super.Mario.World.state.auto` into `Super.Mario`, so
+/// the screenshot the emulator wrote was never found (PP-267).
+fn state_stem(name: &str) -> String {
+    let lower = name.to_lowercase();
+    for suffix in [".state.auto", ".state"] {
+        if lower.ends_with(suffix) {
+            return name[..name.len() - suffix.len()].to_owned();
+        }
+    }
+    Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .to_owned()
+}
+
+/// State-relative PNG names a capture may have left, most specific first.
+///
+/// RetroArch writes `<rom>.state.auto.png` / `<rom>.png` in the state root; MAME
+/// writes the thumbnail beside its per-machine `auto.sta`
+/// (`pacman/auto.sta.png`), so the capture's own subdirectory is searched too
+/// (PP-267).
+fn thumbnail_candidate_names(picked: &Path) -> Vec<String> {
+    let Some(name) = picked.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let stem = state_stem(name);
+    let mut names = vec![format!("{name}.png")];
+    if !stem.is_empty() && stem != name {
+        names.push(format!("{stem}.png"));
+    }
+    if let Some(parent) = picked
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        names.push(format!("{parent}/{name}.png"));
+        if !stem.is_empty() && stem != name {
+            names.push(format!("{parent}/{stem}.png"));
+        }
+    }
+    names.dedup();
+    names
+}
+
+/// An image path the library may copy into a resume thumbnail.
+///
+/// The fallback used to read *any* absolute path a game record carried, so an
+/// imported library JSON could point `cover` at `/etc/hosts` and have it copied
+/// into the resume state directory. Only a regular image file inside the
+/// library's data tree qualifies (PP-267).
+fn approved_thumbnail_source(game: &Value, key: &str, data_parent: &Path) -> Option<PathBuf> {
+    let media = game.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    if media.is_empty() {
+        return None;
+    }
+    let mut src = PathBuf::from(media);
+    if !src.is_absolute() {
+        src = data_parent.join(media);
+    }
+    let ext = src.extension().and_then(|e| e.to_str())?;
+    if !THUMBNAIL_SUFFIXES
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    let smeta = fs::symlink_metadata(&src).ok()?;
+    if is_symlink_or_reparse(&smeta)
+        || !smeta.file_type().is_file()
+        || smeta.len() > 32 * 1024 * 1024
+    {
+        return None;
+    }
+    // `data_parent/media` is already inside `data_parent`, so one containment
+    // check covers both the library's media root and any other library-owned
+    // image path.
+    let resolved = fs::canonicalize(&src).ok()?;
+    let root = fs::canonicalize(data_parent).unwrap_or_else(|_| data_parent.to_path_buf());
+    if resolved != root && resolved.starts_with(&root) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 fn select_thumbnail(state_dir: &Path, game: &Value, data_parent: &Path, picked: &Path) -> String {
-    if let Some(name) = picked.file_name().and_then(|n| n.to_str()) {
-        // RetroArch writes `<rom>.state.auto.png` or `<rom>.png` next to the state.
-        for cand_name in [
-            format!("{name}.png"),
-            format!(
-                "{}.png",
-                name.split(".state")
-                    .next()
-                    .unwrap_or(name)
-                    .rsplit_once('.')
-                    .map(|(s, _)| s)
-                    .unwrap_or(name)
-            ),
-        ] {
-            if let Some(p) = safe_state_file(state_dir, &cand_name)
-                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
-            {
-                return fname.to_owned();
-            }
+    for cand_name in thumbnail_candidate_names(picked) {
+        if let Some(p) = safe_state_file(state_dir, &cand_name)
+            && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+        {
+            return fname.to_owned();
         }
     }
     for key in ["screenshot", "cover", "background", "thumbnail"] {
-        let media = game.get(key).and_then(Value::as_str).unwrap_or("").trim();
-        if media.is_empty() {
-            continue;
-        }
-        let mut src = PathBuf::from(media);
-        if !src.is_absolute() {
-            src = data_parent.join(media);
-        }
-        let Ok(smeta) = fs::symlink_metadata(&src) else {
+        let Some(src) = approved_thumbnail_source(game, key, data_parent) else {
             continue;
         };
-        if is_symlink_or_reparse(&smeta)
-            || !smeta.file_type().is_file()
-            || smeta.len() > 32 * 1024 * 1024
-        {
-            continue;
-        }
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
@@ -3838,6 +3902,28 @@ pub fn discard_resume_state(game: &Value, data_parent: &Path) -> Result<bool, St
         && fs::remove_file(&meta_path).is_ok()
     {
         removed = true;
+    }
+    // A corrupt/truncated state.json leaves `load_meta()` empty, so the loop
+    // above knows nothing about the captured files: sweep the generation
+    // directory itself instead of orphaning up to 256 MiB per capture.
+    // `moments/` is never touched (PP-266).
+    let gen_dir = sdir.join(GENERATIONS_DIRNAME);
+    if let Ok(gm) = fs::symlink_metadata(&gen_dir)
+        && !is_symlink_or_reparse(&gm)
+        && gm.file_type().is_dir()
+        && let Ok(entries) = fs::read_dir(&gen_dir)
+    {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+            if fs::remove_file(entry.path()).is_ok() {
+                removed = true;
+            }
+        }
     }
     Ok(removed)
 }
@@ -5311,5 +5397,88 @@ mod tests {
             json!("skipped")
         );
         assert_eq!(load_meta(&game, &data_dir).unwrap()["file"], json!(f3));
+    }
+}
+
+#[cfg(test)]
+mod pp266_267_tests {
+    use super::*;
+
+    /// PP-266: a corrupt state.json made every captured generation file an
+    /// orphan that no later discard could find.
+    #[test]
+    fn discarding_a_corrupt_resume_state_removes_its_generations() {
+        let root = std::env::temp_dir().join(format!(
+            "openbox-pp266-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_parent = root.join("data");
+        fs::create_dir_all(&data_parent).unwrap();
+        let game = json!({"game_id": "g1", "name": "Game"});
+        let sdir = state_dir_for(&game, &data_parent).expect("state dir");
+        let gen_dir = sdir.join(GENERATIONS_DIRNAME);
+        let moments = sdir.join(MOMENTS_DIRNAME);
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::create_dir_all(&moments).unwrap();
+        let generation = gen_dir.join("capture-1.state");
+        fs::write(&generation, vec![b'x'; 4096]).unwrap();
+        fs::write(sdir.join(STATE_META), b"{ truncated").unwrap();
+        let kept = moments.join("moment.state");
+        fs::write(&kept, b"moment").unwrap();
+
+        assert!(discard_resume_state(&game, &data_parent).expect("discarded"));
+        assert!(!generation.exists(), "generation must not be orphaned");
+        assert!(!sdir.join(STATE_META).exists());
+        assert!(kept.exists(), "moments/ must never be touched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// PP-267: trimming the last dotted segment turned a dotted ROM name into a
+    /// different title, so the emulator's screenshot was never found.
+    #[test]
+    fn a_dotted_rom_name_keeps_its_full_thumbnail_name() {
+        assert_eq!(
+            state_stem("Super.Mario.World.state.auto"),
+            "Super.Mario.World"
+        );
+        assert_eq!(state_stem("Super.Mario.World.state"), "Super.Mario.World");
+        assert_eq!(state_stem("auto.sta"), "auto");
+        let names = thumbnail_candidate_names(Path::new("/sdir/Super.Mario.World.state.auto"));
+        assert!(
+            names.contains(&"Super.Mario.World.png".to_owned()),
+            "{names:?}"
+        );
+        // MAME writes the thumbnail beside its per-machine state file.
+        let mame = thumbnail_candidate_names(Path::new("/sdir/pacman/auto.sta"));
+        assert!(mame.contains(&"pacman/auto.sta.png".to_owned()), "{mame:?}");
+    }
+
+    /// PP-267: the fallback copied any absolute path a game record carried.
+    #[test]
+    fn thumbnail_fallbacks_stay_inside_the_library() {
+        let root = std::env::temp_dir().join(format!(
+            "openbox-pp267-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_parent = root.join("data");
+        fs::create_dir_all(data_parent.join("media")).unwrap();
+        let inside = data_parent.join("media").join("cover.png");
+        fs::write(&inside, b"png").unwrap();
+        let outside = root.join("outside.png");
+        fs::write(&outside, b"png").unwrap();
+
+        let game = json!({"cover": inside.to_string_lossy()});
+        assert!(approved_thumbnail_source(&game, "cover", &data_parent).is_some());
+
+        let escaped = json!({"cover": outside.to_string_lossy()});
+        assert!(approved_thumbnail_source(&escaped, "cover", &data_parent).is_none());
+
+        let non_image = json!({"cover": "/etc/hosts"});
+        assert!(approved_thumbnail_source(&non_image, "cover", &data_parent).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

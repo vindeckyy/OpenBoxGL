@@ -818,6 +818,37 @@ class HouseholdRecordTests(unittest.TestCase):
         self.assertEqual(all_time["sessions"], 3)
         self.assertEqual(all_time["wins"], 1)
 
+    def test_a_stale_unbounded_share_is_not_counted_in_a_later_period(self):
+        """A share without `window_start` used to leak into every period forever."""
+        member = make_member_record("m1", "Alice", created_at="1999-01-01T00:00:00+00:00")
+        # A future `created_at` is always inside the current period, so it stands
+        # in for "created during the period under test".
+        fresh = make_share_record(
+            "m1", "daily", {"completions": 2}, share_id="m1:daily:fresh",
+            created_at="2999-01-01T00:00:00+00:00",
+        )
+        stale = make_share_record(
+            "m1", "daily", {"completions": 99}, share_id="m1:daily:stale",
+            created_at="1999-01-01T00:00:00+00:00",
+        )
+        board = compute_leaderboard([member, fresh, stale], period="daily")
+        self.assertEqual(board["entries"][0]["completions"], 2)
+        # Without a period filter every share still counts, stale or not.
+        everything = compute_leaderboard([member, fresh, stale])
+        self.assertEqual(everything["entries"][0]["completions"], 101)
+
+    def test_store_record_refuses_to_exceed_the_record_cap(self):
+        """Record #10,001 used to brick every later household read/write."""
+        from pkg.parity import parity_household as household
+
+        state = {"settings": {"household_stats_sharing": True}}
+        member = make_member_record("m1", "Alice", created_at="2026-01-01T00:00:00+00:00")
+        record = household.validate_record(member)
+        records = {f"e{index}": {"event_id": f"e{index}", "parents": []} for index in range(household.MAX_RECORDS)}
+        with self.assertRaises(household.SyncValidationError):
+            household._store_record(state, {}, records, record, outbox=True)
+        self.assertNotIn(household.HOUSEHOLD_STATE_KEY, state)
+
     def test_leaderboard_uses_the_current_explicit_share_window(self):
         member = make_member_record("m1", "Alice", created_at="2026-01-05T00:00:00+00:00")
         current = make_share_record(
@@ -991,6 +1022,58 @@ class HouseholdRecordTests(unittest.TestCase):
             published = read_household_records(directory)
             self.assertTrue(all(r["kind"] == "member" for r in published))
 
+
+
+class HouseholdPp268Tests(unittest.TestCase):
+    """PP-268/269/270: trimmed member ids, tombstone parents, opt-out, status."""
+
+    def test_record_member_stores_a_trimmed_member_id(self):
+        """PP-268: the sync key was trimmed but the payload was not."""
+        state = {"settings": {}}
+        record = record_member(state, "  alice  ", "Alice")
+        self.assertEqual(record["payload"]["member_id"], "alice")
+        self.assertEqual(record["sync_key"], "member:alice")
+
+    def test_a_tombstone_does_not_inherit_the_whole_ancestry(self):
+        """PP-268: inherited parents bloated the record and broke `parents=heads`."""
+        state = {"settings": {}}
+        first = record_local(
+            state, "member", {"member_id": "m1", "display_name": "A", "avatar_color": "blue"},
+            device_id="d", created_at="2026-01-01T00:00:00+00:00",
+        )
+        tombstone = tombstone_record(first, device_id="d", sequence=2)
+        checked = validate_record(tombstone)
+        self.assertEqual(checked["parents"], [first["event_id"]])
+
+        # Passing the current head as the parent must not raise.
+        explicit = tombstone_record(first, device_id="d", sequence=3,
+                                    parents=[first["event_id"]])
+        self.assertEqual(validate_record(explicit)["parents"], [first["event_id"]])
+
+    def test_an_explicit_stats_opt_out_wins_over_a_legacy_alias(self):
+        """PP-269: six OR-ed aliases made turning sharing off a no-op."""
+        self.assertFalse(stats_sharing_enabled({
+            "settings": {"household_stats_sharing": False},
+            "household": {"share_stats": True},
+        }))
+        self.assertTrue(stats_sharing_enabled({"household": {"share_stats": True}}))
+        self.assertFalse(stats_sharing_enabled({}))
+
+    def test_an_empty_dict_reports_the_opt_out(self):
+        """PP-269: `compute_leaderboard({})` claimed an available leaderboard."""
+        board = compute_leaderboard({})
+        self.assertFalse(board["available"])
+        self.assertEqual(board["reason"], "stats_sharing_disabled")
+
+    def test_a_cancelled_challenge_keeps_its_status(self):
+        """PP-270: a past deadline flipped `cancelled` to `expired`."""
+        challenge = make_challenge_record(
+            "c1", "Beat Chrono Trigger", device_id="d", created_at="2026-01-01T00:00:00+00:00",
+            status="cancelled", deadline="2020-01-01T00:00:00+00:00",
+        )
+        progress = challenge_progress(challenge, [], now="2026-02-01T00:00:00+00:00")
+        self.assertEqual(progress["status"], "cancelled")
+        self.assertEqual(progress["title"], "Beat Chrono Trigger")
 
 
 if __name__ == "__main__":

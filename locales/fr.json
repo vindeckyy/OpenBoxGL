@@ -262,6 +262,17 @@
     "all_games": "Tous les jeux",
     "games_count": "{count} jeux",
     "games_count_one": "{count} jeu",
+    "bulk_selected": "{count} sélectionnés",
+    "bulk_shown": "{count} affichés",
+    "bulk_selected_one": "{count} sélectionné",
+    "bulk_shown_one": "{count} affiché",
+    "local_library_meta": "bibliothèque locale",
+    "games_in_view": "{count} jeux dans cette vue.",
+    "games_in_view_one": "{count} jeu dans cette vue.",
+    "games_in_platform_view": "{count} jeux dans cette vue de plateforme.",
+    "games_in_platform_view_one": "{count} jeu dans cette vue de plateforme.",
+    "platform_delete_message": "Cela déplace {count} jeux dans la corbeille. Saisissez le nom de la plateforme pour confirmer.",
+    "platform_delete_message_one": "Cela déplace {count} jeu dans la corbeille. Saisissez le nom de la plateforme pour confirmer.",
     "local_library": "Bibliothèque locale",
     "sort_title": "Titre",
     "sort_rating": "Classification",
@@ -344,6 +355,15 @@
     "close_details": "Fermer les détails",
     "dismiss_hero": "Masquer",
     "more_actions": "Plus d’actions"
+  },
+  "netplay": {
+    "loading": "Chargement du salon RetroArch…",
+    "unavailable": "Le jeu en ligne n’est pas disponible.",
+    "room": "Salon netplay",
+    "players": "{count} joueurs",
+    "players_one": "1 joueur",
+    "empty": "Aucun salon netplay n’est listé pour le moment.",
+    "copy": "Copier"
   },
   "dialog": {
     "add_game": "Ajouter un jeu",
@@ -814,6 +834,17 @@
     "status_complete": "complet",
     "status_expired": "expiré"
   },
+  "a11y": {
+    "ok": "OK",
+    "choose": "Choisir",
+    "value": "Valeur",
+    "choice": "Choix",
+    "close_dialog": "Fermer la boîte de dialogue",
+    "target": "Cible",
+    "consequence": "Conséquence",
+    "retained": "Conservé",
+    "recovery": "Récupération"
+  },
   "arcade": {
     "untitled_game": "Jeu sans titre",
     "uncategorized": "Non classé",
@@ -1263,6 +1294,7 @@
       "rated": "Vous avez noté {name} {rating} étoiles.",
       "fits_session": "{name} tient en environ {minutes} minutes.",
       "favorite": "{name} est un favori que vous n'avez pas touché depuis {days} jours.",
+      "favorite_no_date": "{name} fait partie de vos favoris.",
       "random": "Un choix aléatoire dans votre bibliothèque.",
       "rated_backlog": "Vous avez noté {name} {stars} étoiles, jamais commencé, et il faut ~{ttb} h pour le terminer."
     }
@@ -1769,6 +1801,9 @@
   },
   "story": {
     "export_png": "Exporter l'histoire en PNG"
+  },
+  "details": {
+    "back": "Retour à la bibliothèque"
   },
   "defs": {
     "title": "Définitions d'émulateurs",

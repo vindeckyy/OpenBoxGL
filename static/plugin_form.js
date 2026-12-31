@@ -55,7 +55,15 @@ export function collectPluginSettings(container) {
   const values = {};
   container.querySelectorAll('[name][data-plugin-setting-type]').forEach(input => {
     const type = input.dataset.pluginSettingType;
-    if (type === 'boolean') values[input.name] = input.checked;
+    if (type === 'boolean') {
+      // FE-136: `{type:'boolean', enum:[true,false]}` takes the renderer's enum
+      // branch and comes back as a <select> whose only values are the strings
+      // "true"/"false". Reading `.checked` off a select is `undefined`, and
+      // JSON.stringify then dropped the key entirely, so the switch could never be
+      // saved. A checkbox still reports through `.checked`.
+      const isSelect = String(input.tagName || '').toUpperCase() === 'SELECT';
+      values[input.name] = isSelect ? String(input.value).toLowerCase() === 'true' : Boolean(input.checked);
+    }
     else if (type === 'integer') { if (input.value !== '') values[input.name] = parseInt(input.value, 10); }
     else if (type === 'number') { if (input.value !== '') values[input.name] = parseFloat(input.value); }
     else values[input.name] = input.value;

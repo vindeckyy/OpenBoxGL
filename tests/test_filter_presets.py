@@ -16,7 +16,13 @@ ROOT = _repo_root()
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
 
-from pkg.parity.parity_filter_presets import rules_to_chips, chips_to_rules, CHIP_LABELS  # noqa: E402
+from pkg.parity.parity_filter_presets import (  # noqa: E402
+    CHIP_LABELS,
+    PRESET_RULE_KEYS,
+    chips_to_rules,
+    game_matches_rules,
+    rules_to_chips,
+)
 
 
 def test_rules_to_chips_basic():
@@ -113,6 +119,53 @@ def test_chip_labels_exist():
         assert key in CHIP_LABELS, f"CHIP_LABELS missing key: {key}"
 
 
+def test_every_preset_rule_key_has_a_chip_label():
+    """PP-257: five rule keys were unlabelled, so the editor dropped them."""
+    for key in PRESET_RULE_KEYS:
+        assert key in CHIP_LABELS, f"CHIP_LABELS missing rule key: {key}"
+
+
+def test_structured_notes_do_not_match_the_query_keys():
+    """PP-257: `str(notes)` leaked {"text": ...} into the haystack."""
+    game = {
+        "name": "Chrono Trigger",
+        "notes": [{"id": "n1", "text": "Borrowed from Alex", "created_at": "2026-01-01"}],
+    }
+    assert not game_matches_rules(game, {"query": "created_at"}), game
+    assert not game_matches_rules(game, {"query": "text"}), game
+    assert game_matches_rules(game, {"query": "alex"}), game
+
+
+def test_operator_rules_render_their_values():
+    """PP-257: the chip text used to be the raw operator dict."""
+    chips = {chip["key"]: chip for chip in rules_to_chips({
+        "region": {"op": "not_contains_any", "values": ["Japan", "Europe"]},
+        "source": ["steam"],
+        "exclude": {"genre": ["sports"]},
+    })}
+    assert chips["region"]["display"] == "not any of: Japan, Europe", chips
+    assert chips["source"]["display"] == "steam", chips
+    assert chips["exclude"]["display"] == "genre", chips
+
+
+def test_chips_round_trip_bools_lists_and_operator_rules():
+    """PP-257: `bool("false")` was True and lists became `str(list)`."""
+    rules = chips_to_rules([
+        {"key": "favorite", "value": "false"},
+        {"key": "hidden", "value": None},
+        {"key": "installed", "value": True},
+        {"key": "source", "value": ["steam", "gog"]},
+        {"key": "region", "value": {"op": "contains_any", "values": ["USA"]}},
+        {"key": "platform", "value": None},
+    ])
+    assert rules["favorite"] is False, rules
+    assert rules["hidden"] is False, rules
+    assert rules["installed"] == "all", rules
+    assert rules["source"] == ["steam", "gog"], rules
+    assert rules["region"] == {"op": "contains_any", "values": ["USA"]}, rules
+    assert "platform" not in rules, rules
+
+
 def run_all_tests():
     tests = [
         test_rules_to_chips_basic,
@@ -126,6 +179,10 @@ def run_all_tests():
         test_chips_to_rules_bool_conversion,
         test_roundtrip,
         test_chip_labels_exist,
+        test_every_preset_rule_key_has_a_chip_label,
+        test_structured_notes_do_not_match_the_query_keys,
+        test_operator_rules_render_their_values,
+        test_chips_round_trip_bools_lists_and_operator_rules,
     ]
     failures = 0
     for test in tests:

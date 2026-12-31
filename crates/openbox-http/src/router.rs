@@ -28,7 +28,7 @@ use crate::middleware::{
     json_response, new_request_id,
 };
 use crate::sse::handle_sse;
-use crate::static_files::serve_public_route;
+use crate::static_files::{is_public_route_path, serve_public_route_blocking};
 use crate::strangler::StranglerProxy;
 
 pub struct HttpState {
@@ -174,9 +174,18 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
     }
 
     if method == Method::GET {
-        // Public shell, static assets, locales, favicon
-        if let Some(resp) =
-            serve_public_route(&state.app.root_dir, &path, &headers, &request_id, &instance)
+        // Public shell, static assets, locales, favicon. `serve_public_route` is
+        // synchronous std::fs work, so it runs on the blocking pool instead of parking a
+        // Tokio worker (RH-174).
+        if is_public_route_path(&path)
+            && let Some(resp) = serve_public_route_blocking(
+                state.app.root_dir.clone(),
+                path.clone(),
+                headers.clone(),
+                request_id.clone(),
+                instance.clone(),
+            )
+            .await
         {
             return resp;
         }

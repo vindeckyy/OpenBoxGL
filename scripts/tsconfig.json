@@ -10,5 +10,5 @@
     "target": "es2020",
     "lib": ["es2020", "dom"]
   },
-  "include": ["openbox-js-shim.d.ts", "../static/**/*.js"]
+  "include": ["openbox-js-shim.d.ts", "../static/openbox-dom.d.ts", "../static/**/*.js"]
 }

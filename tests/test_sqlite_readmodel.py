@@ -243,6 +243,36 @@ def test_invalidate():
         rm.close()
 
 
+def test_invalidate_beats_an_in_flight_rebuild():
+    """A rebuild running when invalidate() lands must not publish its signature."""
+    with tempfile.TemporaryDirectory() as tmp:
+        rm = SqliteReadModel(Path(tmp) / "test.db")
+        rm._enabled = True
+        started = threading.Event()
+        release = threading.Event()
+        real_rebuild = rm.rebuild
+
+        def slow_rebuild(state, generation=None):
+            started.set()
+            release.wait(5)
+            real_rebuild(state, generation=generation)
+
+        signature = (7, 8, 9)
+        with mock.patch.object(rm, "rebuild", side_effect=slow_rebuild):
+            worker = threading.Thread(target=rm.ensure_fresh, args=(_make_state(10), signature))
+            worker.start()
+            assert started.wait(5), "the rebuild never started"
+            rm.invalidate()
+            release.set()
+            worker.join(5)
+        assert not rm.is_fresh(signature), "the in-flight rebuild undid invalidate()"
+        # The next caller must rebuild rather than trust the model.
+        rm.ensure_fresh(_make_state(10), signature)
+        assert rm.is_fresh(signature)
+        assert rm.count() == 10
+        rm.close()
+
+
 def test_ensure_fresh_no_rebuild_when_same_sig():
     """ensure_fresh() should not rebuild when signature is unchanged."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -535,6 +565,7 @@ def run_all_tests():
         test_facets,
         test_facets_invalid_field,
         test_invalidate,
+        test_invalidate_beats_an_in_flight_rebuild,
         test_ensure_fresh_no_rebuild_when_same_sig,
         test_disabled_noop,
         test_query_parity,

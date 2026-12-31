@@ -20,6 +20,52 @@ from webapp_state import transact_state
 SEED_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
+def _queue_games(raw_games) -> list[dict]:
+    """Tag library rows with the ``path_exists``/``store_installed`` pair the queue filters on.
+
+    ``build_party_queue`` and ``queue_exclusion_breakdown`` drop a game whose
+    files are known to be missing, but raw library rows carry no probe flag: the
+    key was always absent, ``_path_usable`` treated "unknown" as usable, and
+    uninstalled games stayed in every queue. The pair mirrors the public-state
+    projection in ``pkg/state/cache.py``.
+    """
+    from pkg.state.media_probe import probe_paths_batch
+
+    rows = [game for game in raw_games or [] if isinstance(game, dict)]
+    probed = probe_paths_batch(
+        [str(game.get("path") or "") for game in rows if str(game.get("path") or "")],
+        file_only=False,
+    )
+    store_dirs = [
+        str(game.get("install_dir") or "")
+        for game in rows
+        if "store_installed" not in game
+        and str(game.get("steam_app_id") or "")
+        and str(game.get("install_dir") or "")
+    ]
+    if store_dirs:
+        probed.update(probe_paths_batch(store_dirs, file_only=False))
+    tagged = []
+    for game in rows:
+        row = dict(game)
+        path = str(game.get("path") or "")
+        if "path_exists" in game:
+            # Already projected (a caller or a test pinned the probe result).
+            path_exists = bool(game["path_exists"])
+        else:
+            path_exists = bool(probed.get(path, False)) if path else False
+        if "store_installed" in game:
+            store_installed = bool(game["store_installed"])
+        elif str(game.get("steam_app_id") or "") and str(game.get("install_dir") or ""):
+            store_installed = path_exists and bool(probed.get(str(game["install_dir"]), False))
+        else:
+            store_installed = path_exists
+        row["path_exists"] = path_exists
+        row["store_installed"] = store_installed
+        tagged.append(row)
+    return tagged
+
+
 def _queue_from_settings(settings: dict) -> tuple[list[str], int, int]:
     """Return (queue, players, index) cleaned defensively for serving."""
     from handlers.settings import _clean_party
@@ -62,7 +108,7 @@ class PartyHandlers:
             raise BadRequest("minutes must be >= 0")
 
         state = load_state()
-        games = [g for g in state.get("games", []) if isinstance(g, dict)]
+        games = _queue_games(state.get("games", []))
         raw_query = body.get("query", "")
         if not isinstance(raw_query, str):
             raise BadRequest("query must be text", code="PARTY_QUERY_INVALID")

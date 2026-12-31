@@ -793,16 +793,22 @@ def _in_stats_window(value: Any, start: datetime | None, end: datetime) -> bool:
     return parsed is not None and (start is None or parsed >= start) and parsed < end
 
 
-def _share_matches_window(payload: dict[str, Any], period: str, reference: Any = None) -> bool:
-    """Reject an explicitly bounded share that belongs to an older period.
+def _share_matches_window(payload: dict[str, Any], period: str, reference: Any = None,
+                          *, created_at: Any = None) -> bool:
+    """Reject a share that belongs to an older period.
 
-    Shares created by older clients have no bounds and remain valid for
-    compatibility.  Once bounds are present, a finite-period leaderboard only
-    accepts the current calendar period; all-time has no lower bound.
+    Shares created by older clients have no bounds; they are accepted only while
+    their creation still falls inside the current period, because accepting them
+    unconditionally leaked stale history into every bounded period forever.
+    Once bounds are present, a finite-period leaderboard only accepts the
+    current calendar period; all-time has no lower bound.
     """
-    if period == "all_time" or "window_start" not in payload:
+    if period == "all_time":
         return True
     _normalised, expected_start, _expected_end = _stats_window(period, reference)
+    if "window_start" not in payload:
+        created = _activity_datetime(created_at)
+        return bool(created is not None and expected_start is not None and created >= expected_start)
     actual_start = _activity_datetime(payload.get("window_start"))
     if actual_start is None or expected_start is None or actual_start != expected_start:
         return False
@@ -1175,8 +1181,13 @@ def make_tombstone_record(kind: str, sync_key: str, *, device_id: str = "local",
 def tombstone_record(record: dict[str, Any], *, device_id: str = "local", sequence: int = 1,
                      parents: Iterable[str] | None = None, created_at: str | None = None) -> dict[str, Any]:
     checked = validate_record(record)
-    parent_ids = list(checked["parents"] if parents is None else parents)
-    parent_ids.append(checked["event_id"])
+    # The tombstoned event is the only required parent. Inheriting the whole
+    # parent set doubled the ancestry (pushing records toward MAX_PARENTS) and
+    # made `tombstone_record(rec, parents=heads)` raise "parents must be unique"
+    # when the caller passed the current head (PP-268).
+    parent_ids = [] if parents is None else list(parents)
+    if checked["event_id"] not in parent_ids:
+        parent_ids.append(checked["event_id"])
     return make_tombstone_record(
         checked["kind"], checked["sync_key"], device_id=device_id, sequence=sequence,
         parents=parent_ids, created_at=created_at,
@@ -1192,6 +1203,12 @@ def stats_sharing_enabled(value: Any) -> bool:
     candidates = [value]
     settings = value.get("settings")
     if isinstance(settings, dict):
+        # An explicit per-device toggle in Settings wins over any stale legacy
+        # alias: OR-ing six aliases across three dicts meant turning sharing
+        # *off* did nothing while `household.share_stats` was still true
+        # (PP-269).
+        if settings.get("household_stats_sharing") is False:
+            return False
         candidates.append(settings)
     household = value.get(HOUSEHOLD_STATE_KEY)
     if isinstance(household, dict):
@@ -1504,6 +1521,10 @@ def _store_record(state: dict[str, Any], bucket: dict[str, Any], records: dict[s
         if records[checked["event_id"]] != checked:
             raise SyncValidationError("Household record identity differs from local history.")
         return copy.deepcopy(checked)
+    # Enforce the cap *before* inserting: writing record #10,001 left a bucket
+    # that every later read/write rejects as invalid, bricking household state.
+    if len(records) >= MAX_RECORDS:
+        raise SyncValidationError("Too many household records.")
     candidate = dict(records)
     candidate[checked["event_id"]] = checked
     next_bucket = copy.deepcopy(bucket)
@@ -1597,9 +1618,12 @@ def record_member(state: dict[str, Any], member_id: str, display_name: str, avat
                   stats_shared: bool = False, device_id: str | None = None, created_at: str | None = None) -> dict[str, Any]:
     bucket, _ = _state_bucket(state)
     local_device = _device_for(state, bucket, device_id)
+    # Same cleaning as `make_member_record`: a padded " alice " produced the sync
+    # key `member:alice` while the payload kept the padding, so the leaderboard
+    # could not match the share to the profile (PP-268).
     return record_local(
         state, "member", {
-            "member_id": member_id, "display_name": display_name,
+            "member_id": _clean_id(member_id, "member_id"), "display_name": display_name,
             "avatar_color": avatar_color, "stats_shared": stats_shared,
         }, device_id=local_device, created_at=created_at,
     )
@@ -1896,7 +1920,13 @@ def challenge_progress(challenge: Any, results: Any = None, *, member_id: str | 
     if deadline is not None:
         check_at = _timestamp(now, "progress check") if now is not None else _utc_now()
         expired = _timestamp_key(check_at) >= _timestamp_key(deadline) and not completed
-    status = "complete" if completed else "expired" if expired else str(challenge_payload.get("status") or "open")
+    stored_status = str(challenge_payload.get("status") or "open")
+    # An explicitly cancelled/closed challenge keeps its status: a past deadline
+    # or a completed result must not rewrite the user's own decision (PP-270).
+    if stored_status.casefold() in {"cancelled", "canceled", "closed"}:
+        status = stored_status
+    else:
+        status = "complete" if completed else "expired" if expired else stored_status
     # Winner selection runs over the already reduced per-member records.  The
     # payload projection used by the UI intentionally omits the record
     # envelope, but its ``created_at`` is the deterministic completion fallback
@@ -1953,7 +1983,10 @@ def compute_leaderboard(records: Any, *, stats_sharing: bool = True, period: str
     if period is not None:
         period = _normalise_share_period(period)
     reference = as_of if as_of is not None else now
-    if isinstance(records, dict) and (HOUSEHOLD_STATE_KEY in records or "settings" in records):
+    # Any dict is a state object: `compute_leaderboard({})` used to fall through
+    # to `values = list(records or [])` with `stats_sharing=True` and report an
+    # available, empty leaderboard instead of the opt-out (PP-269).
+    if isinstance(records, dict):
         if not stats_sharing:
             return {"available": False, "reason": "stats_sharing_disabled", "entries": []}
         stats_sharing = stats_sharing_enabled(records)
@@ -1980,7 +2013,9 @@ def compute_leaderboard(records: Any, *, stats_sharing: bool = True, period: str
         payload = item["payload"]
         if period is not None and _normalise_share_period(payload["period"]) != period:
             continue
-        if period is not None and not _share_matches_window(payload, period, reference):
+        if period is not None and not _share_matches_window(
+            payload, period, reference, created_at=item.get("created_at")
+        ):
             continue
         member = payload["member_id"]
         row = totals.setdefault(member, {field: 0 for field in SHARE_STAT_FIELDS})

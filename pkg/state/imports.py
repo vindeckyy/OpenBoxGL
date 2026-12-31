@@ -48,6 +48,13 @@ def game_identity(game):
         return "heroic", str(game.get("source", "")), str(game["heroic_app_id"])
     if game.get("lutris_id"):
         return "lutris", str(game["lutris_id"])
+    # source_identities() already keys Gameyfin and Faugus by provider id; leaving
+    # them out here made the key fall back to "path", which changes for a Gameyfin
+    # title between its uninstalled folder and its installed file (RH-188).
+    if game.get("gameyfin_id"):
+        return "gameyfin", str(game["gameyfin_id"])
+    if game.get("faugus_id"):
+        return "faugus", str(game["faugus_id"])
     if game.get("gog_id"):
         return "gog", str(game["gog_id"])
     if game.get("ea_id"):
@@ -772,6 +779,16 @@ def _storefront_catalog_job(source, settings, include_uninstalled, plugins_dir, 
         result_queue.put({"entries": [], "games": [], "error": str(error)[:500]})
 
 
+def _stop_child_process(process, grace=5.0):
+    """End a scan child, escalating terminate -> kill so it cannot outlive the scan."""
+    if process.is_alive():
+        process.terminate()
+        process.join(grace)
+    if process.is_alive():
+        process.kill()
+        process.join(2)
+
+
 def _call_with_timeout(fn, args, timeout=STOREFRONT_SCAN_TIMEOUT):
     """Run a top-level callable in a child process, with a hard wall clock.
 
@@ -785,19 +802,19 @@ def _call_with_timeout(fn, args, timeout=STOREFRONT_SCAN_TIMEOUT):
     try:
         payload = result_queue.get(timeout=timeout)
     except queue.Empty:
-        process.terminate()
-        process.join(5)
-        if process.is_alive():
-            process.kill()
-            process.join(2)
+        _stop_child_process(process, grace=5)
         raise TimeoutError(f"Storefront scan timed out after {timeout}s.") from None
+    except BaseException:
+        # EOFError when the child died before posting its result, a closed queue,
+        # or an interrupt: the child used to keep running past the scan that gave
+        # up on it, holding its own copy of the storefront client until exit.
+        _stop_child_process(process, grace=2)
+        raise
     finally:
         result_queue.close()
         result_queue.join_thread()
     process.join(5)
-    if process.is_alive():
-        process.terminate()
-        process.join(2)
+    _stop_child_process(process, grace=2)
     return payload
 
 

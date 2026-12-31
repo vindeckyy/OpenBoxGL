@@ -209,6 +209,31 @@ def main():
     except ValueError as error:
         assert "payload" in str(error).casefold()
 
+    # PC-118: the error body is read with a bound and the response is closed, so
+    # a proxy error page cannot be pulled into memory or leak.
+    from urllib.error import HTTPError
+
+    class ErrorBody(io.BytesIO):
+        closed_by_update = False
+
+        def read(self, size=-1):
+            assert size is not None and 0 < size <= 4096, f"unbounded error read: {size}"
+            return super().read(size)
+
+        def close(self):
+            ErrorBody.closed_by_update = True
+            super().close()
+
+    def failing_opener(request, timeout=0):
+        raise HTTPError(RELEASE_API, 403, "Forbidden", {}, ErrorBody(b"x" * 100_000))
+
+    try:
+        check_update(failing_opener)
+        raise AssertionError("an HTTP error should fail")
+    except ValueError as error:
+        assert "403" in str(error), str(error)
+    assert ErrorBody.closed_by_update, "the error response must be closed"
+
     # A .sig digest that JSON-decodes to a non-string is validated cleanly.
     from updates import load_release_signature
     int_digest_payload = dict(signature_payload, digest=int(digest, 16))
@@ -252,6 +277,45 @@ def main():
                 desktop = Path(install_desktop_entry(app))
             exec_line = next(line for line in desktop.read_text(encoding="utf-8").splitlines() if line.startswith("Exec="))
             assert "%%25" in exec_line and '\\"' not in exec_line
+
+        # PC-118: a carriage return or NUL in the path corrupts the entry too.
+        with tempfile.TemporaryDirectory() as directory:
+            for bad_name in ("Open\rBox.AppImage", "Open\x00Box.AppImage"):
+                app = Path(directory) / bad_name
+                try:
+                    app.write_bytes(b"x")
+                except (OSError, ValueError):
+                    continue  # the filesystem refused the name outright
+                with mock.patch.object(updates, "IS_MACOS", False), mock.patch(
+                    "updates.Path.home", return_value=Path(directory)
+                ):
+                    try:
+                        install_desktop_entry(app)
+                    except ValueError as error:
+                        assert "not valid" in str(error), (bad_name, str(error))
+                    else:
+                        raise AssertionError(f"a control character in the path must be refused: {bad_name!r}")
+
+        # RH-194: the general string escape rule runs before the Exec quoting
+        # rule, so a literal backslash needs four in the file, not two.
+        from updates import _escape_desktop_exec
+        bs = "\\"
+        assert _escape_desktop_exec("/opt/a.b.AppImage") == "/opt/a.b.AppImage"
+        # A literal backslash needs four; a quote/backtick/dollar needs two plus
+        # the character itself.
+        assert _escape_desktop_exec("/opt/a" + bs + "b") == "/opt/a" + bs * 4 + "b"
+        assert _escape_desktop_exec('/opt/a"b') == '/opt/a' + bs * 2 + '"b'
+        assert _escape_desktop_exec("/opt/a`b$c") == "/opt/a" + bs * 2 + "`b" + bs * 2 + "$c"
+        assert _escape_desktop_exec("/opt/a%20b") == "/opt/a%%20b"
+
+    # PC-118: the Windows installer only exists on a Windows host, so pin the
+    # contract at the source: the update payload must go through the zip-slip
+    # safe extractor instead of trusting the archive's own member paths.
+    import inspect
+
+    update_source = inspect.getsource(updates)
+    assert ".extractall(" not in update_source, "the Windows update must not use extractall"
+    assert "safe_zip_extract(archive, payload)" in update_source
 
     # verify_artifact is what the installers call, so it must work standalone.
     with tempfile.TemporaryDirectory() as directory:
@@ -701,6 +765,13 @@ def _macos_install_refusals():
         def right_version_extract(archive_path, destination):
             write_bundle(Path(destination) / "OpenBox.app", "9.9.9")
 
+        def no_version_extract(archive_path, destination):
+            # A bundle with no readable Info.plist has no version at all; the
+            # mismatch check used to be skipped for it (PC-118).
+            target = Path(destination) / "OpenBox.app"
+            (target / "Contents/MacOS").mkdir(parents=True)
+            (target / "Contents/MacOS/OpenBox").write_text("new", encoding="utf-8")
+
         def download_zip(*args, **kwargs):
             Path(args[1]).write_bytes(b"zip")
 
@@ -722,6 +793,11 @@ def _macos_install_refusals():
                 stack.enter_context(patcher)
             stack.enter_context(mock.patch.object(updates, "_ditto_extract", wrong_version_extract))
             expect_error("holds version 1.0.0", lambda: updates._install_update_macos(base, bundle=bundle))
+        with contextlib.ExitStack() as stack:
+            for patcher in common:
+                stack.enter_context(patcher)
+            stack.enter_context(mock.patch.object(updates, "_ditto_extract", no_version_extract))
+            expect_error("no version", lambda: updates._install_update_macos(base, bundle=bundle))
         assert installed_text(bundle) == "old"
 
         # The default bundle check is the codesign verifier; a failure there refuses the update.

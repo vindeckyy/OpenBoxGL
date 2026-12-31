@@ -106,6 +106,22 @@ mod tests {
             "unknown"
         );
 
+        // RH-186: URI schemes are case-insensitive (RFC 3986 3.1).
+        for uri in ["OPENBOX://bigbox", "OpenBox://bigbox", "OPENBOX:/bigbox"] {
+            let parsed = deeplinks::parse_uri(uri);
+            assert_eq!(parsed["action"], "bigbox", "{uri}");
+            assert_eq!(parsed["mode"], "bigbox", "{uri}");
+        }
+
+        // RH-186: every id action percent-decodes, so `build_launch_url` does not
+        // double-encode the value it re-quotes.
+        for action in ["showgame", "game", "launch", "resume", "moment", "clip"] {
+            let uri = format!("openbox://{action}/super%20mario");
+            let parsed = deeplinks::parse_uri(&uri);
+            assert_eq!(parsed["id"], "super mario", "{uri}");
+            assert_eq!(parsed["action"], action, "{uri}");
+        }
+
         let tmp = TempDir::new().unwrap();
         let state = json!({
             "games": [{"game_id": "g1", "name": "Super\tMario\nWorld", "last_played": "2026-01-02T00:00:00"}],
@@ -113,6 +129,28 @@ mod tests {
         });
         let out = tray_recent::write_recent_games(tmp.path(), &state, 8).unwrap();
         assert_eq!(fs::read_to_string(out).unwrap(), "Super Mario World\tg1\n");
+
+        // RH-187: `limit == 0` returned one entry, a numeric `id` was not indexed, and a
+        // `game_id` carrying delimiters injected extra lines into the file.
+        assert!(tray_recent::recent_games(&state, 0).is_empty());
+        let numeric = json!({
+            "games": [{"id": 7, "name": "Numeric", "last_played": "2026-01-03T00:00:00"}],
+            "history": []
+        });
+        assert_eq!(
+            tray_recent::recent_games(&numeric, 8),
+            vec![("Numeric".to_owned(), "7".to_owned())]
+        );
+        let injected = json!({
+            "games": [{
+                "game_id": "g1\t9\nEVIL",
+                "name": "Sneaky",
+                "last_played": "2026-01-04T00:00:00",
+            }],
+            "history": []
+        });
+        let out = tray_recent::write_recent_games(tmp.path(), &injected, 8).unwrap();
+        assert_eq!(fs::read_to_string(out).unwrap(), "Sneaky\tg19EVIL\n");
     }
 
     #[test]

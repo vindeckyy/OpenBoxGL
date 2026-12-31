@@ -1352,11 +1352,22 @@ pub fn note_game_upserted(index: &mut Value, game: &Value, locale: &str) {
         .and_then(Value::as_object)
         .is_some_and(|m| m.contains_key(&doc_id));
     let prev_avg = index.get("avg_len").and_then(Value::as_f64).unwrap_or(0.0);
+    // `doc_count` is authoritative; an index that lost the field falls back to
+    // the stored document map. Clamping a *missing* count to `1` (the old
+    // `.max(1)`) inflated `avg_len` by `1.0 / N` on the first insert into an
+    // empty index, because `rebuild_index` seeds `avg_len = 1.0` at
+    // `doc_count = 0` (RH-198). Only the denominator needs the `max(1)`.
     let prev_count = index
         .get("doc_count")
         .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .max(1) as f64;
+        .map(|n| n as f64)
+        .or_else(|| {
+            index
+                .get("games")
+                .and_then(Value::as_object)
+                .map(|m| m.len() as f64)
+        })
+        .unwrap_or(0.0);
 
     let new_vec = build_vector(game, locale);
     let new_len: f64 = new_vec.values().sum();
@@ -2186,6 +2197,31 @@ mod tests {
             .expect("avg_len");
         assert!(avg >= 0.0, "avg_len went negative: {avg}");
         assert!(avg_doc_len(&index) > 0.0);
+    }
+
+    /// RH-198: `rebuild_index(&[])` seeds `doc_count = 0, avg_len = 1.0`, so
+    /// clamping the previous count to 1 added a phantom document's worth of
+    /// length to the first upsert. The incremental average must match a full
+    /// rebuild.
+    #[test]
+    fn first_upsert_into_an_empty_index_matches_a_rebuild() {
+        let mut index = rebuild_index(&[], "en", None);
+        let g = game("g1", "Super Mario World");
+        note_game_upserted(&mut index, &g, "en");
+        let incremental = index
+            .get("avg_len")
+            .and_then(Value::as_f64)
+            .expect("avg_len");
+        let rebuilt = rebuild_index(&[g], "en", None);
+        let full = rebuilt
+            .get("avg_len")
+            .and_then(Value::as_f64)
+            .expect("avg_len");
+        assert!(
+            (incremental - full).abs() < 1e-9,
+            "incremental {incremental} != rebuild {full}"
+        );
+        assert_eq!(index.get("doc_count"), rebuilt.get("doc_count"));
     }
 
     /// PP-214: a negative cached `avg_len` must be recomputed, not returned

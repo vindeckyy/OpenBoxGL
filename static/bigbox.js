@@ -183,6 +183,12 @@ function releaseBigBoxBack() {
       // remembered from an earlier open could match nothing now, and an empty
       // list sends openBigBox to the setup wizard instead of Big Box.
       AppState.bigBoxPlatform = 'all';
+      // FE-127: the RetroAchievements filter is a filter too, and it was the one
+      // remembered across opens -- a leftover "unmatched" hid every matched game
+      // (and a leftover "matched" on a library with no RA ids hid everything, so
+      // Big Box opened into the setup wizard). `#bigBoxRaFilter` reads
+      // AppState in openBigBoxMenu(), so this is also what the menu shows.
+      AppState.bigBoxRaFilter = 'all';
       AppState.bigBoxSearchMode = false;
       if ($('bigBoxHybridSearch')) $('bigBoxHybridSearch').value = '';
       AppState.games.forEach(item => { delete item._dnaWhy; });
@@ -264,8 +270,6 @@ function releaseBigBoxBack() {
       clearVideoSnap();
       if ($('bigBoxStartupVideo')) { $('bigBoxStartupVideo').pause(); $('bigBoxStartupVideo').hidden = true; }
       if ($('bigBoxBackdrop')) { $('bigBoxBackdrop').pause(); $('bigBoxBackdrop').hidden = true; $('bigBoxBackdrop').removeAttribute('src'); }
-      const game = AppState.games.find(item => item.id === AppState.selectedId);
-      applyMoodForGame(game).catch(() => {});
       // Shutdown applications are started by the server on the leaving edge.
       // Await that request (bounded to 3 s) so the window does not disappear
       // before the command launch has been accepted.
@@ -278,6 +282,13 @@ function releaseBigBoxBack() {
         notify(error.message);
       }
       $('bigBox').hidden = true;
+      // FE-127: the desktop mood is restored *after* Big Box is hidden.
+      // `applyMoodForGame()` reads `#bigBox.hidden` to decide whether the desktop
+      // (or the Big Box stage) rules apply, so calling it one line earlier --
+      // while Big Box was still visible -- took the Big Box branch and threw the
+      // desktop palette away for good whenever `mood_match_bigbox` was off.
+      const game = AppState.games.find(item => item.id === AppState.selectedId);
+      applyMoodForGame(game).catch(() => {});
       if (document.fullscreenElement || nativeFullscreenOn) nativeFullscreen().catch(() => {});
     }
     function applyBigBoxDnaResults(payload) {

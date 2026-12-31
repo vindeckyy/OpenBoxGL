@@ -475,6 +475,38 @@ pub fn install_update(update: &Value, app_root: Option<&Path>) -> Result<Value, 
     }))
 }
 
+/// Escape a path for the `Exec` key of a `.desktop` file.
+///
+/// Two passes, because the Desktop Entry specification applies the general
+/// string escape rule *before* the `Exec` quoting rule: a literal `\` inside a
+/// quoted argument needs `\\\\` in the file, not `\\`, otherwise the single
+/// backslash produced by the first pass escapes the character after it.
+fn escape_desktop_exec(raw: &str) -> String {
+    // Pass 1: `Exec` quoting. Reserved characters inside a quoted argument are
+    // escaped with a backslash.
+    let mut quoted = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            other => quoted.push(other),
+        }
+    }
+    // Pass 2: general string escaping, plus `%`, which would otherwise start a
+    // field code.
+    let mut escaped = String::with_capacity(quoted.len());
+    for ch in quoted.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '%' => escaped.push_str("%%"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 pub fn install_desktop_entry(app_root: &Path) -> Result<String, String> {
     if IS_MACOS {
         return Err(
@@ -493,12 +525,7 @@ pub fn install_desktop_entry(app_root: &Path) -> Result<String, String> {
     if raw_exec.contains('\n') || raw_exec.contains('\r') || raw_exec.contains('\0') {
         return Err("The AppImage path is not valid for a desktop entry.".to_owned());
     }
-    let escaped = raw_exec
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('`', "\\`")
-        .replace('$', "\\$")
-        .replace('%', "%%");
+    let escaped = escape_desktop_exec(&raw_exec);
     let home = home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let applications = home.join(".local/share/applications");
     let icons = home.join(".local/share/icons/hicolor/scalable/apps");
@@ -562,6 +589,21 @@ mod tests {
         ] {
             assert!(!is_trusted_release_url(&bad), "{bad} must not be trusted");
         }
+    }
+
+    #[test]
+    fn desktop_exec_escapes_for_both_unescaping_passes() {
+        assert_eq!(
+            escape_desktop_exec("/opt/OpenBox.AppImage"),
+            "/opt/OpenBox.AppImage"
+        );
+        // `\` becomes `\\` for `Exec` quoting, then `\\\\` for string escaping.
+        assert_eq!(escape_desktop_exec(r"/opt/a\b"), r"/opt/a\\\\b");
+        // `"` becomes `\"` for `Exec` quoting, then `\\"` for string escaping.
+        assert_eq!(escape_desktop_exec(r#"/opt/a"b"#), r#"/opt/a\\"b"#);
+        // Backtick and dollar follow the same shape; `%` doubles exactly once.
+        assert_eq!(escape_desktop_exec("/opt/a`b$c"), r"/opt/a\\`b\\$c");
+        assert_eq!(escape_desktop_exec("/opt/a%20b"), "/opt/a%%20b");
     }
 
     #[test]

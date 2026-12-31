@@ -54,6 +54,12 @@ pub fn list_wine_prefixes(search_roots: Option<&[&str]>) -> Vec<Value> {
                 if let Ok(grd) = fs::read_dir(&child) {
                     for gent in grd.flatten() {
                         let grand = gent.path();
+                        // Depth 1 already refuses symlinks; depth 2 must too, or a
+                        // symlinked grandchild pulls a prefix from outside the scan root
+                        // into the list (RH-183).
+                        if grand.is_symlink() || !grand.is_dir() {
+                            continue;
+                        }
                         if grand.join("drive_c").is_dir() {
                             candidates.push(grand);
                         }
@@ -124,7 +130,12 @@ pub fn list_proton_versions(search_roots: Option<&[&str]>) -> Vec<Value> {
             for line in text.lines() {
                 let app = line.trim();
                 let lower = app.to_ascii_lowercase();
-                if lower.contains("wine") || lower.contains("proton") || lower.contains("faugus") {
+                // `flatpak list` reports the same app for `--user` and `--system`
+                // installs; native runners are deduplicated through `seen`, so Flatpak
+                // entries must be too (RH-183).
+                if (lower.contains("wine") || lower.contains("proton") || lower.contains("faugus"))
+                    && seen.insert(format!("flatpak:{app}"))
+                {
                     versions.push(
                         json!({"name": app, "path": format!("flatpak:{app}"), "source": "flatpak"}),
                     );
@@ -204,4 +215,41 @@ pub fn get_prefix_for_game(game: &Value) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-183: depth 1 refuses symlinked children; depth 2 let a symlinked grandchild
+    /// pull a prefix from outside the scan root into the list.
+    #[cfg(unix)]
+    #[test]
+    fn list_wine_prefixes_ignores_symlinked_grandchildren() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("bottles");
+        let outside = dir.path().join("outside/bottle");
+        fs::create_dir_all(outside.join("drive_c")).expect("outside prefix");
+        // A real, two-level-deep prefix: bottles/<group>/<bottle>/drive_c.
+        let real = root.join("group/real-bottle");
+        fs::create_dir_all(real.join("drive_c")).expect("real prefix");
+        // The same shape, but the bottle itself is a symlink out of the tree.
+        symlink(&outside, root.join("group/escaped-bottle")).expect("symlink");
+
+        let root_str = root.to_string_lossy().into_owned();
+        let found = list_wine_prefixes(Some(&[root_str.as_str()]));
+        let paths: Vec<String> = found
+            .iter()
+            .filter_map(|p| p["path"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with("real-bottle")),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("escaped-bottle")),
+            "a symlinked grandchild must not be listed: {paths:?}"
+        );
+    }
 }

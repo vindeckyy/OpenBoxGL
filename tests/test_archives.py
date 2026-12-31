@@ -262,6 +262,16 @@ def test_7z_member_records_are_validated_without_size():
             else:
                 raise AssertionError(f"a member without a size must be rejected: {record}")
         assert archives._validate_7z_member_record({"Path": "roms", "Attributes": "D drwxr-xr-x"}) == 0
+        # Directories are also marked with ``Folder = +`` (no ``Attributes`` on
+        # some 7z builds), and an empty ``Size = `` must not reject them.
+        assert archives._validate_7z_member_record({"Path": "roms", "Folder": "+", "Size": ""}) == 0
+        assert archives._validate_7z_member_record({"Path": "roms", "Folder": "+"}) == 0
+        try:
+            archives._validate_7z_member_record({"Path": "roms", "Folder": "-", "Size": ""})
+        except ValueError as error:
+            assert "size is missing" in str(error)
+        else:
+            raise AssertionError("only directories may omit Size")
         assert archives._validate_7z_member_record({"Path": "game.rom", "Size": "5"}) == 5
         fake = _fake_7z_script(root, ("roms", None, "D drwxr-xr-x"), ("roms/game.rom", 4))
         validate_7z_paths(fake, archive)
@@ -439,6 +449,26 @@ def test_find_archive_manual_survives_an_extractor_failure():
     print("archive manual extraction failure: ok")
 
 
+def test_find_archive_manual_scans_the_extraction_root():
+    """PC-116: extract_game returns the launch file, which can sit in a subdirectory."""
+    from metadata import find_archive_manual
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        archive = root / "game.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("manual.pdf", "%PDF-1.4 manual")
+            # The largest launchable member wins choose_game_file, so the launch
+            # file lands in bin/ while the manual stays at the archive root.
+            package.writestr("bin/game.rom", b"\0" * 4096)
+        game = {"path": str(archive), "name": "Game"}
+        found = find_archive_manual(game, root / "media" / "Game")
+        assert found is not None, "a manual at the archive root must still be found"
+        assert Path(found).name == "manual.pdf", found
+        assert Path(found).read_bytes() == b"%PDF-1.4 manual"
+    print("archive manual at the extraction root: ok")
+
+
 if __name__ == "__main__":
     test()
     test_7z_member_records_are_validated_without_size()
@@ -449,4 +479,5 @@ if __name__ == "__main__":
     test_the_7z_listing_and_extraction_cannot_wait_on_a_prompt()
     test_extract_game_refuses_a_symlinked_cache_parent()
     test_find_archive_manual_survives_an_extractor_failure()
+    test_find_archive_manual_scans_the_extraction_root()
 

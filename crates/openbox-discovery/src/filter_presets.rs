@@ -628,7 +628,7 @@ fn matches_query(game: &Map<String, Value>, rules: &Map<String, Value>) -> bool 
     if query.is_empty() {
         return true;
     }
-    let haystack = [
+    let mut parts = [
         "name",
         "sort_title",
         "platform",
@@ -636,13 +636,15 @@ fn matches_query(game: &Map<String, Value>, rules: &Map<String, Value>) -> bool 
         "developer",
         "publisher",
         "series",
-        "notes",
     ]
     .iter()
     .map(|f| game.get(*f).map(val_to_string).unwrap_or_default())
-    .collect::<Vec<_>>()
-    .join(" ")
-    .to_lowercase();
+    .collect::<Vec<_>>();
+    // `val_to_string` on a note-entry list rendered `{"text": ..., "id": ...}`,
+    // so a search for "text" or "created_at" matched every game that had one
+    // (PP-257).
+    parts.push(crate::query::notes_value_text(game.get("notes")));
+    let haystack = parts.join(" ").to_lowercase();
     if haystack.contains(&query) {
         return true;
     }
@@ -869,9 +871,14 @@ pub fn explorer_facets(games: &[Value], field: &str, limit: usize) -> Vec<Value>
         .collect()
 }
 
+/// One label per `PRESET_RULE_KEYS` entry: a rule the chip builder cannot
+/// label is invisible in the Smart Collection editor and `chips_to_rules`
+/// rejects it, so `platform_category`, `source`, `achievements_source`,
+/// `region` and `exclude` were silently dropped on save (PP-257).
 pub fn chip_label(key: &str) -> Option<&'static str> {
     match key {
         "platform" => Some("Platform"),
+        "platform_category" => Some("Category"),
         "genre" => Some("Genre"),
         "view" => Some("View"),
         "esrb" => Some("ESRB"),
@@ -885,10 +892,77 @@ pub fn chip_label(key: &str) -> Option<&'static str> {
         "has_achievements" => Some("Has achievements"),
         "has_missing_media" => Some("Missing media"),
         "has_highscores" => Some("Has high scores"),
+        "source" => Some("Source"),
+        "achievements_source" => Some("Achievements source"),
+        "region" => Some("Region"),
         "vertical" => Some("Vertical"),
         "requires_chd" => Some("Requires CHD"),
         "query" => Some("Search"),
+        "exclude" => Some("Excluding"),
         _ => None,
+    }
+}
+
+const INSTALLED_RULE_VALUES: &[&str] = &["installed", "uninstalled", "all"];
+
+/// Human text for a rule value, including the operator/exclusion shapes.
+fn chip_display(value: &Value) -> String {
+    match value {
+        Value::Bool(b) => {
+            if *b {
+                "Yes".to_owned()
+            } else {
+                "No".to_owned()
+            }
+        }
+        Value::Null => String::new(),
+        Value::Object(map) => match map.get("op").and_then(Value::as_str).unwrap_or("") {
+            op @ ("contains_any" | "not_contains_any") => {
+                let joined = map
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .map(|v| val_to_string(v).trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if joined.is_empty() {
+                    String::new()
+                } else if op == "not_contains_any" {
+                    format!("not any of: {joined}")
+                } else {
+                    format!("any of: {joined}")
+                }
+            }
+            _ => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys.join(", ")
+            }
+        },
+        Value::Array(items) => items
+            .iter()
+            .map(val_to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => val_to_string(other),
+    }
+}
+
+fn chip_bool(value: Option<&Value>) -> bool {
+    match value {
+        // `truthy("false")` was `true`: a string chip value flipped a boolean
+        // rule on (PP-257).
+        Some(Value::String(s)) => matches!(
+            s.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        other => truthy(other),
     }
 }
 
@@ -898,16 +972,7 @@ pub fn rules_to_chips(rules: &Map<String, Value>) -> Vec<Value> {
         let Some(label) = chip_label(key) else {
             continue;
         };
-        let display = match value {
-            Value::Bool(b) => {
-                if *b {
-                    "Yes".to_owned()
-                } else {
-                    "No".to_owned()
-                }
-            }
-            other => val_to_string(other),
-        };
+        let display = chip_display(value);
         chips.push(json!({
             "key": key,
             "label": label,
@@ -935,31 +1000,133 @@ pub fn chips_to_rules(chips: &[Value]) -> Map<String, Value> {
         }
         let value = obj.get("value");
         if bool_set.contains(key) {
-            rules.insert(key.to_owned(), Value::Bool(truthy(value)));
+            rules.insert(key.to_owned(), Value::Bool(chip_bool(value)));
         } else if key == "installed" {
             let text = value
                 .map(val_to_string)
                 .unwrap_or_default()
                 .trim()
-                .to_owned();
+                .to_lowercase();
+            // Anything outside the three known states means "no filter".
             rules.insert(
                 key.to_owned(),
-                Value::String(if text.is_empty() {
-                    "all".to_owned()
-                } else {
+                Value::String(if INSTALLED_RULE_VALUES.contains(&text.as_str()) {
                     text
+                } else {
+                    "all".to_owned()
                 }),
             );
+        } else if let Some(items) = value.and_then(Value::as_array) {
+            // `source` / `achievements_source` chips carry a list; stringifying
+            // it produced `["steam"]` as the rule value (PP-257).
+            let cleaned: Vec<Value> = items
+                .iter()
+                .map(|v| val_to_string(v).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(Value::String)
+                .collect();
+            if !cleaned.is_empty() {
+                rules.insert(key.to_owned(), Value::Array(cleaned));
+            }
+        } else if let Some(map) = value.filter(|v| {
+            matches!(
+                v.get("op").and_then(Value::as_str).unwrap_or(""),
+                "contains_any" | "not_contains_any"
+            )
+        }) {
+            rules.insert(key.to_owned(), map.clone());
         } else {
+            // `Value::Null` stringified to "" already, but a literal `None`
+            // string from the UI must not become a rule either.
             let text = value
                 .map(val_to_string)
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
-            if !text.is_empty() && text != "all" {
+            if !text.is_empty() && text != "all" && text != "None" {
                 rules.insert(key.to_owned(), Value::String(text));
             }
         }
     }
     rules
+}
+
+#[cfg(test)]
+mod pp257_tests {
+    use super::*;
+
+    fn rules_of(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    /// `str(notes)` on a note-entry list stringified `{"text": ..., "created_at":
+    /// ...}`, so a query for "text" or "created_at" matched every game with a
+    /// structured note (PP-257).
+    #[test]
+    fn a_query_does_not_match_note_entry_keys() {
+        let game = json!({
+            "name": "Chrono Trigger",
+            "notes": [{"id": "n1", "text": "Borrowed from Alex", "created_at": "2026-01-01"}],
+        });
+        let map = game.as_object().unwrap();
+        assert!(!matches_query(
+            map,
+            &rules_of(json!({"query": "created_at"}))
+        ));
+        assert!(!matches_query(map, &rules_of(json!({"query": "text"}))));
+        assert!(matches_query(map, &rules_of(json!({"query": "alex"}))));
+    }
+
+    /// `platform_category`, `source`, `achievements_source`, `region` and
+    /// `exclude` had no chip label, so the editor dropped them on save (PP-257).
+    #[test]
+    fn every_rule_key_has_a_chip_label() {
+        for key in PRESET_RULE_KEYS {
+            assert!(chip_label(key).is_some(), "no chip label for {key}");
+        }
+    }
+
+    /// `truthy("false")` was `true`, `Value::Null` became the text "None", and a
+    /// list value was stringified into `["steam"]` (PP-257).
+    #[test]
+    fn chips_round_trip_boolean_installed_and_list_values() {
+        let rules = chips_to_rules(&[
+            json!({"key": "favorite", "value": "false"}),
+            json!({"key": "hidden", "value": None::<Value>}),
+            json!({"key": "installed", "value": true}),
+            json!({"key": "source", "value": ["steam", "gog"]}),
+            json!({"key": "region", "value": {"op": "contains_any", "values": ["USA"]}}),
+            json!({"key": "platform", "value": None::<Value>}),
+        ]);
+        assert_eq!(rules.get("favorite"), Some(&json!(false)));
+        assert_eq!(rules.get("hidden"), Some(&json!(false)));
+        assert_eq!(rules.get("installed"), Some(&json!("all")));
+        assert_eq!(rules.get("source"), Some(&json!(["steam", "gog"])));
+        assert_eq!(
+            rules.get("region"),
+            Some(&json!({"op": "contains_any", "values": ["USA"]}))
+        );
+        assert!(!rules.contains_key("platform"));
+    }
+
+    /// The chip text leaked the raw operator dict instead of the values (PP-257).
+    #[test]
+    fn an_operator_rule_renders_its_values() {
+        let chips = rules_to_chips(&rules_of(json!({
+            "region": {"op": "not_contains_any", "values": ["Japan", "Europe"]},
+            "source": ["steam"],
+            "exclude": {"genre": ["sports"]},
+        })));
+        let display = |key: &str| {
+            chips
+                .iter()
+                .find(|c| c["key"] == json!(key))
+                .and_then(|c| c["display"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(display("region"), "not any of: Japan, Europe");
+        assert_eq!(display("source"), "steam");
+        assert_eq!(display("exclude"), "genre");
+    }
 }

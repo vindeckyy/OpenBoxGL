@@ -94,13 +94,21 @@ def handle_service(service, params, state, *, version=None, network_granted=True
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-def _int_param(params, key, default, maximum, minimum=0):
+def _int_param(params, key, default, maximum, minimum=1):
+    """A bounded whole-number parameter (every current caller is a ``limit``).
+
+    The floor is 1, not 0: `limit: 0` used to reach the provider with
+    `max(1, 0)`, so the provider returned one row while the service sliced it
+    away and still reported `truncated: true` (PP-256).
+    """
     value = params.get(key, default)
     if isinstance(value, bool):
         raise ValueError(f"{key} must be a whole number.")
     try:
         number = int(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
+        # `int(float("inf"))` raises OverflowError, not ValueError: an infinity
+        # must be a 400 for the plugin, not a 500 from the host (PP-256).
         raise ValueError(f"{key} must be a whole number.") from error
     return max(minimum, min(maximum, number))
 
@@ -126,7 +134,8 @@ def _safe_int(value, fallback=0):
         return fallback
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # `int(float("inf"))` raises OverflowError (PP-256).
         return fallback
 
 
@@ -135,8 +144,21 @@ def _safe_float(value, fallback=0.0):
         return fallback
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
+
+
+def _history_exit_code(value, fallback=0):
+    """Coerce a stored exit code, unwrapping the 1.10.0 `[code, timed_out]` shape.
+
+    Shipped rows serialized the `WaitResult` namedtuple as an array, so reading
+    element 0 through `_safe_int` reported every failed launch as a success
+    (`[1, False]` -> 0) — the same normalization `state/launch.py` already
+    applies to history rows (PP-256).
+    """
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    return _safe_int(value, fallback)
 
 
 def _strip_paths(value):
@@ -299,7 +321,7 @@ def _activity(params, state):
             "name": str(entry.get("game") or entry.get("name") or ""),
             "started": str(entry.get("started") or ""),
             "seconds": _safe_int(entry.get("seconds")),
-            "exit_code": _safe_int(entry.get("exit_code")),
+            "exit_code": _history_exit_code(entry.get("exit_code")),
         })
         if len(entries) >= MAX_ACTIVITY:
             break

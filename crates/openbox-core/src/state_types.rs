@@ -46,10 +46,19 @@ pub fn get_trimmed_str(obj: &Map<String, Value>, key: &str) -> String {
 }
 
 /// Read a boolean field using Python-like truthiness for booleans/ints/strings.
+///
+/// Mirrors `crate::redact::is_truthy`: any non-zero numeric value (including JSON floats
+/// such as `1.0`/`0.5` and `u64` values above `i64::MAX`) counts as `true`. `NaN` is falsy,
+/// matching Python's `bool(float('nan')) == True` being the only divergence — serialized
+/// JSON cannot carry `NaN`, so we treat it as `false` rather than panicking.
 pub fn get_bool(obj: &Map<String, Value>, key: &str) -> bool {
     match obj.get(key) {
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+        Some(Value::Number(n)) => {
+            n.as_i64().is_some_and(|v| v != 0)
+                || n.as_u64().is_some_and(|v| v != 0)
+                || n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan())
+        }
         Some(Value::String(s)) => !s.is_empty(),
         _ => false,
     }

@@ -314,9 +314,16 @@ def _is_animated_gif(entry):
 
 
 def _is_image(entry):
-    if entry["kind"] in {"cover", "moment", "image"}:
+    """True when the manifest entry is a still/animated image input.
+
+    Manifest entries are user-editable JSON and ``kind`` is optional, so a
+    missing or non-string value falls through to the extension check instead of
+    raising ``KeyError`` (Rust reads it with ``.get("kind")`` too).
+    """
+    kind = entry.get("kind")
+    if isinstance(kind, str) and kind in {"cover", "moment", "image"}:
         return True
-    return Path(entry["path"]).suffix.casefold() in IMAGE_EXTENSIONS
+    return Path(str(entry.get("path") or "")).suffix.casefold() in IMAGE_EXTENSIONS
 
 
 def _ffmpeg_command(manifest, output, ffmpeg):

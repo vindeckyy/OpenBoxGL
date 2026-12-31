@@ -235,9 +235,18 @@ def normalize_video_fields(game):
 
 
 def active_video(game, priorities=None):
-    normalize_video_fields(game)
+    """The first existing video path for a game, as ``(field, path)``.
+
+    Read-only on purpose: `game` is a cached `load_state_view()` dict, and
+    `normalize_video_fields` used to add four keys to every game during
+    ``GET /api/media`` — a read path mutating shared state (PP-260).
+    """
+    legacy = str(game.get("video") or "").strip()
     for field in priorities or DEFAULT_VIDEO_PRIORITY:
         path = str(game.get(field) or "").strip()
+        # Same legacy fallback as `normalize_video_fields`, without the write.
+        if not path and field == "video_snap" and legacy:
+            path = legacy
         if path and Path(path).is_file():
             try:
                 from webapp_state import sanitize_media_path
@@ -246,7 +255,6 @@ def active_video(game, priorities=None):
             except Exception:  # noqa: BLE001 - sanitize_media_path is external, may raise anything
                 continue
             return field, path
-    legacy = str(game.get("video") or "").strip()
     if legacy and Path(legacy).is_file():
         try:
             from webapp_state import sanitize_media_path
@@ -278,10 +286,16 @@ def default_media_queue_path():
     return DATA.parent / "media-queue.json"
 
 
-def _media_item_id(game_id, source, kind, variant=""):
+def _media_item_id(game_id, source, kind, variant="", overwrite=False):
+    # `overwrite` is part of the identity: `_append_media_item` keeps a
+    # non-overwrite and an overwrite job side by side, which produced two
+    # entries with the same id (PP-260). The suffix is only added for
+    # overwrite jobs so existing non-overwrite queue ids stay stable.
     seed = f"{game_id}|{source}|{kind}"
     if variant:
         seed = f"{seed}|{variant}"
+    if overwrite:
+        seed = f"{seed}|overwrite"
     digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
     return f"mq-{digest}"
 
@@ -302,9 +316,23 @@ def _clean_media_source(source, data=None):
             value = MEDIA_QUEUE_LEGACY_SOURCE
     if value in MEDIA_QUEUE_BUILTIN_SOURCES:
         return value
-    if value.startswith("plugin:") and len(value) > len("plugin:"):
+    if value.startswith("plugin:") and _safe_plugin_id(value[len("plugin:"):]):
         return value
     raise ValueError(f"Unsupported media source: {value}")
+
+
+def _safe_plugin_id(value):
+    """True for a plugin id that is one path-safe component.
+
+    `plugin:../../x` used to be accepted here and split into a plugin id at
+    download time, so a queued row could name a directory outside the plugins
+    root (PP-260).
+    """
+    try:
+        from pkg.platform_compat import SAFE_IDENTIFIER_RE
+    except ImportError:  # pragma: no cover - runtime always has the package
+        return bool(value) and not any(ch in value for ch in ("/", "\\"))
+    return bool(SAFE_IDENTIFIER_RE.fullmatch(str(value or "")))
 
 
 def _valid_media_kind(kind):
@@ -381,7 +409,9 @@ def normalize_media_queue_item(item):
     variant = str(data.get("variant") or "").strip()[:64]
     if variant:
         data["variant"] = variant
-    data["id"] = str(data.get("id") or "").strip() or _media_item_id(game_id, source, kind, variant)
+    data["id"] = str(data.get("id") or "").strip() or _media_item_id(
+        game_id, source, kind, variant, bool(data.get("overwrite"))
+    )
     return data
 
 

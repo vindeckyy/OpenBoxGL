@@ -1969,6 +1969,68 @@ class WebAppRescanTests(unittest.TestCase):
 
 
 class WebAppMainTests(unittest.TestCase):
+    def _run_main_with_a_late_signal(self, serve_forever_effect):
+        """Run main() and deliver a second signal while the teardown is running.
+
+        Returns the mocked run_configured_commands so callers can prove the
+        shutdown_commands step still ran (PC-110).
+        """
+        server = mock.Mock()
+        server.server_address = ("127.0.0.1", 54321)
+        server.serve_forever.side_effect = serve_forever_effect
+        installed = {}
+        delivered = []
+
+        def fake_signal(signum, handler):
+            installed[signum] = handler
+            return mock.Mock()
+
+        def late_signal(**_kwargs):
+            # The host escalates, or the user presses Ctrl-C again, while stop()
+            # is still winding the sessions down.
+            installed[web_app.signal.SIGTERM](web_app.signal.SIGTERM, None)
+            delivered.append(True)
+
+        # Keep Event real: the shutdown guard is an Event, and stubbing it would
+        # make every late signal look like a repeat whether it was one or not.
+        fake_threading = SimpleNamespace(Thread=mock.Mock(), Event=threading.Event)
+
+        with mock.patch.object(web_app, "handle_cli", return_value=None), \
+             mock.patch.object(web_app, "update_state"), \
+             mock.patch.object(web_app, "load_state", return_value={"settings": {}}), \
+             mock.patch.object(
+                 web_app, "reconcile_sessions_on_startup", return_value=([], [])
+             ), \
+             mock.patch.object(web_app, "ensure_stock_themes"), \
+             mock.patch.object(web_app, "threading", fake_threading), \
+             mock.patch.object(web_app, "OpenBoxServer", return_value=server), \
+             mock.patch.object(web_app, "run_configured_commands") as commands, \
+             mock.patch.object(web_app, "emit_plugin_event"), \
+             mock.patch.object(web_app, "secure_text_write"), \
+             mock.patch.object(
+                 web_app, "bigbox_launch_url", side_effect=lambda url: url
+             ), \
+             mock.patch.object(web_app, "is_gamescope_guest", return_value=False), \
+             mock.patch.object(web_app, "shutdown_webhooks", side_effect=late_signal), \
+             mock.patch.object(web_app.signal, "signal", side_effect=fake_signal), \
+             mock.patch(
+                 "pkg.parity.parity_library_health.normalize_rescan_setting",
+                 return_value="on_startup",
+             ), \
+             mock.patch.object(web_app, "JOB_MANAGER"), \
+             mock.patch("sys.argv", ["web_app.py", "--no-browser"]):
+            web_app.main()
+        self.assertTrue(delivered, "the late signal was never delivered")
+        return commands
+
+    def test_a_second_signal_during_teardown_does_not_abort_it(self):
+        commands = self._run_main_with_a_late_signal(KeyboardInterrupt)
+        commands.assert_called_with("shutdown_commands")
+
+    def test_a_signal_after_a_clean_shutdown_does_not_abort_teardown(self):
+        commands = self._run_main_with_a_late_signal(None)
+        commands.assert_called_with("shutdown_commands")
+
     def test_main_startup_and_shutdown(self):
         server = mock.Mock()
         server.server_address = ("127.0.0.1", 54321)

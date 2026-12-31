@@ -76,6 +76,9 @@ _SETUP_PREVIEW_STATES = ("queued", "running", "cancelling", "ready", "error", "i
 _MATCH_PREVIEW_STATES = ("queued", "running", "cancelling", "ready", "expired", "error")
 _PREVIEW_TERMINAL = frozenset({"ready", "error"})
 _MATCH_PREVIEW_TERMINAL = frozenset({"ready", "expired", "error"})
+# Literals a preview record may carry that come straight from the operation
+# state: everything the preview machines declare except their terminal pair.
+_PREVIEW_PASSTHROUGH = (frozenset(_SETUP_PREVIEW_STATES) | frozenset(_MATCH_PREVIEW_STATES)) - _PREVIEW_TERMINAL
 
 _STOREFRONT_STATES = ("pending", "running", "skipped", "ok", "timeout", "error")
 _STOREFRONT_TERMINAL = frozenset({"skipped", "ok", "timeout", "error"})
@@ -390,17 +393,26 @@ FACADE_TO_OPERATION = {
 }
 
 
-def job_result_state(state: str | None) -> str:
+def job_result_state(state: str | None, declared: frozenset | None = None) -> str:
     """Project an operation state onto a preview record's state.
 
     ``None`` (no linked job) and finished states read as ``ready`` so a
     preview whose job completed is usable; in-flight states pass through.
+
+    Anything the target machine does not declare -- ``cancelled``, or
+    ``interrupted`` for a match preview, or a literal a newer build wrote --
+    reads as ``error``. Passing it through put an undeclared state on the
+    record and the UI rendered nothing for it.
+
+    ``declared`` is the target machine's ``states``; omit it to allow the union
+    of the preview machines.
     """
     if not state:
         return "ready"
     if state in {"done", "partial", "error"}:
         return "ready"
-    return state
+    passthrough = _PREVIEW_PASSTHROUGH if declared is None else frozenset(declared) - _PREVIEW_TERMINAL
+    return state if state in passthrough else "error"
 
 
 SESSION_ACTIVE = "active"

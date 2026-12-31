@@ -245,8 +245,20 @@ pub fn parse_launchbox_xml_bytes(data: &[u8], label: &str) -> Result<Value, ApiE
                                     None => cur_unsupported.push(other.to_owned()),
                                     Some("screenshots") => cur_screenshots.push(val.to_owned()),
                                     Some("rating") => {
-                                        if let Ok(r) = val.parse::<f64>() {
-                                            cur_entry.insert("rating".into(), json!(r));
+                                        // `NaN`/`inf` parse as f64 but are not JSON, and
+                                        // OpenBox stores a 0..5 rating: anything outside
+                                        // that range is dropped instead of corrupting the
+                                        // library, matching parity_launchbox_import.py and
+                                        // the ES-DE importer (RH-189).
+                                        if let Ok(r) = val.parse::<f64>()
+                                            && r.is_finite()
+                                            && r > 0.0
+                                            && r <= 5.0
+                                        {
+                                            cur_entry.insert(
+                                                "rating".into(),
+                                                json!((r * 100.0).round() / 100.0),
+                                            );
                                         }
                                     }
                                     Some(ob) => {
@@ -1227,6 +1239,38 @@ pub fn apply_import_plan(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// RH-189: `NaN`/`inf` parse as f64 but are not JSON, and a rating outside 0..5 is
+    /// not a rating. Both used to be written into the library unchanged.
+    #[test]
+    fn out_of_range_and_non_finite_ratings_are_dropped() {
+        for (raw, want) in [
+            ("4.5", Some(4.5)),
+            ("5", Some(5.0)),
+            ("NaN", None),
+            ("inf", None),
+            ("-inf", None),
+            ("-0.5", None),
+            ("0", None),
+            ("7", None),
+        ] {
+            let xml = format!(
+                "<LaunchBox><Game><ID>lb-rated</ID><Title>Rated</Title>\
+                 <ApplicationPath>G:\\roms\\rated.sfc</ApplicationPath>\
+                 <Platform>SNES</Platform><Rating>{raw}</Rating></Game></LaunchBox>"
+            );
+            let parsed = parse_launchbox_xml_bytes(xml.as_bytes(), "test").expect("parse");
+            let games = parsed["games"].as_array().expect("games");
+            assert_eq!(games.len(), 1, "{raw}: {parsed}");
+            match want {
+                Some(expected) => assert_eq!(games[0]["rating"], json!(expected), "{raw}"),
+                None => assert!(
+                    games[0].get("rating").is_none(),
+                    "{raw} must be dropped: {parsed}"
+                ),
+            }
+        }
+    }
 
     fn mapping(source: &str, destination: &str) -> Value {
         json!({"path_mappings": [{"source": source, "destination": destination}]})

@@ -1533,5 +1533,68 @@ class RetroarchConfigTests(unittest.TestCase):
             self.assertTrue(any(str(path).endswith("retroarch/screenshots") for _k, path in kinds))
 
 
+class ImportPlanApplyCapsTests(unittest.TestCase):
+    """PP-277: an explicit per-game cap of 0 means "attach nothing".
+
+    `... or MAX_MEMORIES_PER_GAME` read the explicit 0 as "unset" and attached the
+    whole staged plan (Rust's `.filter(|&n| n > 0)` did the same); a non-dict
+    `games` row also raised `AttributeError` out of the alias map.
+    """
+
+    def _plan(self, **extra):
+        return {
+            "attach": {"g1": [{"sha256": "a", "filename": "a.png"}]},
+            "unassigned": [],
+            **extra,
+        }
+
+    def _state(self):
+        return {"games": [{"game_id": "g1", "name": "G", "memories": []}]}
+
+    def test_explicit_zero_cap_attaches_nothing(self):
+        state = self._state()
+        counts = memories.apply_import_plan(state, self._plan(max_per_game=0))
+        self.assertEqual(counts["attached"], 0)
+        self.assertEqual(state["games"][0]["memories"], [])
+
+        # A literal small cap still applies; a missing/None value keeps the default.
+        for cap, expected in ((1, 1), (None, 1)):
+            capped_state = self._state()
+            plan = self._plan(max_per_game=cap) if cap is not None else self._plan()
+            counts = memories.apply_import_plan(capped_state, plan)
+            self.assertEqual(counts["attached"], expected, cap)
+            self.assertEqual(len(capped_state["games"][0]["memories"]), expected)
+
+        # A cap of 1 stops at one entry even when the plan holds two.
+        two_state = self._state()
+        two_plan = {
+            "attach": {"g1": [{"sha256": "a"}, {"sha256": "b"}]},
+            "unassigned": [],
+            "max_per_game": 1,
+        }
+        self.assertEqual(memories.apply_import_plan(two_state, two_plan)["attached"], 1)
+        self.assertEqual([m["sha256"] for m in two_state["games"][0]["memories"]], ["a"])
+
+        # Garbage caps fall back to the default instead of raising.
+        for junk in ("5", -3, True, 5.0):
+            junk_state = self._state()
+            counts = memories.apply_import_plan(junk_state, self._plan(max_per_game=junk))
+            self.assertEqual(counts["attached"], 1, junk)
+
+    def test_non_dict_game_rows_do_not_break_the_alias_map(self):
+        state = {
+            "games": [
+                None,
+                "junk",
+                7,
+                {"game_id": "g1", "name": "G", "legacy_game_ids": ["old-g1"], "memories": []},
+            ]
+        }
+        alias_plan = {"attach": {"old-g1": [{"sha256": "a"}]}, "unassigned": [], "max_per_game": 5}
+        counts = memories.apply_import_plan(state, alias_plan)
+        self.assertEqual(counts["attached"], 1)
+        self.assertEqual([m["sha256"] for m in state["games"][3]["memories"]], ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()

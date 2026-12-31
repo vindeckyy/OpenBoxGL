@@ -257,9 +257,25 @@ pub fn record_cloud_sync_outcome(
             .collect();
         root.insert("notifications".into(), Value::Array(kept));
     }
-    let mut fallback = Map::new();
-    fallback.insert("detail".into(), Value::String(body.to_owned()));
-    let effective_params = params.unwrap_or(&fallback);
+    let count = params
+        .and_then(|p| p.get("count"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+    // Both `cloud_sync_ok_body` keys declare `count` as required, so a caller
+    // that passes no params used to render a literal `{count}` placeholder.
+    let mut effective = params.cloned().unwrap_or_default();
+    if !effective.contains_key("detail") {
+        effective.insert("detail".into(), Value::String(body.to_owned()));
+    }
+    if success && !effective.contains_key("count") {
+        effective.insert("count".into(), json!(count.unwrap_or(1)));
+    }
+    // A single synced game selects the singular sentence instead of the plural
+    // (including the `count: 1` fallback filled in above).
+    let singular = success
+        && effective
+            .get("count")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            == Some(1);
     add_notification(
         state,
         NotificationSpec {
@@ -279,12 +295,12 @@ pub fn record_cloud_sync_outcome(
             } else {
                 "notify.server.cloud_sync_failed_title"
             },
-            body_key: if success {
-                "notify.server.cloud_sync_ok_body"
-            } else {
-                "notify.server.cloud_sync_failed_body"
+            body_key: match (success, singular) {
+                (true, true) => "notify.server.cloud_sync_ok_body_one",
+                (true, false) => "notify.server.cloud_sync_ok_body",
+                (false, _) => "notify.server.cloud_sync_failed_body",
             },
-            params: Some(effective_params),
+            params: Some(&effective),
             now,
         },
     )

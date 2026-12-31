@@ -538,15 +538,54 @@ pub fn find_pids_in_folder(folder: &Path) -> Vec<i32> {
     }
     #[cfg(windows)]
     {
+        // Windows paths are case-insensitive (and `/` and `\` are equivalent), so
+        // compare folded identities like the macOS branch above; a raw
+        // `Path::starts_with` missed processes whose drive/directory casing
+        // differed from `folder`.
+        let folder = resolved.to_string_lossy();
         windows_impl::process_table()
             .into_iter()
             .filter(|e| {
                 !e.image.is_empty()
-                    && crate::paths::resolve_non_strict(Path::new(&e.image)).starts_with(&resolved)
+                    && folded_in_folder(
+                        &crate::paths::resolve_non_strict(Path::new(&e.image)).to_string_lossy(),
+                        &folder,
+                        '\\',
+                    )
             })
             .map(|e| e.pid as i32)
             .collect()
     }
+}
+
+/// True when `candidate` is `folder` itself or lies inside it.
+///
+/// Both sides are compared by folded identity so a case (or `/` vs `\`)
+/// difference between a recorded install folder and the running executable
+/// cannot hide a match, while the trailing separator keeps `C:\Games\Quake`
+/// from matching `C:\Games\Quake2`.
+#[cfg(any(windows, test))]
+fn folded_in_folder(candidate: &str, folder: &str, separator: char) -> bool {
+    let fold = |text: &str| {
+        // `/` and `\` name the same separator on Windows, so unify them first.
+        let unified = if separator == '\\' {
+            text.replace('/', "\\")
+        } else {
+            text.to_owned()
+        };
+        crate::paths::path_identity_fold(&unified)
+    };
+    let folder_fold = fold(folder);
+    let folded = fold(candidate);
+    if folded == folder_fold {
+        return true;
+    }
+    let trimmed = folder_fold.trim_end_matches(separator);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        // A drive root such as `C:` already owns the separator.
+        return folded.starts_with(&folder_fold);
+    }
+    folded.starts_with(&format!("{trimmed}{separator}"))
 }
 
 /// Find live verified process identities matching `pattern`, excluding the current process.
@@ -993,6 +1032,30 @@ mod tests {
             !process_is_zombie(pid),
             "a reaped pid must not report as a zombie"
         );
+    }
+
+    // RC-39: the Windows branch compared raw `Path::starts_with`, so a running
+    // game whose drive/directory casing differed from the recorded folder was
+    // missed. Comparisons now fold identities first.
+    #[test]
+    fn folded_in_folder_matches_case_and_separator_insensitively() {
+        let folder = "c:\\games\\quake";
+        assert!(folded_in_folder(
+            "c:\\games\\quake\\quake.exe",
+            folder,
+            '\\'
+        ));
+        assert!(folded_in_folder("c:/games/quake/quake.exe", folder, '\\'));
+        assert!(folded_in_folder("c:\\games\\quake", folder, '\\'));
+        // A sibling folder sharing the name prefix must not match.
+        assert!(!folded_in_folder(
+            "c:\\games\\quake2\\quake2.exe",
+            folder,
+            '\\'
+        ));
+        // Drive roots own their separator.
+        assert!(folded_in_folder("c:\\games\\quake.exe", "c:", '\\'));
+        assert!(!folded_in_folder("d:\\games\\quake.exe", "c:", '\\'));
     }
 
     #[test]

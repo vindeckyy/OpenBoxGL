@@ -1882,11 +1882,14 @@ pub fn parse_query(text: &str, now: Option<DateTime>) -> Value {
     let no_nodes = nodes.is_empty();
     let has_leftover = !leftover.is_empty();
     let mut result = compile_nodes(nodes, leftover);
+    // `STOPWORDS.contains(word)` compared the raw token, so the stopwords in
+    // "Life, is. Strange" (with punctuation) never matched and the whole phrase
+    // was dropped from the fallback search (PP-261).
     if no_nodes
         && has_leftover
         && tokens
             .iter()
-            .any(|(k, w)| *k == TokenKind::Word && STOPWORDS.contains(w.as_str()))
+            .any(|(k, w)| *k == TokenKind::Word && STOPWORDS.contains(clean_word(w).as_str()))
     {
         let plain: String = tokens
             .iter()
@@ -1964,8 +1967,12 @@ fn progress_matches(stored: &str, wanted: &str) -> bool {
     }
 }
 
-fn notes_text(game: &Value) -> String {
-    match game.get("notes") {
+/// Joined note text for a raw `notes` value.
+///
+/// Shared with `filter_presets` so a structured note list is never stringified
+/// into `{"text": ..., "created_at": ...}` (PP-257).
+pub(crate) fn notes_value_text(notes: Option<&Value>) -> String {
+    match notes {
         Some(Value::Array(arr)) => arr
             .iter()
             .map(|item| {
@@ -1980,6 +1987,10 @@ fn notes_text(game: &Value) -> String {
             .join(" "),
         other => val_str(other),
     }
+}
+
+pub(crate) fn notes_text(game: &Value) -> String {
+    notes_value_text(game.get("notes"))
 }
 
 fn haystack(game: &Value) -> String {

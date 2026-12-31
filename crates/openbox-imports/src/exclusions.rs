@@ -18,9 +18,20 @@ pub fn exclusion_key(game: &Value) -> Option<Vec<String>> {
         return Some(vec!["steam".into(), str_prop(game, "steam_app_id")]);
     }
     if !str_prop(game, "heroic_app_id").is_empty() {
+        // A cross-source merged game keeps its primary `source` ("Steam") and
+        // records the storefront it came from in `heroic_source`, so keying only
+        // on `source` missed the exclusion the import recorded (PP-241).
+        let store = {
+            let heroic = str_prop(game, "heroic_source");
+            if heroic.is_empty() {
+                str_prop(game, "source")
+            } else {
+                heroic
+            }
+        };
         return Some(vec![
             "heroic".into(),
-            str_prop(game, "source"),
+            store,
             str_prop(game, "heroic_app_id"),
         ]);
     }

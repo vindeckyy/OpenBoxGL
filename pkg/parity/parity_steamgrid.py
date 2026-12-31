@@ -26,7 +26,7 @@ from urllib.request import Request
 
 from backend_io import provider_urlopen as urlopen
 
-from backend_io import read_limited
+from backend_io import atomic_write_text, read_limited
 from env_config import ensure_env_loaded, env_value
 from updates import VERSION
 
@@ -190,8 +190,13 @@ def cache_put(cache_dir, params, payload):
     directory = Path(cache_dir) / "steamgrid"
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / f"{_cache_key(params)}.json").write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        # Atomic and 0600: two concurrent writers of the same key used to leave a
+        # truncated JSON file readable by other local users (PP-246).
+        atomic_write_text(
+            directory / f"{_cache_key(params)}.json",
+            json.dumps(payload, ensure_ascii=False),
+            mode=0o600,
+        )
     except OSError:
         pass
 
@@ -201,6 +206,15 @@ def cache_size(cache_dir):
     if not directory.is_dir():
         return 0
     return sum(1 for item in directory.iterdir() if item.is_file())
+
+
+def _object(payload):
+    """The JSON object a request returned, or ``{}`` for arrays/nulls/scalars.
+
+    A provider that answers with ``null`` or a list used to crash the caller on
+    ``.get`` with an `AttributeError` (PP-246).
+    """
+    return payload if isinstance(payload, dict) else {}
 
 
 # ── API operations ─────────────────────────────────────────────────────────
@@ -219,9 +233,10 @@ def search_games(name, limit=12, cache_dir=None):
         cached = cache_get(cache_dir, params)
         if cached is not None:
             return cached
-    payload = sgdb_request(f"search/autocomplete/{quote(name, safe='')}")
+    payload = _object(sgdb_request(f"search/autocomplete/{quote(name, safe='')}"))
     results = []
-    for row in (payload.get("data") or [])[:limit]:
+    rows = payload.get("data")
+    for row in (rows if isinstance(rows, list) else [])[:limit]:
         if not isinstance(row, dict):
             continue
         results.append({
@@ -252,8 +267,9 @@ def game_assets(game_id, cache_dir=None):
             return cached
     media = []
     for kind, prefix, extra in ASSET_ENDPOINTS:
-        payload = sgdb_request(f"{prefix}/game/{gid}", dict(extra) or None)
-        for row in payload.get("data") or []:
+        payload = _object(sgdb_request(f"{prefix}/game/{gid}", dict(extra) or None))
+        rows = payload.get("data")
+        for row in rows if isinstance(rows, list) else []:
             entry = _asset_entry(kind, row)
             if entry is not None:
                 media.append(entry)
@@ -271,7 +287,7 @@ def game_info(game_id, cache_dir=None):
         cached = cache_get(cache_dir, params)
         if cached is not None:
             return cached
-    data = (sgdb_request(f"games/id/{gid}").get("data")) or {}
+    data = _object(_object(sgdb_request(f"games/id/{gid}")).get("data"))
     if not data.get("id") and not data.get("name"):
         raise ValueError("Game not found on SteamGridDB.")
     metadata = {
@@ -288,10 +304,17 @@ def game_info(game_id, cache_dir=None):
 
 
 def _game_id(game_id):
+    # `True` is an `int` and reached SteamGridDB as id 1; a negative or zero id
+    # built a nonsense request path (PP-246).
+    if isinstance(game_id, bool):
+        raise ValueError("A numeric SteamGridDB game id is required.")
     try:
-        return int(game_id)
+        value = int(game_id)
     except (TypeError, ValueError):
         raise ValueError("A numeric SteamGridDB game id is required.") from None
+    if value <= 0:
+        raise ValueError("A numeric SteamGridDB game id is required.")
+    return value
 
 
 def _asset_entry(kind, row):

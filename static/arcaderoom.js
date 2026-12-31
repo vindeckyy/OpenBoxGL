@@ -766,8 +766,12 @@ class ArcadeRoom {
       const mq = reducedMotionQuery();
       if (mq) {
         this.mediaQuery = mq;
-        mq.addEventListener?.('change', this._onMotionChange);
-        mq.addListener?.(this._onMotionChange);
+        // FE-129: `addListener` is the deprecated alias of `addEventListener`, not
+        // an alternative to it -- a browser that has both registered the handler
+        // twice, so every motion-preference flip ran the reduced-motion switch and
+        // a render twice. Register through exactly one of them.
+        if (typeof mq.addEventListener === 'function') mq.addEventListener('change', this._onMotionChange);
+        else mq.addListener?.(this._onMotionChange);
       }
     }
     if (typeof ResizeObserver === 'function') {
@@ -795,8 +799,9 @@ class ArcadeRoom {
     if (hasWindow()) {
       window.removeEventListener('resize', this._onResize);
       window.removeEventListener('orientationchange', this._onResize);
-      this.mediaQuery?.removeEventListener?.('change', this._onMotionChange);
-      this.mediaQuery?.removeListener?.(this._onMotionChange);
+      // FE-129: mirror whichever registration `bindEvents` used.
+      if (typeof this.mediaQuery?.removeEventListener === 'function') this.mediaQuery.removeEventListener('change', this._onMotionChange);
+      else this.mediaQuery?.removeListener?.(this._onMotionChange);
     }
   }
 
@@ -943,6 +948,10 @@ class ArcadeRoom {
   handlePointerDown(event) {
     if (event.pointerType === 'touch') return;
     if (!this.opened) return;
+    // FE-129: a right-click was a gesture like any other, so press-and-release
+    // with the secondary button opened the focused game. Only the primary button
+    // starts a swipe or a tap.
+    if (event.button !== 0) return;
     this.touchStart = { x: event.clientX, y: event.clientY, time: clock() };
   }
 
@@ -1333,8 +1342,17 @@ class ArcadeRoom {
     context.fillRect(0, floor, this.width, this.height - floor);
     context.fillStyle = tokens.line;
     context.fillRect(0, floor, this.width, 2);
-    for (let offset = -ZONE_WINDOW_RADIUS; offset <= ZONE_WINDOW_RADIUS; offset += 1) {
+    // FE-129: with fewer than three zones the ±1 window wrapped back onto itself
+    // -- one platform drew the same zone at all three offsets, two platforms drew
+    // the neighbour on both sides -- so the room showed duplicate shelves side by
+    // side. Nearest offset first, each zone once.
+    const zoneOffsets = [0];
+    for (let step = 1; step <= ZONE_WINDOW_RADIUS; step += 1) zoneOffsets.push(-step, step);
+    const drawnZones = new Set();
+    for (const offset of zoneOffsets) {
       const index = (this.zoneIndex + offset + this.zones.length) % this.zones.length;
+      if (drawnZones.has(index)) continue;
+      drawnZones.add(index);
       this.drawZone(context, this.zones[index], offset, zoneWidth, centerX, floor, cabinetWidth, cabinetHeight, tokens, timestamp);
     }
     if (this.museum) {

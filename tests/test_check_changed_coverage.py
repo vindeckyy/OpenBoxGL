@@ -2,6 +2,7 @@
 """Tests for scripts/check_changed_coverage.py."""
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,7 @@ class FakeCoverage:
     def __init__(self, executed: dict[str, set[int]], module_pct: dict[str, float] | None = None):
         self.executed = executed
         self.module_pct = module_pct or {}
+        self.reports: list[list[str]] = []
 
     def load(self):
         return None
@@ -45,6 +47,7 @@ class FakeCoverage:
         return abs_path, statements, set(), sorted(missing), ""
 
     def report(self, include=None, fail_under=None):
+        self.reports.append(list(include or []))
         return 0
 
 
@@ -103,22 +106,19 @@ class CheckChangedCoverageTests(unittest.TestCase):
     def test_main_skips_unmeasured_files_like_adr_0025(self):
         # A release commit that edits a test file must not count its lines as
         # misses; main() applies the same ADR 0025 skip as measure_changed_lines.
+        cov = FakeCoverage({"sample.py": set(range(1, 30))})
         with mock.patch.object(ccc, "_diff_base", return_value="base"), \
              mock.patch.object(ccc, "_changed_python_files", return_value=["sample.py", "tests/test_sample.py"]), \
              mock.patch.object(
                  ccc, "_changed_line_numbers",
                  side_effect=lambda base, rel: {5, 6, 7} if rel == "tests/test_sample.py" else {11},
              ), \
-             mock.patch.object(ccc, "_load_coverage", return_value=FakeCoverage({"sample.py": set(range(1, 30))})), \
-             mock.patch.object(
-                 ccc, "_run",
-                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
-             ) as run_mock:
+             mock.patch.object(ccc, "_load_coverage", return_value=cov):
             code = ccc.main(["--fail-under=95"])
         self.assertEqual(code, 0)
-        include_arg = run_mock.call_args[0][0][2]
-        self.assertIn("sample.py", include_arg)
-        self.assertNotIn("test_sample.py", include_arg)
+        self.assertEqual(len(cov.reports), 1, "the per-module table must be reported once")
+        self.assertIn("sample.py", cov.reports[0])
+        self.assertNotIn("test_sample.py", cov.reports[0])
 
 
     def test_main_allows_touched_module_below_95_but_above_zero(self):
@@ -134,6 +134,93 @@ class CheckChangedCoverageTests(unittest.TestCase):
             # but all nine changed lines are hit.
             code = ccc.main(["--fail-under=95"])
         self.assertEqual(code, 0)
+
+
+class CoverageToolResolutionTests(unittest.TestCase):
+    """IN-34: the gate shelled out to a bare `coverage` that is not on PATH."""
+
+    def test_load_coverage_combines_through_the_api(self):
+        RecordingCoverage.instances.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".coverage.host.1.1").write_text("", encoding="utf-8")
+            run_mock = mock.Mock(side_effect=AssertionError("shelled out instead of using the API"))
+            with mock.patch.object(ccc, "ROOT", root), \
+                 mock.patch.object(ccc, "_load_coverage_class", return_value=RecordingCoverage), \
+                 mock.patch.object(ccc, "_run", run_mock):
+                cov = ccc._load_coverage()
+        self.assertIs(cov, RecordingCoverage.instances[0])
+        self.assertEqual(cov.data_file, str(root / ".coverage"))
+        self.assertEqual(cov.combined, 1, "the parallel data files need combining")
+        self.assertEqual(cov.loaded, 1)
+        run_mock.assert_not_called()
+
+    def test_load_coverage_does_not_combine_when_the_data_file_exists(self):
+        RecordingCoverage.instances.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".coverage").write_text("", encoding="utf-8")
+            with mock.patch.object(ccc, "ROOT", root), \
+                 mock.patch.object(ccc, "_load_coverage_class", return_value=RecordingCoverage):
+                cov = ccc._load_coverage()
+        self.assertEqual(cov.combined, 0)
+        self.assertEqual(cov.loaded, 1)
+
+    def test_load_coverage_fails_cleanly_when_nothing_can_be_combined(self):
+        class EmptyCombine(RecordingCoverage):
+            """combine() runs but no .coverage appears, as with no data at all."""
+
+            def combine(self):
+                self.combined += 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(ccc, "ROOT", root), \
+                 mock.patch.object(ccc, "_load_coverage_class", return_value=EmptyCombine):
+                with self.assertRaises(RuntimeError) as caught:
+                    ccc._load_coverage()
+        self.assertIn("combine", str(caught.exception))
+
+    def test_main_reports_through_the_api_instead_of_a_subprocess(self):
+        cov = FakeCoverage({"sample.py": set(range(1, 30))})
+        with mock.patch.object(ccc, "_diff_base", return_value="base"), \
+             mock.patch.object(ccc, "_changed_python_files", return_value=["sample.py"]), \
+             mock.patch.object(ccc, "_changed_line_numbers", return_value={11}), \
+             mock.patch.object(ccc, "_load_coverage", return_value=cov), \
+             mock.patch.object(ccc, "_run", side_effect=AssertionError("shelled out")):
+            code = ccc.main(["--fail-under=95"])
+        self.assertEqual(code, 0)
+        self.assertEqual(cov.reports, [["sample.py"]])
+
+
+class RecordingCoverage:
+    """Stands in for coverage.Coverage so the resolution path stays testable."""
+
+    instances: list["RecordingCoverage"] = []
+
+    def __init__(self, data_file=None):
+        self.data_file = data_file
+        self.combined = 0
+        self.loaded = 0
+        self.reports: list[list[str]] = []
+        RecordingCoverage.instances.append(self)
+
+    def combine(self):
+        self.combined += 1
+        Path(self.data_file).write_text("", encoding="utf-8")
+
+    def load(self):
+        self.loaded += 1
+
+    def report(self, include=None, fail_under=None):
+        self.reports.append(list(include or []))
+        return 0
+
+    def get_data(self):
+        return FakeCoverageData({})
+
+    def analysis2(self, abs_path):
+        raise OSError("not measured")
 
 
 class CheckTestsFloorConstants(unittest.TestCase):

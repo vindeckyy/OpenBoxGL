@@ -63,8 +63,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "closest".to_owned());
             let offset: isize = match ctx.query_first("offset").as_deref() {
-                None | Some("") => 0,
-                Some(s) => match s.parse() {
+                None => 0,
+                Some(s) => match s.trim().parse() {
                     Ok(n) => n,
                     Err(_) => {
                         return Some(api_error_response(
@@ -76,8 +76,8 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 },
             };
             let limit: isize = match ctx.query_first("limit").as_deref() {
-                None | Some("") => 50,
-                Some(s) => match s.parse() {
+                None => 50,
+                Some(s) => match s.trim().parse() {
                     Ok(n) => n,
                     Err(_) => {
                         return Some(api_error_response(
@@ -180,12 +180,16 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .app
                 .jobs
                 .submit("trail-refresh", true, None, None, move |jctx| {
+                    let mut cb = |current: usize, total: usize| {
+                        jctx.progress(json!({"current": current, "total": total}));
+                    };
                     let res = refresh_trail_progress(
                         &app.data_dir,
                         &st_c,
                         &creds,
                         game_ids.as_deref(),
                         Some(jctx.cancel_flag()),
+                        Some(&mut cb),
                     );
                     rebuild_trail_cache(&st_c, &app.data_dir, &sig);
                     Ok(res)

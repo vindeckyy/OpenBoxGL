@@ -533,7 +533,11 @@ class DataHandlers:
 
         game = game_from_payload(load_state(), payload)
         game_id = str(game.get("game_id") or "")
-        backup_name = str(payload["backup"])
+        # ``payload["backup"]`` raised a bare KeyError for a body without it, and
+        # ``str(None)`` turned a null into the archive name "None".
+        backup_name = str(payload.get("backup") or "").strip()
+        if not backup_name:
+            raise BadRequest("backup is required.")
         selected = payload.get("selected")
         dry_run = bool(payload.get("dry_run"))
         if selected is not None and not isinstance(selected, list):

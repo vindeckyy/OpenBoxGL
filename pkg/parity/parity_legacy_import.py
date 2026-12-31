@@ -56,7 +56,13 @@ def _walk_files(root, errors):
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
-            real = os.path.realpath(path)
+            try:
+                # A path whose resolution fails must be reported, not raised out
+                # of the whole scan; the callers below already guard it (PP-242).
+                real = os.path.realpath(path)
+            except OSError as error:
+                errors.append(f"{path}: {error}")
+                continue
             existing = seen.get(real)
             # A symlink and its target are one file. Keep the real path so the
             # imported name is the cart's own, not the link's.
@@ -99,6 +105,10 @@ def import_pico8(folder, errors=None):
         elif lower.endswith(".p8"):
             title = name[: -len(".p8")]
         else:
+            continue
+        if not title:
+            # A bare `.p8` / `.p8.png` hidden file has no name to show.
+            errors.append(f"{path}: cart has no name")
             continue
         try:
             real = os.path.realpath(path)

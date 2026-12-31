@@ -485,14 +485,33 @@ def enhanced_ra_profile(progress, credentials):
     }
 
 
+def _active_media_pack_ids(settings) -> list:
+    """The stored active pack list, coerced to a list.
+
+    ``active_media_packs`` is user-editable state: a hand-edited ``null`` (or a
+    string, or an object) used to reach ``pack_id not in None`` /
+    ``set(None)`` and raise ``TypeError`` out of a settings read (PP-253).
+    """
+    stored = settings.get("active_media_packs") if isinstance(settings, dict) else None
+    if isinstance(stored, list):
+        return stored
+    if stored is None:
+        return []
+    # A single id stored as a bare string is a list of one, not iterable text.
+    if isinstance(stored, str):
+        return [stored]
+    return []
+
+
 def apply_media_pack(state, pack_id):
     pack = next((item for item in MEDIA_PACKS if item["id"] == pack_id), None)
     if not pack:
         raise ValueError("Unknown media pack.")
     settings = state.setdefault("settings", {})
-    active = settings.setdefault("active_media_packs", [])
+    active = _active_media_pack_ids(settings)
     if pack_id not in active:
         active.append(pack_id)
+    settings["active_media_packs"] = active
     if "controller_art" in pack["kinds"]:
         settings["controller_prompt_pack"] = pack_id
         settings["controller_prompt_hint"] = pack.get("mapping_hint", "")
@@ -500,7 +519,7 @@ def apply_media_pack(state, pack_id):
 
 
 def list_media_packs(settings):
-    active = set(settings.get("active_media_packs", []))
+    active = set(_active_media_pack_ids(settings))
     return [{**pack, "active": pack["id"] in active} for pack in MEDIA_PACKS]
 
 

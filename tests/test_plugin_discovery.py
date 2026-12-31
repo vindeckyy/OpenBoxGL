@@ -166,6 +166,52 @@ def test_missing_capability_rejected():
             assert "capability" in str(error).lower()
 
 
+def test_safe_mode_skips_plugin_discovery_entirely():
+    """PP-255: every other plugin entry point honors OPENBOX_SAFE_MODE."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        payload = {"lists": {"all": [0, 1, 2]}, "discovery_names": {"all": "All games"}}
+        with mock.patch.dict("os.environ", {"OPENBOX_SAFE_MODE": "1"}):
+            with mock.patch.object(discovery, "fetch_plugin_discovery") as fetch:
+                merged = discovery.merge_plugin_discovery(
+                    dict(payload), _games(), plugins_dir=root
+                )
+        fetch.assert_not_called()
+        # Built-in lists and names survive untouched.
+        assert merged["lists"] == payload["lists"], merged
+        assert merged["discovery_names"] == payload["discovery_names"], merged
+
+
+def test_a_zero_game_id_still_resolves():
+    """PP-255: `id: 0` is a real library id, not a missing one."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        with mock.patch.object(
+            discovery, "run_plugin_hook",
+            return_value=({"lists": [{"id": "zero", "name": "Zero", "game_ids": ["0"]}]}, ""),
+        ):
+            result = discovery.fetch_plugin_discovery(
+                "vendor.discover", [{"id": 0, "name": "First"}, {"id": 1, "name": "Second"}],
+                plugins_dir=root,
+            )
+    assert result["lists"]["plugin:vendor.discover:zero"] == [0], result
+
+
+def test_a_blank_game_id_falls_back_to_the_numeric_id():
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        with mock.patch.object(
+            discovery, "run_plugin_hook",
+            return_value=({"lists": [{"id": "zero", "name": "Zero", "game_ids": ["0"]}]}, ""),
+        ):
+            result = discovery.fetch_plugin_discovery(
+                "vendor.discover",
+                [{"game_id": "   ", "id": 0, "name": "First"}],
+                plugins_dir=root,
+            )
+    assert result["lists"]["plugin:vendor.discover:zero"] == [0], result
+
+
 if __name__ == "__main__":
     for name, value in sorted(globals().items()):
         if name.startswith("test_") and callable(value):

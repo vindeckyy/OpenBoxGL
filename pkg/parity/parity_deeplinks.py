@@ -14,11 +14,25 @@ from pkg.platform_compat import python_command
 SCHEME = "openbox"
 
 
+def _strip_scheme(text, prefix):
+    """Return ``text`` without ``prefix``, or ``None`` when it does not match.
+
+    URI schemes are case-insensitive (RFC 3986 3.1), so ``OPENBOX://bigbox`` must
+    parse exactly like ``openbox://bigbox`` (RH-186). Only the ASCII form is folded,
+    and the prefix is ASCII, so slicing by its length is safe.
+    """
+    if text[: len(prefix)].casefold() == prefix:
+        return text[len(prefix) :]
+    return None
+
+
 def parse_uri(uri):
     text = str(uri).strip()
-    if text.startswith(f"{SCHEME}://"):
+    slashed = _strip_scheme(text, f"{SCHEME}://")
+    coloned = _strip_scheme(text, f"{SCHEME}:")
+    if slashed is not None:
         # Allow an empty/localhost authority or a bare action segment (openbox://search/foo), never a foreign host.
-        rest = text[len(f"{SCHEME}://") :]
+        rest = slashed
         authority, sep, path = rest.partition("/")
         if authority and not sep:
             # No path: either a bare action (openbox://bigbox) or a host.
@@ -35,8 +49,8 @@ def parse_uri(uri):
             # A word authority is the action itself (openbox://resume/<id>); only
             # dotted/port-bearing authorities are rejected as foreign hosts.
             text = rest if bare not in {"", "localhost", "openbox"} else (path if sep else authority)
-    elif text.startswith(f"{SCHEME}:"):
-        text = text[len(f"{SCHEME}:") :]
+    elif coloned is not None:
+        text = coloned
     text = text.lstrip("/")
     if not text:
         return {"action": "start"}
@@ -44,14 +58,12 @@ def parse_uri(uri):
     action = parts[0].casefold()
     remainder = parts[1] if len(parts) > 1 else ""
     payload = {"action": action}
-    if action in {"showgame", "game"}:
-        payload["id"] = remainder.strip()
+    if action in {"showgame", "game", "launch", "resume", "moment", "clip"}:
+        # Every id action percent-decodes: build_launch_url re-quotes the value, so an
+        # undecoded id double-encoded (%20 -> %2520) (RH-186).
+        payload["id"] = urllib.parse.unquote(remainder).strip()
     elif action == "search":
         payload["query"] = urllib.parse.unquote(remainder)
-    elif action == "launch":
-        payload["id"] = urllib.parse.unquote(remainder).strip()
-    elif action in {"resume", "moment", "clip"}:
-        payload["id"] = remainder.strip()
     elif action in {"bigbox", "fullscreen"}:
         payload["mode"] = "bigbox"
     elif action == "settings":
@@ -153,8 +165,12 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
     parsed = parse_uri(uri)
     action = parsed.get("action", "start")
     if action == "start":
-        # No server yet: fall through so web_app.main() boots normally.
+        # No server yet: fall through so web_app.main() boots normally. Stale
+        # server.port/server.token files outlive a crashed server, so require the
+        # server to answer instead of opening a dead tab (RH-186).
         if not token_path.is_file() or not port:
+            return None
+        if not _server_responds(host, port, token):
             return None
         if open_browser:
             try:

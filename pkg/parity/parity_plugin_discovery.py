@@ -9,6 +9,7 @@ than inventing games.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import re
 
@@ -33,6 +34,11 @@ def _slug(value):
     return cleaned[:80]
 
 
+def _identity_text(value):
+    """A game id as text; `None` and blank text mean "absent", `0` does not."""
+    return "" if value is None else str(value).strip()
+
+
 def _empty(error=""):
     payload = {"lists": {}, "names": {}, "game_ids": {}, "truncated": False}
     if error:
@@ -52,6 +58,11 @@ def merge_plugin_discovery(payload, games, limit=MAX_IDS, *, plugins_dir=None):
 
     if not isinstance(payload, dict):
         payload = {}
+    # Safe mode is a documented escape hatch: every other plugin entry point
+    # (`state/cache.py`, `app/plugins.py`, `handlers/extensions.py`) refuses to
+    # run plugin code while it is set, so Discovery Center must too (PP-255).
+    if os.environ.get("OPENBOX_SAFE_MODE"):
+        return payload
     root = Path(plugins_dir or default_plugins_dir())
     try:
         manifests = list_plugins(root)
@@ -102,7 +113,9 @@ def fetch_plugin_discovery(plugin_id, games, limit=MAX_IDS, *, plugins_dir=None,
     for position, game in enumerate(games if isinstance(games, list) else []):
         if not isinstance(game, dict):
             continue
-        game_id = str(game.get("game_id") or game.get("id") or "").strip()
+        # `id: 0` is a real library id (a 0-indexed first game); `0 or ...`
+        # dropped it, so such a game was invisible to discovery lists (PP-255).
+        game_id = _identity_text(game.get("game_id")) or _identity_text(game.get("id"))
         if game_id and game_id not in index:
             index[game_id] = position
 

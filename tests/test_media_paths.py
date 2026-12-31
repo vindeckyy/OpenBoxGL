@@ -133,6 +133,26 @@ class MediaPathTests(unittest.TestCase):
                 }
             })
 
+    def test_clean_extras_treats_null_paths_and_commands_as_empty(self):
+        """PC-119: str(None) stored "None" as a real extra path/command."""
+        from handlers._shared import clean_extras
+
+        cleaned = clean_extras(
+            [
+                {"name": "Null path", "path": None},
+                {"name": "Null command", "path": "/games/app.exe", "command": None},
+                {"name": "Real", "path": "/games/real.exe", "command": " --flag "},
+            ],
+            command=True,
+        )
+        self.assertEqual([item["path"] for item in cleaned], ["/games/app.exe", "/games/real.exe"])
+        self.assertEqual(cleaned[0]["command"], "")
+        self.assertEqual(cleaned[1]["command"], "--flag")
+        self.assertEqual(
+            clean_extras([{"name": "Doc", "path": "/games/manual.pdf"}], command=False),
+            [{"name": "Doc", "path": "/games/manual.pdf"}],
+        )
+
     def test_platform_document_save_rejects_unapproved_file(self):
         handler = object.__new__(DataHandlers)
         handler.send_json = mock.Mock()
@@ -151,6 +171,35 @@ class MediaPathTests(unittest.TestCase):
             with self.assertRaises(MediaNotFound):
                 handler._api_get_api_media(urlparse("/api/v2/media?kind=cover"))
         handler.send_file.assert_not_called()
+
+    def test_take_screenshot_survives_a_null_game_path_and_a_failed_capture(self):
+        """PC-122: Path(None) raised TypeError, and a failed capture appended None."""
+        from handlers.media import MediaHandlers
+
+        state = {
+            "games": [{"game_id": "g1", "name": "No path", "path": None, "screenshots": []}],
+            "settings": {},
+        }
+
+        class Handler(MediaHandlers):
+            def __init__(self):
+                self.responses = []
+
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        handler = Handler()
+        with mock.patch("handlers.media.DATA", self.data_path), \
+             mock.patch("handlers.media.load_state", return_value=state), \
+             mock.patch("handlers.media.capture_screenshot", return_value=None), \
+             mock.patch("handlers.media.bump_media_epoch"), \
+             mock.patch(
+                 "handlers.media.transact_state",
+                 side_effect=lambda mutate: (state, mutate(state)),
+             ):
+            handler.take_screenshot({"game_id": "g1"})
+        self.assertEqual(handler.responses[-1], (200, {"path": None}))
+        self.assertEqual(state["games"][0]["screenshots"], [])
 
     def test_file_probe_rejects_non_regular_files(self):
         if not hasattr(os, "mkfifo"):

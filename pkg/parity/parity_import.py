@@ -139,6 +139,20 @@ def generate_m3u(disc_paths, output_path):
     return output
 
 
+def _playlist_covers(path: Path, group) -> bool:
+    """Does the playlist already list exactly these discs?
+
+    Both sides go through ``_resolved_key``, so relative entries, absolute
+    entries, and Windows-style separators compare equal to the scanned paths
+    (RH-192).
+    """
+    listed = parse_m3u(path)
+    if len(listed) != len(group):
+        return False
+    expected = {_resolved_key(item) for item in group}
+    return all(_resolved_key(entry) in expected for entry in listed)
+
+
 def _write_m3u_playlist(group, base, m3u_dir):
     """Write a multi-disc playlist, degrading gracefully on unwritable targets.
 
@@ -156,6 +170,12 @@ def _write_m3u_playlist(group, base, m3u_dir):
     row of the same game.  Returning ``None`` makes the caller keep the group's
     first disc as the row's path, and the user's playlist is still scanned, so
     the ROM it references still imports.
+
+    The generated directory is the one exception: a playlist there was written
+    by us because the ROM folder is read-only, and the next scan finds the same
+    discs again.  When it already covers the group it is reused, so the row's
+    path stays stable instead of falling back to Disc 1 and importing the game
+    a second time (RH-192).
     """
     targets = [Path(m3u_dir)] if m3u_dir is not None else [group[0].parent]
     generated = generated_m3u_dir()
@@ -164,6 +184,8 @@ def _write_m3u_playlist(group, base, m3u_dir):
     for directory in targets:
         candidate = directory / f"{base}.m3u"
         if candidate.exists():
+            if directory == generated and _playlist_covers(candidate, group):
+                return candidate
             return None
         try:
             directory.mkdir(parents=True, exist_ok=True)
@@ -291,6 +313,18 @@ def _disc_base(path: Path | str) -> str:
 DISC_TOKENS = ("disc", "disk", "cd", "dvd", "side")
 
 
+def _natural_name_key(name: str) -> list[tuple[int, object]]:
+    """Sort key ordering ``Disk 2`` before ``Disk 10``.
+
+    A plain casefold sort put ``Disk 10.adf`` first, so every 10+ disc set
+    generated an ``.m3u`` whose disc order was wrong (PP-240).
+    """
+    return [
+        (0, int(token)) if token.isdigit() else (1, token)
+        for token in re.split(r"(\d+)", str(name).casefold())
+    ]
+
+
 def group_multi_disc(paths: Iterable[Path | str]) -> list[list[Path]]:
     groups: dict[tuple[Path, str, str], list[Path]] = {}
     singles: list[Path] = []
@@ -318,7 +352,7 @@ def group_multi_disc(paths: Iterable[Path | str]) -> list[list[Path]]:
     result: list[list[Path]] = []
     for paths_group in groups.values():
         if len(paths_group) > 1:
-            result.append(sorted(paths_group, key=lambda p: p.name.casefold()))
+            result.append(sorted(paths_group, key=lambda p: _natural_name_key(p.name)))
         else:
             singles.extend(paths_group)
     result.extend([[path] for path in singles])
@@ -389,7 +423,12 @@ def _parallel_scandir(
                 with os.scandir(current_dir) as it:
                     for entry in it:
                         try:
-                            if entry.is_dir(follow_symlinks=False):
+                            # Follow symlinked subdirectories: a
+                            # `roms/snes -> /mnt/nas/snes` link was skipped while
+                            # symlinked *files* were followed. `seen_dirs` already
+                            # holds realpaths, so following it is loop-safe
+                            # (RH-192).
+                            if entry.is_dir(follow_symlinks=True):
                                 try:
                                     real_path = os.path.realpath(entry.path)
                                 except OSError:

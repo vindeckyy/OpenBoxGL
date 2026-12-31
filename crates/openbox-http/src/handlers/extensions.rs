@@ -985,8 +985,16 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     Some(&db_path),
                     Some(&ctx.app.root_dir),
                 ) {
-                    Ok(rows) => results.push(Value::Array(rows)),
-                    Err(e) => results.push(json!({"plugin_id": pid, "error": e})),
+                    // One entry per plugin, always an object: a success used to
+                    // push the plugin's row array while a failure pushed an
+                    // object, so `results` was a mixed `array | object` list
+                    // (PP-251).
+                    Ok(rows) => {
+                        results.push(json!({"plugin_id": pid, "sources": rows}));
+                    }
+                    Err(e) => {
+                        results.push(json!({"plugin_id": pid, "sources": [], "error": e}));
+                    }
                 }
             }
             if !results.is_empty() {

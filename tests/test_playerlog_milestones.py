@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
 
+from pkg.parity import parity_playerlog as playerlog  # noqa: E402
 from pkg.parity.parity_playerlog import compute_milestones  # noqa: E402
 
 
@@ -198,6 +199,35 @@ class RaCacheHygieneTests(unittest.TestCase):
         res = compute_milestones(self._state(), data_dir=self.data_dir, today=date(2026, 6, 1))
         self.assertIn("unlocked", res)
         self.assertEqual(res["counts"]["unlocked"], len(res["unlocked"]))
+
+
+class MilestonePp271Tests(unittest.TestCase):
+    """PP-271: hidden and trashed sessions must not reach library milestones."""
+
+    def _state(self):
+        return {
+            "games": [
+                {"game_id": "visible", "name": "Visible", "platform": "SNES",
+                 "playtime_seconds": 3600, "added_at": "2026-01-01"},
+                {"game_id": "hidden", "name": "Hidden", "platform": "SNES", "hidden": True,
+                 "playtime_seconds": 0, "added_at": "2026-01-01"},
+                {"game_id": "gone", "name": "Gone", "platform": "SNES",
+                 "playtime_seconds": 0, "added_at": "2026-01-01"},
+            ],
+            "trash": [{"game_id": "gone", "name": "Gone"}],
+            "history": [
+                {"game_id": "visible", "started": "2026-02-01T10:00:00", "seconds": 3600},
+                {"game_id": "hidden", "started": "2026-02-02T10:00:00", "seconds": 7200},
+                {"game_id": "gone", "started": "2026-02-03T10:00:00", "seconds": 7200},
+                {"game": "Hidden", "started": "2026-02-04T10:00:00", "seconds": 600},
+            ],
+        }
+
+    def test_hidden_and_trashed_sessions_do_not_count(self):
+        result = playerlog.compute_milestones(self._state())
+        upcoming = {item["kind"]: item for item in result["upcoming"]}
+        self.assertEqual(upcoming["sessions"]["current"], 1)
+        self.assertEqual(upcoming["playtime_total"]["current"], 1.0)
 
 
 if __name__ == "__main__":

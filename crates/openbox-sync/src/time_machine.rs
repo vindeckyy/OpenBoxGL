@@ -225,6 +225,52 @@ fn diff_maps(
     out
 }
 
+/// Ids of events that are an ancestor of another eligible event for the same key.
+///
+/// A causal tip always wins over its ancestors whatever the timestamps say;
+/// `materialize_as_of` used to compare `created_at` first, so a child written by
+/// a peer whose clock stepped backwards lost to its own parent (PP-238).
+fn superseded_event_ids(eligible: &[&Value]) -> HashSet<String> {
+    let by_id: HashMap<&str, &Value> = eligible
+        .iter()
+        .filter_map(|ev| {
+            ev.get("event_id")
+                .and_then(Value::as_str)
+                .map(|id| (id, *ev))
+        })
+        .collect();
+    let mut superseded: HashSet<String> = HashSet::new();
+    for ev in eligible {
+        let key = ev.get("sync_key").and_then(Value::as_str).unwrap_or("");
+        let mut stack: Vec<String> = ev
+            .get("parents")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(parent_id) = stack.pop() {
+            if !visited.insert(parent_id.clone()) {
+                continue;
+            }
+            let Some(parent) = by_id.get(parent_id.as_str()) else {
+                continue;
+            };
+            if parent.get("sync_key").and_then(Value::as_str).unwrap_or("") == key {
+                superseded.insert(parent_id.clone());
+            }
+            if let Some(grand) = parent.get("parents").and_then(Value::as_array) {
+                stack.extend(grand.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+        }
+    }
+    superseded
+}
+
 fn event_game_id(ev: &Value, events: &HashMap<String, Value>) -> Option<String> {
     if let Some(gid) = ev
         .get("catalog")
@@ -395,10 +441,15 @@ pub fn materialize_as_of(state: &Value, when: Option<Timestamp>) -> Result<Value
             eligible.push(ev);
         }
     }
+    // Order the per-key heads causally: a child whose peer clock is skewed
+    // earlier than its parent's still supersedes it, and picking by
+    // `created_at` first folded the stale parent (PP-238).
+    let superseded = superseded_event_ids(&eligible);
     let mut heads: HashMap<String, &Value> = HashMap::new();
     for ev in &eligible {
         let key = ev.get("sync_key").and_then(Value::as_str).unwrap_or("");
-        if key.is_empty() {
+        let eid = ev.get("event_id").and_then(Value::as_str).unwrap_or("");
+        if key.is_empty() || superseded.contains(eid) {
             continue;
         }
         match heads.get(key) {
@@ -558,7 +609,17 @@ pub fn compare(
                 delta.retain(|fk, _| w.contains(fk.as_str()));
             }
             if !delta.is_empty() {
-                changed.push(json!({"sync_key": k, "fields": Value::Object(delta)}));
+                // FE-143: `added`/`removed` rows carry the record they describe
+                // and `changed` rows did not, so the Compare panel fell back to
+                // printing the raw sync key ("game:<id>") where every other row
+                // printed a game name. The row names the *later* record, which
+                // is the state the diff is "changed" from the older one to.
+                changed.push(json!({
+                    "sync_key": k,
+                    "name": new_r.get("name").cloned().unwrap_or(Value::Null),
+                    "record": new_r.clone(),
+                    "fields": Value::Object(delta),
+                }));
             }
         }
     } else {
@@ -663,11 +724,10 @@ pub fn plan_revert(
         .and_then(Value::as_object)
         .unwrap_or(&empty);
     let (base, base_missing) = base_catalog(event, &events);
-    let resolved_gid = catalog
-        .get("game_id")
-        .or_else(|| base.get("game_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    // `event_game_id` also falls back to a `game:` sync key, which is the only
+    // identity a tombstone whose parent was compacted still carries (PP-238).
+    let resolved_gid = event_game_id(event, &events).unwrap_or_default();
+    let resolved_gid = resolved_gid.as_str();
     if let Some(gid) = game_id.filter(|s| !s.is_empty())
         && !resolved_gid.is_empty()
         && gid != resolved_gid
@@ -778,7 +838,11 @@ pub fn plan_revert(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    let noop = changes.is_empty();
+    // Creating or deleting a record is a change even when `game_id` is the only
+    // field that differs, so a minimal record's add/delete revert is not a noop
+    // (PP-238).
+    let record_change = current.is_none() != target.is_empty();
+    let noop = changes.is_empty() && !record_change;
     let target_val = if target.is_empty() {
         Value::Null
     } else {
@@ -793,6 +857,7 @@ pub fn plan_revert(
         "fields": wanted,
         "changes": changes,
         "target_catalog": target_val,
+        "record_change": record_change,
         "base_token": state_token(state)?,
         "noop": noop,
     }))
@@ -959,11 +1024,17 @@ pub fn apply_revert(state: &mut Value, plan: &Value) -> Result<Value, SyncError>
             (None, None) => {}
         }
     }
-    let applied_count = replay
+    let field_changes = replay
         .get("changes")
         .and_then(Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
+    // A record-level add/delete carries no field row, so count it too (PP-238).
+    let record_change = replay
+        .get("record_change")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let applied_count = field_changes + usize::from(record_change);
     Ok(json!({
         "changed": true,
         "applied": applied_count,
@@ -1072,6 +1143,14 @@ pub fn compact_journal(state: &mut Value) -> Result<Value, SyncError> {
                     .and_then(Value::as_str)
                     .is_none_or(|id| !drop_set.contains(id))
             });
+        }
+        // Reverts are keyed by the event that carries them, so leaving entries
+        // for dropped events grew `journal_reverts` without bound in library.json.
+        if let Some(reverts) = meta
+            .get_mut(JOURNAL_REVERTS_KEY)
+            .and_then(Value::as_object_mut)
+        {
+            reverts.retain(|id, _| events.contains_key(id));
         }
         let prior = meta
             .get(JOURNAL_HORIZON_KEY)
@@ -1339,6 +1418,71 @@ mod tests {
             .expect("an event")
     }
 
+    // RC-42: dropping expired/overflow events left their `journal_reverts`
+    // entries behind, so library.json grew dead metadata without bound.
+    #[test]
+    fn compaction_prunes_reverts_for_dropped_events() {
+        let mut state = json!({"games": [], "settings": {}});
+        let added = vec![game("Quake", None)];
+        record_local_changes(
+            &mut state,
+            &[],
+            &added,
+            Some("1999-01-01T00:00:00+00:00"),
+            Some("device-a"),
+        )
+        .expect("record an old add");
+        state["games"] = json!(added);
+        let before = state["games"].as_array().cloned().unwrap_or_default();
+        let edited = vec![game("Quake II", Some("FPS"))];
+        record_local_changes(
+            &mut state,
+            &before,
+            &edited,
+            Some("2999-01-01T00:00:00+00:00"),
+            Some("device-a"),
+        )
+        .expect("record a current edit");
+        state["games"] = json!(edited);
+
+        let mut ids: Vec<(String, String)> = state[SYNC_METADATA_KEY]["events"]
+            .as_object()
+            .expect("events")
+            .iter()
+            .map(|(id, ev)| {
+                (
+                    ev["created_at"].as_str().unwrap_or("").to_owned(),
+                    id.clone(),
+                )
+            })
+            .collect();
+        ids.sort();
+        let old_id = ids.first().expect("an old event").1.clone();
+        let live_id = ids.last().expect("a current event").1.clone();
+        assert_ne!(old_id, live_id);
+        state[SYNC_METADATA_KEY][JOURNAL_REVERTS_KEY] = json!({
+            old_id.clone(): {"fields": ["name"]},
+            live_id.clone(): {"fields": ["genre"]},
+        });
+
+        let report = compact_journal(&mut state).expect("compact");
+        assert!(
+            report["dropped"].as_u64().unwrap_or(0) >= 1,
+            "nothing was dropped: {report}"
+        );
+        let reverts = state[SYNC_METADATA_KEY][JOURNAL_REVERTS_KEY]
+            .as_object()
+            .expect("journal_reverts");
+        assert!(
+            !reverts.contains_key(&old_id),
+            "a dropped event kept its revert metadata: {reverts:?}"
+        );
+        assert!(
+            reverts.contains_key(&live_id),
+            "a live event lost its revert metadata: {reverts:?}"
+        );
+    }
+
     // PP-36: undoing an edit of a since-deleted game rebuilt only the edited
     // fields, so applying it appended a partial row that broke every later
     // `stable_sync_key`.
@@ -1447,5 +1591,33 @@ mod tests {
         assert_eq!(sync.get("heads"), Some(&json!({})));
         assert_eq!(sync.get("outbox"), Some(&json!([])));
         assert!(sync.contains_key(JOURNAL_COMPACT_CHECK_KEY));
+    }
+
+    /// FE-143: a `changed` row carried only `sync_key` + `fields`, while the
+    /// `added`/`removed` rows beside it carried the record they described. The
+    /// Compare panel had nothing to print but the raw sync key, so an edited
+    /// game showed up as "game:...".
+    #[test]
+    fn compare_changed_rows_carry_the_record_and_name() {
+        let state = journal("2026-01-02T00:00:00+00:00");
+        let result = compare(
+            &state,
+            Some("2026-01-01T12:00:00+00:00"),
+            "2026-01-03T00:00:00+00:00",
+            None,
+            None,
+        )
+        .expect("compare");
+        let changed = result["changed"].as_array().expect("changed rows");
+        assert_eq!(1, changed.len(), "the single edit is the only change");
+        let row = &changed[0];
+        assert!(
+            row["sync_key"].is_string(),
+            "the key still identifies the row"
+        );
+        assert_eq!(json!("Quake II"), row["name"], "row names the later record");
+        assert_eq!(json!("Quake II"), row["record"]["name"]);
+        assert_eq!(json!({"from": null, "to": "FPS"}), row["fields"]["genre"]);
+        assert_eq!(json!("FPS"), row["record"]["genre"]);
     }
 }

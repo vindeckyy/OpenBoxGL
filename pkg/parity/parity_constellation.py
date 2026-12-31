@@ -62,8 +62,11 @@ PLATFORM_FAMILIES = {
     "Atari Jaguar": "Atari",
     "Atari Lynx": "Atari",
     "Atari ST": "Atari",
+    # Canonical `emulator_defs/amiga-whdload.yaml` and `retroarch-amiga.yaml`
+    # platform string, and what the WHDLoad importer stores.
     "Amiga": "Commodore",
-    # Canonical `emulator_defs/retroarch-amiga.yaml` platform string.
+    # Pre-3.2.1 `retroarch-amiga.yaml` spelling: libraries imported then still
+    # carry it, so it keeps its family.
     "Commodore Amiga": "Commodore",
     "Commodore 64": "Commodore",
     "Amstrad CPC": "Z80",

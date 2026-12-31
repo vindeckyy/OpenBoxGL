@@ -246,7 +246,9 @@ class SetupHandlerTests(unittest.TestCase):
             "handlers.setup.get_operation_service",
             return_value=type("S", (), {"get": lambda _self, _id: {"state": "paused", "type": "setup.scan"}})(),
         ):
-            self.assertEqual(_preview_state_for_job(weird["job_id"]), "paused")
+            # PC-131: "paused" is not a setup_preview state; an unknown job
+            # state projects onto the declared "error".
+            self.assertEqual(_preview_state_for_job(weird["job_id"]), "error")
 
     def test_get_preview_not_found(self):
         handler = DummySetupHandler()

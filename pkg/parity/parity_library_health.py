@@ -595,6 +595,11 @@ def rescan_due(settings: dict[str, Any], now: datetime | None = None) -> bool:
     if mode in {"off", "on_startup"}:
         return False
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        # `last_dt` below is normalized to UTC-aware, so a naive `now` compared
+        # against it raised "can't compare offset-naive and offset-aware
+        # datetimes" (PP-239).
+        now = now.replace(tzinfo=timezone.utc)
     last = str((settings or {}).get("last_health_rescan") or "").strip()
     if not last:
         return True

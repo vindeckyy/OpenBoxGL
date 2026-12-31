@@ -37,11 +37,11 @@ class SaveVaultFaultTests(unittest.TestCase):
         real_copy = sv._copy_with_sha256
         calls = {"n": 0}
 
-        def flaky_copy(src, dest):
+        def flaky_copy(src, dest, *args, **kwargs):
             calls["n"] += 1
             if calls["n"] == 2:
                 raise OSError(errno.ENOSPC, "No space left on device")
-            return real_copy(src, dest)
+            return real_copy(src, dest, *args, **kwargs)
 
         with mock.patch.object(sv, "_copy_with_sha256", side_effect=flaky_copy):
             with self.assertRaises(OSError):
@@ -164,13 +164,13 @@ class SaveVaultFaultTests(unittest.TestCase):
         real_copy = sv._copy_with_sha256
         calls = {"n": 0}
 
-        def fail_second_restore_write(src, dest):
+        def fail_second_restore_write(src, dest, *args, **kwargs):
             # Ignore safety snapshot writes (dest inside save-vault)
             if sv.VAULT_DIR_NAME not in str(dest):
                 calls["n"] += 1
                 if calls["n"] == 2:
                     raise OSError(errno.ENOSPC, "No space left on device")
-            return real_copy(src, dest)
+            return real_copy(src, dest, *args, **kwargs)
 
         with mock.patch.object(sv, "_copy_with_sha256", side_effect=fail_second_restore_write):
             res = sv.restore_snapshot(self.data_dir, self.game, snap_id)

@@ -184,7 +184,14 @@ def _gog_game(install_dir: Path, game_id: str, values: dict, errors=None):
         name = str(info.get("name") or "").strip()
     else:
         name = ""
-    name = name or str(values.get("gameName") or "").strip() or install_dir.name
+    # `Path("D:\\").name` is "" on Windows, so a registry install dir at a drive
+    # root produced an unnamed game (PP-243).
+    name = (
+        name
+        or str(values.get("gameName") or "").strip()
+        or install_dir.name
+        or f"GOG {game_id}"
+    )
     exe, arguments = _gog_task(install_dir, info) if info else ("", [])
     if not exe:
         raw_exe = str(values.get("exe") or "").strip().strip('"')
@@ -320,7 +327,8 @@ def import_ea(*, environ=None, registry=None, opener=None, errors=None) -> list[
             offer_ids = ",".join(content_ids)
             uri = f"origin2://game/launch?offerIds={offer_ids}&autoDownload=1"
             games.append({
-                "name": game_dir.name,
+                # A drive root has no `name`, so fall back to the content id.
+                "name": game_dir.name or f"EA {game_id}",
                 "platform": "PC",
                 "source": "EA",
                 "collection": "EA",
@@ -351,7 +359,8 @@ def import_ubisoft(*, registry=None, opener=None, environ=None, errors=None) -> 
                 continue
             seen.add(game_id)
             games.append({
-                "name": install_dir.name,
+                # A drive root has no `name`, so fall back to the game id.
+                "name": install_dir.name or f"Ubisoft {game_id}",
                 "platform": "PC",
                 "source": "Ubisoft",
                 "collection": "Ubisoft",

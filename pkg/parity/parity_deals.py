@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import time
 from typing import Any
 from urllib.parse import quote_plus, urlencode, urlsplit
 import urllib.request
@@ -98,10 +99,25 @@ def clamp_min_drop_pct(raw: Any) -> int:
 
 
 def validate_allowlisted_url(url: str) -> str:
-    """Enforce HTTPS to ``store.steampowered.com`` without userinfo or alternate hosts."""
+    """Enforce HTTPS to ``store.steampowered.com`` on the default port.
+
+    The port is part of the allowlist: `https://store.steampowered.com:8443/`
+    reaches a different service on the same host name, so only an omitted port
+    or the HTTPS default 443 is accepted (PP-259).
+    """
     parsed = urlsplit(str(url or ""))
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host != ALLOWED_HOST or parsed.username or parsed.password:
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise DealsHostBlocked(f"Outbound Deal Radar host not allowlisted: {url}") from error
+    if (
+        parsed.scheme != "https"
+        or host != ALLOWED_HOST
+        or port not in (None, 443)
+        or parsed.username
+        or parsed.password
+    ):
         raise DealsHostBlocked(f"Outbound Deal Radar host not allowlisted: {url}")
     return url
 
@@ -715,8 +731,12 @@ def refresh_deals_pass(
                 pass
         if progress_cb is not None:
             progress_cb(idx, total)
-        if idx < total and spacing_seconds > 0 and cancel_event is not None:
-            if cancel_event.wait(spacing_seconds):
+        if idx < total and spacing_seconds > 0:
+            # Pacing must not depend on a cancel handle: without one this sent
+            # the whole watchlist back-to-back with zero delay (PP-259).
+            if cancel_event is None:
+                time.sleep(spacing_seconds)
+            elif cancel_event.wait(spacing_seconds):
                 cancelled = True
                 break
 

@@ -104,6 +104,61 @@ mod tests {
         assert_eq!(unread_count(&state), 0);
     }
 
+    // RC-44: both `cloud_sync_ok_body` keys declare `count` as required, so a
+    // success recorded without params rendered a literal `{count}` placeholder
+    // and never selected the singular sentence.
+    #[test]
+    fn cloud_sync_outcome_supplies_count_and_selects_the_singular_body() {
+        let mut state = json!({"notifications": []});
+        let bare = record_cloud_sync_outcome(&mut state, true, "Synced.", None, None);
+        assert_eq!(
+            bare["body_key"],
+            json!("notify.server.cloud_sync_ok_body_one")
+        );
+        assert_eq!(bare["params"]["count"], json!(1));
+
+        let mut state = json!({"notifications": []});
+        let two = record_cloud_sync_outcome(
+            &mut state,
+            true,
+            "Synced 2 game(s).",
+            None,
+            Some(&serde_json::Map::from_iter([(
+                "count".to_owned(),
+                json!(2),
+            )])),
+        );
+        assert_eq!(two["body_key"], json!("notify.server.cloud_sync_ok_body"));
+        assert_eq!(two["params"]["count"], json!(2));
+
+        let mut state = json!({"notifications": []});
+        let failed = record_cloud_sync_outcome(&mut state, false, "Disk full", None, None);
+        assert_eq!(
+            failed["body_key"],
+            json!("notify.server.cloud_sync_failed_body")
+        );
+        assert_eq!(failed["params"]["detail"], json!("Disk full"));
+
+        // Every required param of the selected key must be present.
+        for success in [true, false] {
+            let mut state = json!({"notifications": []});
+            let item = record_cloud_sync_outcome(&mut state, success, "Body", None, None);
+            let key = item["body_key"].as_str().expect("body key");
+            let required = notifications::SERVER_NOTICE_KEYS
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, params)| *params)
+                .unwrap_or(&[]);
+            let params = item["params"].as_object().cloned().unwrap_or_default();
+            for name in required {
+                assert!(
+                    params.contains_key(*name),
+                    "{key} requires {name}, got {params:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn sse_hub_enforces_subscriber_cap() {
         let hub = std::sync::Arc::new(SseHub::new());

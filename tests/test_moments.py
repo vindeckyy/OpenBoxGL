@@ -203,6 +203,38 @@ class MomentsTests(unittest.TestCase):
         self.assertTrue(link["file"].startswith("moments/"))
         self.assertEqual((state_dir / link["file"]).read_bytes(), b"resume")
 
+    def test_snapshot_path_is_contained_to_the_moments_folder(self):
+        """PC-121: containment was measured from the whole state dir, so moments/../x resolved."""
+        game = openbox.load_state()["games"][0]
+        state_dir = moments.state_dir_for(game, self.data_path.parent)
+        (state_dir / "moments").mkdir(parents=True, exist_ok=True)
+        sibling = state_dir / "resume.state"
+        sibling.write_bytes(b"outside the moments folder")
+        with self.assertRaises(moments.NotFound) as raised:
+            moments._snapshot_path(game, {"immutable": True, "file": "moments/../resume.state"})
+        self.assertEqual(raised.exception.code, "MOMENT_RESUME_MISSING")
+        # A real snapshot under moments/ still passes.
+        real = state_dir / "moments" / "resume.state"
+        real.write_bytes(b"inside")
+        self.assertEqual(
+            moments._snapshot_path(game, {"immutable": True, "file": "moments/resume.state"}),
+            "moments/resume.state",
+        )
+
+    def test_create_works_for_a_legacy_index_only_library(self):
+        """PC-121: re-resolving by an empty game_id made create fail on legacy games."""
+        state = openbox.load_state()
+        for game in state["games"]:
+            game.pop("game_id", None)
+        openbox.STATE_STORE.save(state)
+        handler = _Handler()
+        moments.moments_create(handler, {"id": 0, "note": "Legacy moment", "capture": False})
+        status, payload = handler.responses[-1]
+        self.assertEqual(status, 201, handler.responses)
+        self.assertEqual(payload["item"]["note"], "Legacy moment")
+        saved = openbox.load_state()["games"][0]
+        self.assertEqual(len(saved.get("moments") or []), 1)
+
     def test_public_projection_exposes_ra_counters_for_auto_moments(self):
         game = openbox.load_state()["games"][0]
         game["ra_game_id"] = "123"

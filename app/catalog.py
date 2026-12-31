@@ -35,11 +35,22 @@ def clean_user_rating(value):
     """Personal 0-5 star rating, distinct from metadata ``rating`` float.
 
     Stored as int; 0 means unrated. Raises ValueError outside 0-5.
+
+    Whole numbers only, like :func:`clean_price_cents`: ``int()`` used to
+    truncate ``5.9`` to ``5`` and turn ``True`` into one star (RH-190), which
+    the Rust ``clean_user_rating`` now refuses too.
     """
-    try:
-        rating = int(value)
-    except (TypeError, ValueError):
-        raise ValueError("User rating must be an integer from 0 to 5.") from None
+    if isinstance(value, bool):
+        raise ValueError("User rating must be an integer from 0 to 5.")
+    if isinstance(value, int):
+        rating = value
+    elif isinstance(value, str):
+        try:
+            rating = int(value.strip())
+        except (TypeError, ValueError):
+            raise ValueError("User rating must be an integer from 0 to 5.") from None
+    else:
+        raise ValueError("User rating must be an integer from 0 to 5.")
     if not 0 <= rating <= 5:
         raise ValueError("User rating must be an integer from 0 to 5.")
     return rating

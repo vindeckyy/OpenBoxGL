@@ -36,6 +36,25 @@ from webapp_state import JOB_MANAGER, game_from_payload, transact_state
 
 MATCH_BATCH_LIMIT = 100
 _EXACT_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+#: Game fields a client may ask the applier to write. Anything else -- "media",
+#: "id", "region" -- is not a metadata target, and the provider payload used to
+#: be copied onto the game record under whatever name the client sent.
+APPLY_FIELDS = frozenset({"name", "description", "year", "genre", "developer", "publisher", "players"})
+DEFAULT_APPLY_FIELDS = ("name", "description", "year", "genre", "developer", "publisher")
+
+
+def _apply_field_names(raw):
+    """Clamp a client-supplied ``fields`` list to the metadata targets above."""
+    if not isinstance(raw, list):
+        return list(DEFAULT_APPLY_FIELDS)
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        field = item.strip()
+        if field in APPLY_FIELDS and field not in cleaned:
+            cleaned.append(field)
+    return cleaned
 
 
 def _clean_exact_media_urls(value, media_kinds, allowed):
@@ -231,7 +250,7 @@ class ScreenScraperHandlers:
             raise BadRequest("A stable game id is required.")
         scraper_id = payload.get("scraper_id")
         rom_path = str(payload.get("rom_path", "")).strip()
-        fields = payload.get("fields") if isinstance(payload.get("fields"), list) else ["name", "description", "year", "genre", "developer", "publisher"]
+        fields = _apply_field_names(payload.get("fields"))
         media_kinds = payload.get("media") if isinstance(payload.get("media"), list) else []
         replace_existing = bool(payload.get("replace_existing"))
 
@@ -289,7 +308,7 @@ class ScreenScraperHandlers:
 
             def mutate(state):
                 game = game_from_payload(state, {"game_id": stable_id})
-                apply_to_game(game, metadata, fields=[str(field) for field in fields])
+                apply_to_game(game, metadata, fields=fields)
                 for field, value in downloaded.items():
                     game[field] = value
                 return game.get("name", "")

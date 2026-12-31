@@ -180,7 +180,12 @@ function compareSection(label, rows, total, renderRow) {
 }
 
 function compareRowName(entry) {
-  return entry.record?.name || entry.sync_key || t('common.none');
+  // FE-143: a "changed" row used to arrive as `{sync_key, fields}` only -- no
+  // record, no name -- so the diff printed the raw sync key ("game:<id>") where
+  // added/removed rows printed a game name. The backends (Rust and the Python
+  // parity module) now send `name` and `record` for changed rows too; `sync_key`
+  // stays as the last resort for a stale server or a row the journal cannot name.
+  return entry.record?.name || entry.name || entry.sync_key || t('common.none');
 }
 
 // Read-only two-date diff (ADR 0044: nothing here can revert or touch paths or launch config).

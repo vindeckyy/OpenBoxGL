@@ -7,7 +7,8 @@ use std::sync::{Arc, LazyLock};
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use openbox_core::{ApiError, job_result_state};
+use openbox_core::ApiError;
+use openbox_core::machines::{MACHINES, job_result_state_for};
 use openbox_metadata::http::{download_bytes_sync, ext_from_url};
 use openbox_metadata::igdb::{
     apply_to_game as apply_igdb_metadata, fetch_game as fetch_igdb_game,
@@ -94,7 +95,11 @@ fn preview_state_for_job(ctx: &RequestCtx<'_>, job_id: Option<&str>) -> String {
     let Some(op) = ctx.app.operations.get(jid) else {
         return "ready".to_owned();
     };
-    job_result_state(op.get("state").and_then(Value::as_str)).to_owned()
+    job_result_state_for(
+        op.get("state").and_then(Value::as_str),
+        &MACHINES["match_preview"].states,
+    )
+    .to_owned()
 }
 
 fn scrape_settings_obj(state: &Value) -> Value {

@@ -642,15 +642,21 @@ def apply_import_plan(state, plan):
     cannot overflow a game that gained memories meanwhile.
     """
     counts = {"attached": 0, "unassigned": 0, "failed": 0}
-    try:
-        max_per_game = max(0, int(plan.get("max_per_game") or 0)) or MAX_MEMORIES_PER_GAME
-    except (TypeError, ValueError):
-        max_per_game = MAX_MEMORIES_PER_GAME
+    # An explicit `0` is a real cap ("attach nothing"), not a missing value:
+    # `... or MAX_MEMORIES_PER_GAME` silently turned it into 200 and attached
+    # everything the collector had staged. Absent/None/garbage keep the default,
+    # which is also how Rust's `as_u64` reads them.
+    max_per_game = MAX_MEMORIES_PER_GAME
+    raw_max = plan.get("max_per_game")
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 0:
+        max_per_game = raw_max
     games = state.get("games") or []
     by_id = {
         str(game.get("game_id") or ""): game for game in games if isinstance(game, dict)
     }
     for alias_owner in games:
+        if not isinstance(alias_owner, dict):
+            continue
         for alias in alias_owner.get("legacy_game_ids") or []:
             by_id.setdefault(str(alias), alias_owner)
     for game_id, entries in (plan.get("attach") or {}).items():

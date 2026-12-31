@@ -954,9 +954,14 @@ class ParitySetupPreviewTests(unittest.TestCase):
         with mock.patch("shutil.which", return_value=None):
             self.assertFalse(_flatpak_installed("org.test.App"))
         adapter = {"flatpak_app_id": "org.test.App", "native_exe": "", "executable_patterns": []}
+        # `detect_adapter_prefix` now probes the app itself (PP-234), so the
+        # definition-level probe is what has to answer here, not only the
+        # setup_preview helper.
         with mock.patch("shutil.which", return_value="/usr/bin/flatpak"), mock.patch(
             "pkg.parity.parity_setup_preview._flatpak_installed",
             return_value=True,
+        ), mock.patch(
+            "pkg.parity.parity_emulator_defs._flatpak_installed", return_value=True,
         ), mock.patch("pkg.parity.parity_emulator_defs.IS_LINUX", True):
             # The Flatpak prefix is a Linux capability (ADR 0086); outside
             # Linux an adapter with only a Flatpak id is never installed.
@@ -965,6 +970,9 @@ class ParitySetupPreviewTests(unittest.TestCase):
             "pkg.parity.parity_emulator_defs.IS_LINUX", False,
         ), mock.patch("pkg.parity.parity_setup_preview._flatpak_installed", return_value=True):
             self.assertFalse(_adapter_installed(adapter))
+        from pkg.parity import parity_emulator_defs as _defs
+
+        _defs.reset_flatpak_probe_cache()
         with mock.patch("pkg.parity.parity_setup_preview._registry", return_value={"by_platform": {"MysteryNoAdapters": []}}):
             self.assertEqual(
                 classify_emulator_readiness({"platform": "MysteryNoAdapters", "path": "/x.bin"}),

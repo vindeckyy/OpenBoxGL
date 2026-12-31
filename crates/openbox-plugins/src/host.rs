@@ -214,7 +214,9 @@ static MESSAGE_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9._-]{1,64}$").unwrap());
 static MIN_OPENBOX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d+(\.\d+){0,2}([-+][0-9A-Za-z.-]+)?$").unwrap());
-static DIGITS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+/// Leading dotted numbers of a version, for `min_openbox` comparisons.
+static VERSION_CORE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+(?:\.\d+)*)").unwrap());
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PluginError {
@@ -1268,11 +1270,21 @@ fn clean_capabilities(
     Ok(out)
 }
 
+/// Numeric core of a version, for `min_openbox` comparisons.
+///
+/// Only the leading dotted numbers count. Collecting every digit group folded
+/// the pre-release number into the tuple: `"3.2-rc1"` became `[3, 2, 1]`, which
+/// outranked the `3.2.0` release this build is and refused a plugin that only
+/// asks for the 3.2 release candidate. Semver orders `3.2-rc1` below `3.2.0`,
+/// so the suffix never contributes to the numeric core.
 fn version_tuple(value: &str) -> Vec<u64> {
-    let parts: Vec<u64> = DIGITS_RE
-        .find_iter(value)
+    let Some(captures) = VERSION_CORE_RE.captures(value.trim()) else {
+        return vec![0];
+    };
+    let parts: Vec<u64> = captures[1]
+        .split('.')
         .take(3)
-        .filter_map(|m| m.as_str().parse::<u64>().ok())
+        .filter_map(|part| part.parse::<u64>().ok())
         .collect();
     if parts.is_empty() { vec![0] } else { parts }
 }
@@ -3612,6 +3624,20 @@ mod transaction_tests {
         ] {
             assert!(!env.contains_key(key), "{key} must be stripped");
         }
+    }
+
+    #[test]
+    fn a_release_candidate_does_not_outrank_the_release() {
+        // PC-115: every digit group was collected, so "3.2-rc1" parsed as
+        // [3, 2, 1] and a plugin asking for the release candidate was refused
+        // on the 3.2.0 release. The pre-release suffix is not part of the core.
+        assert_eq!(version_tuple("3.2-rc1"), vec![3, 2]);
+        assert!(version_tuple("3.2-rc1") <= version_tuple("3.2.0"));
+        assert_eq!(version_tuple("3.2.0+build5"), vec![3, 2, 0]);
+        // A genuinely newer minor still outranks this build.
+        assert!(version_tuple("3.3-rc1") > version_tuple("3.2.0"));
+        assert!(version_tuple("3.2.1") > version_tuple("3.2.0"));
+        assert_eq!(version_tuple("soon"), vec![0]);
     }
 
     #[test]

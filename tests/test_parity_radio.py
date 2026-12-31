@@ -495,6 +495,20 @@ class ManagedPlaylistTest(unittest.TestCase):
         if completed_id:
             self.assertNotIn(completed_id, served)
 
+    def test_entry_payload_scores_staleness_against_the_given_now(self):
+        """RH-197: `entry_payload` must use the caller's clock for "stale"."""
+        games, history = _platformer_habit()
+        state = self._state(games, history)
+        fresh = parity_radio.radio_payload(state, now=NOW, force=True)
+        # A playlist materialized at NOW is fresh at NOW...
+        self.assertFalse(fresh["stale"])
+        # ...but reading it back with the implied wall clock must not matter,
+        # and an explicit later clock must report it stale.
+        entry = parity_radio.managed_playlist(state)
+        self.assertFalse(parity_radio.entry_payload(entry, state, NOW)["stale"])
+        later = NOW + timedelta(days=parity_radio.RADIO_STALE_DAYS + 1)
+        self.assertTrue(parity_radio.entry_payload(entry, state, later)["stale"])
+
     def test_naive_now_does_not_raise(self):
         """PP-210: a naive `now` used to raise a TypeError out of the model."""
         games, history = _platformer_habit()
@@ -607,6 +621,32 @@ class HandlerTest(unittest.TestCase):
         status, payload = h.responses[0]
         self.assertEqual(status, 200)
         self.assertFalse(called, "fresh playlist must not rewrite state")
+
+    def test_get_radio_without_eligible_games_does_not_write(self):
+        """PP-263: an all-beaten library rewrote state.json on every GET."""
+        import handlers.insights as mod
+        state = {
+            "games": [{"game_id": "done", "name": "Done", "platform": "SNES",
+                       "genre": "Action", "progress": "Beaten", "path_exists": True}],
+            "history": [],
+            "playlists": [],
+            "settings": {},
+            "profiles": {},
+        }
+        parity_radio.materialize_playlist(
+            state,
+            parity_radio.build_playlist(state["games"], state["history"], now=NOW),
+            now=datetime.now(timezone.utc))
+        h = self._handler()
+        called = []
+        with mock.patch.object(mod, "load_state", return_value=state), \
+                mock.patch.object(mod, "transact_state",
+                                  side_effect=lambda fn: called.append(fn) or (state, fn(state))):
+            h._api_get_api_v2_insights_radio(self._parsed())
+        status, payload = h.responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["playlist"]["picks"], [])
+        self.assertFalse(called, "an empty playlist must not rewrite state")
 
     def test_post_refresh_no_repeat(self):
         import handlers.insights as mod
@@ -726,6 +766,83 @@ class RouteTableTest(unittest.TestCase):
         self.assertEqual(POST_TABLE["/api/v2/insights/radar/park"], "_api_post_api_v2_insights_radar_park")
         self.assertIn("/api/v2/insights/radio", get_routes_for_method("GET"))
         self.assertIn("/api/v2/insights/radio/refresh", get_routes_for_method("POST"))
+
+
+class RadioPp262Tests(unittest.TestCase):
+    """PP-262/263/264: parked exclusions, coerced radio state, user ratings."""
+
+    def test_a_zero_id_game_can_be_parked(self):
+        state = {"games": [{"id": 0, "game_id": "g-zero"}]}
+        result = parity_radio.park_game(state, "0")
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(state["radio"]["parked"], ["g-zero"])
+        self.assertEqual(state["games"][0]["progress"], "Paused")
+
+    def test_a_null_or_malformed_radio_block_is_repaired(self):
+        for radio in (None, [], {"parked": "junk"}):
+            state = {"games": [{"game_id": "g1"}], "radio": radio}
+            result = parity_radio.park_game(state, "g1")
+            self.assertEqual(result["ok"], True, radio)
+            self.assertEqual(state["radio"]["parked"], ["g1"], radio)
+
+    def test_parked_games_stay_out_of_the_playlist(self):
+        games = [
+            {"game_id": "parked", "name": "Parked", "platform": "SNES", "genre": "Action",
+             "path_exists": True, "play_count": 1, "playtime_seconds": 600, "user_rating": 5},
+            {"game_id": "open", "name": "Open", "platform": "SNES", "genre": "Action",
+             "path_exists": True, "play_count": 0, "playtime_seconds": 0},
+        ]
+        state = {"games": games, "history": [], "radio": {"parked": ["parked"]}}
+        playlist = parity_radio.radio_payload(state, now=NOW, force=True)
+        ids = {pick["game_id"] for pick in playlist["picks"]}
+        self.assertNotIn("parked", ids)
+        self.assertIn("open", ids)
+
+    def test_an_empty_fresh_playlist_is_reused_instead_of_rewritten(self):
+        """PP-263: 0 eligible games made every GET a state.json write."""
+        state = {
+            "games": [{"game_id": "done", "name": "Done", "progress": "Beaten",
+                       "platform": "SNES", "genre": "Action", "path_exists": True}],
+            "history": [],
+        }
+        first = parity_radio.radio_payload(state, now=NOW, force=True)
+        self.assertEqual(first["picks"], [])
+        entry = parity_radio.managed_playlist(state)
+        self.assertIsNotNone(
+            parity_radio.reusable_playlist(entry, state, now=NOW),
+            "a never-picked playlist must be reusable",
+        )
+
+    def test_a_hollowed_playlist_is_not_reused(self):
+        """PP-209 must keep working: a playlist whose picks vanished rebuilds."""
+        state = {
+            "games": [{"game_id": "gone", "name": "Gone", "platform": "SNES",
+                       "genre": "Action", "path_exists": True}],
+            "playlists": [{
+                "managed": "radio",
+                "generated_at": NOW.isoformat(),
+                "members": ["hidden"],
+                "picks": [{"game_id": "hidden", "score": 1.0, "reasons": []}],
+            }],
+            "history": [],
+        }
+        entry = parity_radio.managed_playlist(state)
+        self.assertIsNone(parity_radio.reusable_playlist(entry, state, now=NOW))
+
+    def test_a_personal_user_rating_counts_as_a_rating(self):
+        self.assertEqual(parity_radio._game_rating({"user_rating": 5, "rating": 0}), 5.0)
+        self.assertEqual(parity_radio._game_rating({"user_rating": 0, "rating": 4}), 4.0)
+        self.assertEqual(parity_radio._game_rating({}), 0.0)
+
+    def test_a_five_star_unscraped_game_is_recently_loved(self):
+        """PP-264: only the scraped `rating` counted."""
+        games = [{
+            "game_id": "loved", "name": "Loved", "platform": "SNES", "genre": "Action",
+            "path_exists": True, "user_rating": 5, "rating": 0,
+            "last_played": (NOW - timedelta(days=1)).isoformat(),
+        }]
+        model = parity_radio.build_habit_model(games, [], now=NOW)
+        self.assertEqual(model["loved"], ["loved"])
 
 
 if __name__ == "__main__":

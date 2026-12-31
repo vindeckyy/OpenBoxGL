@@ -17,6 +17,11 @@ pub const MAX_NAME_LENGTH: usize = 80;
 
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9._-]+").unwrap());
 
+/// True when `OPENBOX_SAFE_MODE` is set to a non-empty value.
+fn safe_mode() -> bool {
+    std::env::var("OPENBOX_SAFE_MODE").is_ok_and(|v| !v.is_empty())
+}
+
 fn slug(value: &str) -> String {
     let lowered = value.trim().to_lowercase();
     let replaced = ID_RE.replace_all(&lowered, "-");
@@ -175,6 +180,12 @@ pub fn merge_plugin_discovery(
 ) {
     if !payload.is_object() {
         *payload = json!({});
+    }
+    // Safe mode is a documented escape hatch: every other plugin entry point
+    // (`host.rs::emit_plugin_event`, the Python host) refuses to run plugin
+    // code while it is set, so Discovery Center must too (PP-255).
+    if safe_mode() {
+        return;
     }
     let Some(root_obj) = payload.as_object_mut() else {
         return;

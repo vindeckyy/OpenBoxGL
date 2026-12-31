@@ -404,7 +404,10 @@ def _snapshot_path(game, link):
     state_dir = state_dir_for(game, _data_parent())
     candidate = state_dir / relative
     resolved = candidate.resolve()
-    root = state_dir.resolve()
+    # Snapshots live under ``moments/``; ``moments/../other.state`` still passes
+    # the ``moments/`` prefix check above, so containment is measured from that
+    # folder (as the availability check already did) and not the whole state dir.
+    root = (state_dir / "moments").resolve()
     if candidate.is_symlink() or root not in resolved.parents or not resolved.is_file():
         raise NotFound("This moment's resume snapshot is missing.", code="MOMENT_RESUME_MISSING")
     expected = str(link.get("sha256") or "")
@@ -446,6 +449,22 @@ def auto_moment_trigger(previous, current):
     if any(before_playtime < mark <= after_playtime for mark in MILESTONE_SECONDS):
         return "milestone"
     return ""
+
+
+def _game_reference(payload, game):
+    """A locator that resolves the same game again inside a mutator.
+
+    Legacy libraries identify games by their numeric index only. Re-resolving
+    with an empty ``game_id`` never matched, so ``moments_create`` answered
+    "Game not found" for every game in such a library.
+    """
+    body = payload if isinstance(payload, dict) else {}
+    stable_id = str(
+        game.get("game_id") or body.get("game_id") or body.get("stable_game_id") or ""
+    ).strip()
+    if stable_id:
+        return {"game_id": stable_id}
+    return {"id": body.get("id")}
 
 
 def _find_moment(state, payload):
@@ -529,10 +548,13 @@ def moments_resume(handler, payload):
         raise BadRequest("This launch path cannot resume from a saved state.", code="RESUME_UNSUPPORTED")
     if not isinstance(link, dict) or link.get("immutable") is not True:
         raise NotFound("This moment has no immutable resume snapshot.", code="MOMENT_RESUME_MISSING")
+    # 409: the snapshot exists but no longer matches this launch path. Matches
+    # `ResumeError(409, "MOMENT_RESUME_STALE", ...)` in pkg/parity/parity_resume.py
+    # and crates/openbox-emulators/src/resume.rs (RH-180).
     if str(link.get("adapter_id") or "") != str(adapter.get("adapter_id") or ""):
-        raise BadRequest("The moment was captured by a different adapter.", code="MOMENT_RESUME_STALE")
+        raise Conflict("The moment was captured by a different adapter.", code="MOMENT_RESUME_STALE")
     if str(link.get("emulator_version") or "") != emulator_fingerprint(adapter):
-        raise BadRequest("The moment was captured by a different emulator build.", code="MOMENT_RESUME_STALE")
+        raise Conflict("The moment was captured by a different emulator build or core.", code="MOMENT_RESUME_STALE")
     relative = _snapshot_path(game, link)
     stable_id = str(game.get("game_id") or "")
     games = state.get("games") or []
@@ -558,11 +580,12 @@ def moments_create(handler, payload):
     state = openbox.load_state()
     game = _game_or_400(state, payload)
     stable_id = str(game.get("game_id") or "")
+    reference = _game_reference(payload, game)
     item = _new_moment(game, state, payload if isinstance(payload, dict) else {})
 
     def mutate(current):
         pinned_ids = pinned_moment_ids_for_game(current, stable_id)
-        target = _game_or_400(current, {"game_id": stable_id})
+        target = _game_or_400(current, reference)
         moments = target.setdefault("moments", [])
         if not isinstance(moments, list):
             moments = []
@@ -595,7 +618,7 @@ def moments_create(handler, payload):
         _cleanup_owned_snapshot_file(game, old, remaining_moments)
     if item["screenshot"]:
         bump_media_epoch()
-    committed_game = _game_or_400(committed, {"game_id": stable_id})
+    committed_game = _game_or_400(committed, reference)
     public = _moment_public(saved, committed_game)
     try:
         broadcast_event("moment.created", public)

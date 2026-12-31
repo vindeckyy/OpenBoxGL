@@ -133,6 +133,35 @@ def _media_count(game: dict[str, Any]) -> int:
     return count
 
 
+def _int_field(value: Any) -> int:
+    """Read a numeric field as a whole number (floats truncate, like ``int()``)."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _is_blank_value(value: Any) -> bool:
+    """Python-like emptiness shared by the primary record and its duplicates.
+
+    The two sides used to disagree: the primary treated ``0``/``0.0``/whitespace
+    as empty while the duplicate check only looked at ``None``/``""``/``[]``/``{}``,
+    so a duplicate with ``rating: 0`` or ``notes: " "`` won and stopped the fill
+    before a later duplicate's real value was considered.
+    """
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, (list, dict, tuple, set)):
+        return not value
+    return False
+
+
 def game_row(index: int, game: dict[str, Any], session_counts: dict[str, int]) -> dict[str, Any]:
     """Detached summary row used by the UI and the primary-selection score."""
     game_id = str(game.get("game_id") or "")
@@ -142,9 +171,9 @@ def game_row(index: int, game: dict[str, Any], session_counts: dict[str, int]) -
         "name": str(game.get("name") or ""),
         "platform": str(game.get("platform") or ""),
         "path": str(game.get("path") or ""),
-        "playtime_seconds": int(game.get("playtime_seconds") or 0),
+        "playtime_seconds": _int_field(game.get("playtime_seconds")),
         "sessions": session_counts.get(game_id, 0),
-        "achievements": int(game.get("ra_achievements_earned") or 0),
+        "achievements": _int_field(game.get("ra_achievements_earned")),
         "media": _media_count(game),
         "favorite": bool(game.get("favorite")),
         "progress": str(game.get("progress") or ""),
@@ -376,11 +405,11 @@ def merge_plan(state: dict[str, Any], indexes: Iterable[int]) -> dict[str, Any]:
         if values and values != _as_list(primary.get(field)):
             changes[field] = {"value": values, "source": primary_index, "merged": True}
     for field in SCALAR_FILL_FIELDS:
-        if str(primary.get(field) or "").strip():
+        if not _is_blank_value(primary.get(field)):
             continue
         for index in duplicates:
             value = games[index].get(field)
-            if value not in (None, "", [], {}):
+            if not _is_blank_value(value):
                 changes[field] = {"value": value, "source": index}
                 break
     return {

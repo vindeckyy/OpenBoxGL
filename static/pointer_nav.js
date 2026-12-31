@@ -10,6 +10,11 @@ function ignoredTarget(target) {
   return Boolean(target?.closest?.('input,select,textarea,button,a'));
 }
 
+// Travel before a press becomes a drag. The threshold is a gate, not distance:
+// it is subtracted from the gesture when the drag starts.
+const DRAG_DEADZONE = 10;
+const MAX_DRAG_STEPS_PER_MOVE = 1;
+
 export function createPointerNavigator({
   surface,
   sensitivity = 6,
@@ -29,7 +34,15 @@ export function createPointerNavigator({
   const wheelStepSize = 40 / scale;
   // Drag distance uses the same sensitivity scale as the wheel: higher
   // sensitivity means a shorter gesture per step.
-  const dragStepSize = 12 / scale;
+  //
+  // FE-124: two things turned a flick into a teleport. `12 / scale` is 2 px at
+  // the default sensitivity 6 -- less than a quarter of the 10 px deadzone -- so
+  // simply crossing the deadzone emitted five steps. And the origin stayed at
+  // `pointerdown`, so the deadzone travel itself was converted into steps: one
+  // 36 px jump past the threshold ran 18 `onStep` calls before the carousel
+  // could repaint. A step is now never smaller than half the deadzone, and one
+  // `pointermove` advances the stage by at most one slot.
+  const dragStepSize = Math.max(DRAG_DEADZONE / 2, 12 / scale);
   let wheelAccumulator = 0;
   let wheelDirection = 0;
   let drag = null;
@@ -85,14 +98,20 @@ export function createPointerNavigator({
     if (!drag || event.pointerId !== drag.id) return;
     const dx = event.clientX - drag.startX;
     const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.abs(dx) <= 10) return;
-    if (!drag.moved && Math.abs(dy) > Math.abs(dx)) return;
+    if (!drag.moved) {
+      if (Math.abs(dx) <= DRAG_DEADZONE) return;
+      if (Math.abs(dy) > Math.abs(dx)) return;
+      // FE-124: the deadzone is a threshold, not travel. Move the origin to the
+      // edge the pointer actually crossed, so the 10 px it took to qualify are
+      // never cashed in as steps.
+      drag.startX += Math.sign(dx) * DRAG_DEADZONE;
+    }
     observe();
     drag.moved = true;
     suppressClick = true;
-    const steps = Math.trunc(Math.abs(dx) / dragStepSize);
+    const steps = Math.min(MAX_DRAG_STEPS_PER_MOVE, Math.trunc(Math.abs(event.clientX - drag.startX) / dragStepSize));
     if (!steps) return;
-    const direction = Math.sign(dx);
+    const direction = Math.sign(event.clientX - drag.startX);
     for (let index = 0; index < steps; index++) onStep(direction, 'drag');
     drag.startX += direction * steps * dragStepSize;
   };

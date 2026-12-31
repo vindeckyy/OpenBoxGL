@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -120,6 +122,20 @@ class WriteExportTest(unittest.TestCase):
         self.assertIn("game_id", reader.fieldnames)
         self.assertIn("cover", reader.fieldnames)
         self.assertEqual(rows_read[0]["name"], "Alpha")
+
+    def test_exports_are_written_atomically_with_owner_only_permissions(self):
+        """RC-45: `Path.write_text` left a half-written export behind on a crash
+        and created it world-readable under the default umask."""
+        rows = export_rows(sample_state()["games"])
+        first = write_export(self.data_dir, rows, fmt="json")
+        second = write_export(self.data_dir, rows, fmt="json")
+        self.assertNotEqual(first, second)
+        for path in (first, second):
+            self.assertTrue(path.is_file())
+            self.assertGreater(path.stat().st_size, 0)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual([p for p in path.parent.iterdir() if p.suffix == ".tmp"], [])
 
     def test_bad_format(self):
         with self.assertRaises(ValueError):

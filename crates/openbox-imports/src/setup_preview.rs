@@ -92,6 +92,36 @@ fn folder_fingerprint(path: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Fingerprint a folder source by the files it actually contains.
+///
+/// `folder_fingerprint` hashes the directory's own metadata, which only changes
+/// when an entry is added or removed at the top level: a ROM added to
+/// `roms/snes/` left the preview looking unchanged and revalidation passed it
+/// (PP-245). The discovered games and their discs are folded in, so the walk
+/// that produced them also decides the fingerprint.
+fn folder_contents_fingerprint(folder: &str, games: &[Value]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(folder_fingerprint(folder).as_bytes());
+    let mut paths: Vec<String> = Vec::new();
+    for game in games {
+        if let Some(path) = game.get("path").and_then(Value::as_str)
+            && !path.is_empty()
+        {
+            paths.push(path.to_owned());
+        }
+        if let Some(discs) = game.get("discs").and_then(Value::as_array) {
+            for disc in discs.iter().filter_map(Value::as_str) {
+                paths.push(disc.to_owned());
+            }
+        }
+    }
+    paths.sort();
+    for path in paths {
+        hasher.update(file_fingerprint(Path::new(&path)).as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
 fn file_fingerprint(path: &Path) -> String {
     match fs::metadata(path) {
         Ok(meta) => {
@@ -708,7 +738,7 @@ fn scan_sources(
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
                 )?;
-                let fp = folder_fingerprint(folder);
+                let fp = folder_contents_fingerprint(folder, &games);
                 let label = source
                     .get("id")
                     .and_then(Value::as_str)
@@ -821,7 +851,7 @@ fn scan_sources(
                     ));
                 }
                 let games = import_xbox360_folder(folder, "")?;
-                let fp = folder_fingerprint(folder);
+                let fp = folder_contents_fingerprint(folder, &games);
                 for mut g in games {
                     if let Some(m) = g.as_object_mut() {
                         m.insert(
@@ -855,7 +885,7 @@ fn scan_sources(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let games = import_arcade(folder, dat, adapter_id, set_type, "any", false, &[])?;
-                let fp = folder_fingerprint(folder);
+                let fp = folder_contents_fingerprint(folder, &games);
                 for mut g in games {
                     if let Some(m) = g.as_object_mut() {
                         m.insert(

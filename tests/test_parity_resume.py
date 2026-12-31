@@ -2070,5 +2070,89 @@ class OlderGenerationAndResilienceTests(unittest.TestCase):
         self.assertEqual(paths[-1], home / ".config" / "retroarch" / "retroarch.cfg")
         self.assertFalse(any("RetroArch" in str(path) for path in paths))
 
+class ResumePp265Tests(unittest.TestCase):
+    """PP-265/266/267: invalid slots, orphaned generations, thumbnail naming."""
+
+    def setUp(self):
+        self.data_parent = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data_parent, ignore_errors=True))
+
+    def test_an_invalid_stored_slot_does_not_crash_the_status_read(self):
+        """PP-265: `validate_resume_slot` raised out of `resume_status`."""
+        game = _game(resume_slot="bad slot!")
+        self.assertEqual(parity_resume._stored_slot(game), "")
+        self.assertTrue(parity_resume._is_slot_changed({"slot": "slot_a"}, game))
+        self.assertFalse(parity_resume._is_slot_changed({"slot": ""}, game))
+        self.assertFalse(parity_resume._is_slot_changed({}, game))
+
+    def test_arming_a_launch_reports_a_structured_slot_error(self):
+        """PP-265: a bare ValueError must be a ResumeError(400)."""
+        game = _game(resume_slot="bad slot!")
+        with self.assertRaises(parity_resume.ResumeError) as caught:
+            parity_resume.arm_resume_launch(
+                game, ["--x"], adapter=None, data_parent=self.data_parent,
+                settings={"quick_resume_enabled": True},
+            )
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.code, "RESUME_SLOT_INVALID")
+
+    def test_discarding_a_corrupt_state_removes_orphaned_generations(self):
+        """PP-266: a truncated state.json orphaned every captured file."""
+        game = _game()
+        sdir = parity_resume.state_dir_for(game, self.data_parent)
+        generation = sdir / parity_resume.GENERATIONS_DIRNAME / "capture-1.state"
+        _write(generation, b"x" * 4096)
+        moment = sdir / parity_resume.MOMENTS_DIRNAME / "moment.state"
+        _write(moment, b"moment")
+        (sdir / parity_resume.STATE_META).write_text("{ truncated", encoding="utf-8")
+
+        self.assertTrue(parity_resume.discard_resume_state(game, self.data_parent))
+        self.assertFalse(generation.exists(), "the generation must not be orphaned")
+        self.assertFalse((sdir / parity_resume.STATE_META).exists())
+        self.assertTrue(moment.exists(), "moments/ is never touched")
+
+    def test_a_dotted_rom_name_keeps_its_full_thumbnail_name(self):
+        """PP-267: `Super.Mario.World` was trimmed to `Super.Mario`."""
+        self.assertEqual(
+            parity_resume._state_stem("Super.Mario.World.state.auto"), "Super.Mario.World"
+        )
+        self.assertEqual(parity_resume._state_stem("Super.Mario.World.state"), "Super.Mario.World")
+        names = parity_resume._thumbnail_candidate_names(
+            Path("/sdir/Super.Mario.World.state.auto")
+        )
+        self.assertIn("Super.Mario.World.png", names)
+        mame = parity_resume._thumbnail_candidate_names(Path("/sdir/pacman/auto.sta"))
+        self.assertIn("pacman/auto.sta.png", mame)
+
+    def test_a_subdirectory_thumbnail_is_found(self):
+        game = _game()
+        sdir = parity_resume.state_dir_for(game, self.data_parent)
+        _write(sdir / "pacman" / "auto.sta.png", b"png")
+        picked = sdir / "pacman" / "auto.sta"
+        self.assertEqual(
+            parity_resume._select_thumbnail(sdir, game, self.data_parent, picked),
+            "auto.sta.png",
+        )
+
+    def test_thumbnail_fallbacks_stay_inside_the_library(self):
+        """PP-267: any absolute path in the record used to be copied."""
+        media = self.data_parent / "media" / "cover.png"
+        _write(media, b"png")
+        outside = self.data_parent.parent / "outside.png"
+        _write(outside, b"png")
+        self.addCleanup(lambda: outside.unlink(missing_ok=True))
+
+        self.assertEqual(
+            parity_resume._approved_thumbnail_source(str(media), self.data_parent), media
+        )
+        self.assertIsNone(
+            parity_resume._approved_thumbnail_source(str(outside), self.data_parent)
+        )
+        self.assertIsNone(
+            parity_resume._approved_thumbnail_source("/etc/hosts", self.data_parent)
+        )
+        self.assertIsNone(parity_resume._approved_thumbnail_source("", self.data_parent))
+
+
 if __name__ == "__main__":
     unittest.main()

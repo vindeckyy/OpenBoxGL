@@ -301,6 +301,16 @@ def _completion_budget(games: list[dict]) -> float:
     return 0.0
 
 
+def _game_rating(game: dict) -> float:
+    """The user's own star rating, falling back to scraped metadata.
+
+    `user_rating` is the personal 0-5 rating the user sets in the library;
+    `rating` holds scraped/legacy metadata ratings. Radio read only `rating`, so
+    a game the user rated 5 stars still ranked as unrated (PP-264).
+    """
+    return max(_nonneg(game.get("user_rating")), _nonneg(game.get("rating")))
+
+
 def _recently_loved(
     games: list[dict], days_for: dict[str, set], observed: Counter, now: datetime
 ) -> list[str]:
@@ -315,7 +325,7 @@ def _recently_loved(
         days = _days_since_last_play(game, days_for, now)
         if days is None or days > RECENTLY_LOVED_DAYS:
             continue
-        rating = _nonneg(game.get("rating"))
+        rating = _game_rating(game)
         if game.get("favorite") or rating >= 4:
             loved.append((days, key))
         else:
@@ -561,14 +571,14 @@ def _fallback_picks(games: list[dict], exclude: set[str], now: datetime, limit: 
     pool = [g for g in games if isinstance(g, dict) and _eligible(g) and _game_key(g) not in exclude]
 
     def rank(game: dict) -> tuple:
-        rating = _nonneg(game.get("rating"))
+        rating = _game_rating(game)
         days = _days_since_added(game, now)
         return (-rating, int(_nonneg(game.get("play_count"))) > 0, -(days or -1), _game_key(game))
 
     pool.sort(key=rank)
     picks = []
     for game in pool[:limit]:
-        rating = _nonneg(game.get("rating"))
+        rating = _game_rating(game)
         if rating >= 4:
             reasons = [{"key": "radio.reason.fallback_rating", "params": {"rating": rating}}]
         else:
@@ -748,8 +758,13 @@ def materialize_playlist(state: dict, playlist: dict, now: datetime | None = Non
     return entry
 
 
-def entry_payload(entry: dict, state: dict) -> dict[str, Any]:
-    """Hydrate a stored managed playlist with live game fields."""
+def entry_payload(entry: dict, state: dict, now: datetime | None = None) -> dict[str, Any]:
+    """Hydrate a stored managed playlist with live game fields.
+
+    ``now`` is threaded through from `radio_payload` so a caller that passed a
+    deterministic or historical clock is not told the playlist it just
+    materialized is already stale.
+    """
     games = state.get("games") if isinstance(state, dict) else []
     by_key: dict[str, dict] = {}
     for game in games if isinstance(games, list) else []:
@@ -785,13 +800,32 @@ def entry_payload(entry: dict, state: dict) -> dict[str, Any]:
     return {
         "name": str(entry.get("name") or RADIO_PLAYLIST_NAME),
         "generated_at": str(entry.get("generated_at") or ""),
-        "stale": playlist_stale(entry),
+        "stale": playlist_stale(entry, now),
         "picks": picks,
         "fallback": bool(entry.get("fallback")),
         "enough_history": not entry.get("fallback"),
         "notice_key": str(entry.get("notice_key") or "radio.notice.ok"),
         "managed": True,
     }
+
+
+def reusable_playlist(entry: dict | None, state: dict, now: datetime | None = None) -> dict | None:
+    """The stored playlist payload when a GET can answer without a write.
+
+    A playlist that never had picks (empty or thin library, or nothing
+    eligible) is served as-is: regenerating it produces the same empty list,
+    and the old `or not state.get("games")` test turned every
+    ``GET /api/v2/insights/radio`` in a fully-beaten library into a
+    `transact_state` write of `state.json` (PP-263). A stored playlist that
+    *had* picks but no longer has an eligible one is hollowed out and must be
+    rebuilt (PP-209).
+    """
+    if not isinstance(entry, dict) or playlist_stale(entry, now):
+        return None
+    payload = entry_payload(entry, state, now)
+    if payload["picks"] or not entry.get("picks"):
+        return payload
+    return None
 
 
 def radio_payload(state: dict, now: datetime | None = None, force: bool = False) -> dict:
@@ -802,19 +836,22 @@ def radio_payload(state: dict, now: datetime | None = None, force: bool = False)
     """
     now = _now(now)
     entry = managed_playlist(state)
-    if entry is not None and not force and not playlist_stale(entry, now):
-        payload = entry_payload(entry, state)
-        if payload["picks"] or not state.get("games"):
-            return payload
+    if not force:
+        cached = reusable_playlist(entry, state, now)
+        if cached is not None:
+            return cached
     previous = [str(m) for m in (entry or {}).get("members") or []] if entry else []
-    playlist = build_playlist(state.get("games"), state.get("history"), previous_ids=previous, now=now)
+    # Parked games stay out of every new pick: the radar parked them, so Backlog
+    # Radio must not immediately offer them again (PP-262).
+    exclude = list(dict.fromkeys([*previous, *sorted(parked_ids(state))]))
+    playlist = build_playlist(state.get("games"), state.get("history"), previous_ids=exclude, now=now)
     entry = materialize_playlist(state, playlist, now=now)
-    return entry_payload(entry, state)
+    return entry_payload(entry, state, now)
 
 
 def park_game(state: dict, game_id: Any, now: datetime | None = None) -> dict | None:
     """Park a stalled game: mark progress Paused and hide it from the radar."""
-    target = str(game_id or "").strip()
+    target = str(game_id if game_id is not None else "").strip()
     if not target:
         return None
     games = state.get("games") if isinstance(state, dict) else []
@@ -822,13 +859,24 @@ def park_game(state: dict, game_id: Any, now: datetime | None = None) -> dict | 
         if not isinstance(game, dict):
             continue
         key = _game_key(game)
-        if target not in (key, str(game.get("id") or "")):
+        # `str(game.get("id") or "")` turned a real `id: 0` into "", so the
+        # first game of a 0-indexed library could never be parked (PP-262).
+        numeric = game.get("id")
+        if target not in (key, "" if numeric is None else str(numeric)):
             continue
         if _is_completed(game):
             return {"ok": False, "code": "already_completed", "game_id": key}
         game["progress"] = "Paused"
-        box = state.setdefault("radio", {})
-        parked = box.setdefault("parked", [])
+        # `state["radio"]` is user-editable: a `null` block crashed the whole
+        # park request with AttributeError (PP-262).
+        box = state.get("radio")
+        if not isinstance(box, dict):
+            box = {}
+            state["radio"] = box
+        parked = box.get("parked")
+        if not isinstance(parked, list):
+            parked = []
+            box["parked"] = parked
         if key not in parked:
             parked.append(key)
         return {

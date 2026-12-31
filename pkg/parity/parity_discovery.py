@@ -84,8 +84,10 @@ def _discovery_lists_uncached(games, limit=12):
     )
     never_played = [(i, g) for i, g in visible if not g.get("play_count")]
     short_sessions = sorted(
-        [(i, g) for i, g in visible if g.get("playtime_seconds")],
-        key=lambda item: int(item[1].get("playtime_seconds") or 0),
+        # `"0"` is a truthy string, so an unplayed game led `short_sessions`;
+        # `int("12.5")` also raised. `_number` handles both (PP-244).
+        [(i, g) for i, g in visible if _number(g.get("playtime_seconds")) > 0],
+        key=lambda item: _number(item[1].get("playtime_seconds")),
     )
     highly_rated = sorted(
         [(i, g) for i, g in visible if item_rating(g) >= 4],
@@ -139,6 +141,17 @@ def item_rating(game):
     return _number(game.get("rating"))
 
 
+def _match_field(base, game, field) -> bool:
+    """Whether both games name the same non-empty value for ``field``.
+
+    `genre` was matched case-insensitively while `series`, `collection`,
+    `developer`, `platform` and `publisher` compared raw text, so "SEGA" and
+    "Sega " never shared a reason (PP-244).
+    """
+    left = str(base.get(field) or "").strip().casefold()
+    return bool(left) and left == str(game.get(field) or "").strip().casefold()
+
+
 def related_with_reasons(games, selected, limit=8):
     if selected < 0:
         # A negative index is valid in Python but never equals the `enumerate`
@@ -159,19 +172,19 @@ def related_with_reasons(games, selected, limit=8):
         if shared:
             score += 2 * len(shared)
             reasons.append("shared genre")
-        if base.get("series") and base.get("series") == game.get("series"):
+        if _match_field(base, game, "series"):
             score += 8
             reasons.append("same series")
-        if base.get("collection") and base.get("collection") == game.get("collection"):
+        if _match_field(base, game, "collection"):
             score += 5
             reasons.append("same collection")
-        if base.get("developer") and base.get("developer") == game.get("developer"):
+        if _match_field(base, game, "developer"):
             score += 3
             reasons.append("same developer")
-        if base.get("platform") and base.get("platform") == game.get("platform"):
+        if _match_field(base, game, "platform"):
             score += 2
             reasons.append("same platform")
-        if base.get("publisher") and base.get("publisher") == game.get("publisher"):
+        if _match_field(base, game, "publisher"):
             score += 1
             reasons.append("same publisher")
         if score:

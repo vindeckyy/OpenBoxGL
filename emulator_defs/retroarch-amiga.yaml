@@ -2,7 +2,12 @@ schema_version: 2
 adapter_id: retroarch-amiga
 emulator_id: org.libretro.RetroArch
 label: RetroArch
-platform: Commodore Amiga
+# "Amiga", not "Commodore Amiga": amiga-whdload.yaml and the WHDLoad importer
+# both store "Amiga", and a second spelling split one Amiga library into two
+# platform buckets -- so neither definition could fall back to the other when
+# its own emulator was missing. `pkg/parity/parity_constellation.py` still maps
+# the old spelling for libraries imported before 3.2.1.
+platform: Amiga
 extensions:
   - adf
   - ipf

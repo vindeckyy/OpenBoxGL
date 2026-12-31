@@ -344,7 +344,17 @@ import { AppState, api, media, notify } from './state.js';
       // repulsion, so it must never be 0 or NaN. Both inputs are legitimately
       // zero while the dialog is still laying out (hidden canvas) or when the
       // library has no nodes at all.
-      const area = Math.max(1, Number(canvas.width) * Number(canvas.height) || 0);
+      //
+      // FE-125: node positions are CSS pixels -- the context carries the
+      // devicePixelRatio scale, and the bounds clamp below is expressed in cssW /
+      // cssH -- so the layout area has to be CSS pixels too. Sizing it from
+      // canvas.width/height made k (and k², the repulsion) dpr² too strong on a
+      // HiDPI screen, which flung every pair into the clamp and collapsed the
+      // graph into the ring. Fall back to the backing store only before the
+      // first resize has been measured.
+      const areaW = cssW > 0 ? cssW : Number(canvas.width) || 0;
+      const areaH = cssH > 0 ? cssH : Number(canvas.height) || 0;
+      const area = Math.max(1, areaW * areaH);
       const k = Math.max(1, Math.sqrt(area / Math.max(1, data.nodes.length)) * 0.5);
       const repel = k * k;
       // One physics step. Returns whether the layout is still settling.

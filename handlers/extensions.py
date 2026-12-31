@@ -382,11 +382,6 @@ class ExtensionsHandlers:
         self.send_json(200, {"ok": True, "plugin_id": plugin_id, "command": command, "result": result, "notification": notification})
         return
 
-    @route("GET", "/api/plugins/catalog")
-    def _api_get_api_plugins_catalog(self, parsed):
-        self.send_json(200, {"catalog": fetch_plugin_catalog()})
-        return
-
     # --- Plugins 2.0 (F1a/F1b/F1c/F1f): trust, permissions, settings, browser.
     # The v1 surface stays frozen; everything new lives under /api/v2.
     # (Static paths: this router has no path parameters, so the plugin id
@@ -546,10 +541,15 @@ class ExtensionsHandlers:
             plugin_id = str(plugin_id or "").strip()
             if not plugin_id:
                 continue
+            # One entry per plugin, always an object: a success used to append the
+            # plugin's row list while a failure appended an object, so `results`
+            # was a mixed `list | dict` array (PP-251).
             try:
-                results.append(refresh_plugin_stats(plugin_id, state, data_dir=DATA.parent, timeout=15))
+                rows = refresh_plugin_stats(plugin_id, state, data_dir=DATA.parent, timeout=15)
             except (OSError, ValueError) as error:
-                results.append({"plugin_id": plugin_id, "error": str(error)})
+                results.append({"plugin_id": plugin_id, "sources": [], "error": str(error)})
+            else:
+                results.append({"plugin_id": plugin_id, "sources": list(rows or [])})
         if results:
             from pkg.state.cache import invalidate_state_cache
 

@@ -1420,9 +1420,22 @@ def merge_library_source_games(games, data_parent):
     return games + merged
 
 
+_VERSION_CORE_RE = re.compile(r"^(\d+(?:\.\d+)*)")
+
+
 def _version_tuple(value):
-    parts = re.findall(r"\d+", str(value or ""))
-    return tuple(int(part) for part in parts[:3]) or (0,)
+    """Numeric core of a version, for ``min_openbox`` comparisons.
+
+    Only the leading dotted numbers count. Reading every digit group folded the
+    pre-release number into the tuple -- ``"3.2-rc1"`` became ``(3, 2, 1)``,
+    which outranked the ``3.2.0`` release this build is and refused a plugin
+    that only asks for the 3.2 release candidate. Semver orders ``3.2-rc1``
+    below ``3.2.0``, so the suffix never contributes to the numeric core.
+    """
+    match = _VERSION_CORE_RE.match(str(value or "").strip())
+    if match is None:
+        return (0,)
+    return tuple(int(part) for part in match.group(1).split(".")[:3]) or (0,)
 
 
 def _clean_min_openbox(raw, api_version):

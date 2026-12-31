@@ -78,5 +78,42 @@ class LibraryCliTests(unittest.TestCase):
         self.assertIn("usage:", result.stderr)
 
 
+class BackupFlagUsageTests(unittest.TestCase):
+    """PC-109: a flag with no value must name it, not raise IndexError/ValueError."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        (self.data_dir / "library.json").write_bytes(FIXTURE.read_bytes())
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_a_flag_without_a_value_is_a_usage_error(self):
+        for flag in ("--items", "--keep"):
+            with self.subTest(flag=flag):
+                result = run_cli(self.data_dir, "--backup", flag)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"{flag} needs a value", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        result = run_cli(self.data_dir, "--restore-backup")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--restore-backup needs a value", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_non_numeric_keep_is_a_usage_error(self):
+        result = run_cli(self.data_dir, "--backup", "--keep", "many")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--keep needs a whole number", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_backup_flags_still_work_with_values(self):
+        self.assertEqual(run_cli(self.data_dir, "--migrate-library").returncode, 0)
+        result = run_cli(self.data_dir, "--backup", "--items", "library", "--keep", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = Path(result.stdout.strip())
+        self.assertTrue(archive.is_file(), result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

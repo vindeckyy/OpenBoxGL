@@ -68,9 +68,11 @@ def _changed_line_numbers(base: str, rel_path: str) -> set[int]:
     return lines
 
 
-def _load_coverage():
+def _load_coverage_class():
+    """The ``Coverage`` class, from site-packages or the dev-only virtualenv."""
     try:
         from coverage import Coverage
+        return Coverage
     except ModuleNotFoundError:
         # `make check` invokes this script with the system interpreter while
         # coverage is intentionally installed in the dev-only virtualenv.
@@ -86,16 +88,25 @@ def _load_coverage():
             if (candidate / "coverage").is_dir():
                 sys.path.insert(0, str(candidate))
                 from coverage import Coverage
-                break
-        else:
-            raise
+                return Coverage
+        raise
 
+
+def _load_coverage():
+    coverage_class = _load_coverage_class()
     data_path = ROOT / ".coverage"
+    cov = coverage_class(data_file=str(data_path))
     if not data_path.is_file():
-        combined = _run(["coverage", "combine", "--quiet"])
-        if combined.returncode != 0:
-            raise RuntimeError("missing .coverage and coverage combine failed")
-    cov = Coverage(data_file=str(data_path))
+        # Parallel runs leave .coverage.<host>.<pid>.<n> behind. Combine them
+        # through the API: shelling out to a bare `coverage` needed the tool on
+        # PATH, which it is not on a box where it only lives in .venv-dev, so
+        # the gate died with FileNotFoundError instead of combining the data.
+        try:
+            cov.combine()
+        except Exception as error:
+            raise RuntimeError("missing .coverage and coverage combine failed") from error
+        if not data_path.is_file():
+            raise RuntimeError("missing .coverage and coverage combine produced no data")
     cov.load()
     return cov
 
@@ -225,19 +236,14 @@ def main(argv: list[str] | None = None) -> int:
         if not measured or str((ROOT / path).resolve()) in measured
     ]
 
-    # Informational per-module table for the touched files.
+    # Informational per-module table for the touched files. Report through the
+    # API for the same reason combine does: a bare `coverage` binary is not on
+    # PATH when the tool only lives in .venv-dev.
     if report_files:
-        report = _run(
-            [
-                "coverage",
-                "report",
-                f"--include={','.join(report_files)}",
-            ]
-        )
-        if report.stdout.strip():
-            print(report.stdout.strip())
-        if report.stderr.strip():
-            print(report.stderr.strip(), file=sys.stderr)
+        try:
+            cov.report(include=report_files)
+        except Exception as error:
+            print(f"coverage report failed: {error}", file=sys.stderr)
 
     # Touched modules must not sit at 0% coverage (this is the touched-module
     # floor; whole-module floors are enforced separately). The changed-line

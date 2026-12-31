@@ -437,7 +437,13 @@ fn storefront_rows(
     let id = manifest["id"].as_str().unwrap_or(plugin_id);
     let mut entries = Vec::new();
     let mut next_cursor: String = cursor.trim().chars().take(MAX_CURSOR_LENGTH).collect();
+    // Seed `seen` with the caller's cursor: a plugin that echoes it back as
+    // `next_cursor` used to have the same page fetched twice before the cycle was
+    // detected (PP-252).
     let mut seen: HashSet<String> = HashSet::new();
+    if !next_cursor.is_empty() {
+        seen.insert(next_cursor.clone());
+    }
     let mut pages = 0usize;
 
     while pages < MAX_PAGES {

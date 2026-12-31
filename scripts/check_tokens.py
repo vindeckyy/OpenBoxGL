@@ -22,10 +22,10 @@ BASELINES = {
     # z-index fell to 24 when the toast surface became a popover container: the
     # per-toast `z-index:20` was the only one a top-layer element never needed.
     # Ratcheted in the same commit that earned it (ADR 0060).
-    "raw z-index": 24,
+    "raw z-index": 23,
     "raw border-radius": 63,
     "raw box-shadow": 17,
-    "raw showModal": 35,
+    "raw showModal": 29,
 }
 BASELINE = BASELINES["raw hex"]
 # 3, 4, 6 and 8 digits: #rgba and #rrggbbaa are colours too, and the old

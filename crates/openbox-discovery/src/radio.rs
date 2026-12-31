@@ -235,6 +235,15 @@ fn completion_budget(games: &[Value]) -> f64 {
     median(&values)
 }
 
+/// The user's own star rating, falling back to scraped metadata.
+///
+/// `user_rating` is the personal 0-5 rating the user sets in the library;
+/// `rating` holds scraped/legacy metadata ratings. Radio read only `rating`, so
+/// a game the user rated 5 stars still ranked as unrated (PP-264).
+fn game_rating(game: &Value) -> f64 {
+    nonneg(game.get("user_rating")).max(nonneg(game.get("rating")))
+}
+
 fn recently_loved(
     games: &[Value],
     days_for: &HashMap<String, HashSet<i64>>,
@@ -257,7 +266,7 @@ fn recently_loved(
         if days > RECENTLY_LOVED_DAYS {
             continue;
         }
-        let rating = nonneg(game.get("rating"));
+        let rating = game_rating(game);
         if game
             .get("favorite")
             .and_then(Value::as_bool)
@@ -770,8 +779,8 @@ fn fallback_picks(
         .filter(|g| eligible(g) && !exclude.contains(&game_key(g)))
         .collect();
     pool.sort_by(|a, b| {
-        let ra = nonneg(a.get("rating"));
-        let rb = nonneg(b.get("rating"));
+        let ra = game_rating(a);
+        let rb = game_rating(b);
         let pa = (nonneg(a.get("play_count")) as i64) > 0;
         let pb = (nonneg(b.get("play_count")) as i64) > 0;
         let da = days_since_added(a, now).unwrap_or(-1);
@@ -784,7 +793,7 @@ fn fallback_picks(
     pool.into_iter()
         .take(limit)
         .map(|g| {
-            let rating = nonneg(g.get("rating"));
+            let rating = game_rating(g);
             let reasons = if rating >= 4.0 {
                 json!([{"key": "radio.reason.fallback_rating", "params": {"rating": rating}}])
             } else {
@@ -1019,7 +1028,7 @@ pub fn materialize_playlist(state: &mut Value, playlist: &Value, now: Option<Tim
     entry
 }
 
-pub fn entry_payload(entry: &Value, state: &Value) -> Value {
+pub fn entry_payload(entry: &Value, state: &Value, now: Option<Timestamp>) -> Value {
     let games = state
         .get("games")
         .and_then(Value::as_array)
@@ -1063,7 +1072,7 @@ pub fn entry_payload(entry: &Value, state: &Value) -> Value {
     json!({
         "name": entry.get("name").and_then(Value::as_str).unwrap_or(RADIO_PLAYLIST_NAME),
         "generated_at": entry.get("generated_at").and_then(Value::as_str).unwrap_or(""),
-        "stale": playlist_stale(entry, None),
+        "stale": playlist_stale(entry, now),
         "picks": picks,
         "fallback": fallback,
         "enough_history": !fallback,
@@ -1072,25 +1081,42 @@ pub fn entry_payload(entry: &Value, state: &Value) -> Value {
     })
 }
 
-pub fn radio_payload(state: &mut Value, now: Option<Timestamp>, force: bool) -> Value {
-    let now_ts = now_utc(now);
-    let has_games = state
-        .get("games")
+/// The stored playlist payload when a GET can answer without a write.
+///
+/// A playlist that never had picks (empty or thin library, or nothing eligible)
+/// is served as-is: regenerating it produces the same empty list, and the old
+/// `|| !has_games` test turned every `GET /api/v2/insights/radio` in a
+/// fully-beaten library into a `transact_state` write of `state.json` (PP-263).
+/// A stored playlist that *had* picks but no longer has an eligible one is
+/// hollowed out and must be rebuilt (PP-209).
+pub fn reusable_playlist(entry: &Value, state: &Value, now: Option<Timestamp>) -> Option<Value> {
+    if playlist_stale(entry, now) {
+        return None;
+    }
+    let payload = entry_payload(entry, state, now);
+    let has_picks = payload
+        .get("picks")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
-    let prev: Vec<String> = if let Some(entry) = managed_playlist(state) {
-        if !force && !playlist_stale(entry, Some(now_ts)) {
-            let payload = entry_payload(entry, state);
-            if payload
-                .get("picks")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-                || !has_games
-            {
-                return payload;
-            }
+    let stored_empty = entry
+        .get("picks")
+        .and_then(Value::as_array)
+        .is_none_or(|a| a.is_empty());
+    if has_picks || stored_empty {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+pub fn radio_payload(state: &mut Value, now: Option<Timestamp>, force: bool) -> Value {
+    let now_ts = now_utc(now);
+    let mut prev: Vec<String> = Vec::new();
+    if let Some(entry) = managed_playlist(state) {
+        if !force && let Some(payload) = reusable_playlist(entry, state, Some(now_ts)) {
+            return payload;
         }
-        entry
+        prev = entry
             .get("members")
             .and_then(Value::as_array)
             .map(|a| {
@@ -1099,10 +1125,17 @@ pub fn radio_payload(state: &mut Value, now: Option<Timestamp>, force: bool) -> 
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+            .unwrap_or_default();
+    }
+    // Parked games stay out of every new pick: the radar parked them, so Backlog
+    // Radio must not immediately offer them again (PP-262).
+    let mut parked: Vec<String> = parked_ids(state).into_iter().collect();
+    parked.sort();
+    for id in parked {
+        if !prev.contains(&id) {
+            prev.push(id);
+        }
+    }
     let games = state
         .get("games")
         .and_then(Value::as_array)
@@ -1115,7 +1148,7 @@ pub fn radio_payload(state: &mut Value, now: Option<Timestamp>, force: bool) -> 
         .unwrap_or_default();
     let playlist = build_playlist(&games, &history, &prev, Some(now_ts), RADIO_PICK_LIMIT);
     let entry = materialize_playlist(state, &playlist, Some(now_ts));
-    entry_payload(&entry, state)
+    entry_payload(&entry, state, Some(now_ts))
 }
 
 pub fn park_game(state: &mut Value, target_id: &str) -> Option<Value> {
@@ -1294,5 +1327,72 @@ mod tests {
         assert_eq!(reasons.len(), 1, "{reasons:?}");
         assert_eq!(reasons[0]["key"], json!("radio.reason.fallback_fresh"));
         assert_eq!(reasons[0]["params"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod pp262_264_tests {
+    use super::*;
+
+    fn library() -> Value {
+        json!({
+            "games": [
+                {"game_id": "g1", "name": "Parked", "platform": "SNES", "genre": "RPG",
+                 "user_rating": 5, "play_count": 3,
+                 "last_played": "2026-01-01T00:00:00", "added_at": "2025-01-01"},
+                {"game_id": "g2", "name": "Other", "platform": "SNES", "genre": "RPG",
+                 "play_count": 2, "added_at": "2025-01-01"},
+            ],
+            "history": [],
+        })
+    }
+
+    /// `str(game.get("id") or "")` turned a real `id: 0` into "", so the first
+    /// game of a 0-indexed library could never be parked; a `null` radio block
+    /// crashed the request (PP-262).
+    #[test]
+    fn a_zero_id_game_can_be_parked_and_a_null_radio_block_is_repaired() {
+        let mut state = json!({"games": [{"id": 0, "game_id": "g-zero"}], "radio": null});
+        let out = park_game(&mut state, "0").expect("parked");
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(state["radio"]["parked"], json!(["g-zero"]));
+        assert_eq!(state["games"][0]["progress"], json!("Paused"));
+    }
+
+    /// Parked games stay out of a rebuilt playlist (PP-262), and a playlist that
+    /// never had picks is reused instead of rewriting state on every GET (PP-263).
+    #[test]
+    fn parked_games_are_excluded_and_an_empty_playlist_is_reused() {
+        let mut state = library();
+        state["radio"] = json!({"parked": ["g1"]});
+        let playlist = radio_payload(&mut state, None, true);
+        let picks = playlist["picks"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<&str> = picks.iter().filter_map(|p| p["game_id"].as_str()).collect();
+        assert!(!ids.contains(&"g1"), "{playlist}");
+        assert!(ids.contains(&"g2"), "{playlist}");
+
+        // A library with no eligible game: the stored empty playlist is reusable,
+        // so a GET does not have to transact and rewrite state.json.
+        let mut empty = json!({
+            "games": [{"game_id": "done", "name": "Done", "progress": "Beaten",
+                       "platform": "SNES", "genre": "RPG", "added_at": "2025-01-01"}],
+            "history": [],
+        });
+        let first = radio_payload(&mut empty, None, false);
+        assert_eq!(first["picks"], json!([]));
+        let entry = managed_playlist(&empty).cloned().expect("stored playlist");
+        assert!(
+            reusable_playlist(&entry, &empty, None).is_some(),
+            "an empty playlist must be reusable: {entry}"
+        );
+    }
+
+    /// Radio read only the scraped `rating`, so a game the user rated 5 stars
+    /// still ranked as unrated (PP-264).
+    #[test]
+    fn a_personal_user_rating_counts_as_a_rating() {
+        assert_eq!(game_rating(&json!({"user_rating": 5, "rating": 0})), 5.0);
+        assert_eq!(game_rating(&json!({"user_rating": 0, "rating": 4})), 4.0);
+        assert_eq!(game_rating(&json!({})), 0.0);
     }
 }

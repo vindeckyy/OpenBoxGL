@@ -886,6 +886,17 @@ async function applyMetadata(databaseId) {
   } catch(error) { notify(error.message); }
 }
 
+// FE-135: the picker writes `data-kind` because that is what onPick() forwards to
+// the apply endpoint, so it has to be the same fallback the grouping used -- a
+// candidate that only carries `type` (the SteamGrid and ScreenScraper payloads
+// do) was rendered with an empty kind and applied nothing. The thumbnail gets the
+// same http(s)-only gate as the full URL: both end up in `img src`.
+function thumbUrl(item) {
+  const thumb = String(item.thumb || '');
+  if (HTTP_URL_RE.test(thumb)) return thumb;
+  return String(item.url || '');
+}
+
 // Thumbnail chooser (Flagship 2): shows every image candidate grouped by
 // media kind and applies the exact thumbnail the user picks instead of the
 // top pick. Reuses the dialog, grid, and button classes already in app.css.
@@ -912,8 +923,8 @@ async function openArtworkChooser({title, candidates, onPick}) {
     <div class="metadata-results">${[...groups.entries()].map(([kind, items]) => `
       <div class="wide section-title">${escapeHtml(kind.replace(/_/g, ' '))}</div>
       <div class="wide screenshot-grid">${items.map(item => `
-        <button type="button" data-kind="${escapeHtml(item.kind || '')}" data-url="${escapeHtml(item.url || '')}" title="${escapeHtml([item.type, item.style, item.region].filter(Boolean).join(' · ') || kind)}">
-          <img src="${escapeHtml(item.thumb || item.url || '')}" alt="${escapeHtml(kind)}" loading="lazy">
+        <button type="button" data-kind="${escapeHtml(item.kind || item.type || 'other')}" data-url="${escapeHtml(item.url || '')}" title="${escapeHtml([item.type, item.style, item.region].filter(Boolean).join(' · ') || kind)}">
+          <img src="${escapeHtml(thumbUrl(item))}" alt="${escapeHtml(kind)}" loading="lazy">
         </button>`).join('')}</div>`).join('') || `<p class="description">${escapeHtml(t('metadata.artwork_chooser_empty'))}</p>`}</div>`;
   $('artworkChooserClose').onclick = () => closeDialog(dialog);
   dialog.querySelectorAll('.screenshot-grid button').forEach(button => {

@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openbox_core::ApiError;
-use openbox_io::{atomic_write_text, extract_game};
+use openbox_io::{atomic_write_text, extract_game, extraction_dir};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
@@ -143,6 +143,13 @@ pub fn media_type_map() -> &'static [(&'static str, &'static [&'static str])] {
             "advertisement",
             &["Advertisement Flyer - Front", "Advertisement Flyer - Back"],
         ),
+        // `poster`/`square` are aspect variants of the box front/icon artwork
+        // and fall back to the closest LaunchBox type. Without their own entry a
+        // media-queue job for them was remapped onto `cover`, so it could hand
+        // the existing cover path back as a "poster" and, with `overwrite`,
+        // replace the cover file on disk (PP-260).
+        ("poster", &["Box - Front"]),
+        ("square", &["Icon", "Box - Front"]),
         ("manual", &[]),
     ]
 }
@@ -1808,10 +1815,14 @@ pub fn find_archive_manual(game: &Map<String, Value>, media_root: &Path) -> Opti
         .unwrap_or(media_root)
         .join("cache")
         .join("archives");
-    let extracted = extract_game(archive, &cache_root, "").ok()?;
-    let extraction_dir = extracted.parent()?;
+    // Extract (cached) for its side effect, then scan the extraction *root*:
+    // `extract_game` returns the chosen launch file, and that file can sit in a
+    // subdirectory (it is the largest member in the tree), so its parent missed
+    // a manual that shipped at the archive root.
+    extract_game(archive, &cache_root, "").ok()?;
+    let extraction_root = extraction_dir(archive, &cache_root).ok()?;
     let mut candidates: Vec<PathBuf> = Vec::new();
-    collect_manual_files(extraction_dir, &mut candidates);
+    collect_manual_files(&extraction_root, &mut candidates);
     if candidates.is_empty() {
         return None;
     }
@@ -2188,6 +2199,29 @@ mod tests {
             .query_map([database_id], |r| r.get::<_, String>(0))
             .unwrap();
         rows.flatten().collect()
+    }
+
+    #[test]
+    fn a_manual_at_the_archive_root_is_found_when_the_launch_file_is_nested() {
+        // PC-116: the scan used the chosen launch file's parent, so a manual at
+        // the archive root was invisible whenever the largest launchable member
+        // sat in a subdirectory.
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("game.zip");
+        let file = File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("manual.pdf", opts).unwrap();
+        zip.write_all(b"%PDF-1.4 manual").unwrap();
+        zip.start_file("bin/game.rom", opts).unwrap();
+        zip.write_all(&[0u8; 4096]).unwrap();
+        zip.finish().unwrap();
+        let media_root = dir.path().join("media").join("Game");
+        let mut game = Map::new();
+        game.insert("path".to_owned(), json!(archive.to_string_lossy()));
+        let found = find_archive_manual(&game, &media_root).expect("manual at the archive root");
+        assert!(found.ends_with("manual.pdf"), "{found}");
+        assert_eq!(fs::read(&found).unwrap(), b"%PDF-1.4 manual");
     }
 
     #[test]

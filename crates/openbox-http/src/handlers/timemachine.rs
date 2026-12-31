@@ -10,7 +10,7 @@ use openbox_sync::time_machine::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::handlers::shared::{RequestCtx, bool_field, str_field};
+use crate::handlers::shared::{RequestCtx, bool_field, str_field, transact_rejectable};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
 fn parse_query_usize(ctx: &RequestCtx<'_>, key: &str, default: usize) -> Result<usize, ApiError> {
@@ -235,24 +235,22 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ctx.instance,
         ));
     }
-    let res = ctx.app.transact_state(|cur| Ok(apply_revert(cur, &plan)));
+    // A stale/invalid revert must abort the transaction: committing `Ok(Err(..))` used to
+    // invalidate caches and rebuild the read model for a revert that never happened
+    // (RH-175).
+    let res = transact_rejectable(&ctx.app, |cur| {
+        apply_revert(cur, &plan).map_err(|err| match err {
+            SyncError::Stale(msg) => ApiError::conflict(msg).with_code("TM_REVERT_STALE"),
+            other => ApiError::bad_request(other.to_string()).with_code("TM_INVALID_REQUEST"),
+        })
+    });
     match res {
-        Ok((_, Ok(mut out))) => {
+        Ok((_, mut out)) => {
             if let Some(m) = out.as_object_mut() {
                 m.insert("preview".into(), Value::Bool(false));
             }
             Some(json_response(StatusCode::OK, &out, ctx.instance))
         }
-        Ok((_, Err(SyncError::Stale(msg)))) => Some(api_error_response(
-            &ApiError::conflict(msg).with_code("TM_REVERT_STALE"),
-            ctx.request_id,
-            ctx.instance,
-        )),
-        Ok((_, Err(err))) => Some(api_error_response(
-            &ApiError::bad_request(err.to_string()).with_code("TM_INVALID_REQUEST"),
-            ctx.request_id,
-            ctx.instance,
-        )),
-        Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+        Err(rejection) => Some(rejection.response(ctx)),
     }
 }

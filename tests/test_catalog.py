@@ -38,7 +38,9 @@ def _f4_backlog_checks():
     # F4b: personal star rating is int 0-5, distinct from metadata rating.
     assert clean_user_rating(0) == 0 and clean_user_rating(5) == 5
     assert clean_user_rating("3") == 3
-    for bad in (-1, 6, "many", None):
+    # RH-190: int() truncated 5.9 to 5 and turned True into one star; a rating is
+    # a whole number, exactly like clean_price_cents.
+    for bad in (-1, 6, "many", None, 5.9, True, False, 4.0):
         try:
             clean_user_rating(bad)
         except ValueError:

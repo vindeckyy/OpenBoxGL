@@ -276,6 +276,38 @@ class TestEmulatorCli(unittest.TestCase):
             result = update_all_emulators(which=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None)
         self.assertTrue(result["errors"])
 
+    def test_the_batch_operations_probe_the_emulator_list_once(self):
+        """PC-117: emulator_status() probes every emulator, so it belongs outside the loop."""
+        statuses = [
+            {
+                "app_id": app_id,
+                "name": EMULATORS[app_id]["name"],
+                "installed": False,
+                "mode": "",
+            }
+            for app_id in EMULATORS
+        ]
+        probes = []
+
+        def counting_status(**_kwargs):
+            probes.append(1)
+            return statuses
+
+        which = lambda name: "/usr/bin/flatpak" if name == "flatpak" else None  # noqa: E731
+        with mock.patch("emulators.emulator_status", side_effect=counting_status), \
+             mock.patch("emulators.install_emulator", return_value={}) as install:
+            install_all_emulators(which=which)
+        self.assertEqual(len(probes), 1, "install_all_emulators must probe the emulator list once")
+        self.assertEqual(install.call_count, len(EMULATORS))
+
+        probes.clear()
+        flatpak_rows = [dict(status, installed=True, mode="flatpak") for status in statuses]
+        with mock.patch("emulators.emulator_status", side_effect=lambda **_kwargs: (probes.append(1), flatpak_rows)[1]), \
+             mock.patch("emulators.update_emulator", return_value={}) as update:
+            update_all_emulators(which=which)
+        self.assertEqual(len(probes), 1, "update_all_emulators must probe the emulator list once")
+        self.assertEqual(update.call_count, len(EMULATORS))
+
     def test_update_emulator(self):
         calls = []
 
@@ -1324,6 +1356,82 @@ class CoreChoiceTests(unittest.TestCase):
             self.assertNotIn("retroarch_core", state["games"][0])
         self.assertEqual(handler.responses[-1][0], 200)
         self.assertEqual(handler.responses[-1][1]["name"], "Chrono")
+
+
+class EmulatorDefinitionConsistencyTests(unittest.TestCase):
+    """IN-36: Amiga platform split, Cemu's missing .wua, DuckStation's `"*"` glob."""
+
+    def test_amiga_definitions_share_one_platform(self):
+        # Two spellings ("Amiga" from amiga-whdload.yaml and the WHDLoad
+        # importer, "Commodore Amiga" from retroarch-amiga.yaml) split one
+        # library into two platform buckets, so neither definition could fall
+        # back to the other when its own emulator was missing.
+        from pkg.parity.parity_emulator_defs import (
+            build_platform_by_extension,
+            build_platform_emulators,
+            find_adapter,
+        )
+
+        whdload = find_adapter("amiga-whdload")
+        retroarch = find_adapter("retroarch-amiga")
+        self.assertEqual(whdload["platform"], "Amiga")
+        self.assertEqual(retroarch["platform"], "Amiga")
+
+        bucket = dict(build_platform_emulators()["Amiga"])
+        self.assertIn("net.fsuae.FS-UAE", bucket)
+        self.assertIn("org.libretro.RetroArch", bucket)
+
+        # Both sets of dumps land in that one bucket, so a folder scan and a
+        # WHDLoad import agree on the platform.
+        by_extension = build_platform_by_extension()
+        self.assertEqual(by_extension[".lha"], "Amiga")
+        self.assertEqual(by_extension[".adf"], "Amiga")
+
+        # The merged platform keeps its vendor family instead of falling into
+        # "Other" in the constellation graph.
+        from pkg.parity.parity_constellation import _family
+
+        self.assertEqual(_family("Amiga"), "Commodore")
+
+    def test_cemu_accepts_wua_archives(self):
+        from pkg.parity.parity_emulator_defs import find_adapter, match_extension
+
+        cemu = find_adapter("cemu-wiiu")
+        self.assertIn("wua", cemu["extensions"], "Cemu ships .wua archives since 1.27/2.0")
+        self.assertEqual(match_extension("Game (USA).wua", cemu["extensions"]), ".wua")
+        # A folder scan only sees extensions the whitelist knows, and the
+        # whitelist is built from the definitions.
+        import openbox
+
+        self.assertIn(".wua", openbox.EXTENSIONS)
+        from pkg.state.imports import EXTENSIONS as state_extensions
+
+        self.assertIn(".wua", state_extensions)
+
+    def test_duckstation_state_glob_is_narrow(self):
+        from pkg.parity.parity_emulator_defs import find_adapter
+        from pkg.parity.parity_resume import match_rel_path_glob
+
+        globs = find_adapter("duckstation-psx")["state"]["glob"]
+        self.assertEqual(globs, ["*.sav"])
+        # DuckStation writes "<serial> - <title>.sav" save states; "*" also
+        # claimed memory cards, textures and any stray file in the directory.
+        self.assertTrue(match_rel_path_glob(globs[0], "SLUS-00594 - Chrono.sav"))
+        for other in ("SLUS-00594 - Chrono.mcd", "textures.png", "notes.txt"):
+            with self.subTest(candidate=other):
+                self.assertFalse(match_rel_path_glob(globs[0], other))
+
+    def test_no_definition_claims_every_file_in_the_state_dir(self):
+        # A bare "*" glob turns the whole state directory into resume
+        # candidates; a definition that advertises state has to name a pattern.
+        from pkg.parity.parity_emulator_defs import load_adapters
+
+        offenders = [
+            adapter["adapter_id"]
+            for adapter in load_adapters()
+            if "*" in (adapter["state"]["glob"] or [])
+        ]
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":

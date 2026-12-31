@@ -40,13 +40,18 @@ def _dna_note_upserted(games):
     """
     try:
         from pkg.parity import parity_dna
+        from handlers.discovery import _locale_for
 
         index = parity_dna.load_index()
         if index is None:
             return
+        # `de`/`es`/`fr`/`pt` libraries tokenize with localized stopwords; the
+        # default "en" used here made every incremental edit disagree with the
+        # reconciled index until the next rebuild (PP-272).
+        locale = _locale_for(load_state_readonly())
         for game in games:
             if isinstance(game, dict):
-                parity_dna.note_game_upserted(index, game)
+                parity_dna.note_game_upserted(index, game, locale)
         parity_dna.save_index_atomic(index)
     except Exception:
         pass

@@ -697,7 +697,15 @@ def note_game_upserted(index: dict[str, Any], game: dict[str, Any], locale: str 
     # format snapshot) reconstructs ``total`` as 0.0, so subtracting the old
     # document length drove the running average negative and poisoned every
     # BM25 length normalisation.
-    total = max(0.0, float(index.get("avg_len") or 0.0) * max(1, int(index.get("doc_count") or 0)))
+    # ``doc_count`` is authoritative; an index that lost the field falls back to
+    # the stored document map. Clamping a *missing* count to 1 (the old
+    # ``max(1, ...)``) inflated ``avg_len`` by ``1.0 / N`` on the first insert
+    # into an empty index, because ``empty_index()`` seeds ``avg_len`` at 1.0
+    # with ``doc_count`` 0 (RH-198). Only the denominator needs the clamp.
+    prev_count = index.get("doc_count")
+    if prev_count is None:
+        prev_count = len(index.get("games") or {})
+    total = max(0.0, float(index.get("avg_len") or 0.0) * int(prev_count))
     games_map = index.setdefault("games", {})
     if doc_id not in games_map:
         total += new_len

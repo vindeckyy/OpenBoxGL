@@ -263,7 +263,13 @@ pub fn cache_put(cache_dir: &Path, params: &BTreeMap<String, String>, payload: &
     if fs::create_dir_all(&dir).is_ok()
         && let Ok(text) = serde_json::to_string(payload)
     {
-        let _ = fs::write(dir.join(format!("{}.json", cache_key(params))), text);
+        // Atomic and owner-only: two concurrent writers of the same key used to
+        // leave a truncated file readable by other local users (PP-246).
+        let _ = openbox_io::atomic_write_text(
+            &dir.join(format!("{}.json", cache_key(params))),
+            &text,
+            0o600,
+        );
     }
 }
 

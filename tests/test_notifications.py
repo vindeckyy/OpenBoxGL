@@ -51,6 +51,55 @@ class ServerNoticeTests(unittest.TestCase):
         self.assertEqual(item["params"]["nested"], "{'a': 1}")
         self.assertNotIn(1, item["params"])
 
+    def test_cloud_sync_outcome_fills_count_and_picks_the_singular_body(self):
+        """Both `cloud_sync_ok_body` keys require `count`; a bare success
+        rendered a literal `{count}` placeholder and never used the singular."""
+        from notifications import record_cloud_sync_outcome
+
+        state = {}
+        item = record_cloud_sync_outcome(
+            state, success=True, body="Synced.", now="2026-10-18T00:00:00+00:00",
+        )
+        self.assertEqual(item["body_key"], "notify.server.cloud_sync_ok_body_one")
+        self.assertEqual(item["params"]["count"], 1)
+
+        state = {}
+        one = record_cloud_sync_outcome(
+            state, success=True, body="Synced 1 game(s).", now="2026-10-18T00:00:00+00:00",
+            params={"count": 1},
+        )
+        self.assertEqual(one["body_key"], "notify.server.cloud_sync_ok_body_one")
+
+        state = {}
+        many = record_cloud_sync_outcome(
+            state, success=True, body="Synced 4 game(s).", now="2026-10-18T00:00:00+00:00",
+            params={"count": 4},
+        )
+        self.assertEqual(many["body_key"], "notify.server.cloud_sync_ok_body")
+        self.assertEqual(many["params"]["count"], 4)
+
+        state = {}
+        failed = record_cloud_sync_outcome(
+            state, success=False, body="Disk full", now="2026-10-18T00:00:00+00:00",
+        )
+        self.assertEqual(failed["body_key"], "notify.server.cloud_sync_failed_body")
+        self.assertEqual(failed["params"]["detail"], "Disk full")
+
+    def test_every_required_param_is_supplied_by_the_cloud_sync_outcome(self):
+        from notifications import record_cloud_sync_outcome
+
+        for success in (True, False):
+            state = {}
+            item = record_cloud_sync_outcome(
+                state, success=success, body="Body", now="2026-10-18T00:00:00+00:00",
+            )
+            required = dict(SERVER_NOTICE_KEYS).get(item["body_key"], ())
+            supplied = item.get("params", {})
+            self.assertTrue(
+                set(required) <= set(supplied),
+                f"{item['body_key']} needs {required}, got {sorted(supplied)}",
+            )
+
     def test_old_notification_payload_stays_valid(self):
         state = {}
         item = add_notification(

@@ -1,7 +1,7 @@
 //! Differential & golden parity integration test crate for OpenBoxGL.
 //!
 //! Verifies 100% native route coverage across all 419 registered HTTP routes
-//! (414 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
+//! (415 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
 
 #[cfg(test)]
 mod tests {
@@ -25,11 +25,11 @@ mod tests {
             .to_path_buf()
     }
 
-    /// Every single one of the 418 routes in `api_contracts.json` (414 public `/api/v2/*`
+    /// Every single one of the 419 routes in `api_contracts.json` (415 public `/api/v2/*`
     /// plus 4 `/api/host/*`) MUST be handled natively in Rust with `strangler: None`
     /// (zero routes may fall through to `ROUTE_NOT_FOUND`).
     #[tokio::test]
-    async fn all_417_routes_are_natively_routed_without_strangler() {
+    async fn all_419_routes_are_natively_routed_without_strangler() {
         let tmp = TempDir::new().unwrap();
         let app = AppState::new(Some(tmp.path().to_path_buf()), repo_root(), None);
         let token = app.token.clone();
@@ -89,11 +89,11 @@ mod tests {
             ) {
                 continue;
             }
-            let method = if method_str == "POST" {
-                Method::POST
-            } else {
-                Method::GET
-            };
+            // Use the contract's real method: mapping every non-POST route to GET
+            // would silently pass a PUT/PATCH/DELETE route the router answers with
+            // 405 instead of 404 (RH-185).
+            let method = Method::from_bytes(method_str.as_bytes())
+                .unwrap_or_else(|_| panic!("unknown method {method_str} for {path}"));
             let body = if method == Method::POST {
                 Body::from("{}")
             } else {

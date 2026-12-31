@@ -1283,6 +1283,12 @@ class SettingsHandlers:
             return self._save_settings_locked(payload)
 
     def _save_settings_locked(self, payload):
+        # A malformed token used to be dropped while the save still answered
+        # 200, so the integration looked configured when it was not (PP-233).
+        # Only the incoming payload is strict: a legacy bad value already in
+        # state must not block every later settings save.
+        if "integration_tokens" in payload:
+            clean_tokens(payload.get("integration_tokens"), strict=True)
         existing_settings = dict(load_state().get("settings", {}))
         merged = dict(existing_settings)
         for key, value in payload.items():

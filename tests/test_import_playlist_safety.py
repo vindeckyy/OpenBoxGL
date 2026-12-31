@@ -256,6 +256,27 @@ class WriteM3uPlaylistUnitTests(unittest.TestCase):
         written = parity_import._write_m3u_playlist(self.group, "Game", None)
         self.assertEqual(written, self.root / "Game.m3u")
 
+    def test_a_generated_playlist_for_the_same_discs_is_reused(self):
+        """RH-192: a read-only ROM folder parked the playlist in ``generated/``.
+
+        The next scan only walks the ROM folder, so the existing playlist has to
+        be reused; returning ``None`` fell back to Disc 1 and imported the game a
+        second time.
+        """
+        generated = parity_import.generate_m3u(self.group, self.generated / "Game.m3u")
+        # A plain file where the playlist directory should be: the ROM side rejects
+        # the write exactly like a read-only mount.
+        blocked = _write(self.root / "blocked", "not a directory")
+        unwritable = blocked / "nested"
+
+        self.assertEqual(
+            parity_import._write_m3u_playlist(self.group, "Game", unwritable),
+            generated,
+        )
+        # A playlist naming different discs is never handed back as ours.
+        _write(generated, f"{self.disc1.name}\n")
+        self.assertIsNone(parity_import._write_m3u_playlist(self.group, "Game", unwritable))
+
     def test_an_explicit_m3u_dir_is_also_protected(self):
         chosen = self.root / "chosen"
         chosen.mkdir()

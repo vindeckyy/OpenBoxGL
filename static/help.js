@@ -140,7 +140,10 @@ function renderHelpTabs() {
   if (!tabs) return;
   tabs.innerHTML = HELP_TABS.map(tab => {
     const active = tab.id === activeHelpTab;
-    return `<button type="button" class="dialog-tab${active ? ' active' : ''}" id="${tab.tabId}" role="tab" aria-selected="${active}" aria-controls="${tab.panelId}" data-help-tab="${tab.id}">${escapeHtml(t(tab.labelKey))}</button>`;
+    // FE-138: roving tabindex, the WAI-ARIA tabs pattern. The arrow keys already
+    // moved between tabs, but every tab also held a Tab stop, so Tab walked
+    // through the whole tablist before reaching the panel it had just selected.
+    return `<button type="button" class="dialog-tab${active ? ' active' : ''}" id="${tab.tabId}" role="tab" aria-selected="${active}" aria-controls="${tab.panelId}" tabindex="${active ? '0' : '-1'}" data-help-tab="${tab.id}">${escapeHtml(t(tab.labelKey))}</button>`;
   }).join('');
   tabs.querySelectorAll('[data-help-tab]').forEach(button => {
     button.onclick = () => {

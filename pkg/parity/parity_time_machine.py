@@ -181,6 +181,33 @@ def _order_key(event: dict[str, Any]) -> tuple:
     )
 
 
+def _superseded_event_ids(events: list[dict[str, Any]]) -> set[str]:
+    """Ids of events that are an ancestor of another event for the same key.
+
+    A causal tip always wins over its ancestors, whatever their timestamps say:
+    ``materialize_as_of`` compared ``created_at`` first, so a child event written
+    by a peer whose clock stepped backwards lost to its own parent (PP-238).
+    """
+    by_id = {event["event_id"]: event for event in events}
+    superseded: set[str] = set()
+    for event in events:
+        sync_key = str(event.get("sync_key") or "")
+        stack = list(event.get("parents") or [])
+        visited: set[str] = set()
+        while stack:
+            parent_id = str(stack.pop())
+            if parent_id in visited:
+                continue
+            visited.add(parent_id)
+            parent = by_id.get(parent_id)
+            if parent is None:
+                continue
+            if str(parent.get("sync_key") or "") == sync_key:
+                superseded.add(parent_id)
+            stack.extend(parent.get("parents") or [])
+    return superseded
+
+
 def _event_kind(event: dict[str, Any], events: dict[str, dict[str, Any]]) -> str:
     if event.get("tombstone") is True:
         return "delete"
@@ -354,10 +381,16 @@ def materialize_as_of(
         for event in events.values()
         if when_dt is None or ((_parse_dt(event.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)) <= when_dt)
     ]
+    # Order the per-key heads causally, not by wall clock alone: a child whose
+    # peer clock is skewed earlier than its parent's still supersedes the parent,
+    # and picking by `created_at` first folded the stale parent (PP-238).
+    superseded = _superseded_event_ids(eligible)
     heads: dict[str, dict[str, Any]] = {}
     for event in eligible:
         key = str(event.get("sync_key") or "")
-        if key and (key not in heads or _order_key(event) > _order_key(heads[key])):
+        if not key or event["event_id"] in superseded:
+            continue
+        if key not in heads or _order_key(event) > _order_key(heads[key]):
             heads[key] = event
     # A corrupt journal row can hold any JSON type in `sync_key`; a list/dict is
     # unhashable and a mix of int and str is unsortable. Only strings can name a
@@ -475,7 +508,18 @@ def compare(
             if wanted is not None:
                 delta = {k: v for k, v in delta.items() if k in wanted}
             if delta:
-                changed.append({"sync_key": gid, "fields": delta})
+                # FE-143: mirror the Rust row shape. `added`/`removed` rows carry
+                # the record they describe and `changed` rows did not, so the
+                # Compare panel printed the raw sync key here and a game name
+                # everywhere else. The row names the *later* record.
+                changed.append(
+                    {
+                        "sync_key": gid,
+                        "name": new_catalog[gid].get("name"),
+                        "record": new_catalog[gid],
+                        "fields": delta,
+                    }
+                )
 
     page = max(1, min(int(limit or COMPARE_PAGE_DEFAULT), COMPARE_PAGE_MAX))
     result = {
@@ -523,7 +567,9 @@ def plan_revert(
     key = str(event.get("sync_key") or "")
     catalog = event.get("catalog") or {}
     base, base_missing, _ = _base_catalog(event, events)
-    resolved_game_id = str(catalog.get("game_id") or base.get("game_id") or "")
+    # `_event_game_id` also falls back to a `game:` sync key, which is the only
+    # identity a tombstone whose parent was compacted still carries (PP-238).
+    resolved_game_id = _event_game_id(event, events) or ""
     if game_id and resolved_game_id and str(game_id) != resolved_game_id:
         raise SyncValidationError("event does not belong to that game")
     current = _catalog_for_key(state, key)
@@ -578,6 +624,10 @@ def plan_revert(
         for field, values in _diff(current, target).items()
         if field != "game_id"
     ]
+    # Creating or deleting a record is a change even when `game_id` is the only
+    # field that differs, so a minimal record's add/delete revert must not report
+    # itself as a no-op (PP-238).
+    record_change = (current is None) != (not target)
     return {
         "format": REVERT_FORMAT,
         "sync_key": key,
@@ -587,8 +637,9 @@ def plan_revert(
         "fields": wanted,
         "changes": changes,
         "target_catalog": target or None,
+        "record_change": record_change,
         "base_token": state_token(state),
-        "noop": not changes,
+        "noop": not changes and not record_change,
     }
 
 
@@ -678,7 +729,8 @@ def apply_revert(state: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
     metadata["_suppress_local_recording"] = True
     return {
         "changed": True,
-        "applied": len(replay["changes"]),
+        # A record-level add/delete carries no field row, so count it too.
+        "applied": len(replay["changes"]) + (1 if replay.get("record_change") else 0),
         "event_id": event["event_id"],
         "deleted": new_game is None and index is not None,
         "restored": index is None and new_game is not None,
@@ -754,6 +806,14 @@ def compact_journal(state: dict[str, Any], *, now: Any = None) -> dict[str, Any]
             for event in metadata.get("outbox") or []
             if not isinstance(event, dict) or event.get("event_id") not in drop
         ]
+        # Reverts are keyed by the event that carries them, so leaving entries
+        # for dropped events grew ``journal_reverts`` without bound in
+        # library.json.
+        reverts = metadata.get(JOURNAL_REVERTS_KEY)
+        if isinstance(reverts, dict):
+            metadata[JOURNAL_REVERTS_KEY] = {
+                event_id: value for event_id, value in reverts.items() if event_id in events
+            }
         prior = _parse_dt(metadata.get(JOURNAL_HORIZON_KEY))
         newest_drop = max(dropped_stamps) if dropped_stamps else now_dt
         metadata[JOURNAL_HORIZON_KEY] = _iso(max(prior, newest_drop) if prior else newest_drop)

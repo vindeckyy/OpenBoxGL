@@ -28,4 +28,7 @@ state:
   kind: adapter-cli
   template: "-statefile {state_path}"
   capture: ""
-  glob: "*"
+  # DuckStation writes save states as "<serial> - <title>.sav" under
+  # duckstation/savestates. "*" also claimed memory cards, textures and any
+  # stray file in the state directory as a resume candidate.
+  glob: "*.sav"

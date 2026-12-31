@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use openbox_core::{ApiError, job_result_state};
+use openbox_core::ApiError;
+use openbox_core::machines::{MACHINES, job_result_state_for};
 use openbox_imports::{
     DEFAULT_ITEMS_LIMIT, MAX_ITEMS_LIMIT, apply_decisions, attach_preview_job_id, commit_preview,
     compat_build_report, compute_summary, create_preview_record, list_preview_items, load_preview,
@@ -23,7 +24,11 @@ fn preview_state_for_job(ctx: &RequestCtx<'_>, job_id: Option<&str>) -> String {
     let Some(op) = ctx.app.operations.get(jid) else {
         return "ready".to_owned();
     };
-    job_result_state(op.get("state").and_then(Value::as_str)).to_owned()
+    job_result_state_for(
+        op.get("state").and_then(Value::as_str),
+        &MACHINES["setup_preview"].states,
+    )
+    .to_owned()
 }
 
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {

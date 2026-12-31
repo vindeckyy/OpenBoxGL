@@ -15,6 +15,21 @@ PC_STORE_SOURCES = {
 PC_PLATFORMS = {"", "pc", "windows", "linux", "mac", "macos"}
 
 
+def _strip_trailing_separators(norm: str) -> str:
+    """Drop redundant trailing separators without erasing a root.
+
+    ``"/".rstrip("/")`` is ``""``, and a Windows drive root ``"c:\\"`` trimmed
+    the same way is a drive-relative ``"c:"``; both collapsed two different
+    roots into the empty/invalid identity (PP-254).
+    """
+    trimmed = norm.rstrip(os.sep)
+    if not trimmed:
+        return norm[:1]
+    if trimmed.endswith(":") and len(norm) > len(trimmed):
+        return trimmed + norm[len(trimmed)]
+    return trimmed
+
+
 def normalize_path_identity(path: str) -> str:
     """Canonicalize a filesystem path for identity comparison.
     
@@ -34,7 +49,7 @@ def normalize_path_identity(path: str) -> str:
         # Fallback if resolve fails
         norm = path_identity_fold(os.path.normpath(os.path.expanduser(path)))
 
-    return norm.rstrip(os.sep)
+    return _strip_trailing_separators(norm)
 
 
 def normalize_rom_name(filename: str) -> str:
@@ -255,9 +270,19 @@ def backfill_source_identity(games: list[dict]) -> int:
     """
     count = 0
     for game in games:
-        if "source_identity" not in game:
+        if isinstance(game, dict) and not _source_identity_value(game):
             ident = normalize_identity(game)
             if ident:
                 game["source_identity"] = ident
                 count += 1
     return count
+
+
+def _source_identity_value(game: dict) -> str:
+    """The stored ``source_identity`` text; ``""`` when unset or blank.
+
+    Presence was not enough: a record shipping ``"source_identity": ""`` (or
+    ``None``, or whitespace) has no identity and was never backfilled
+    (PP-254).
+    """
+    return str(game.get("source_identity") or "").strip()

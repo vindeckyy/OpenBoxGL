@@ -172,6 +172,27 @@ class PickerHandlerTest(unittest.TestCase):
         finally:
             picker_module.load_state_readonly = original_load
 
+    def test_picker_rejects_a_finite_but_overflowing_dna_boost(self):
+        """PC-124: ``1e308`` is finite yet overflowed the boosted score to Infinity."""
+        original_load = picker_module.load_state_readonly
+        try:
+            picker_module.load_state_readonly = sample_state
+            for raw in (1e308, "1e308", 101, -1):
+                h = self.handler()
+                with self.assertRaises(BadRequest):
+                    h._api_post_api_v2_library_pick({"seed_query": "racing", "dna_boost": raw})
+            # The largest accepted boost still serializes as strict JSON.
+            h = self.handler()
+            with mock.patch.object(picker_module, "_apply_dna_boost", wraps=picker_module._apply_dna_boost):
+                h._api_post_api_v2_library_pick(
+                    {"seed_query": "racing", "dna_boost": picker_module.MAX_DNA_BOOST}
+                )
+            body = json.dumps(h.responses[0][1])
+            self.assertNotIn("Infinity", body)
+            self.assertNotIn("NaN", body)
+        finally:
+            picker_module.load_state_readonly = original_load
+
     def test_picker_rejects_non_finite_dna_boost(self):
         # Regression: dna_boost="inf" passed validation and produced
         # Infinity scores that serialize as invalid JSON.

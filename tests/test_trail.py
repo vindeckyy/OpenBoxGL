@@ -244,5 +244,33 @@ class MalformedCacheTests(unittest.TestCase):
         self.assertEqual(trail["earned_points"], 0)
 
 
+class BooleanPointsTests(unittest.TestCase):
+    """PP-273: `"points": true` is not one point.
+
+    `bool` is an `int` subclass, so the unearned echo used to serialize `true`
+    into the `next_up` payload where Rust's `as_i64` reads 0.
+    """
+
+    def test_boolean_points_read_as_zero_in_next_up(self):
+        now = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+        game = {"game_id": "g-bool", "name": "Super Metroid", "platform": "SNES"}
+        ra_cache = {
+            "earned": 0,
+            "total": 2,
+            "achievements": [
+                {"id": "a1", "title": "Boolean", "earned": False, "points": True},
+                {"id": "a2", "title": "Real", "earned": False, "points": 50},
+            ],
+        }
+        trail = pt.compute_game_trail(game, ra_cache, now=now)
+        by_title = {item["title"]: item["points"] for item in trail["next_up"]}
+        self.assertEqual(by_title["Boolean"], 0)
+        self.assertIs(type(by_title["Boolean"]), int)
+        self.assertEqual(by_title["Real"], 50)
+        # Neither the total nor the library index counts the boolean.
+        self.assertEqual(trail["total_points"], 50)
+        self.assertEqual(trail["next_milestone"]["points"], 100)
+
+
 if __name__ == "__main__":
     unittest.main()

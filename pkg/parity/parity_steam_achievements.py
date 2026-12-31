@@ -120,12 +120,24 @@ def _api_key(api_key, data_dir) -> str:
 
 def _steam_id(value) -> str:
     text = str(value or "").strip()
-    if not text.isdigit() or len(text) > 20:
+    # `str.isdigit()` accepts Unicode digits ("١٢٣"), which Steam never uses and
+    # which then travelled into the request URL (PP-247).
+    if len(text) > 20 or not (text.isascii() and text.isdigit()):
         raise ValueError("A numeric Steam ID is required.")
     return text
 
 
 def _app_id(value) -> int:
+    # `True` is an `int` and became app 1; `440.9` truncated to 440 instead of
+    # being rejected (PP-247).
+    if isinstance(value, bool):
+        raise ValueError("A numeric Steam app id is required.")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError("A numeric Steam app id is required.")
+        value = int(value)
+    elif isinstance(value, str) and not (value.strip().isascii() and value.strip().isdigit()):
+        raise ValueError("A numeric Steam app id is required.")
     try:
         app_id = int(value)
     except (TypeError, ValueError):

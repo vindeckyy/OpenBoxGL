@@ -109,6 +109,36 @@ class PartyHandlerTest(unittest.TestCase):
         with self.assertRaises(BadRequest):
             h._api_post_api_v2_party_queue([1, 2])
 
+    def test_games_with_missing_files_are_excluded_from_the_queue(self):
+        """PC-125: raw library rows carry no path_exists, so nothing was filtered."""
+        self.store["state"] = {
+            "games": [
+                {
+                    "id": 1,
+                    "game_id": "g-missing",
+                    "name": "Gone",
+                    "platform": "SNES",
+                    "path": "/nonexistent/openbox-pc125/game.sfc",
+                    "max_players": 4,
+                    "rating": 5,
+                },
+                {
+                    "id": 2,
+                    "game_id": "g-present",
+                    "name": "Here",
+                    "platform": "SNES",
+                    "path": str(Path(__file__).resolve()),
+                    "max_players": 4,
+                    "rating": 5,
+                },
+            ],
+            "settings": {},
+        }
+        status, payload = self.build({"players": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["queue"], ["g-present"])
+        self.assertEqual(payload["excluded"]["unusable_path"], 1)
+
     def test_query_filters_the_candidate_pool(self):
         status, payload = self.build({"players": 2, "query": "platform:SNES"})
         self.assertEqual(status, 200)

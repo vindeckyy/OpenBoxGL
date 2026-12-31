@@ -12,6 +12,115 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 from pkg.state import imports  # noqa: E402
 
 
+class _FakeProcess:
+    """Stand-in for a spawn child that records how it was stopped."""
+
+    def __init__(self, ignores_terminate=False, alive=True):
+        self.terminated = 0
+        self.killed = 0
+        self.joins = []
+        self._alive = alive
+        self._ignores_terminate = ignores_terminate
+
+    def start(self):
+        return None
+
+    def is_alive(self):
+        return self._alive
+
+    def terminate(self):
+        self.terminated += 1
+        if not self._ignores_terminate:
+            self._alive = False
+
+    def kill(self):
+        self.killed += 1
+        self._alive = False
+
+    def join(self, timeout=None):
+        self.joins.append(timeout)
+
+
+class _FakeQueue:
+    def __init__(self, result=None, error=None):
+        self._result = result
+        self._error = error
+        self.closed = False
+        self.joined = False
+
+    def get(self, timeout=None):
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    def close(self):
+        self.closed = True
+
+    def join_thread(self):
+        self.joined = True
+
+
+class _FakeContext:
+    def __init__(self, queue, process):
+        self.queue = queue
+        self.process = process
+
+    def Queue(self):
+        return self.queue
+
+    def Process(self, **kwargs):
+        self.process_kwargs = kwargs
+        return self.process
+
+
+class CallWithTimeoutTests(unittest.TestCase):
+    """PC-130: a scan child must never outlive the scan that gave up on it."""
+
+    def run_scan(self, queue_obj, process, **kwargs):
+        context = _FakeContext(queue_obj, process)
+        with mock.patch.object(imports.multiprocessing, "get_context", return_value=context):
+            return imports._call_with_timeout(lambda _queue: None, (), **kwargs)
+
+    def test_a_failed_queue_read_stops_the_child(self):
+        process = _FakeProcess()
+        result_queue = _FakeQueue(error=EOFError("child died before posting"))
+        with self.assertRaises(EOFError):
+            self.run_scan(result_queue, process, timeout=1)
+        self.assertEqual(process.terminated, 1, "the child must be terminated, not leaked")
+        self.assertEqual(process.killed, 0)
+        self.assertTrue(result_queue.closed)
+
+    def test_a_child_that_ignores_terminate_is_killed_after_a_failure(self):
+        process = _FakeProcess(ignores_terminate=True)
+        result_queue = _FakeQueue(error=OSError("queue closed"))
+        with self.assertRaises(OSError):
+            self.run_scan(result_queue, process, timeout=1)
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1, "terminate alone can be ignored; kill is the fallback")
+
+    def test_a_timeout_that_ignores_terminate_is_killed(self):
+        process = _FakeProcess(ignores_terminate=True)
+        result_queue = _FakeQueue(error=imports.queue.Empty())
+        with self.assertRaises(TimeoutError):
+            self.run_scan(result_queue, process, timeout=0)
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1)
+
+    def test_a_payload_is_returned_and_a_stuck_child_is_still_killed(self):
+        process = _FakeProcess(ignores_terminate=True)
+        result_queue = _FakeQueue(result={"games": []})
+        payload = self.run_scan(result_queue, process, timeout=1)
+        self.assertEqual(payload, {"games": []})
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1)
+
+    def test_a_clean_child_is_not_terminated(self):
+        process = _FakeProcess(alive=False)
+        result_queue = _FakeQueue(result={"games": []})
+        self.assertEqual(self.run_scan(result_queue, process, timeout=1), {"games": []})
+        self.assertEqual((process.terminated, process.killed), (0, 0))
+
+
 class StorefrontScanTests(unittest.TestCase):
     def _state(self):
         return {

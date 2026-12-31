@@ -540,6 +540,37 @@ class ScreenScraperHandlerTest(unittest.TestCase):
             transact.assert_called_once()
             self.assertEqual(game.get("cover"), str(media_root / "cover.jpg"))
 
+    def test_apply_only_writes_allowlisted_metadata_fields(self):
+        """PC-123: an arbitrary client field name was copied onto the game record."""
+        import handlers.screenscraper as handler_module
+
+        game = {"game_id": "game-a", "name": "Alpha", "platform": "SNES", "path": "/tmp/rom.sfc"}
+        state = {"games": [game], "settings": {}}
+        metadata = {"id": 9, "name": "Alpha Remapped", "region": "Japan", "players": "2", "media": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(handler_module, "load_state", return_value=state), \
+                 mock.patch.object(handler_module, "game_from_payload", side_effect=lambda state_, payload_: game), \
+                 mock.patch.object(handler_module, "game_info", return_value=metadata), \
+                 mock.patch.object(handler_module, "choose_media", return_value={}), \
+                 mock.patch.object(handler_module, "transact_state", side_effect=lambda mutate: (None, mutate(state))), \
+                 mock.patch.object(handler_module, "JOB_MANAGER", self.job_manager()), \
+                 mock.patch.object(handler_module, "DATA", Path(tmp) / "library.json"):
+                h = self.handler()
+                h._api_post_api_v2_screenscraper_apply(
+                    {
+                        "id": "game-a",
+                        "scraper_id": 9,
+                        "fields": ["media", "id", "game_id", "region", "players"],
+                    }
+                )
+        self.assertEqual(game["name"], "Alpha", "name was not requested")
+        self.assertEqual(game["players"], "2")
+        self.assertNotIn("media", game)
+        self.assertNotIn("region", game)
+        self.assertEqual(game["game_id"], "game-a")
+        self.assertNotEqual(game.get("id"), 9)
+
     def test_apply_uses_exact_media_url(self):
         """Thumbnail chooser: media_urls overrides the choose_media top pick."""
         import handlers.screenscraper as handler_module

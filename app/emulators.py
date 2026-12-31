@@ -81,12 +81,14 @@ def launch_emulator(app_id, which=shutil.which):
 def install_all_emulators(run=subprocess.run, which=shutil.which):
     installed = []
     errors = []
-    for app_id in EMULATORS:
-        status = next(item for item in emulator_status(run=run, which=which) if item["app_id"] == app_id)
+    # Probe once for the whole batch. `emulator_status()` checks every emulator,
+    # so calling it inside the loop ran N probes N times -- a subprocess per
+    # emulator per emulator.
+    for status in emulator_status(run=run, which=which):
         if status["installed"]:
             continue
         try:
-            install_emulator(app_id, run=run, which=which)
+            install_emulator(status["app_id"], run=run, which=which)
             installed.append(status["name"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(f"{status['name']}: {error}")
@@ -109,14 +111,14 @@ def update_emulator(app_id, run=subprocess.run, which=shutil.which):
 def update_all_emulators(run=subprocess.run, which=shutil.which, skip=()):
     updated, errors = [], []
     skipped = {str(item) for item in skip or []}
-    for app_id in EMULATORS:
-        if app_id in skipped:
+    # Probe once for the whole batch; see install_all_emulators().
+    for status in emulator_status(run=run, which=which):
+        if status["app_id"] in skipped:
             continue
-        status = next(item for item in emulator_status(run=run, which=which) if item["app_id"] == app_id)
         if not status["installed"] or status["mode"] != "flatpak":
             continue
         try:
-            update_emulator(app_id, run=run, which=which)
+            update_emulator(status["app_id"], run=run, which=which)
             updated.append(status["name"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(f"{status['name']}: {error}")

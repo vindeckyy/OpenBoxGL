@@ -55,6 +55,14 @@ _OBS_REPLAY_SESSIONS = 0
 _OBS_REPLAY_OWNED = False
 
 
+def _nonnegative_int(value):
+    """``int(value)`` clamped at zero, for counters a hand-edited library can corrupt."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _apply_mangohud_from_state(state):
     """Return an env dict with MangoHud enabled if the setting is on (1.7.2)."""
     settings = state.get("settings", {}) if isinstance(state, dict) else {}
@@ -698,7 +706,10 @@ def _make_start_mutator(stable_game_id, index, started, process, entry, missing,
             index,
         )
         current["last_played"] = started.isoformat(timespec="seconds")
-        current["play_count"] = current.get("play_count", 0) + 1
+        # ``play_count`` can be null or a string in a hand-edited or imported
+        # library; adding 1 to that raised inside the state transaction and took
+        # the launch down with it.
+        current["play_count"] = _nonnegative_int(current.get("play_count")) + 1
         first_play = state.get("settings", {}).get("progress_on_first_play", "Playing")
         allowed_progress = state.get("settings", {}).get("progress_values")
         if (

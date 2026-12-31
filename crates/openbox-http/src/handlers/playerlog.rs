@@ -7,8 +7,8 @@ use openbox_discovery::playerlog::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::handlers::shared::{RequestCtx, str_field};
-use crate::middleware::{api_error_response, json_response, state_error_response};
+use crate::handlers::shared::{RequestCtx, str_field, transact_rejectable};
+use crate::middleware::{json_response, state_error_response};
 
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     match ctx.path {
@@ -128,42 +128,35 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
+        // Every capsule mutation rejects with a typed `ApiError`; aborting the
+        // transaction keeps caches and the read model untouched on rejection (RH-175).
         "/api/v2/capsules" => {
             let body = payload.clone();
-            match ctx
-                .app
-                .transact_state(|cur| Ok(create_capsule(cur, &body, None, None)))
-            {
-                Ok((_, Ok(created))) => Some(json_response(
+            match transact_rejectable(&ctx.app, |cur| create_capsule(cur, &body, None, None)) {
+                Ok((_, created)) => Some(json_response(
                     StatusCode::CREATED,
                     &json!({"capsule": created}),
                     ctx.instance,
                 )),
-                Ok((_, Err(err))) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                Err(rejection) => Some(rejection.response(ctx)),
             }
         }
         "/api/v2/capsules/open" => {
             let cid = str_field(payload, "id").trim().to_owned();
-            match ctx
-                .app
-                .transact_state(|cur| Ok(open_capsule(cur, &cid, None, None)))
-            {
-                Ok((_, Ok(opened))) => Some(json_response(
+            match transact_rejectable(&ctx.app, |cur| open_capsule(cur, &cid, None, None)) {
+                Ok((_, opened)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"capsule": opened}),
                     ctx.instance,
                 )),
-                Ok((_, Err(err))) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                Err(rejection) => Some(rejection.response(ctx)),
             }
         }
         "/api/v2/capsules/delete" => {
             let cid = str_field(payload, "id").trim().to_owned();
-            match ctx.app.transact_state(|cur| Ok(delete_capsule(cur, &cid))) {
-                Ok((_, Ok(deleted))) => Some(json_response(StatusCode::OK, &deleted, ctx.instance)),
-                Ok((_, Err(err))) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            match transact_rejectable(&ctx.app, |cur| delete_capsule(cur, &cid)) {
+                Ok((_, deleted)) => Some(json_response(StatusCode::OK, &deleted, ctx.instance)),
+                Err(rejection) => Some(rejection.response(ctx)),
             }
         }
         _ => None,

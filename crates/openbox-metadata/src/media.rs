@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openbox_io::{ArchiveLimits, atomic_write_text, safe_zip_extract};
-use openbox_platform::{expand_user, file_lock, which};
+use openbox_platform::{expand_user, file_lock, safe_identifier, which};
 use openbox_runtime::AppState;
 use openbox_runtime::media_probe::{MEDIA_PATH_FIELDS, MEDIA_TYPES_ALL};
 use parking_lot::Mutex;
@@ -363,13 +363,26 @@ pub fn active_video(
 
 // ── Durable media download queue ───────────────────────────────────────────
 
-fn media_item_id(game_id: &str, source: &str, kind: &str, variant: &str) -> String {
+fn media_item_id(
+    game_id: &str,
+    source: &str,
+    kind: &str,
+    variant: &str,
+    overwrite: bool,
+) -> String {
+    // `overwrite` is part of the identity: `append_media_item` keeps a
+    // non-overwrite and an overwrite job side by side, which produced two
+    // entries carrying the same id (PP-260). The suffix is only added for
+    // overwrite jobs so existing non-overwrite queue ids stay stable.
+    let mut seed = format!("{game_id}|{source}|{kind}");
+    if !variant.is_empty() {
+        seed.push('|');
+        seed.push_str(variant);
+    }
+    if overwrite {
+        seed.push_str("|overwrite");
+    }
     let mut h = Sha1::new();
-    let seed = if variant.is_empty() {
-        format!("{game_id}|{source}|{kind}")
-    } else {
-        format!("{game_id}|{source}|{kind}|{variant}")
-    };
     h.update(seed.as_bytes());
     let hex_s = hex::encode(h.finalize());
     format!("mq-{}", &hex_s[..12])
@@ -406,11 +419,14 @@ fn clean_media_source(source: &str, data: &Map<String, Value>) -> Result<String,
             val = "launchbox".to_owned();
         }
     }
+    let plugin_id = val.strip_prefix("plugin:").unwrap_or("");
     if BUILTIN_QUEUE_SOURCES.contains(&val.as_str())
-        || (val.starts_with("plugin:") && val.len() > "plugin:".len())
+        || (!plugin_id.is_empty() && safe_identifier(plugin_id, "plugin_id").is_ok())
     {
         Ok(val)
     } else {
+        // `plugin:../../x` used to be accepted and split into a plugin id at
+        // download time, naming a directory outside the plugins root (PP-260).
         Err(format!("Unsupported media source: {val}"))
     }
 }
@@ -499,13 +515,17 @@ pub fn normalize_media_queue_item(raw: &Value) -> Result<Value, String> {
         .chars()
         .take(64)
         .collect();
+    let overwrite_flag = data
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let id = data
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| media_item_id(&game_id, &source, &kind, &variant));
+        .unwrap_or_else(|| media_item_id(&game_id, &source, &kind, &variant, overwrite_flag));
     if !variant.is_empty() {
         data.insert("variant".into(), Value::String(variant.clone()));
     }
@@ -712,11 +732,10 @@ fn download_media_for_item(
                     _ => None,
                 })
                 .ok_or_else(|| "Game has no LaunchBox database id.".to_owned())?;
-            let download_kind = if matches!(kind, "poster" | "square") {
-                "cover"
-            } else {
-                kind
-            };
+            // `poster`/`square` are their own `media_type_map` entries now, so a
+            // poster job no longer downloads into (and can no longer overwrite)
+            // the game's `cover` file (PP-260).
+            let download_kind = kind;
             let mut copy = game.as_object().cloned().unwrap_or_default();
             apply_game_metadata(
                 &mut copy,
@@ -1834,5 +1853,58 @@ mod media_queue_tests {
         let limits = MediaRunLimits::from_settings(&json!({}));
         assert!(!limits.cap_exhausted());
         assert!(!limits.group_cap_reached("SNES", "cover"));
+    }
+}
+
+#[cfg(test)]
+mod pp260_tests {
+    use super::*;
+    use crate::lbdb::media_type_map;
+
+    /// A non-overwrite and an overwrite job for one kind are both kept, so the
+    /// shared `mq-` id made two queue rows indistinguishable (PP-260).
+    #[test]
+    fn overwrite_jobs_get_their_own_queue_id() {
+        let plain = media_item_id("g1", "launchbox", "cover", "", false);
+        let overwrite = media_item_id("g1", "launchbox", "cover", "", true);
+        assert_ne!(plain, overwrite);
+        // Non-overwrite ids stay stable: existing queues keep their ids.
+        assert_eq!(plain, media_item_id("g1", "launchbox", "cover", "", false));
+        let variant = media_item_id("g1", "launchbox", "cover", "second", false);
+        assert_ne!(plain, variant);
+        assert_ne!(
+            variant,
+            media_item_id("g1", "launchbox", "cover", "second", true)
+        );
+    }
+
+    /// `plugin:../../x` used to be accepted and split into a plugin id at download
+    /// time, naming a directory outside the plugins root (PP-260).
+    #[test]
+    fn a_plugin_source_must_be_a_safe_identifier() {
+        let empty = Map::new();
+        assert_eq!(
+            clean_media_source("plugin:my.plugin", &empty).unwrap(),
+            "plugin:my.plugin"
+        );
+        assert!(clean_media_source("plugin:../../x", &empty).is_err());
+        assert!(clean_media_source("plugin:with/slash", &empty).is_err());
+        assert!(clean_media_source("plugin:", &empty).is_err());
+    }
+
+    /// PP-260: `poster`/`square` are downloadable kinds of their own, so a poster
+    /// job no longer overwrites (or copies) the game's `cover` file.
+    #[test]
+    fn poster_and_square_have_their_own_media_type_entries() {
+        let poster = media_type_map()
+            .iter()
+            .find(|(k, _)| *k == "poster")
+            .map(|(_, types)| *types);
+        let square = media_type_map()
+            .iter()
+            .find(|(k, _)| *k == "square")
+            .map(|(_, types)| *types);
+        assert_eq!(poster, Some(&["Box - Front"][..]));
+        assert_eq!(square, Some(&["Icon", "Box - Front"][..]));
     }
 }

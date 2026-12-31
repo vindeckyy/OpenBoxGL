@@ -156,10 +156,145 @@ pub fn id_list(obj: &Map<String, Value>, key: &str, limit: usize) -> Option<Vec<
     }
 }
 
+/// Why a [`transact_rejectable`] call did not commit.
+#[derive(Debug)]
+pub enum TxRejection {
+    /// The domain operation rejected the request; nothing was written.
+    Domain(ApiError),
+    /// The store itself failed.
+    State(openbox_store::StateError),
+}
+
+impl TxRejection {
+    pub fn response(self, ctx: &RequestCtx<'_>) -> axum::response::Response {
+        match self {
+            Self::Domain(err) => {
+                crate::middleware::api_error_response(&err, ctx.request_id, ctx.instance)
+            }
+            Self::State(err) => {
+                crate::middleware::state_error_response(&err, ctx.request_id, ctx.instance)
+            }
+        }
+    }
+}
+
+/// Run a fallible domain operation inside `transact_state`, rolling back on rejection.
+///
+/// Returning `Ok(Err(..))`/`Ok(None)` from a `transact_state` closure still *commits* the
+/// transaction, so `AppState` invalidated every cache and scheduled a read-model rebuild
+/// for a request that was rejected — or, for `save_collection`/`save_deck`, committed a
+/// partially mutated state. Aborting the transaction instead leaves caches, the read
+/// model, and the on-disk state untouched (RH-175).
+///
+/// The domain error is carried out through a side channel so callers keep their typed
+/// `ApiError` (status code and error code) instead of a generic store failure.
+pub fn transact_rejectable<T, F>(app: &AppState, mutator: F) -> Result<(Arc<Value>, T), TxRejection>
+where
+    F: FnOnce(&mut Value) -> Result<T, ApiError>,
+{
+    // Sentinel text for the aborted transaction; never surfaced to clients because the
+    // real `ApiError` travels in `rejection`.
+    const ABORTED: &str = "transaction rejected by handler";
+    let mut rejection: Option<ApiError> = None;
+    let outcome = app.transact_state(|current| match mutator(current) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            rejection = Some(err);
+            Err(openbox_store::StateError::Corrupt(ABORTED.to_owned()))
+        }
+    });
+    match outcome {
+        Ok(pair) => Ok(pair),
+        Err(store_err) => Err(match rejection {
+            Some(err) => TxRejection::Domain(err),
+            None => TxRejection::State(store_err),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn temp_app() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        (dir, app)
+    }
+
+    /// RH-175: a rejected domain operation must abort the transaction instead of
+    /// committing it, so cache invalidation (and the read-model rebuild that follows it)
+    /// never runs for a request that changed nothing.
+    #[test]
+    fn transact_rejectable_aborts_without_invalidating_caches() {
+        let (_dir, app) = temp_app();
+        let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&invalidations);
+        app.register_cache_invalidate_hook(
+            "test-rh175",
+            Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+
+        let rejected = transact_rejectable(&app, |state| {
+            state["rh175_probe"] = json!({"plan": []});
+            Err::<(), _>(ApiError::bad_request("no plan").with_code("ITINERARY_EMPTY"))
+        });
+        let Err(TxRejection::Domain(err)) = rejected else {
+            panic!("expected a domain rejection");
+        };
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "ITINERARY_EMPTY");
+        assert_eq!(
+            invalidations.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an aborted transaction must not invalidate caches"
+        );
+        assert!(
+            app.load_state_view().unwrap().get("rh175_probe").is_none(),
+            "an aborted transaction must not persist its mutations"
+        );
+
+        // A committed transaction still invalidates caches as before.
+        let committed = transact_rejectable(&app, |state| {
+            state["rh175_probe"] = json!({"plan": ["g1"]});
+            Ok(())
+        });
+        assert!(committed.is_ok());
+        assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            app.load_state_view().unwrap()["rh175_probe"],
+            json!({"plan": ["g1"]})
+        );
+    }
+
+    /// A rejection after a successful commit keeps the committed state: the aborted
+    /// transaction discards its own mutations, not the stored ones.
+    #[test]
+    fn transact_rejectable_keeps_the_previous_commit() {
+        let (_dir, app) = temp_app();
+        transact_rejectable(&app, |state| {
+            state["rh175_probe"] = json!(2);
+            Ok(())
+        })
+        .expect("first commit");
+
+        let rejected = transact_rejectable(&app, |state| {
+            state["rh175_probe"] = json!(9);
+            state["rh175_probe_extra"] = json!(["g1"]);
+            Err::<(), _>(ApiError::bad_request("deck cap reached"))
+        });
+        assert!(matches!(rejected, Err(TxRejection::Domain(_))));
+        let view = app.load_state_view().unwrap();
+        assert_eq!(view["rh175_probe"], json!(2));
+        assert!(view.get("rh175_probe_extra").is_none());
+    }
 
     #[test]
     fn id_list_stringifies_numbers_and_keeps_omitted_distinct() {

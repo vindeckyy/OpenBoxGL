@@ -5,7 +5,14 @@ def exclusion_key(game):
     if game.get("steam_app_id"):
         return ("steam", str(game["steam_app_id"]))
     if game.get("heroic_app_id"):
-        return ("heroic", str(game.get("source", "")), str(game["heroic_app_id"]))
+        # A cross-source merged game keeps its primary `source` ("Steam") and
+        # records the storefront it came from in `heroic_source`, so keying only
+        # on `source` missed the exclusion the import recorded (PP-241).
+        return (
+            "heroic",
+            str(game.get("heroic_source") or game.get("source", "")),
+            str(game["heroic_app_id"]),
+        )
     if game.get("lutris_id"):
         return ("lutris", str(game["lutris_id"]))
     if game.get("gameyfin_id"):
@@ -26,8 +33,30 @@ def exclusion_key(game):
     return None
 
 
+def _settings_dict(state):
+    """The state's settings mapping, creating or replacing a non-dict value.
+
+    ``state == {"settings": None}`` used to raise `AttributeError` on the read
+    path and `TypeError` on `setdefault`, so a corrupt/hand-written state file
+    crashed every exclusion call (PP-241).
+    """
+    from collections.abc import Mapping, MutableMapping
+
+    if not isinstance(state, Mapping):
+        raise ValueError("State must be an object.")
+    settings = state.get("settings")
+    if isinstance(settings, MutableMapping):
+        return settings
+    # `load_state_readonly()` hands out a mappingproxy; reads still work and a
+    # detached dict is returned for callers that inspect defaults.
+    settings = dict(settings) if isinstance(settings, Mapping) else {}
+    if isinstance(state, MutableMapping):
+        state["settings"] = settings
+    return settings
+
+
 def list_exclusions(state):
-    items = state.get("settings", {}).get("import_exclusions", [])
+    items = _settings_dict(state).get("import_exclusions", [])
     return items if isinstance(items, list) else []
 
 
@@ -63,7 +92,7 @@ def add_exclusion(state, source, external_id, heroic_source=""):
     ):
         return entry
     items.append(entry)
-    state.setdefault("settings", {})["import_exclusions"] = items
+    _settings_dict(state)["import_exclusions"] = items
     return entry
 
 
@@ -81,7 +110,7 @@ def remove_exclusion(state, source, external_id):
     ]
     removed = len(before) - len(items)
     if removed:
-        state.setdefault("settings", {})["import_exclusions"] = items
+        _settings_dict(state)["import_exclusions"] = items
     return removed
 
 

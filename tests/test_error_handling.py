@@ -188,6 +188,21 @@ class SseCloseSubscriberTests(unittest.TestCase):
             f"Expected sentinel warning, got: {captured.output}",
         )
 
+    def test_a_full_queue_sentinel_is_not_an_error(self):
+        """PC-126: put_nowait(None) on a full queue raised queue.Full out of the caller."""
+        from pkg.state.sse import _close_sse_subscriber
+
+        sub = MagicMock()
+        sub.get_nowait.side_effect = queue.Empty
+        sub.put_nowait.side_effect = queue.Full
+
+        with self.assertLogs("openbox", level="WARNING") as captured:
+            _close_sse_subscriber(sub)
+        self.assertTrue(
+            any("sse subscriber sentinel" in msg for msg in captured.output),
+            f"Expected sentinel warning, got: {captured.output}",
+        )
+
     def test_unexpected_drain_error_propagates(self):
         """A non-OSError/ValueError during drain should propagate."""
         from pkg.state.sse import _close_sse_subscriber
@@ -197,6 +212,104 @@ class SseCloseSubscriberTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             _close_sse_subscriber(sub)
+
+
+class RequestFailureMappingTests(unittest.TestCase):
+    """A crashed request must surface as a 500, not as a caller-fault 400 (PC-108)."""
+
+    def _handler(self, path="/api/v2/library"):
+        import web_app
+
+        handler = object.__new__(web_app.Handler)
+        handler.path = path
+        handler.headers = {"Host": "127.0.0.1"}
+        return handler
+
+    def test_get_does_not_turn_server_side_crashes_into_bad_requests(self):
+        import web_app
+
+        for error in (KeyError("game_id"), AttributeError("games"), IndexError("rows")):
+            with self.subTest(error=type(error).__name__):
+                handler = self._handler()
+                with patch.object(web_app, "dispatch_get", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        handler._do_GET()
+
+    def test_post_does_not_turn_server_side_crashes_into_bad_requests(self):
+        import web_app
+
+        handler = self._handler()
+        with patch.object(web_app.Handler, "body", return_value={}), patch.object(
+            web_app, "dispatch_post", side_effect=KeyError("backup")
+        ):
+            with self.assertRaises(KeyError):
+                handler._do_POST()
+
+    def test_validation_errors_are_still_bad_requests(self):
+        from api_errors import BadRequest
+
+        import web_app
+
+        handler = self._handler()
+        with patch.object(web_app, "dispatch_get", side_effect=ValueError("limit must be 1..100")):
+            with self.assertRaises(BadRequest) as raised:
+                handler._do_GET()
+        self.assertEqual(raised.exception.status, 400)
+
+    def test_unexpected_errors_reach_the_client_as_internal_error(self):
+        import web_app
+
+        handler = self._handler()
+        sent = {}
+        handler.send_json = lambda status, payload, extra_headers=None: sent.update(status=status, payload=payload)
+        with patch.object(web_app, "dispatch_get", side_effect=KeyError("game_id")):
+            with self.assertLogs("openbox", level="ERROR"):
+                handler._handle_request("do_GET")
+        self.assertEqual(sent["status"], 500)
+        self.assertEqual(sent["payload"]["code"], "INTERNAL_ERROR")
+
+
+class SseBroadcastSizeTests(unittest.TestCase):
+    """PC-126: the size check must budget the bytes the SSE frame adds."""
+
+    class _Subscriber:
+        def __init__(self):
+            self.items = []
+
+        def put_nowait(self, item):
+            self.items.append(item)
+
+        def get_nowait(self):
+            raise queue.Empty
+
+    def test_an_oversized_frame_fits_after_framing(self):
+        from pkg.state import sse
+
+        subscriber = self._Subscriber()
+        self.assertTrue(sse.register_event_subscriber(subscriber))
+        try:
+            # The payload alone is under the limit; the frame pushes it over.
+            payload = {"text": "a" * (sse.SSE_MAX_EVENT_BYTES - 10)}
+            sse.broadcast_event("event.kind", payload)
+        finally:
+            sse.unregister_event_subscriber(subscriber)
+        kind, data = subscriber.items[0]
+        framed = f"event: {kind}\ndata: {data}\n\n".encode("utf-8")
+        self.assertLessEqual(len(framed), sse.SSE_MAX_EVENT_BYTES)
+        self.assertIn("truncated", data)
+
+    def test_a_small_event_is_untouched(self):
+        from pkg.state import sse
+
+        subscriber = self._Subscriber()
+        self.assertTrue(sse.register_event_subscriber(subscriber))
+        try:
+            sse.broadcast_event("event.kind", {"ok": True})
+        finally:
+            sse.unregister_event_subscriber(subscriber)
+        kind, data = subscriber.items[0]
+        self.assertEqual(kind, "event.kind")
+        self.assertEqual(data, '{"ok": true}')
 
 
 if __name__ == "__main__":

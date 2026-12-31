@@ -117,6 +117,26 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(state["path_mode"], "absolute")
         self.assertEqual(state["library_root"], "")
 
+    def test_a_library_id_with_a_trailing_newline_is_replaced(self):
+        """PC-111: ``$`` in the ULID pattern matched before a trailing newline.
+
+        ``re.match`` accepted "01ARZ3NDEKTSV4RRFFQ69G5FAV\\n", so a state file
+        carrying one kept an identifier no other reader considers valid.
+        """
+        valid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "library.json")
+            state = store.save({**default_state(), "library_id": valid + "\n"})
+            self.assertNotEqual(state["library_id"], valid + "\n")
+            self.assertTrue(LIBRARY_ID_RE.fullmatch(state["library_id"]), state["library_id"])
+            self.assertEqual(JsonStateStore(store.path).load()["library_id"], state["library_id"])
+
+    def test_a_valid_library_id_survives_the_repair_pass(self):
+        valid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "library.json")
+            self.assertEqual(store.save({**default_state(), "library_id": valid})["library_id"], valid)
+
     def test_library_id_is_stable_across_writes_and_reloads(self):
         with tempfile.TemporaryDirectory() as directory:
             primary = Path(directory) / "library.json"

@@ -633,7 +633,7 @@ class MediaHandlers:
                 if not isinstance(screenshots, list):
                     screenshots = []
                     game["screenshots"] = screenshots
-                if path not in screenshots:
+                if path and path not in screenshots:
                     screenshots.append(path)
             else:
                 game[field] = path
@@ -705,13 +705,21 @@ class MediaHandlers:
         state = load_state()
         game = game_from_payload(state, payload)
         stable_game_id = game.get("game_id")
-        destination = DATA.parent / "media" / "captures" / f"{Path(game.get('path', 'game')).stem}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        # An explicit ``path: null`` made Path(None) raise TypeError before the
+        # capture even started.
+        destination = DATA.parent / "media" / "captures" / f"{Path(game.get('path') or 'game').stem}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
         path = capture_screenshot(destination)
         if path:
             _record_media_manifest(Path(path), "capture")
         def mutate(state):
-            screenshots = game_from_payload(state, {"game_id": stable_game_id}).setdefault("screenshots", [])
-            if path not in screenshots:
+            target = game_from_payload(state, {"game_id": stable_game_id})
+            screenshots = target.get("screenshots")
+            if not isinstance(screenshots, list):
+                screenshots = []
+                target["screenshots"] = screenshots
+            # A failed capture returns None; appending it put a null entry in the
+            # published screenshot list.
+            if path and path not in screenshots:
                 screenshots.append(path)
         transact_state(mutate)
         bump_media_epoch()

@@ -43,9 +43,36 @@ def resolve_queue(state):
     return result
 
 
+def _id_list(value, field):
+    """Validate a list-of-game-ids argument.
+
+    A bare string used to iterate character by character (``set("g1")`` is
+    ``{"g", "1"}``), and anything non-iterable or unhashable raised TypeError
+    out of ``set()``/``sorted()`` instead of a caller-fault ValueError.
+    """
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of strings.")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field} must be a list of strings.")
+    return value
+
+
+def _position(value, limit):
+    """Coerce an insertion index, refusing bools (``True`` was silently index 1)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("position must be an integer.")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("position must be an integer.")
+    try:
+        index = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("position must be an integer.") from None
+    return max(0, min(index, limit))
+
+
 def enqueue(state, game_ids, position=None, note=""):
-    if not isinstance(game_ids, list) or not all(isinstance(item, str) and item.strip() for item in game_ids):
-        raise ValueError("game_ids must be a list of strings.")
+    _id_list(game_ids, "game_ids")
     known = {str(game.get("game_id")) for game in state.get("games", [])}
     unknown = [item for item in game_ids if item not in known]
     if unknown:
@@ -55,22 +82,23 @@ def enqueue(state, game_ids, position=None, note=""):
     if position is None:
         queue.extend(entries)
     else:
-        position = max(0, min(int(position), len(queue)))
+        position = _position(position, len(queue))
         queue[position:position] = entries
     state["queue"] = queue[:CAP]
     return game_ids
 
 
 def remove(state, game_ids):
-    ids = set(game_ids or [])
+    ids = set(_id_list(game_ids, "game_ids"))
     before = normalize_queue(state.get("queue"))
     state["queue"] = [item for item in before if item["game_id"] not in ids]
     return len(before) - len(state["queue"])
 
 
 def reorder(state, ordered_game_ids):
+    _id_list(ordered_game_ids, "ordered_game_ids")
     current = normalize_queue(state.get("queue"))
-    if len(ordered_game_ids or []) != len(current) or sorted(ordered_game_ids) != sorted(item["game_id"] for item in current):
+    if len(ordered_game_ids) != len(current) or sorted(ordered_game_ids) != sorted(item["game_id"] for item in current):
         raise ValueError("ordered_game_ids must contain the current queue entries.")
     buckets = {}
     for item in current:

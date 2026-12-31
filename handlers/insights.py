@@ -127,12 +127,12 @@ class InsightsHandlers:
         # Missing/stale/hollowed playlists regenerate inside the transaction so
         # a concurrent refresh is reused rather than overwritten.
         state = load_state()
-        entry = parity_radio.managed_playlist(state)
-        if entry is not None and not parity_radio.playlist_stale(entry):
-            payload = parity_radio.entry_payload(entry, state)
-            if payload["picks"] or not state.get("games"):
-                self.send_json(200, {"playlist": payload})
-                return
+        payload = parity_radio.reusable_playlist(
+            parity_radio.managed_playlist(state), state
+        )
+        if payload is not None:
+            self.send_json(200, {"playlist": payload})
+            return
         _, payload = transact_state(lambda current: parity_radio.radio_payload(current))
         self.send_json(200, {"playlist": payload})
         return

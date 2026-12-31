@@ -140,5 +140,43 @@ class GifCommandTests(unittest.TestCase):
         self.assertIn("-ignore_loop", command)
 
 
+class MissingKindTests(unittest.TestCase):
+    """PP-275: `kind` is optional in a manifest entry.
+
+    `_is_image` indexed `entry["kind"]` directly, so a manifest written without
+    it (or by an older version) raised `KeyError` out of the reel renderer while
+    every caller used `entry.get("kind")`.
+    """
+
+    def test_entry_without_kind_falls_back_to_the_extension(self):
+        self.assertTrue(reels._is_image({"path": "/x/cover.png"}))
+        self.assertFalse(reels._is_image({"path": "/x/clip.mp4"}))
+        self.assertFalse(reels._is_image({"path": "/x/noext"}))
+        self.assertFalse(reels._is_image({}))
+        # A declared image kind wins over the extension; a null or non-image kind
+        # falls through to it, exactly like Rust's `is_image_entry`.
+        self.assertTrue(reels._is_image({"path": "/x/clip.mp4", "kind": "cover"}))
+        self.assertTrue(reels._is_image({"path": "/x/cover.png", "kind": None}))
+        self.assertTrue(reels._is_image({"path": "/x/cover.png", "kind": "clip"}))
+        self.assertFalse(reels._is_image({"path": "/x/clip.mp4", "kind": "clip"}))
+
+    def test_ffmpeg_command_and_html_accept_a_manifest_without_kind(self):
+        manifest = {"inputs": [
+            {"path": "/x/cover.png"},
+            {"path": "/x/clip.mp4"},
+        ]}
+        command = reels._ffmpeg_command(manifest, "/x/reel.mp4", "ffmpeg")
+        # The still image keeps the image2 demuxer's `-loop 1`; the clip does not.
+        png_index = command.index("/x/cover.png")
+        self.assertEqual(command[png_index - 5], "-loop")
+        self.assertEqual(command.count("-loop"), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            page = Path(directory) / "reel.html"
+            reels.render_html_reel(manifest, page)
+            html = page.read_text(encoding="utf-8")
+        self.assertIn("<img", html)
+        self.assertIn("<video", html)
+
+
 if __name__ == "__main__":
     unittest.main()

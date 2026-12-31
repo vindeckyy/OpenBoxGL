@@ -123,6 +123,12 @@ def games_with_saves(games, home=None):
             str(game.get("game_id") or index),
             str(game.get("path") or ""),
             tuple(str(path) for path in (game.get("save_paths") or []) if str(path).strip()),
+            # `discover_save_paths` and `extra_save_candidates` also read these,
+            # so editing one of them reused the previous answer for the whole
+            # 2-second window (PP-239).
+            str(game.get("name") or ""),
+            str(game.get("platform") or ""),
+            str(game.get("steam_app_id") or ""),
         )
         for index, game in enumerate(games)
     ) + (home_key,)

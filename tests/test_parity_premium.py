@@ -195,6 +195,25 @@ class TrailerParsingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 premium.download_steam_trailer({"steam_app_id": "\u00b2"}, Path(temporary))
 
+    def test_a_null_active_media_pack_list_is_coerced(self):
+        """PP-253: `"active_media_packs": null` raised TypeError."""
+        state = {"settings": {"active_media_packs": None}}
+        pack = premium.apply_media_pack(state, "badges-core")
+        self.assertEqual(pack["id"], "badges-core")
+        self.assertEqual(state["settings"]["active_media_packs"], ["badges-core"])
+        listed = {item["id"]: item["active"] for item in premium.list_media_packs(state["settings"])}
+        self.assertTrue(listed["badges-core"])
+
+    def test_a_non_list_active_media_pack_value_is_coerced(self):
+        """PP-253: a string or object value must not raise either."""
+        listed = premium.list_media_packs({"active_media_packs": "badges-core"})
+        self.assertTrue(next(item for item in listed if item["id"] == "badges-core")["active"])
+        listed = premium.list_media_packs({"active_media_packs": {"badges-core": True}})
+        self.assertFalse(any(item["active"] for item in listed))
+        state = {"settings": {"active_media_packs": {"badges-core": True}}}
+        premium.apply_media_pack(state, "badges-core")
+        self.assertEqual(state["settings"]["active_media_packs"], ["badges-core"])
+
 
 if __name__ == "__main__":
     unittest.main()

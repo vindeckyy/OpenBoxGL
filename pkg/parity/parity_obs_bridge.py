@@ -441,14 +441,17 @@ class OBSBridge:
                 raise OBSProtocolError("OBS WebSocket frame length is invalid.")
         if length > MAX_FRAME_BYTES:
             raise OBSProtocolError("OBS WebSocket frame is too large.")
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        # Reject an invalid control frame before its payload is read: the check
+        # ran after the read, so a peer could make the client read up to 8 MB
+        # and only then learn the frame was illegal (PP-248).
+        if opcode >= 8 and (not fin or length > 125):
+            raise OBSProtocolError("OBS WebSocket control frame is invalid.")
         mask = self._read_exact(4, deadline) if second & 0x80 else None
         payload = self._read_exact(length, deadline)
         if mask is not None:
             payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
-        fin = bool(first & 0x80)
-        opcode = first & 0x0F
-        if opcode >= 8 and (not fin or length > 125):
-            raise OBSProtocolError("OBS WebSocket control frame is invalid.")
         return fin, opcode, payload
 
     def _receive_message(self, deadline):
@@ -509,7 +512,14 @@ class OBSBridge:
             for line in lines[1:]:
                 if ":" in line:
                     name, value = line.split(":", 1)
-                    headers[name.strip().casefold()] = value.strip()
+                    header_name = name.strip().casefold()
+                    text = value.strip()
+                    # RFC 7230 lets a header repeat; overwriting kept only the last
+                    # `Connection` value, so a valid `Connection: keep-alive` line
+                    # before `Connection: Upgrade` failed the upgrade check (PP-248).
+                    headers[header_name] = (
+                        f"{headers[header_name]}, {text}" if header_name in headers else text
+                    )
         except (IndexError, ValueError, UnicodeDecodeError) as error:
             raise OBSProtocolError("OBS WebSocket handshake response is invalid.") from error
         if status != 101:
@@ -709,7 +719,12 @@ class OBSBridge:
     def set_record_directory(self, directory):
         """Ask OBS to use ``directory`` for future recordings."""
 
-        value = str(Path(directory).expanduser())
+        # `str(Path(""))` is `"."`, so a blank directory was sent as "record into
+        # OBS's working directory" instead of being rejected (PP-248).
+        raw = str(directory or "").strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("OBS recording directory is invalid.")
+        value = str(Path(raw).expanduser())
         if not value or "\x00" in value:
             raise ValueError("OBS recording directory is invalid.")
         return self.request("SetRecordDirectory", {"recordDirectory": value})

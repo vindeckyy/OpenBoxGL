@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
@@ -265,6 +265,51 @@ pub fn send_file(
     resp
 }
 
+/// Does `path` name something [`serve_public_route`] can answer?
+///
+/// Everything else is dispatched straight from the async worker, so only shell and asset
+/// paths pay for the blocking-pool hop added by [`serve_public_route_blocking`] (RH-174).
+pub fn is_public_route_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html" | "/assets/placeholder-cover.svg" | "/favicon.ico" | "/favicon.svg"
+    ) || path.starts_with("/locales/")
+        || path.starts_with("/static/")
+}
+
+/// Run [`serve_public_route`] on Tokio's blocking pool.
+///
+/// `serve_public_route`/`send_file` are synchronous (`std::fs::read`, `metadata`,
+/// `canonicalize`, `File::open`). Calling them directly from `dispatch_request` parks a
+/// Tokio worker for the duration of the syscalls, which stalls every other request on
+/// that worker when the filesystem is slow (NFS, cold cache, spinning disks). Handing the
+/// whole path to `spawn_blocking` keeps the async workers free (RH-174).
+pub async fn serve_public_route_blocking(
+    root_dir: PathBuf,
+    path: String,
+    req_headers: HeaderMap,
+    request_id: String,
+    instance: String,
+) -> Option<Response> {
+    let fallback_id = request_id.clone();
+    let fallback_instance = instance.clone();
+    match tokio::task::spawn_blocking(move || {
+        serve_public_route(&root_dir, &path, &req_headers, &request_id, &instance)
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::warn!("static file task failed: {err}");
+            Some(api_error_response(
+                &ApiError::new(500, "INTERNAL_ERROR", "Internal request failure."),
+                &fallback_id,
+                &fallback_instance,
+            ))
+        }
+    }
+}
+
 pub fn serve_public_route(
     root_dir: &Path,
     path: &str,
@@ -430,5 +475,50 @@ pub fn serve_public_route(
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RH-174: only shell/asset paths pay for the blocking-pool hop; every API route
+    /// keeps dispatching straight from the async worker.
+    #[test]
+    fn only_static_public_paths_use_the_blocking_pool() {
+        for path in [
+            "/",
+            "/index.html",
+            "/assets/placeholder-cover.svg",
+            "/favicon.ico",
+            "/favicon.svg",
+            "/locales/en.json",
+            "/static/app.css",
+        ] {
+            assert!(is_public_route_path(path), "{path} is a public asset path");
+        }
+        for path in ["/api/v2/version", "/api/backups", "/statical", "/index.htm"] {
+            assert!(
+                !is_public_route_path(path),
+                "{path} must dispatch on the async worker"
+            );
+        }
+    }
+
+    /// RH-174: the public shell is served from the blocking pool and still answers.
+    #[tokio::test]
+    async fn the_public_shell_is_served_through_the_blocking_wrapper() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("index.html"), b"<html>ok</html>").expect("index");
+        let resp = serve_public_route_blocking(
+            dir.path().to_path_buf(),
+            "/".to_owned(),
+            HeaderMap::new(),
+            "req-1".to_owned(),
+            "/".to_owned(),
+        )
+        .await
+        .expect("the shell route answers");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

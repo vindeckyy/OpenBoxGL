@@ -1,5 +1,7 @@
 """State store hardening: snapshot rotation and dry-run recovery."""
 
+import json
+import os
 import sys
 import unittest
 import tempfile
@@ -86,6 +88,20 @@ class SnapshotTests(unittest.TestCase):
             from state_store import StateCorruptError
             with self.assertRaises(StateCorruptError):
                 store.restore_snapshot("../../etc/passwd")
+
+    @unittest.skipIf(os.name == "nt", "symlink creation needs a privilege on Windows")
+    def test_a_symlinked_snapshot_is_refused(self):
+        """PC-111: ``is_file()`` follows symlinks, so a planted link restored arbitrary JSON."""
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "library.json", snapshot_limit=2)
+            store.save({"games": [{"name": "real"}]})
+            outside = Path(directory) / "outside.json"
+            outside.write_text(json.dumps({"games": [{"name": "planted"}]}), encoding="utf-8")
+            link = store.snapshots_dir / "20200101T000000000000Z-00000001-deadbeef.json"
+            link.symlink_to(outside)
+            with self.assertRaises(StateCorruptError):
+                store.restore_snapshot(link.name)
+            self.assertEqual(store.load()["games"][0]["name"], "real")
 
     def test_recover_restores_backup_after_corruption(self):
         with tempfile.TemporaryDirectory() as directory:

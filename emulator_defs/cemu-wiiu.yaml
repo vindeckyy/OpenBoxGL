@@ -3,7 +3,10 @@ adapter_id: cemu-wiiu
 emulator_id: info.cemu.Cemu
 label: Cemu
 platform: Wii U
+# wua is Cemu's compressed Wii U archive (1.27 / 2.0+), the format most modern
+# dumps ship in; without it a folder scan ignored them entirely.
 extensions:
+  - wua
   - wud
   - wux
   - rpx

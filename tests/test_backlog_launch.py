@@ -59,6 +59,27 @@ def main():
     assert state5["games"][0]["progress"] == "Paused"
     assert entry5["progress_suggest"] is False, entry5
 
+    # PC-129: a hand-edited or imported ``play_count`` of null / string / list
+    # raised ``TypeError`` inside the start transaction, which killed the launch
+    # that had just succeeded. Every bad shape must count as zero and increment.
+    for bad in (None, "twelve", ["3"], -4, 0):
+        entry_bad = {}
+        state_bad = {
+            "games": [{"game_id": "gid-1", "name": "G", "progress": "Playing", "play_count": bad}],
+            "settings": {},
+        }
+        _mutator(entry_bad)(state_bad)
+        assert state_bad["games"][0]["play_count"] == 1, (bad, state_bad["games"][0])
+
+    # A healthy counter still increments from where it was.
+    entry_ok = {}
+    state_ok = {
+        "games": [{"game_id": "gid-1", "name": "G", "progress": "Playing", "play_count": 7}],
+        "settings": {},
+    }
+    _mutator(entry_ok)(state_ok)
+    assert state_ok["games"][0]["play_count"] == 8, state_ok["games"][0]
+
     print("backlog launch suggest: ok")
 
 

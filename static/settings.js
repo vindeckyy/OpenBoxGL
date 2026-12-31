@@ -78,6 +78,16 @@ import { initCompatReport } from './compat.js';
     const KEY_SPEC_RE = /^(?:(?:Ctrl|Alt|Shift)\+)*(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2])|Arrow(?:Left|Right|Up|Down)|Page(?:Up|Down)|Home|End|Enter|Escape|Space|Tab|Backspace|[A-Za-z0-9,./;'\[\]\\=-])$/;
     const DIRECTION_ACTIONS = new Set(['page_left', 'page_right']);
     let keyboardCaptureAction = '';
+    // FE-132: "Press a key" arms a document-level capture listener that swallows
+    // the next keypress anywhere in the app. Closing Settings without pressing a
+    // key (`Esc`, the × button, a category switch to another dialog) left it
+    // armed, so the next key the user typed went into a binding instead of the
+    // app. Disarming is one place, and the dialog's close event calls it.
+    function resetKeyboardCapture() {
+      if (!keyboardCaptureAction) return;
+      keyboardCaptureAction = '';
+      document.querySelectorAll('[data-keyboard-capture]').forEach(button => { button.textContent = 'Press a key'; });
+    }
     function renderKeyboardMap() {
       const container = $('keyboardMapInputs');
       if (!container) return;
@@ -109,8 +119,7 @@ import { initCompatReport } from './compat.js';
       event.stopImmediatePropagation();
       const input = document.querySelector(`[data-keyboard-action="${keyboardCaptureAction}"]`);
       const action = keyboardCaptureAction;
-      keyboardCaptureAction = '';
-      document.querySelectorAll('[data-keyboard-capture]').forEach(button => { button.textContent = 'Press a key'; });
+      resetKeyboardCapture();
       const spec = keySpecFromEvent(event);
       if (!spec || !KEY_SPEC_RE.test(spec)) {
         showMappingError('keyboardMapError', `${event.key} cannot be captured for ${KEYBOARD_LABELS[action] || action}.`);
@@ -1167,10 +1176,15 @@ import { initCompatReport } from './compat.js';
       AppState.appSettings.theme = result.selected || '';
       const link = $('themeStylesheet');
       const href = result.selected ? apiPath(`/api/theme.css?name=${encodeURIComponent(result.selected)}&token=${encodeURIComponent(token)}`) : '';
-      if (link.getAttribute('href') !== href) {
+      // FE-131: the Default theme is "no stylesheet", and `link.href = ''` is not
+      // the same thing -- an empty href resolves to the document URL, so choosing
+      // Default fetched `/`, parsed the HTML as CSS, and left `.theme-switching`
+      // on for its full 1.5 s backstop waiting for a `load` that never came.
+      const currentHref = link.getAttribute('href') || '';
+      if (currentHref !== href) {
         const root = document.documentElement;
         // Cross-fade a live theme switch (not the first paint); reduced motion zeroes the token so it is skipped.
-        if (link.hasAttribute('href') && motionMs('--dur-base') > 1) {
+        if (currentHref && motionMs('--dur-base') > 1) {
           root.classList.add('theme-switching');
           // Two exits: the stylesheet's own `load` event, and a bounded backstop
           // in case it never fires (a cached or errored response). The backstop
@@ -1183,7 +1197,8 @@ import { initCompatReport } from './compat.js';
           link.addEventListener('load', done, { once: true });
           setTimeout(() => root.classList.remove('theme-switching'), wait + 1500);
         }
-        link.href = href;
+        if (href) link.href = href;
+        else link.removeAttribute('href');
         window.dispatchEvent(new CustomEvent('openbox:theme-changed', { detail: { theme: result.selected || '' } }));
       }
       if (!platform) { try { localStorage.setItem('openbox.theme', result.selected || ''); } catch {} }
@@ -2080,6 +2095,8 @@ import { initCompatReport } from './compat.js';
       } catch(error) { notify(error.message); }
     };
     $('settingsDialog').addEventListener('close', stopControllerBench);
+    // FE-132: the capture listener outlives the dialog unless the close disarms it.
+    $('settingsDialog').addEventListener('close', resetKeyboardCapture);
     $('scanWatched').onclick = async () => {
       try {
         AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(collectSettings())});
@@ -2136,7 +2153,16 @@ import { initCompatReport } from './compat.js';
     $('copyDiagnosticLog').onclick = async () => {
       try {
         const preview = await api('/api/diagnostic');
-        const text = JSON.stringify(preview, null, 2);
+        // FE-133: `/api/diagnostic` returns `report` as an already-serialised JSON
+        // string, so stringifying the envelope again escaped it a second time --
+        // the copied text was one line of `{\"version\":\"3.2.1\",\n ...}` instead
+        // of the report. Parse it back so the preview and the clipboard carry the
+        // report itself.
+        let report = preview?.report;
+        if (typeof report === 'string') {
+          try { report = JSON.parse(report); } catch { /* keep the raw text as-is */ }
+        }
+        const text = typeof report === 'string' ? report : JSON.stringify({ ...preview, report }, null, 2);
         const ok = await confirmAction({
           title: 'Copy diagnostic summary',
           message: 'Review this redacted preview before copying. It excludes secrets and the full log.',
@@ -2253,7 +2279,13 @@ import { initCompatReport } from './compat.js';
           content.innerHTML = `<div class="extras"><button class="primary" type="button" id="queueAdvance">Play next</button><button class="icon-button" type="button" id="queueAdd">Add selected game</button></div><div class="emulator-list">${(result.queue || []).map(item => `<div class="detail-card"><strong>${escapeHtml(item.name)}</strong><p class="description">${escapeHtml(item.platform || '')}${item.note ? ` · ${escapeHtml(item.note)}` : ''}</p><button type="button" class="icon-button" data-queue-remove="${escapeHtml(item.game_id)}">Remove</button></div>`).join('') || '<p class="description">Queue is empty.</p>'}</div>`;
           $('queueAdvance').onclick = async () => { try { await api('/api/queue',{method:'POST',body:JSON.stringify({action:'advance'})}); notify(t('notify.settings.queue_advanced')); openFeature('queue'); } catch (error) { notify(error.message); } };
           $('queueAdd').onclick = async () => { if (AppState.selectedId === null) return notify(t('notify.settings.select_game_first')); const game = AppState.games.find(item => item.id === AppState.selectedId); if (!game) return notify(t('notify.settings.selected_not_found')); try { await api('/api/queue',{method:'POST',body:JSON.stringify({action:'enqueue',game_ids:[game.game_id]})}); notify(t('notify.settings.added_to_queue')); openFeature('queue'); } catch (error) { notify(error.message); } };
-          document.querySelectorAll('[data-queue-remove]').forEach(button => button.onclick = async () => { await api('/api/queue',{method:'POST',body:JSON.stringify({action:'remove',game_ids:[button.dataset.queueRemove]})}); openFeature('queue'); });
+          // FE-134: a rejected remove left an unhandled rejection and no message.
+          document.querySelectorAll('[data-queue-remove]').forEach(button => button.onclick = async () => {
+            try {
+              await api('/api/queue',{method:'POST',body:JSON.stringify({action:'remove',game_ids:[button.dataset.queueRemove]})});
+              openFeature('queue');
+            } catch (error) { notify(error.message); }
+          });
         } else if (mode === 'tags') {
           const result = await api('/api/tags');
           content.innerHTML = `<p class="description">Select a game, then add or replace its tags.</p><div class="platforms">${(result.tags || []).map(item => `<button type="button" class="platform" data-tag-filter="${escapeHtml(item.tag)}">${escapeHtml(item.tag)} (${item.count})</button>`).join('') || '<span class="description">No tags yet.</span>'}</div><div class="extras"><input id="featureTagInput" placeholder="comma-separated tags"><button type="button" class="primary" id="saveFeatureTags">Save tags on selected game</button></div>`;
@@ -2270,8 +2302,22 @@ import { initCompatReport } from './compat.js';
               button.setAttribute('aria-label', AppState.unreadNotifications ? `${t('tools.notifications')} (${AppState.unreadNotifications})` : t('tools.notifications'));
             }
           };
-          $('readNotifications').onclick = async () => { const result = await api('/api/notifications',{method:'POST',body:JSON.stringify({action:'read'})}); updateUnreadBadge(result.unread); openFeature('notifications'); };
-          $('clearNotifications').onclick = async () => { const result = await api('/api/notifications',{method:'POST',body:JSON.stringify({action:'clear'})}); updateUnreadBadge(result.unread); openFeature('notifications'); };
+          // FE-134: both buttons awaited a POST with no catch, so a failed
+          // mark-read or clear did nothing visible and logged an unhandled rejection.
+          $('readNotifications').onclick = async () => {
+            try {
+              const result = await api('/api/notifications',{method:'POST',body:JSON.stringify({action:'read'})});
+              updateUnreadBadge(result.unread);
+              openFeature('notifications');
+            } catch (error) { notify(error.message); }
+          };
+          $('clearNotifications').onclick = async () => {
+            try {
+              const result = await api('/api/notifications',{method:'POST',body:JSON.stringify({action:'clear'})});
+              updateUnreadBadge(result.unread);
+              openFeature('notifications');
+            } catch (error) { notify(error.message); }
+          };
         } else {
           const result = await api('/api/webhooks');
           const current = (result.webhooks || [])[0] || {};

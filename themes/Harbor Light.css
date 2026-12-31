@@ -126,6 +126,7 @@
   --cover-title-start: #eef4fa;
   --cyan: #08678A;
   --danger: #c0392b;
+  --danger-fg: var(--badge-danger-fg);
   --detail-head: #08678A;
   --details-resize-bg: var(--line);
   --dialog-close: #152033;

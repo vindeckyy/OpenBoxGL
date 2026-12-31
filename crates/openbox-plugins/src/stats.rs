@@ -272,7 +272,13 @@ fn game_rows(state: &Value) -> (Vec<Value>, HashSet<String>) {
         if game_id.is_empty() {
             continue;
         }
+        // `known` must cover the whole library. Plugins can report stats for a game at
+        // any index, and `clean_stats_payload` drops rows for unknown ids, so stopping
+        // the scan at MAX_GAMES silently discarded every game past 500 (RH-184).
         known.insert(game_id.clone());
+        if rows.len() >= MAX_GAMES {
+            continue;
+        }
         let mut row = Map::new();
         row.insert("game_id".to_owned(), Value::String(game_id));
         row.insert(
@@ -315,9 +321,6 @@ fn game_rows(state: &Value) -> (Vec<Value>, HashSet<String>) {
             row.insert("playtime_seconds".to_owned(), json!(n));
         }
         rows.push(Value::Object(row));
-        if rows.len() >= MAX_GAMES {
-            break;
-        }
     }
     (rows, known)
 }
@@ -690,10 +693,13 @@ pub fn plugin_stats_summaries(data_dir: &Path) -> Vec<Value> {
             continue;
         };
         let updated_at = raw.get("updated_at").and_then(Value::as_str).unwrap_or("");
+        let prefix = format!("plugin:{plugin_id}:");
         let mut keys: Vec<&String> = sources.keys().collect();
         keys.sort();
         for key in keys {
-            if !key.starts_with("plugin:") {
+            // A cache file may only list sources in its own plugin's namespace;
+            // `starts_with("plugin:")` accepted another plugin's keys (PP-251).
+            if !key.starts_with(&prefix) {
                 continue;
             }
             let Some(val) = sources.get(key).and_then(Value::as_object) else {
@@ -722,6 +728,22 @@ pub fn plugin_stats_summaries(data_dir: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod clean_tests {
     use super::*;
+    use serde_json::json;
+
+    /// RH-184: `game_rows` stopped scanning at MAX_GAMES, so a stats row for any game
+    /// past the cap was dropped as unknown by `clean_stats_payload`.
+    #[test]
+    fn every_library_game_is_known_even_past_the_row_cap() {
+        let total = MAX_GAMES + 5;
+        let games: Vec<Value> = (0..total)
+            .map(|i| json!({"game_id": format!("g{i}"), "name": format!("Game {i}")}))
+            .collect();
+        let state = json!({"games": games});
+        let (rows, known) = game_rows(&state);
+        assert_eq!(rows.len(), MAX_GAMES);
+        assert_eq!(known.len(), total);
+        assert!(known.contains(&format!("g{}", total - 1)));
+    }
 
     #[test]
     fn only_a_plain_public_https_icon_url_survives() {

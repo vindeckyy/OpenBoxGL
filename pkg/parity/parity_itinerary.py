@@ -484,9 +484,14 @@ def project_live_itinerary(
     if raw_created:
         parsed_created = parse_timestamp(raw_created)
         if parsed_created is not None:
+            # An offset-bearing stamp is an absolute instant, so the plan started
+            # on its UTC date; a naive stamp is already local. Both `+` and `-`
+            # offsets count (the date's own hyphens are before index 10), matching
+            # `parity_trail.parse_ra_timestamp` and Rust's `Timestamp` parse.
+            tail = raw_created[10:]
             created_date = (
                 parsed_created.astimezone(timezone.utc).date()
-                if raw_created.endswith(("Z", "z")) or "+" in raw_created[10:]
+                if raw_created.endswith(("Z", "z")) or "+" in tail or "-" in tail
                 else parsed_created.date()
             )
     m_day = clamp_minutes_per_day(plan.get("minutes_per_day"), 60)

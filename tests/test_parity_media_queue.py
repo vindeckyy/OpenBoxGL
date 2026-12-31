@@ -421,5 +421,45 @@ class MediaDownloadLimitWorkerTests(unittest.TestCase):
         self.assertTrue(result.get("limit_reached"))
 
 
+class MediaQueuePp260Tests(unittest.TestCase):
+    """PP-260: duplicate queue ids, unsafe plugin ids, read-only `active_video`."""
+
+    def test_overwrite_jobs_do_not_share_a_queue_id(self):
+        path = Path(tempfile.mkdtemp()) / "media-queue.json"
+        from pkg.parity import parity_media as media
+        media.save_media_queue(path, [])
+        media.enqueue_media_job(path, {
+            "game_id": "g1", "source": "launchbox", "kind": "cover",
+            "url": "https://example.invalid/a.png", "overwrite": False,
+        })
+        media.enqueue_media_job(path, {
+            "game_id": "g1", "source": "launchbox", "kind": "cover",
+            "url": "https://example.invalid/a.png", "overwrite": True,
+        })
+        items = media.load_normalized_media_queue(path)
+        self.assertEqual(len(items), 2, items)
+        self.assertEqual(len({item["id"] for item in items}), 2, items)
+
+    def test_a_plugin_source_must_be_a_safe_identifier(self):
+        from pkg.parity import parity_media as media
+        self.assertEqual(media._clean_media_source("plugin:my.plugin"), "plugin:my.plugin")
+        for bad in ("plugin:../../x", "plugin:with/slash", "plugin:"):
+            with self.assertRaises(ValueError):
+                media._clean_media_source(bad)
+
+    def test_active_video_does_not_mutate_the_game(self):
+        from pkg.parity import parity_media as media
+        import webapp_state
+
+        directory = Path(tempfile.mkdtemp())
+        video = directory / "clip.mp4"
+        video.write_bytes(b"video")
+        game = {"video": str(video), "name": "Clip"}
+        before = set(game)
+        with mock.patch.object(webapp_state, "sanitize_media_path", lambda path: str(path)):
+            self.assertEqual(media.active_video(game), ("video_snap", str(video)))
+        self.assertEqual(set(game), before, "active_video must not write to the game")
+
+
 if __name__ == "__main__":
     unittest.main()

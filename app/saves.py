@@ -5,11 +5,12 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from backend_io import atomic_copy_stream, fsync_directory
 from pkg.platform_compat import IS_MACOS, IS_WINDOWS, steam_candidate_roots, steam_install_roots, user_symlink_component
@@ -451,8 +452,14 @@ def backup_saves(game, root, label="manual", *, allow_empty=False, emulator_id=N
         )
         recorded_source = save_source_for(game, first_save_path) if first_save_path else {}
         if emulator_id is None:
+            # The per-path provenance knows which emulator wrote *this* save; a
+            # game-level adapter id wins when it has one. `recorded_source` was
+            # consulted for core/slot only, so the manifest lost the emulator.
             emulator_id = (
-                game.get("emulator_adapter_id") or game.get("emulator_id") or ""
+                game.get("emulator_adapter_id")
+                or game.get("emulator_id")
+                or recorded_source.get("emulator_id", "")
+                or ""
             )
         if core is None:
             core = recorded_source.get("core", "")
@@ -681,6 +688,15 @@ def preview_restore(game, root, backup_name, selected=None):
             }
 
 
+_SAVE_ARCHIVE_SPECIAL_MODES = (0o120000, 0o060000, 0o020000, 0o010000, 0o140000)
+
+
+def _is_link_or_special_entry(info) -> bool:
+    """True when a zip member's external attributes describe a link or special file."""
+    ftype = (info.external_attr >> 16) & 0o170000
+    return ftype in _SAVE_ARCHIVE_SPECIAL_MODES
+
+
 def _validate_save_archive_entries(package):
     infos = package.infolist()
     if len(infos) > MAX_SAVE_ARCHIVE_MEMBERS:
@@ -689,9 +705,29 @@ def _validate_save_archive_entries(package):
     seen = set()
     for info in infos:
         name = info.filename.replace("\\", "/")
-        if not name or "\x00" in name or Path(name).is_absolute() or ".." in Path(name).parts or name in seen:
+        # Mirror the Rust/safe_zip_extract rules: absolute paths, `..`, and
+        # Windows drive/UNC prefixes are unsafe.
+        parts = PurePosixPath(name).parts
+        if (
+            not name
+            or "\x00" in name
+            or PurePosixPath(name).is_absolute()
+            or PureWindowsPath(name).drive
+            or ".." in parts
+        ):
             raise ValueError("Save backup contains an unsafe path.")
-        seen.add(name)
+        # Deduplicate on the *normalized* name: ``roots/0/a.sav`` and
+        # ``roots/0/./a.sav`` name one file, and on Windows/macOS so does a
+        # case-only difference.
+        normalized = "/".join(part for part in parts if part not in ("", "."))
+        dedup_key = normalized.casefold() if os.name == "nt" or sys.platform == "darwin" else normalized
+        if dedup_key in seen:
+            raise ValueError("Save backup contains an unsafe path.")
+        seen.add(dedup_key)
+        # A symlink (or any special file) smuggled in through the zip's external
+        # attributes would let a restored save point outside the save folder.
+        if _is_link_or_special_entry(info):
+            raise ValueError("Save backup contains a link or special file.")
         if info.file_size > MAX_SAVE_ARCHIVE_MEMBER_BYTES:
             raise ValueError("Save backup member is too large.")
         total_bytes += info.file_size

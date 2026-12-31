@@ -278,6 +278,12 @@ def _validate_7z_member_record(record):
         raise ValueError(f"Unsafe archive path: {current_path}")
     attributes = record.get("Attributes", "").casefold()
     attribute_tokens = attributes.split()
+    # ``7z -slt`` marks directories either in ``Attributes`` (``D drwxr-xr-x``) or
+    # with ``Folder = +``; neither field is guaranteed, so accept both to keep
+    # valid directory entries from being rejected as unsized members.
+    is_directory = str(record.get("Folder", "")).strip() in {"+", "1", "true", "True"} or any(
+        token.startswith("d") for token in attribute_tokens
+    )
     link_fields = {"Symbolic Link", "Hard Link", "Reparse Point"}
     if any(field in record for field in link_fields) or any(
         token.startswith("l") for token in attribute_tokens
@@ -287,7 +293,7 @@ def _validate_7z_member_record(record):
     if not current_size:
         # A directory owns no member size of its own; every other entry has
         # to declare one so the expansion limits can see it.
-        if any(token.startswith("d") for token in attribute_tokens):
+        if is_directory:
             return 0
         raise ValueError("Archive member size is missing.")
     try:

@@ -154,6 +154,29 @@ def record_cloud_sync_outcome(state, *, success, body, now=None, params=None):
         item for item in items
         if not (isinstance(item, dict) and item.get("kind") == CLOUD_SYNC_KIND)
     ]
+    effective = dict(params or {})
+    effective.setdefault("detail", body)
+    count = effective.get("count")
+    if isinstance(count, bool) or not isinstance(count, (int, float)):
+        count = None
+    elif isinstance(count, float):
+        count = int(count)
+    # Both ``cloud_sync_ok_body`` keys declare ``count`` as required, so a caller
+    # that passes no params used to render a literal ``{count}`` placeholder.
+    if success and "count" not in effective:
+        effective["count"] = count if count is not None else 1
+    # A single synced game selects the singular sentence instead of the plural
+    # (including the ``count: 1`` fallback filled in above).
+    final_count = effective.get("count")
+    if isinstance(final_count, float) and not isinstance(final_count, bool):
+        final_count = int(final_count)
+    singular = bool(success and final_count == 1)
+    if not success:
+        body_key = "notify.server.cloud_sync_failed_body"
+    elif singular:
+        body_key = "notify.server.cloud_sync_ok_body_one"
+    else:
+        body_key = "notify.server.cloud_sync_ok_body"
     return add_notification(
         state,
         kind=CLOUD_SYNC_KIND,
@@ -166,10 +189,7 @@ def record_cloud_sync_outcome(state, *, success, body, now=None, params=None):
             "notify.server.cloud_sync_ok_title" if success
             else "notify.server.cloud_sync_failed_title"
         ),
-        body_key=(
-            "notify.server.cloud_sync_ok_body" if success
-            else "notify.server.cloud_sync_failed_body"
-        ),
-        params=params or {"detail": body},
+        body_key=body_key,
+        params=effective,
         now=now,
     )

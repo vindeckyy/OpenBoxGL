@@ -262,6 +262,17 @@
     "all_games": "All Games",
     "games_count": "{count} games",
     "games_count_one": "{count} game",
+    "bulk_selected": "{count} selected",
+    "bulk_shown": "{count} shown",
+    "bulk_selected_one": "{count} selected",
+    "bulk_shown_one": "{count} shown",
+    "local_library_meta": "local library",
+    "games_in_view": "{count} games in this view.",
+    "games_in_view_one": "{count} game in this view.",
+    "games_in_platform_view": "{count} games in this platform view.",
+    "games_in_platform_view_one": "{count} game in this platform view.",
+    "platform_delete_message": "This moves {count} games to Trash. Type the platform name to confirm.",
+    "platform_delete_message_one": "This moves {count} game to Trash. Type the platform name to confirm.",
     "local_library": "Local library",
     "sort_title": "Title",
     "sort_rating": "Rating",
@@ -344,6 +355,15 @@
     "close_details": "Close details",
     "dismiss_hero": "Hide",
     "more_actions": "More actions"
+  },
+  "netplay": {
+    "loading": "Loading the RetroArch lobby…",
+    "unavailable": "Online play is unavailable.",
+    "room": "Netplay room",
+    "players": "{count} players",
+    "players_one": "1 player",
+    "empty": "No netplay rooms are listed right now.",
+    "copy": "Copy"
   },
   "dialog": {
     "add_game": "Add game",
@@ -814,6 +834,17 @@
     "status_complete": "complete",
     "status_expired": "expired"
   },
+  "a11y": {
+    "ok": "OK",
+    "choose": "Choose",
+    "value": "Value",
+    "choice": "Choice",
+    "close_dialog": "Close dialog",
+    "target": "Target",
+    "consequence": "Consequence",
+    "retained": "Retained",
+    "recovery": "Recovery"
+  },
   "arcade": {
     "untitled_game": "Untitled game",
     "uncategorized": "Uncategorized",
@@ -1263,6 +1294,7 @@
       "rated": "You rated {name} {rating} stars.",
       "fits_session": "{name} fits in about {minutes} minutes.",
       "favorite": "{name} is a favorite you haven't touched in {days} days.",
+      "favorite_no_date": "{name} is one of your favorites.",
       "random": "A random pick from your library.",
       "rated_backlog": "You rated {name} {stars} stars, never started it, and it takes ~{ttb}h to beat."
     }
@@ -1769,6 +1801,9 @@
   },
   "story": {
     "export_png": "Export story as PNG"
+  },
+  "details": {
+    "back": "Back to library"
   },
   "defs": {
     "title": "Emulator definitions",

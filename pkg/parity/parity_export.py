@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -107,11 +108,6 @@ def write_export(data_dir: Path, rows: list[dict], fmt: str = "json", include_me
     export_dir = Path(data_dir) / EXPORT_DIR_NAME
     export_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    path = export_dir / f"{EXPORT_PREFIX}{stamp}.{fmt}"
-    counter = 1
-    while path.exists():
-        counter += 1
-        path = export_dir / f"{EXPORT_PREFIX}{stamp}-{counter}.{fmt}"
     if fmt == "json":
         payload = {
             "application": "OpenBox",
@@ -121,16 +117,48 @@ def write_export(data_dir: Path, rows: list[dict], fmt: str = "json", include_me
             "include_media_paths": bool(include_media_paths),
             "games": rows,
         }
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        path = _write_export_file(
+            export_dir, stamp, fmt, json.dumps(payload, indent=2, ensure_ascii=False)
+        )
     else:
         buffer = io.StringIO()
         fields = list(EXPORT_GAME_FIELDS) + (list(EXPORT_MEDIA_FIELDS) if include_media_paths else [])
         writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore", restval="")
         writer.writeheader()
         writer.writerows(rows)
-        path.write_text(buffer.getvalue(), encoding="utf-8")
+        path = _write_export_file(export_dir, stamp, fmt, buffer.getvalue())
     prune_exports(export_dir, keep=EXPORT_KEEP)
     return path
+
+
+def _write_export_file(export_dir: Path, stamp: str, fmt: str, text: str) -> Path:
+    """Write one export atomically with owner-only permissions.
+
+    ``Path.write_text`` left a half-written export behind on a crash and created
+    it world-readable under the default umask; an exclusive create also replaces
+    the racy ``while path.exists()`` probe, so two concurrent exports can never
+    overwrite each other.
+    """
+    from backend_io import atomic_write_text
+
+    counter = 0
+    while True:
+        name = (
+            f"{EXPORT_PREFIX}{stamp}.{fmt}"
+            if counter == 0
+            else f"{EXPORT_PREFIX}{stamp}-{counter}.{fmt}"
+        )
+        candidate = export_dir / name
+        try:
+            descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            counter += 1
+            if counter > EXPORT_KEEP * 4:
+                raise ValueError("Could not find a free export file name.") from None
+            continue
+        os.close(descriptor)
+        atomic_write_text(candidate, text, mode=0o600)
+        return candidate
 
 
 def prune_exports(export_dir: Path, keep: int = EXPORT_KEEP) -> None:

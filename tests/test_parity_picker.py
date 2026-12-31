@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -300,6 +300,52 @@ class RegressionTests(unittest.TestCase):
                     "familiarity": "any", "limit": 5}
         picked = picker.pick_games(games, [], criteria)
         self.assertEqual([g["game_id"] for g in picked], ["retro"])
+
+
+class PickerPp258Tests(unittest.TestCase):
+    """PP-258: naive subtraction, banker's rounding, `days or 0`, mixed ids."""
+
+    def test_a_naive_timestamp_survives_an_aware_now(self):
+        naive_now = datetime(2026, 5, 1, 12, 0, 0)
+        game = {"id": 1, "last_played": (naive_now - timedelta(days=10)).isoformat()}
+        self.assertEqual(
+            _days_since_last_play(game, [], naive_now.replace(tzinfo=timezone.utc)), 10
+        )
+        self.assertEqual(_days_since_last_play(game, [], naive_now), 10)
+        # History fallback follows the same rule.
+        history = [{"game_id": 1, "started": (naive_now - timedelta(days=3)).isoformat()}]
+        self.assertEqual(
+            _days_since_last_play({"id": 1}, history, naive_now.replace(tzinfo=timezone.utc)), 3
+        )
+
+    def test_a_half_hour_game_never_advertises_zero_hours(self):
+        games = [{"id": 1, "game_id": "p1", "name": "Puzzle", "path_exists": True,
+                  "progress": "", "play_count": 0, "genre": "Puzzle", "user_rating": 5}]
+        criteria = {"mood": "any", "minutes": 0, "players": 1,
+                    "familiarity": "any", "limit": 1}
+        picked = picker.pick_games(games, [], criteria)
+        self.assertEqual(picked[0]["reason_key"], "picker.reason.rated_backlog")
+        self.assertEqual(picked[0]["reason_params"]["ttb"], 1)
+
+    def test_a_favorite_without_a_play_date_does_not_claim_zero_days(self):
+        games = [{"id": 1, "game_id": "f1", "name": "Favorite", "path_exists": True,
+                  "favorite": True, "play_count": 5, "genre": "Action"}]
+        criteria = {"mood": "any", "minutes": 0, "players": 1,
+                    "familiarity": "any", "limit": 1}
+        picked = picker.pick_games(games, [], criteria)
+        self.assertEqual(picked[0]["reason_key"], "picker.reason.favorite_no_date")
+        self.assertNotIn("days", picked[0]["reason_params"])
+
+    def test_tied_scores_do_not_compare_a_null_id(self):
+        games = [
+            {"id": None, "game_id": "a", "name": "A", "path_exists": True, "play_count": 0},
+            {"id": 1, "game_id": "b", "name": "B", "path_exists": True, "play_count": 0},
+        ]
+        criteria = {"mood": "any", "minutes": 0, "players": 1,
+                    "familiarity": "any", "limit": 2}
+        picked = picker.pick_games(games, [], criteria)
+        self.assertEqual(len(picked), 2)
+        self.assertEqual({pick["game_id"] for pick in picked}, {"a", "b"})
 
 
 if __name__ == "__main__":

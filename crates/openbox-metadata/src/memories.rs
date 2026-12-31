@@ -869,11 +869,14 @@ pub fn apply_import_plan(state: &mut Value, plan: &Value) -> Value {
     let mut attached = 0usize;
     let mut unassigned_added = 0usize;
     let mut failed = 0usize;
+    // An explicit `0` is a real cap ("attach nothing"), not a missing value: the
+    // old `.filter(|&n| n > 0)` silently turned it into 200 and attached
+    // everything the collector had staged. Absent/None/garbage keep the default,
+    // which is also how `apply_import_plan` reads them in Python.
     let max_per_game = plan
         .get("max_per_game")
         .and_then(Value::as_u64)
         .map(|n| n as usize)
-        .filter(|&n| n > 0)
         .unwrap_or(MAX_MEMORIES_PER_GAME);
 
     if let Some(attach) = plan.get("attach").and_then(Value::as_object)
@@ -1064,5 +1067,33 @@ mod tests {
         )
         .expect("cfg");
         assert_eq!(retroarch_cfg_screenshot_dir(home), None);
+    }
+
+    /// PP-277: an explicit `max_per_game: 0` means "attach nothing"; it used to
+    /// be read as "unset" and attached the whole staged plan.
+    #[test]
+    fn explicit_zero_per_game_cap_attaches_nothing() {
+        let entry = json!({"sha256": "a", "filename": "a.png"});
+        let mut state = json!({"games": [{"game_id": "g1", "memories": []}]});
+        let plan = json!({"attach": {"g1": [entry.clone()]}, "unassigned": [], "max_per_game": 0});
+        let counts = apply_import_plan(&mut state, &plan);
+        assert_eq!(counts["attached"], json!(0));
+        assert_eq!(state["games"][0]["memories"], json!([]));
+
+        // `1` is honoured literally, and the absent key keeps the default.
+        let mut one = json!({"games": [{"game_id": "g1", "memories": []}]});
+        let capped = json!({
+            "attach": {"g1": [entry, json!({"sha256": "c", "filename": "c.png"})]},
+            "max_per_game": 1,
+        });
+        assert_eq!(apply_import_plan(&mut one, &capped)["attached"], json!(1));
+        assert_eq!(one["games"][0]["memories"].as_array().unwrap().len(), 1);
+
+        let mut defaulted = json!({"games": [{"game_id": "g1", "memories": []}]});
+        let uncapped = json!({"attach": {"g1": [json!({"sha256": "b"})]}});
+        assert_eq!(
+            apply_import_plan(&mut defaulted, &uncapped)["attached"],
+            json!(1)
+        );
     }
 }

@@ -28,6 +28,12 @@ SYNC_RECOVERY_FOLDER = "backups/sync-recovery"
 SYNC_RECOVERY_PREFIX = "OpenBoxSyncRecovery"
 SYNC_RECOVERY_KEEP = 3
 
+# Largest manifest.json a backup may carry before it is listed as invalid. Guards
+# GET /api/backups against a corrupt or crafted archive with a hugely-compressed
+# manifest (RH-176); mirrors `MAX_MANIFEST_BYTES` in
+# crates/openbox-http/src/handlers/health.rs.
+BACKUP_MANIFEST_MAX_BYTES = 1_048_576
+
 
 class HealthHandlers:
     @route("GET", "/api/log")
@@ -95,11 +101,20 @@ class HealthHandlers:
         for stat_result, path in sorted(found, key=lambda item: item[0].st_mtime, reverse=True):
             try:
                 with zipfile.ZipFile(path) as package:
-                    manifest = json.loads(package.read("manifest.json")) if "manifest.json" in package.namelist() else {}
+                    manifest = {}
+                    if "manifest.json" in package.namelist():
+                        with package.open("manifest.json") as raw_manifest:
+                            # Bounded read: `ZipFile.read` would decompress the whole
+                            # entry into memory first (RH-176).
+                            data = raw_manifest.read(BACKUP_MANIFEST_MAX_BYTES + 1)
+                        if len(data) > BACKUP_MANIFEST_MAX_BYTES:
+                            raise ValueError("manifest.json is too large")
+                        manifest = json.loads(data)
             except FileNotFoundError:
                 # Rotated away while the manifest was being read.
                 continue
-            except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError):
+            # `json.JSONDecodeError` is a `ValueError`, which covers a corrupt manifest.
+            except (OSError, ValueError, zipfile.BadZipFile, KeyError):
                 manifest = {"items": [], "invalid": True}
             backups.append({
                 "name": path.name,

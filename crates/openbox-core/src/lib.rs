@@ -237,4 +237,64 @@ mod tests {
             r"\\?\c:\games\doom"
         );
     }
+
+    #[test]
+    fn get_bool_matches_python_truthiness_for_all_number_shapes() {
+        // Integer literals (plain zero is falsy, everything else truthy).
+        let mut obj = Map::new();
+        obj.insert("zero".into(), json!(0));
+        obj.insert("one".into(), json!(1));
+        obj.insert("neg".into(), json!(-1));
+        obj.insert("float_one".into(), json!(1.0));
+        obj.insert("float_half".into(), json!(0.5));
+        obj.insert("float_zero".into(), json!(0.0));
+        obj.insert("big_u64".into(), Value::Number(u64::MAX.into()));
+        obj.insert("t".into(), json!(true));
+        obj.insert("f".into(), json!(false));
+        obj.insert("empty".into(), json!(""));
+        obj.insert("str".into(), json!("0"));
+        obj.insert("nul".into(), Value::Null);
+
+        assert!(!state_types::get_bool(&obj, "zero"));
+        assert!(state_types::get_bool(&obj, "one"));
+        assert!(state_types::get_bool(&obj, "neg"));
+        assert!(
+            state_types::get_bool(&obj, "float_one"),
+            "1.0 must be truthy"
+        );
+        assert!(
+            state_types::get_bool(&obj, "float_half"),
+            "0.5 must be truthy"
+        );
+        assert!(!state_types::get_bool(&obj, "float_zero"));
+        assert!(
+            state_types::get_bool(&obj, "big_u64"),
+            "u64 above i64::MAX must be truthy"
+        );
+        assert!(state_types::get_bool(&obj, "t"));
+        assert!(!state_types::get_bool(&obj, "f"));
+        assert!(!state_types::get_bool(&obj, "empty"));
+        assert!(state_types::get_bool(&obj, "str"));
+        assert!(!state_types::get_bool(&obj, "nul"));
+        assert!(!state_types::get_bool(&obj, "absent"));
+
+        // Agreement with the credential-redaction truthiness helper for numeric shapes.
+        for key in [
+            "zero",
+            "one",
+            "float_one",
+            "float_half",
+            "float_zero",
+            "big_u64",
+        ] {
+            assert_eq!(
+                state_types::get_bool(&obj, key),
+                redact_settings(&Map::from_iter([(
+                    "webhooks".to_string(),
+                    json!([{ "secret": obj[key].clone() }])
+                )]))["webhooks"][0]["secret_set"],
+                "get_bool diverges from redact truthiness for {key}"
+            );
+        }
+    }
 }

@@ -147,6 +147,19 @@ def validate_resume_slot(value):
     return slot
 
 
+def _stored_slot(game) -> str:
+    """The game's stored ``resume_slot``, or ``""`` when it is not valid.
+
+    A legacy or hand-edited slot must not take down a *read* path: the write
+    paths validate it and raise a structured `ResumeError` instead
+    (`arm_resume_launch`), matching Rust's `unwrap_or_default()` (PP-265).
+    """
+    try:
+        return validate_resume_slot((game or {}).get("resume_slot"))
+    except ValueError:
+        return ""
+
+
 def resume_slot_for(game):
     """Slot name used when capturing: ``game['resume_slot']`` or the default."""
     return validate_resume_slot((game or {}).get("resume_slot")) or CAPTURE_SLOT
@@ -547,7 +560,7 @@ def is_stale(meta, adapter, *, which=None):
 def _is_slot_changed(meta: dict, game: dict) -> bool:
     if meta.get("slot") is None:
         return False
-    return str(meta.get("slot") or "") != validate_resume_slot((game or {}).get("resume_slot"))
+    return str(meta.get("slot") or "") != _stored_slot(game)
 
 
 # ---------------------------------------------------------------------------
@@ -1176,7 +1189,10 @@ def arm_resume_launch(
             raise ResumeError(400, "QUICK_RESUME_DISABLED", "disabled", "Quick Resume is disabled in Settings.")
         return _noop_arm(args)
 
-    raw_slot = validate_resume_slot(game.get("resume_slot"))
+    try:
+        raw_slot = validate_resume_slot(game.get("resume_slot"))
+    except ValueError as error:
+        raise ResumeError(400, "RESUME_SLOT_INVALID", "invalid-slot", str(error)) from error
 
     if adapter is None and not precedence:
         # Same precedence as `resume_status`; otherwise a platform override or
@@ -1445,17 +1461,91 @@ def _state_suffix(picked: Path) -> str:
     return picked.suffix or ".state"
 
 
+_THUMBNAIL_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"})
+
+
+def _state_stem(name: str) -> str:
+    """`Super.Mario.World.state.auto` -> `Super.Mario.World`.
+
+    Only the known capture suffixes are stripped. Trimming the last dotted
+    segment instead turned `Super.Mario.World.state.auto` into `Super.Mario`,
+    so the screenshot the emulator wrote was never found (PP-267).
+    """
+    for suffix in (".state.auto", ".state"):
+        if name.casefold().endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
+
+
+def _thumbnail_candidate_names(picked: Path) -> list[str]:
+    """State-relative PNG names a capture may have left, most specific first.
+
+    RetroArch writes `<rom>.state.auto.png` / `<rom>.png` in the state root;
+    MAME writes the thumbnail beside its per-machine `auto.sta`
+    (`pacman/auto.sta.png`), so the capture's own subdirectory is searched too
+    (PP-267).
+    """
+    stem = _state_stem(picked.name)
+    names = [f"{picked.name}.png"]
+    if stem and stem != picked.name:
+        names.append(f"{stem}.png")
+    parent = picked.parent.name
+    if parent:
+        names.append(f"{parent}/{picked.name}.png")
+        if stem and stem != picked.name:
+            names.append(f"{parent}/{stem}.png")
+    return list(dict.fromkeys(names))
+
+
+def _approved_thumbnail_source(media, data_parent) -> Path | None:
+    """An image path the library may copy into a resume thumbnail.
+
+    The fallback used to read *any* absolute path a game record carried, so an
+    imported library JSON could point `cover` at `/etc/hosts` and have it copied
+    into the resume state directory. Only a regular image file inside the
+    library's data tree (or an approved media root) qualifies (PP-267).
+    """
+    raw = str(media or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path(data_parent) / candidate
+    if candidate.suffix.casefold() not in _THUMBNAIL_SUFFIXES:
+        return None
+    if _is_symlink_or_reparse(candidate):
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_file():
+        return None
+    try:
+        from pkg.state.media_probe import approved_media_path
+
+        approved_media_path(str(resolved), must_exist=True)
+        return resolved
+    except Exception:  # noqa: BLE001 - fall through to the library-root check
+        pass
+    for root in (Path(data_parent), Path(data_parent) / "media"):
+        try:
+            root = root.resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if resolved != root and root in resolved.parents:
+            return resolved
+    return None
+
+
 def _select_thumbnail(state_dir: Path, game: dict, data_parent, picked: Path) -> str:
-    for cand_name in (f"{picked.name}.png", f"{picked.name.split('.state')[0].rsplit('.', 1)[0]}.png"):
+    for cand_name in _thumbnail_candidate_names(picked):
         found = _safe_state_file(state_dir, cand_name)
         if found is not None:
             return found.name
     for key in ("screenshot", "cover", "background", "thumbnail"):
-        media = str(game.get(key) or "").strip()
-        if not media:
-            continue
-        source = Path(media) if Path(media).is_absolute() else Path(data_parent) / media
-        if _is_symlink_or_reparse(source) or not source.is_file():
+        source = _approved_thumbnail_source(game.get(key), data_parent)
+        if source is None:
             continue
         ext = source.suffix if (source.suffix and source.suffix[1:].isalnum()) else ".png"
         target = _safe_state_path(state_dir, state_dir / f"thumb{ext}")
@@ -1750,7 +1840,7 @@ def collect_resume_state(
         "emulator_version": emulator_fingerprint(adapter, which=which),
         "effective_core": effective_core_for_adapter(adapter, prefix),
         "kind": state["kind"],
-        "slot": validate_resume_slot(game.get("resume_slot")),
+        "slot": _stored_slot(game),
         "precedence": precedence,
         "state_dir": str(sdir),
         "expected_output_rel": expected_out,
@@ -1951,4 +2041,17 @@ def discard_resume_state(game, data_parent):
     if not _is_symlink_or_reparse(meta_path) and meta_path.is_file():
         meta_path.unlink(missing_ok=True)
         removed = True
+    # A corrupt/truncated state.json leaves `load_meta()` empty, so the loop
+    # above knows nothing about the captured files: sweep the generation
+    # directory itself instead of orphaning up to 256 MiB per capture. `moments/`
+    # is never touched (PP-266).
+    gen_dir = sdir / GENERATIONS_DIRNAME
+    if not _is_symlink_or_reparse(gen_dir) and gen_dir.is_dir():
+        for path in gen_dir.iterdir():
+            if _is_symlink_or_reparse(path) or not path.is_file():
+                continue
+            if _safe_state_path(sdir, path) is None:
+                continue
+            path.unlink(missing_ok=True)
+            removed = True
     return removed

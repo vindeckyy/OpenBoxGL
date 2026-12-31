@@ -179,6 +179,48 @@ def test_journal_milestones_do_not_need_playtime_seconds():
     assert _milestones(story) == [("2026-01-01T10:00:00", "1h played")]
 
 
+def test_negative_session_seconds_are_clamped():
+    """PP-276: a negative duration is not playtime.
+
+    The row used to decrement the milestone running total (so the 1h mark of the
+    positive row never fired) and, because a negative float is truthy, formatted
+    the first-played detail as ``-1.0h``. Rust clamps too.
+    """
+    state = {"history": [
+        {"game_id": "n-1", "started": "2026-01-01T20:00:00", "seconds": -3600},
+        {"game_id": "n-1", "started": "2026-01-02T20:00:00", "seconds": 3600},
+    ]}
+    game = {"game_id": "n-1", "name": "Clamp", "platform": "SNES"}
+    story = game_story(state, game)
+
+    first_played = next(e for e in story["events"] if e["kind"] == "first_played")
+    assert first_played["at"] == "2026-01-01T20:00:00"
+    assert first_played["detail"] == ""
+    assert _milestones(story) == [("2026-01-02T20:00:00", "1h played")]
+    assert story["totals"]["playtime_seconds"] == 0
+    assert story["totals"]["sessions"] == 2
+
+    # A negative manual row is dropped by `normalize_manual_sessions` (both
+    # layers), so it can neither add playtime nor claim a first session.
+    manual = {
+        "game_id": "n-2", "name": "Manual", "playtime_seconds": 0,
+        "manual_sessions": [{"date": "2026-02-01", "seconds": -1800}],
+    }
+    manual_story = game_story({"history": []}, manual)
+    assert manual_story["totals"]["playtime_seconds"] == 0
+    assert _milestones(manual_story) == []
+    assert manual_story["totals"]["sessions"] == 0
+    assert all(e["kind"] != "first_played" for e in manual_story["events"])
+    for junk in (True, False, "3600", None, [], {}, float("nan"), float("inf")):
+        junk_state = {"history": [
+            {"game_id": "n-3", "started": "2026-03-01T20:00:00", "seconds": junk},
+            {"game_id": "n-3", "started": "2026-03-02T20:00:00", "seconds": 3600},
+        ]}
+        junk_story = game_story(junk_state, {"game_id": "n-3", "name": "Junk"})
+        assert _milestones(junk_story) == [("2026-03-02T20:00:00", "1h played")], junk
+        assert junk_story["totals"]["playtime_seconds"] == 0, junk
+
+
 def test_progress_matching_is_case_insensitive_and_uses_completed_at():
     for progress in ("Beaten", "beaten", " Completed ", "Completed (100%)", "Mastered - NG+"):
         game = {

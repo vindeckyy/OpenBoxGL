@@ -956,6 +956,37 @@ pub fn compute_milestones(
 ) -> Value {
     let today_val = today_date(today);
     let trashed = trashed_game_ids(state);
+    // Hidden/trashed games are filtered out of `games`; their history rows must
+    // be filtered out too, or their sessions still inflated the library totals,
+    // streak and session count (PP-271).
+    let excluded_ids: HashSet<&str> = state
+        .get("games")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|g| {
+                    g.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+                        || trashed.contains(g.get("game_id").and_then(Value::as_str).unwrap_or(""))
+                })
+                .filter_map(|g| g.get("game_id").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let excluded_names: HashSet<&str> = state
+        .get("games")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|g| {
+                    g.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+                        || trashed.contains(g.get("game_id").and_then(Value::as_str).unwrap_or(""))
+                })
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let games: Vec<&Value> = state
         .get("games")
         .and_then(Value::as_array)
@@ -1008,7 +1039,6 @@ pub fn compute_milestones(
             if !entry.is_object() {
                 continue;
             }
-            history_total += 1;
             let mut gid = entry
                 .get("game_id")
                 .and_then(Value::as_str)
@@ -1017,6 +1047,9 @@ pub fn compute_milestones(
             if gid.is_empty()
                 && let Some(gname) = entry.get("game").and_then(Value::as_str)
             {
+                if !excluded_names.is_empty() && excluded_names.contains(gname) {
+                    continue;
+                }
                 let map = name_to_gid.get_or_insert_with(|| {
                     games
                         .iter()
@@ -1037,6 +1070,12 @@ pub fn compute_milestones(
                     gid = mapped;
                 }
             }
+            if !gid.is_empty() && excluded_ids.contains(gid) {
+                continue;
+            }
+            // Counted before the date guard: the session milestone counts rows,
+            // not parseable dates, and has always included undated rows.
+            history_total += 1;
             let Some(day) = parse_date_prefix(
                 entry
                     .get("started")
@@ -1615,4 +1654,45 @@ pub fn compute_milestones(
         },
         "ra_available": ra_available,
     })
+}
+
+#[cfg(test)]
+mod pp271_tests {
+    use super::*;
+
+    /// Sessions logged by a hidden or trashed game must not reach the library
+    /// totals, the streak, or the session milestone (PP-271).
+    #[test]
+    fn hidden_and_trashed_sessions_do_not_count() {
+        let state = json!({
+            "games": [
+                {"game_id": "visible", "name": "Visible", "platform": "SNES",
+                 "playtime_seconds": 3600, "added_at": "2026-01-01"},
+                {"game_id": "hidden", "name": "Hidden", "platform": "SNES", "hidden": true,
+                 "playtime_seconds": 0, "added_at": "2026-01-01"},
+                {"game_id": "gone", "name": "Gone", "platform": "SNES",
+                 "playtime_seconds": 0, "added_at": "2026-01-01"},
+            ],
+            "trash": [{"game_id": "gone", "name": "Gone"}],
+            "history": [
+                {"game_id": "visible", "started": "2026-02-01T10:00:00", "seconds": 3600},
+                {"game_id": "hidden", "started": "2026-02-02T10:00:00", "seconds": 7200},
+                {"game_id": "gone", "started": "2026-02-03T10:00:00", "seconds": 7200},
+                {"game": "Hidden", "started": "2026-02-04T10:00:00", "seconds": 600},
+            ],
+        });
+        let out = compute_milestones(&state, None, None, None);
+        let upcoming = out["upcoming"].as_array().cloned().unwrap_or_default();
+        let current = |kind: &str| {
+            upcoming
+                .iter()
+                .find(|m| m["kind"] == json!(kind))
+                .and_then(|m| m["current"].as_f64())
+                .unwrap_or(-1.0)
+        };
+        // Only the visible session counts: one session and one library hour, not
+        // the 5h / 4 sessions the hidden rows used to add.
+        assert_eq!(current("sessions"), 1.0, "{out}");
+        assert_eq!(current("playtime_total"), 1.0, "{out}");
+    }
 }

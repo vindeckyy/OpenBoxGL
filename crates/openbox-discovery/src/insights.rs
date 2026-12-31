@@ -595,6 +595,10 @@ pub fn mastery_summary(games: &[Value], ra_cache_dir: Option<&Path>) -> Value {
 }
 
 pub fn wrapped_summary(state: &Value, year: i16) -> Value {
+    // `Date::constant` panics outside -9999..=9999 and this is a `pub fn`
+    // accepting any `i16`. The HTTP handler already rejects years outside
+    // 1970..=2100, so the clamp only guards a direct caller (RH-202).
+    let year = year.clamp(1970, 9999);
     let games = state
         .get("games")
         .and_then(Value::as_array)

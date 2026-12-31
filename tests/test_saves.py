@@ -81,8 +81,28 @@ def test():
     test_restore_preview_add_overwrite_and_missing()
     test_restore_preview_bucket_cap()
     test_backup_metadata_round_trip()
+    test_backup_metadata_falls_back_to_the_scanned_emulator()
     test_shared_memory_card_isolation()
     print("save self-test: ok")
+
+
+def test_backup_metadata_falls_back_to_the_scanned_emulator():
+    """PC-118: `backup_saves` read core/slot from the scanned source but not emulator_id."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        saves = root / "saves"
+        saves.mkdir()
+        (saves / "slot1.sav").write_text("data", encoding="utf-8")
+        source_path = str(saves / "slot1.sav")
+        game = {
+            "name": "Scanned",
+            "path": "/games/scanned",
+            "save_paths": [source_path],
+            "save_sources": {source_path: {"emulator_id": "pcsx2", "core": "", "slot": ""}},
+        }
+        archive = backup_saves(game, root / "backups", "pre-update")
+        metadata = backup_metadata(game, root / "backups", archive.name)
+        assert metadata["emulator_id"] == "pcsx2", metadata
 
 
 def test_restore_with_root_missing_at_backup_time():
@@ -336,7 +356,59 @@ def test_backup_hashes_the_bytes_it_archives():
         assert entry["size"] == len(archived)
 
 
+def test_save_archive_validation_rejects_links_special_files_and_duplicates():
+    """RC-45: the save-archive validator skipped link/special modes, Windows
+    path prefixes, and duplicate names that differ only by a `.` component."""
+    from saves import _validate_save_archive_entries
+
+    def crafted(rows):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "crafted.zip"
+            with zipfile.ZipFile(path, "w") as package:
+                for name, external_attr in rows:
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = external_attr
+                    package.writestr(info, b"SAVE")
+            with zipfile.ZipFile(path) as package:
+                return _validate_save_archive_entries(package)
+
+    # A regular file and directory are fine.
+    assert len(crafted([
+        ("manifest.json", (stat.S_IFREG | 0o644) << 16),
+        ("roots/0/", (stat.S_IFDIR | 0o755) << 16),
+        ("roots/0/slot1.sav", (stat.S_IFREG | 0o644) << 16),
+    ])) == 3
+
+    for mode, label in (
+        (stat.S_IFLNK | 0o777, "symlink"),
+        (stat.S_IFBLK | 0o644, "block device"),
+        (stat.S_IFCHR | 0o644, "char device"),
+        (stat.S_IFIFO | 0o644, "fifo"),
+    ):
+        try:
+            crafted([("slot1.sav", mode << 16)])
+        except ValueError as error:
+            assert "link or special file" in str(error), (label, str(error))
+        else:
+            raise AssertionError(f"{label} entries must be rejected")
+
+    for rows, label in (
+        ((("roots/0/a.sav", (stat.S_IFREG | 0o644) << 16),
+          ("roots/0/./a.sav", (stat.S_IFREG | 0o644) << 16)), "normalized duplicate"),
+        ((("C:/evil.sav", (stat.S_IFREG | 0o644) << 16),), "windows drive"),
+        ((("../escape.sav", (stat.S_IFREG | 0o644) << 16),), "traversal"),
+        ((("/etc/passwd", (stat.S_IFREG | 0o644) << 16),), "absolute"),
+    ):
+        try:
+            crafted(rows)
+        except ValueError as error:
+            assert "unsafe path" in str(error), (label, str(error))
+        else:
+            raise AssertionError(f"{label} entries must be rejected")
+
+
 if __name__ == "__main__":
     test()
     test_backup_hashes_the_bytes_it_archives()
     test_macos_save_discovery_uses_only_documented_folders()
+    test_save_archive_validation_rejects_links_special_files_and_duplicates()

@@ -207,6 +207,33 @@ mod tests {
         assert!(tc["earned"].as_u64().unwrap() >= 2); // first_launch + night_owl
     }
 
+    // ── RH-199: a numeric string rating still ranks the party queue ─────────
+    #[test]
+    fn party_queue_parses_string_ratings_like_python_float() {
+        let games = json!([
+            {"game_id": "string_rated", "name": "String Rated", "platform": "SNES",
+             "max_players": 4, "path_exists": true, "rating": "4.5"},
+            {"game_id": "unrated", "name": "Unrated", "platform": "SNES",
+             "max_players": 4, "path_exists": true},
+        ]);
+        // `"4.5"` must outrank an unrated game; `as_f64` scored both 0.0.
+        assert_eq!(
+            party::build_party_queue(games.as_array().unwrap(), 2, 0, 10, Some(7)),
+            vec!["string_rated".to_owned(), "unrated".to_owned()]
+        );
+        // Non-finite and unparseable strings still score 0.0 instead of NaN.
+        let junk = json!([
+            {"game_id": "nan", "name": "NaN", "platform": "SNES",
+             "max_players": 4, "path_exists": true, "rating": "NaN"},
+            {"game_id": "good", "name": "Good", "platform": "SNES",
+             "max_players": 4, "path_exists": true, "rating": "3"},
+        ]);
+        assert_eq!(
+            party::build_party_queue(junk.as_array().unwrap(), 2, 0, 10, Some(7)),
+            vec!["good".to_owned(), "nan".to_owned()]
+        );
+    }
+
     // ── PP-196: deck delete matches save's dedupe; id 0 / boolean controller ─
     #[test]
     fn party_decks_delete_case_insensitively_and_ids_survive() {
@@ -375,6 +402,45 @@ mod tests {
         );
     }
 
+    // ── RH-197: `entry_payload` scores staleness against the caller's clock ──
+    #[test]
+    fn radio_entry_payload_reports_staleness_against_the_given_now() {
+        let state = json!({
+            "games": [{"game_id": "g1", "name": "A", "platform": "SNES", "path_exists": true}],
+            "history": [],
+        });
+        let entry = json!({
+            "name": "Backlog Radio",
+            "managed": "radio",
+            "generated_at": "2026-02-01T20:00:00Z",
+            "picks": [{"game_id": "g1", "score": 1.0, "reasons": []}],
+            "rules": {},
+        });
+        // Just after materialization the entry is fresh; a year later it is not.
+        let just_after: jiff::Timestamp = "2026-02-01T20:00:01Z".parse().unwrap();
+        let much_later: jiff::Timestamp = "2027-02-01T20:00:01Z".parse().unwrap();
+        assert_eq!(
+            radio::entry_payload(&entry, &state, Some(just_after))["stale"],
+            json!(false)
+        );
+        assert_eq!(
+            radio::entry_payload(&entry, &state, Some(much_later))["stale"],
+            json!(true)
+        );
+
+        // The payload `radio_payload` returns must agree with the decision it
+        // made: a historical clock that materialized the playlist reports it as
+        // fresh, not stale.
+        let mut live = json!({
+            "games": [{"game_id": "g1", "name": "A", "platform": "SNES", "path_exists": true}],
+            "history": [],
+        });
+        let historical: jiff::Timestamp = "2026-02-01T20:00:00Z".parse().unwrap();
+        let payload = radio::radio_payload(&mut live, Some(historical), true);
+        assert_eq!(payload["stale"], json!(false));
+        assert_eq!(payload["generated_at"], json!("2026-02-01T20:00:00+00:00"));
+    }
+
     // ── PP-209: a cached pick must not outlive its eligibility ─────────────
     #[test]
     fn radio_entry_payload_drops_newly_ineligible_games() {
@@ -397,7 +463,7 @@ mod tests {
             ],
             "rules": {},
         });
-        let served: Vec<String> = radio::entry_payload(&entry, &state)["picks"]
+        let served: Vec<String> = radio::entry_payload(&entry, &state, None)["picks"]
             .as_array()
             .unwrap()
             .iter()
@@ -409,7 +475,7 @@ mod tests {
         state["games"][0]["hidden"] = json!(true);
         state["games"][1]["progress"] = json!("Beaten");
         state["games"][2]["path_exists"] = json!(false);
-        let served: Vec<String> = radio::entry_payload(&entry, &state)["picks"]
+        let served: Vec<String> = radio::entry_payload(&entry, &state, None)["picks"]
             .as_array()
             .unwrap()
             .iter()
@@ -535,6 +601,24 @@ mod tests {
         assert_eq!(summary["busiest_month"]["month"], json!(1));
     }
 
+    // ── RH-202: a direct caller cannot panic `wrapped_summary` ──────────────
+    #[test]
+    fn wrapped_summary_clamps_an_out_of_range_year_instead_of_panicking() {
+        // `Date::constant` panics past year 9999; the HTTP route clamps to
+        // 1970..=2100 but the `pub fn` must survive a direct caller.
+        let state = json!({
+            "games": [{"game_id": "g1", "name": "A", "playtime_seconds": 10,
+                       "added_at": "2026-01-01T00:00:00"}],
+            "history": [{"game_id": "g1", "started": "2026-01-05T20:00:00", "seconds": 600}],
+        });
+        assert_eq!(
+            insights::wrapped_summary(&state, 12_000)["year"],
+            json!(9999)
+        );
+        assert_eq!(insights::wrapped_summary(&state, -3)["year"], json!(1970));
+        assert_eq!(insights::wrapped_summary(&state, 2026)["year"], json!(2026));
+    }
+
     // ── RH-172: unlaunchable paths and undated "retro" games ────────────────
     #[test]
     fn picker_excludes_missing_roms_and_non_retro_years() {
@@ -572,6 +656,36 @@ mod tests {
         assert!(
             !ids.contains(&"undated"),
             "an unknown year is not retro: {ids:?}"
+        );
+    }
+
+    /// PP-258: 30 minutes rounds to 0 with `round()`, so the picker advertised
+    /// "~0h to beat" for a half-hour puzzle game.
+    #[test]
+    fn a_thirty_minute_game_never_advertises_zero_hours() {
+        let games = vec![json!({
+            "game_id": "puzzle", "name": "Puzzle", "path_exists": true,
+            "play_count": 0, "genre": "Puzzle", "user_rating": 5, "id": 1,
+        })];
+        let criteria = picker::PickerCriteria::default();
+        let picked = picker::pick_games(&games, &[], &criteria);
+        let params = picked
+            .first()
+            .and_then(|p| p.get("reason_params"))
+            .and_then(|p| p.get("ttb"))
+            .and_then(Value::as_i64);
+        assert_eq!(params, Some(1), "{picked:?}");
+    }
+
+    /// PP-261: the stopword test compared the raw token, so "Life, is. Strange"
+    /// lost its punctuation-only stopwords and never produced a plain query.
+    #[test]
+    fn punctuated_stopwords_still_produce_a_plain_query() {
+        let parsed = query::parse_query("Life, is. Strange", None);
+        assert_eq!(
+            parsed.get("plain_query").and_then(Value::as_str),
+            Some("life is strange"),
+            "{parsed}"
         );
     }
 

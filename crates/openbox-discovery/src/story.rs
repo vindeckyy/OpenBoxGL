@@ -48,9 +48,14 @@ fn stamp(value: &str) -> (i64, String) {
     (0, value.to_owned())
 }
 
+/// Non-negative finite seconds from a journal value; booleans and junk read as 0.
+///
+/// Journal rows are user-editable JSON and a negative `seconds` is not a
+/// duration: it used to decrement the milestone `cumulative` (hiding marks) and
+/// format as `-1.0h`. Clamp at the source, as `pkg/parity/parity_story.py` does.
 fn num(v: Option<&Value>) -> f64 {
     match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0).max(0.0),
         _ => 0.0,
     }
 }
@@ -442,5 +447,42 @@ mod tests {
                 "Beaten".to_owned(),
             ))
         );
+    }
+
+    // PP-276: a negative journal duration is not playtime. It used to decrement
+    // the milestone running total (hiding marks) and could print as `-1.0h`.
+    #[test]
+    fn negative_session_seconds_are_clamped() {
+        let state = json!({
+            "history": [
+                {"game_id": "n-1", "started": "2026-01-01T20:00:00", "seconds": -3600},
+                {"game_id": "n-1", "started": "2026-01-02T20:00:00", "seconds": 3600},
+            ],
+            "games": [{"game_id": "n-1", "name": "Clamp", "platform": "SNES"}],
+        });
+        let story = game_story(&state, &state["games"][0]);
+        let events = events_of(&story);
+        let first_played = events
+            .iter()
+            .find(|e| e.0 == "first_played")
+            .expect("first_played");
+        assert_eq!(first_played.2, "First played");
+        // A negative row is zero seconds: it cannot format as a negative hour.
+        let detail = story["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|e| e["kind"] == json!("first_played"))
+            .and_then(|e| e["detail"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
+        assert_eq!(detail, "", "a negative session must not print hours");
+        // The 1h mark is crossed by the positive row, at that row's timestamp.
+        assert_eq!(
+            milestones(&story),
+            vec![("2026-01-02T20:00:00".to_owned(), "1h played".to_owned())]
+        );
+        // The journal is not the game's stored playtime; it only earns marks.
+        assert_eq!(story["totals"]["playtime_seconds"], json!(0));
+        assert_eq!(story["totals"]["sessions"], json!(2));
     }
 }

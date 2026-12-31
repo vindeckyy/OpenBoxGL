@@ -157,5 +157,25 @@ class TestIdentity(unittest.TestCase):
         self.assertEqual(source_identities({"steam_app_id": " 42 "}), ["steam:42"])
         self.assertEqual(normalize_identity({"gog_id": " 7 "}), "gog:7")
 
+    def test_a_root_path_keeps_its_separator(self):
+        """PP-254: `"/"` normalized to `""`, the same identity as "no path"."""
+        import os
+        root = normalize_path_identity("/")
+        self.assertEqual(root, "/")
+        self.assertNotEqual(root, "")
+        self.assertEqual(normalize_path_identity("/tmp/"), os.sep + "tmp")
+
+    def test_blank_source_identity_is_backfilled(self):
+        """PP-254: present-but-empty was treated as already identified."""
+        games = [
+            {"source_identity": "", "steam_app_id": "10"},
+            {"source_identity": None, "steam_app_id": "11"},
+            {"source_identity": "   ", "steam_app_id": "12"},
+            {"source_identity": "steam:13", "steam_app_id": "13"},
+        ]
+        self.assertEqual(backfill_source_identity(games), 3)
+        self.assertEqual([game["source_identity"] for game in games],
+                         ["steam:10", "steam:11", "steam:12", "steam:13"])
+
 if __name__ == "__main__":
     unittest.main()

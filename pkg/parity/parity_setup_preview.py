@@ -113,6 +113,29 @@ def folder_fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def folder_contents_fingerprint(folder: str | Path, games: list[dict]) -> str:
+    """Fingerprint a folder source by the files it actually contains.
+
+    ``folder_fingerprint`` hashes the directory's own ``stat``, which only changes
+    when an entry is added or removed at the top level: a ROM added to
+    ``roms/snes/`` left the preview looking unchanged and revalidation passed it
+    (PP-245). The discovered games and their discs are folded in, so the same
+    walk that produced them also decides the fingerprint.
+    """
+    digest = hashlib.sha256()
+    digest.update(folder_fingerprint(folder).encode())
+    entries = []
+    for game in games:
+        if not isinstance(game, dict):
+            continue
+        entries.append(str(game.get("path") or ""))
+        for disc in game.get("discs") or []:
+            entries.append(str(disc))
+    for path in sorted(entries):
+        digest.update(file_fingerprint(path).encode())
+    return digest.hexdigest()
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -505,7 +528,7 @@ def _scan_folder_source(source: dict) -> tuple[list[dict], str]:
         folder, EXTENSIONS, PLATFORM_BY_EXTENSION, write_m3u=False,
         recursive=bool(source.get("recursive", True)),
     )
-    fingerprint = folder_fingerprint(folder)
+    fingerprint = folder_contents_fingerprint(folder, games)
     label = source.get("id") or Path(folder).name
     wrapped = []
     for game in games:
@@ -635,7 +658,7 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
             if not folder:
                 raise BadRequest("path is required for xbox360 sources.")
             games = import_xbox360_folder(folder)
-            fingerprint = folder_fingerprint(folder)
+            fingerprint = folder_contents_fingerprint(folder, games)
             for game in games:
                 game = dict(game)
                 game["_source"] = {
@@ -657,7 +680,7 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
             if not folder:
                 raise BadRequest("path is required for arcade sources.")
             games = import_arcade(folder, dat_path or None, adapter_id, set_type)
-            fingerprint = folder_fingerprint(folder)
+            fingerprint = folder_contents_fingerprint(folder, games)
             for game in games:
                 game = dict(game)
                 game["_source"] = {

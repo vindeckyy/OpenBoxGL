@@ -1,5 +1,6 @@
 /* Popped-out game details: URL detection, geometry memory, and opening. */
 import { token } from './state.js';
+import { t } from './i18n.js';
 
 const GEOMETRY_KEY = 'openbox.details.geometry';
 const DEFAULT_WIDTH = 900;
@@ -36,7 +37,8 @@ export function setupDetailsPopup() {
   const back = document.createElement('button');
   back.type = 'button';
   back.className = 'icon-button details-popup-back';
-  back.textContent = 'Back to library';
+  // FE-139: the popup's only control was an English label in every locale.
+  back.textContent = t('details.back');
   back.onclick = () => {
     if (window.opener && !window.opener.closed) window.opener.focus();
     window.close();

@@ -177,16 +177,31 @@ def test_malformed_cache_is_ignored():
         root = data_root / "plugin-stats"
         root.mkdir()
         (root / "broken.json").write_text("{not json", encoding="utf-8")
+        # A cache file is trusted only when its own name names the plugin it
+        # claims: `foreign.json` used to be merged as vendor.stats' cache (PP-251).
         (root / "foreign.json").write_text(json.dumps({
+            "plugin_id": "vendor.stats",
+            "games": {"g2": {"sources": {
+                "plugin:vendor.stats:gog": {"name": "GOG", "earned": 1, "total": 2},
+            }}},
+        }), encoding="utf-8")
+        (root / "vendor.stats.json").write_text(json.dumps({
             "plugin_id": "vendor.stats",
             "games": {"g1": {"sources": {
                 "plugin:vendor.stats:gog": {"name": "GOG", "earned": 1, "total": 2},
                 "evil": {"name": "Fake", "earned": 1, "total": 2},
+                "plugin:other.stats:gog": {"name": "Other", "earned": 1, "total": 2},
             }}},
+            "sources": {
+                "plugin:vendor.stats:gog": {"name": "GOG", "games": 1},
+                "plugin:other.stats:gog": {"name": "Other", "games": 1},
+            },
         }), encoding="utf-8")
         loaded = stats.load_plugin_stats(data_root)
+        assert list(loaded) == ["g1"]
         assert list(loaded["g1"]["sources"]) == ["plugin:vendor.stats:gog"]
-        assert stats.plugin_stats_summaries(data_root) == []
+        rows = stats.plugin_stats_summaries(data_root)
+        assert [row["source"] for row in rows] == ["plugin:vendor.stats:gog"]
 
 
 def test_disabled_plugin_cache_is_not_merged():

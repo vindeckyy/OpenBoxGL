@@ -100,6 +100,22 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual("ready", job_result_state("partial"))
         self.assertEqual("ready", job_result_state("error"))
         self.assertEqual("interrupted", job_result_state("interrupted"))
+        # PC-131: no preview machine declares "cancelled" (or an unknown literal),
+        # so passing it through put an undeclared state on the preview record.
+        self.assertEqual("error", job_result_state("cancelled"))
+        self.assertEqual("error", job_result_state("weird"))
+
+    def test_job_result_state_respects_the_target_preview_machine(self):
+        setup = MACHINES["setup_preview"].states
+        match = MACHINES["match_preview"].states
+        self.assertEqual("interrupted", job_result_state("interrupted", setup))
+        self.assertEqual("error", job_result_state("interrupted", match))
+        self.assertEqual("error", job_result_state("cancelled", setup))
+        self.assertEqual("error", job_result_state("cancelled", match))
+        self.assertEqual("cancelling", job_result_state("cancelling", match))
+        for state in MACHINES["operation"].states | {None, "", "weird"}:
+            self.assertIn(job_result_state(state, setup), setup, state)
+            self.assertIn(job_result_state(state, match), match, state)
 
     def test_session_constants_match_machine(self):
         states = MACHINES["session"].states

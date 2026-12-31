@@ -211,7 +211,13 @@ def compute_game_trail(
                 "id": ach.get("id"),
                 "title": str(ach.get("title") or ""),
                 "description": str(ach.get("description") or ""),
-                "points": pts_raw if isinstance(pts_raw, int) and pts_raw > 0 else 0,
+                # Booleans are not point counts: `True` is an `int` subclass and
+                # leaked through as a `true` JSON value (Rust `as_i64` reads 0).
+                "points": (
+                    pts_raw
+                    if isinstance(pts_raw, int) and not isinstance(pts_raw, bool) and pts_raw > 0
+                    else 0
+                ),
                 "badge": str(ach.get("badge") or ""),
             })
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,6 +19,24 @@ sys.path.insert(0, str(ROOT / "app"))
 from api_errors import ItineraryInvalidStrategy, ItineraryNoGames  # noqa: E402
 from pkg.parity import parity_itinerary as pi  # noqa: E402
 import state_store  # noqa: E402
+
+
+@contextlib.contextmanager
+def _fixed_tz(name):
+    """Pin the process local timezone for the test; restored on exit."""
+    if not hasattr(time, "tzset"):
+        raise unittest.SkipTest("requires POSIX time.tzset")
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
 
 
 class ItineraryUnitTests(unittest.TestCase):
@@ -172,6 +193,54 @@ class MalformedRaCacheTests(unittest.TestCase):
                 game, data_dir=data_dir, ra_info={"total": "?", "earned": "?"}
             )
             self.assertGreaterEqual(estimate["est_hours"], pi.MIN_EST_HOURS)
+
+
+class LiveItineraryCreatedAtOffsetTests(unittest.TestCase):
+    """PP-274: a `created_at` with a negative UTC offset is an absolute instant.
+
+    The plan start date is its UTC date — the same day Rust's `Timestamp` parse
+    yields. Only `Z`/`+` used to be recognised, so on a machine whose local day
+    differs from UTC the itinerary looked a day older than it was.
+    """
+
+    def _plan(self, created_at):
+        return {
+            "games": [{"game_id": "g1", "name": "A", "platform": "SNES", "playtime_seconds": 0}],
+            "itinerary": {
+                "created_at": created_at,
+                "minutes_per_day": 60,
+                "entries": [{"game_id": "g1", "est_hours": 10.0}],
+            },
+            "trash": [],
+        }
+
+    def test_negative_offset_start_date_matches_rust(self):
+        # 2026-03-01T21:00-05:00 == 2026-03-02T02:00Z. In America/New_York the
+        # local date of that instant is 03-01, so only an explicit UTC
+        # conversion lands on the UTC date 03-02 (1 elapsed day on 03-02).
+        with _fixed_tz("America/New_York"):
+            for stamp in (
+                "2026-03-01T21:00:00-05:00",
+                "2026-03-02T02:00:00Z",
+                "2026-03-02T02:00:00+00:00",
+            ):
+                live = pi.project_live_itinerary(
+                    self._plan(stamp), now=datetime(2026, 3, 2, 12, 0, tzinfo=timezone.utc)
+                )["plan"]
+                self.assertEqual(
+                    live["elapsed_capacity_hours"], 1.0,
+                    f"{stamp} must start on its UTC date",
+                )
+
+    def test_naive_start_date_stays_local(self):
+        # A naive stamp carries no offset: it is read as local wall time, exactly
+        # as before, so no UTC conversion may be applied to it.
+        with _fixed_tz("America/New_York"):
+            live = pi.project_live_itinerary(
+                self._plan("2026-03-01T21:00:00"),
+                now=datetime(2026, 3, 2, 12, 0, tzinfo=timezone.utc),
+            )["plan"]
+        self.assertEqual(live["elapsed_capacity_hours"], 2.0)
 
 
 if __name__ == "__main__":

@@ -227,7 +227,12 @@ def _game_rows(state):
         game_id = str(game.get("game_id") or "").strip()[:160]
         if not game_id:
             continue
+        # `known` must cover the whole library. Plugins may report stats for a game at
+        # any index, and rows for unknown ids are dropped afterwards, so stopping the
+        # scan at MAX_GAMES silently discarded every game past 500 (RH-184).
         known.setdefault(game_id, True)
+        if len(rows) >= MAX_GAMES:
+            continue
         row = {
             "game_id": game_id,
             "name": str(game.get("name") or "")[:300],
@@ -241,8 +246,6 @@ def _game_rows(state):
         if isinstance(playtime, (int, float)) and not isinstance(playtime, bool):
             row["playtime_seconds"] = int(playtime)
         rows.append(row)
-        if len(rows) >= MAX_GAMES:
-            break
     return rows, known
 
 
@@ -414,6 +417,10 @@ def load_plugin_stats(data_dir=None):
             continue
         if plugin_id not in enabled:
             continue
+        # The cache file is named after its plugin, so a file that claims another
+        # id is not that plugin's cache (PP-251).
+        if path.stem != plugin_id:
+            continue
         prefix = f"plugin:{plugin_id}:"
         for game_id, entry in games.items():
             if not isinstance(entry, dict) or not isinstance(game_id, str):
@@ -462,11 +469,14 @@ def plugin_stats_summaries(data_dir=None):
         if not isinstance(raw, dict) or not isinstance(raw.get("sources"), dict):
             continue
         plugin_id = raw.get("plugin_id")
-        if plugin_id not in enabled:
+        if plugin_id not in enabled or path.stem != plugin_id:
             continue
+        prefix = f"plugin:{plugin_id}:"
         updated_at = raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else ""
         for key, value in sorted(raw["sources"].items()):
-            if not isinstance(key, str) or not key.startswith("plugin:") or not isinstance(value, dict):
+            # A cache file may only list sources in its own plugin's namespace;
+            # `startswith("plugin:")` accepted another plugin's keys (PP-251).
+            if not isinstance(key, str) or not key.startswith(prefix) or not isinstance(value, dict):
                 continue
             try:
                 games = max(0, int(value.get("games") or 0))

@@ -143,7 +143,16 @@ pub fn scan_missing_paths(
             if raw.is_empty() {
                 continue;
             }
-            if expand_user_path(raw).is_file() {
+            // A directory-valued `path` is a valid game record (macOS `.app`
+            // bundles, PS3/Wii U/Switch folder dumps); only media fields must
+            // name an actual file.
+            let expanded = expand_user_path(raw);
+            let present = if *field == "path" {
+                expanded.exists()
+            } else {
+                expanded.is_file()
+            };
+            if present {
                 continue;
             }
             if items.len() >= limit {
@@ -229,28 +238,28 @@ pub fn scan_candidates(folder: &str, limit: usize, max_depth: usize) -> Result<V
     Ok(candidates)
 }
 
-fn match_keys(item: &Value) -> Vec<String> {
+/// Matching keys for a missing item: its basename, plus (for game records only)
+/// the stem used as a weaker fallback when no candidate shares the exact name.
+fn match_keys(item: &Value) -> (String, Option<String>) {
     let raw_path = item.get("path").and_then(Value::as_str).unwrap_or("");
     let missing = Path::new(raw_path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let mut keys = Vec::new();
-    if !missing.is_empty() {
-        keys.push(missing.clone());
-        if item.get("kind").and_then(Value::as_str) == Some(KIND_GAME) {
-            let stem = Path::new(&missing)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
-            if !stem.is_empty() && stem != missing {
-                keys.push(stem);
-            }
-        }
+    if missing.is_empty() {
+        return (String::new(), None);
     }
-    keys
+    if item.get("kind").and_then(Value::as_str) != Some(KIND_GAME) {
+        return (missing, None);
+    }
+    let stem = Path::new(&missing)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let stem = (!stem.is_empty() && stem != missing).then_some(stem);
+    (missing, stem)
 }
 
 pub fn plan_repair(
@@ -258,7 +267,11 @@ pub fn plan_repair(
     candidates: &[Value],
     fields: Option<&HashSet<String>>,
 ) -> Value {
+    // Exact basenames and stems are indexed separately: folding both into one
+    // map turned an unambiguous `game.sfc` into "ambiguous" as soon as the
+    // folder also held `game.srm` (same stem, different file).
     let mut by_name: HashMap<String, Vec<&Value>> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<&Value>> = HashMap::new();
     for cand in candidates {
         let Some(name_raw) = cand
             .get("name")
@@ -268,14 +281,14 @@ pub fn plan_repair(
             continue;
         };
         let name = name_raw.to_lowercase();
-        by_name.entry(name.clone()).or_default().push(cand);
         let stem = Path::new(&name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
-            .to_owned();
-        if !stem.is_empty() && stem != name {
-            by_name.entry(stem).or_default().push(cand);
+            .to_lowercase();
+        by_name.entry(name).or_default().push(cand);
+        if !stem.is_empty() {
+            by_stem.entry(stem).or_default().push(cand);
         }
     }
 
@@ -301,15 +314,23 @@ pub fn plan_repair(
             "kind": item.get("kind").cloned().unwrap_or(Value::Null),
             "from": item.get("path").cloned().unwrap_or(Value::Null),
         });
+        let (missing_name, missing_stem) = match_keys(item);
         let mut choices: Vec<&Value> = Vec::new();
         let mut seen_paths: HashSet<&str> = HashSet::new();
-        for key in match_keys(item) {
-            if let Some(cands) = by_name.get(&key) {
-                for c in cands {
-                    let cp = c.get("path").and_then(Value::as_str).unwrap_or("");
-                    if seen_paths.insert(cp) {
-                        choices.push(*c);
-                    }
+        // Exact filename matches win; only fall back to stem matches when no
+        // candidate carries the missing name.
+        let index = if missing_name.is_empty() {
+            None
+        } else if by_name.contains_key(&missing_name) {
+            by_name.get(&missing_name)
+        } else {
+            missing_stem.as_ref().and_then(|stem| by_stem.get(stem))
+        };
+        if let Some(cands) = index {
+            for c in cands {
+                let cp = c.get("path").and_then(Value::as_str).unwrap_or("");
+                if seen_paths.insert(cp) {
+                    choices.push(*c);
                 }
             }
         }
@@ -441,9 +462,17 @@ pub fn apply_repair(
             }));
             continue;
         }
-        let current = game.get(field).and_then(Value::as_str).unwrap_or("");
-        let from_val = row.get("from").and_then(Value::as_str).unwrap_or("");
-        if !current.is_empty() && current != from_val {
+        let current = game
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let from_val = row.get("from").and_then(Value::as_str).unwrap_or("").trim();
+        // Compare stripped values and only when the preview named one: a padded
+        // `" /old/a.rom "` never matched its own preview row, and a field the
+        // user cleared to "" skipped the check and was overwritten (PP-236).
+        if !from_val.is_empty() && current != from_val {
             skipped.push(json!({"reason": "changed_since_preview", "id": index, "field": field}));
             continue;
         }
@@ -488,5 +517,90 @@ mod tests {
             resolve_folder(&real.to_string_lossy()).unwrap(),
             resolve_non_strict(&real)
         );
+    }
+
+    #[test]
+    fn a_directory_based_game_record_is_not_reported_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A macOS `.app` bundle / folder dump is a directory, not a file.
+        let bundle = tmp.path().join("Game.app");
+        fs::create_dir_all(&bundle).unwrap();
+        let cover = tmp.path().join("cover.png");
+        fs::write(&cover, b"png").unwrap();
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "name": "Bundle", "platform": "macOS",
+                 "path": bundle.to_string_lossy(), "cover": cover.to_string_lossy()},
+            ]
+        });
+        let scan = scan_missing_paths(&state, true, 50, None);
+        assert_eq!(scan["count"], 0, "scan={scan}");
+    }
+
+    #[test]
+    fn a_missing_game_path_still_reports_and_media_requires_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_as_media = tmp.path().join("covers");
+        fs::create_dir_all(&dir_as_media).unwrap();
+        let state = json!({
+            "games": [
+                {"game_id": "g1", "name": "Gone", "platform": "PC",
+                 "path": tmp.path().join("gone.rom").to_string_lossy(),
+                 "cover": dir_as_media.to_string_lossy()},
+            ]
+        });
+        let scan = scan_missing_paths(&state, true, 50, None);
+        let fields: Vec<&str> = scan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["field"].as_str())
+            .collect();
+        assert_eq!(fields, vec!["path", "cover"], "scan={scan}");
+    }
+
+    #[test]
+    fn an_exact_filename_match_is_not_made_ambiguous_by_a_shared_stem() {
+        let dir = Path::new("/roms");
+        let candidates = vec![
+            json!({"path": "/roms/game.sfc", "name": "game.sfc", "size": 4, "relative": "game.sfc"}),
+            json!({"path": "/roms/game.srm", "name": "game.srm", "size": 4, "relative": "game.srm"}),
+            json!({"path": "/roms/game.png", "name": "game.png", "size": 4, "relative": "game.png"}),
+        ];
+        let items = vec![json!({
+            "id": 0,
+            "game_id": "g1",
+            "name": "Game",
+            "platform": "SNES",
+            "field": "path",
+            "path": dir.join("game.sfc").to_string_lossy(),
+            "kind": KIND_GAME,
+        })];
+        let plan = plan_repair(&items, &candidates, None);
+        assert_eq!(plan["counts"]["matched"], 1, "plan={plan}");
+        assert_eq!(plan["counts"]["ambiguous"], 0, "plan={plan}");
+        assert_eq!(plan["matches"][0]["path"].as_str(), Some("/roms/game.sfc"));
+    }
+
+    #[test]
+    fn a_stem_match_still_works_when_no_exact_name_exists() {
+        let candidates = vec![json!({
+            "path": "/roms/quake.iso",
+            "name": "quake.iso",
+            "size": 8,
+            "relative": "quake.iso",
+        })];
+        let items = vec![json!({
+            "id": 0,
+            "game_id": "g1",
+            "name": "Quake",
+            "platform": "PC",
+            "field": "path",
+            "path": "/old/quake.exe",
+            "kind": KIND_GAME,
+        })];
+        let plan = plan_repair(&items, &candidates, None);
+        assert_eq!(plan["counts"]["matched"], 1, "plan={plan}");
+        assert_eq!(plan["matches"][0]["path"].as_str(), Some("/roms/quake.iso"));
     }
 }

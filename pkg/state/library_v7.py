@@ -176,6 +176,35 @@ def _keep_superseded_backup(data_dir: Path, new_sha: str) -> None:
         os.replace(existing, data_dir / f"library.v6.backup.{_stamp()}.json")
 
 
+def _marker_schema(marker: dict[str, Any], default: int = 6) -> int:
+    """``from_schema`` from a marker file, or ``default`` when it is not an integer.
+
+    The marker is a file on disk beside the library: a truncated write or a
+    hand-edited marker used to make ``int()`` raise out of every load after it.
+    """
+    try:
+        return int(marker.get("from_schema") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _drop_marker_if_unmigrated(data_dir: Path, primary: Path, original: bytes) -> None:
+    """Clear the in-progress marker when a failed write left the primary untouched.
+
+    The marker means "the v7 primary is on disk but its report is still owed".
+    A write that never landed migrated nothing, so a marker left behind would
+    later let ``_finish_interrupted_migration`` write a report for a migration
+    that never ran. When the primary *was* replaced, the marker stays: the
+    report really is still owed.
+    """
+    try:
+        if primary.read_bytes() != original:
+            return
+        (data_dir / MARKER_NAME).unlink(missing_ok=True)
+    except OSError:
+        LOGGER.warning("The migration marker could not be cleared after a failed write.", exc_info=True)
+
+
 def _finish_interrupted_migration(data_dir: Path, primary: Path) -> dict[str, Any] | None:
     """Write the report owed by a migration that crashed after the v7 primary was written."""
     marker = _read_json_file(data_dir / MARKER_NAME)
@@ -195,7 +224,7 @@ def _finish_interrupted_migration(data_dir: Path, primary: Path) -> dict[str, An
     report = _build_report(
         started_at=str(marker.get("started_at") or _utc_now()),
         state=state,
-        from_schema=int(marker.get("from_schema") or 6),
+        from_schema=_marker_schema(marker),
         backup_sha=str(marker.get("backup_sha256") or ""),
         snapshot=None,
         counts=counts_for(state),
@@ -282,9 +311,13 @@ def migrate_locked(
     try:
         store._write_unlocked(state, adopt=True)
     except OSError as error:
+        _drop_marker_if_unmigrated(data_dir, primary, raw_bytes)
         raise StateMigrationError(
             f"The upgraded library could not be written: {error}. The original file was not replaced."
         ) from error
+    except BaseException:
+        _drop_marker_if_unmigrated(data_dir, primary, raw_bytes)
+        raise
     emit("write", {"path": PRIMARY_NAME})
 
     report = _build_report(
@@ -356,6 +389,27 @@ def _read_report(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _reported_backup_path(data_dir: Path, name: Any) -> Path:
+    """The backup a report names, only when it is a plain file name inside ``data_dir``.
+
+    The report is a file on disk next to the library, so a hand-edited or
+    older-build report could name ``../../.ssh/id_rsa``; ``migration_status``
+    hands this path to the setup UI as "the migration backup".
+    """
+    default = data_dir / V6_BACKUP_NAME
+    raw = str(name or "").strip()
+    if not raw or Path(raw).name != raw:
+        return default
+    candidate = data_dir / raw
+    try:
+        # Resolve only for the containment test: the caller's spelling of the
+        # path is what the rest of the report uses.
+        contained = candidate.resolve().parent == data_dir.resolve()
+    except (OSError, RuntimeError):
+        return default
+    return candidate if contained else default
+
+
 def migration_status(data_dir: Path) -> dict[str, Any]:
     """What the last migration did, and whether the user has seen it yet.
 
@@ -367,7 +421,7 @@ def migration_status(data_dir: Path) -> dict[str, Any]:
     acknowledged = _read_report(data_dir / ACK_FILE)
     completed_at = str(report.get("completed_at") or "")
     pending = bool(report) and str(acknowledged.get("completed_at") or "") != completed_at
-    backup = data_dir / str(report.get("backup") or V6_BACKUP_NAME)
+    backup = _reported_backup_path(data_dir, report.get("backup"))
     return {
         "pending": pending,
         "report": report,
@@ -519,7 +573,7 @@ def check_library(data_dir: Path) -> dict[str, Any]:
         findings.add("primary_unreadable", "library.json is not a JSON object")
         return findings.finish(report)
     if version == STATE_SCHEMA_VERSION and (
-        raw.get("format") != STATE_FORMAT or not LIBRARY_ID_RE.match(str(raw.get("library_id") or ""))
+        raw.get("format") != STATE_FORMAT or not LIBRARY_ID_RE.fullmatch(str(raw.get("library_id") or ""))
     ):
         findings.add("envelope_incomplete", "format or library_id is missing or invalid")
 
@@ -540,9 +594,21 @@ def check_library(data_dir: Path) -> dict[str, Any]:
         if game_id in seen:
             findings.add("game_duplicate_id", game_id)
         seen.add(game_id)
-        path = game.get("path")
-        if isinstance(path, str) and path.strip():
-            _check_game_path(findings, game_id, path, library_root, windows, folded)
+        for slot, path in _path_slots(game):
+            if not isinstance(path, str) or not path.strip():
+                continue
+            # ``documents`` holds approved media paths under DATA/media, so the
+            # library root is not their root: checking them against it would
+            # flag every document as "outside root". Their existence still counts.
+            slot_root = "" if slot.startswith("documents.") else library_root
+            _check_game_path(
+                findings,
+                game_id if slot == "path" else f"{game_id} [{slot}]",
+                path,
+                slot_root,
+                windows,
+                folded,
+            )
     if _media_manifest_enabled(raw):
         media = media_manifest.verify(data_dir / "media")
         report["media_manifest"] = {"enabled": True, **media}

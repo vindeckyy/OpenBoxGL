@@ -141,6 +141,17 @@ pub fn operation_title_for_name(name: &str) -> String {
     }
 }
 
+/// Best-effort text for a caught panic payload (`&str` or `String`).
+fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_owned();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "unknown panic".to_owned()
+}
+
 fn now_iso() -> String {
     jiff::Timestamp::now().to_string()
 }
@@ -854,7 +865,13 @@ impl JobManager {
                 );
             });
         } else {
-            let _ = std::thread::Builder::new()
+            // The non-Tokio fallback owns the whole job lifecycle, so a panic in
+            // `worker` (or a thread that never starts) used to leave the job
+            // "queued"/"running" forever and leak its `inflight` slot.
+            let err_name = jname.clone();
+            let err_id = jid.clone();
+            let err_flag = Arc::clone(&cancel_flag);
+            let spawned = std::thread::Builder::new()
                 .name(format!("openbox-job-{clean_name}"))
                 .spawn(move || {
                     let started = Instant::now();
@@ -895,10 +912,23 @@ impl JobManager {
                         return;
                     }
                     let _ = mgr.operations.mark_running(&jid, "");
-                    let run_res = Ok(worker(ctx));
+                    let run_res =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(ctx)))
+                            .map_err(|payload| {
+                                format!("Job worker panicked: {}", panic_payload_message(&payload))
+                            });
                     let elapsed = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
                     mgr.complete_job(&jname, &jid, &cancel_flag, run_res, elapsed);
                 });
+            if let Err(err) = spawned {
+                self.complete_job(
+                    &err_name,
+                    &err_id,
+                    &err_flag,
+                    Err(format!("Job worker could not start: {err}")),
+                    0.0,
+                );
+            }
         }
 
         Ok(job_val)
@@ -1183,6 +1213,57 @@ mod tests {
         assert_eq!(bounded.get("result_truncated"), Some(&Value::Bool(true)));
         assert!(bounded.get("counts").is_none());
         assert!(bounded.get("error").is_some());
+    }
+
+    // RC-43: the non-Tokio fallback ran `worker` without `catch_unwind`, so a
+    // panicking job killed its thread before `complete_job` ran, leaving the job
+    // stuck "running" and its `inflight` slot leaked forever.
+    #[test]
+    fn a_panicking_worker_in_the_thread_fallback_fails_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(OperationService::new(dir.path()));
+        // A plain (non-`#[tokio::test]`) test has no current runtime handle, so
+        // `submit` takes the `std::thread` fallback branch.
+        let jm = JobManager::new(Arc::clone(&ops));
+        let submitted = jm
+            .submit(
+                "panicking-job",
+                false,
+                None,
+                None,
+                |_ctx| -> Result<Value, String> { panic!("worker exploded") },
+            )
+            .expect("submit");
+        let jid = submitted["job_id"].as_str().expect("job id").to_owned();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut finished = None;
+        while std::time::Instant::now() < deadline {
+            let row = jm.snapshot("panicking-job");
+            if row.get("state").and_then(Value::as_str) == Some("error") {
+                finished = Some(row);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = finished.expect("a panicking worker must finish the job as an error");
+        assert!(
+            finished["error"].to_string().contains("panicked"),
+            "unexpected error text: {finished}"
+        );
+        assert!(
+            !jm.inner.lock().inflight.contains(&jid),
+            "the job must not leak its inflight slot"
+        );
+        assert!(
+            jm.history(10)
+                .iter()
+                .any(|row| row["job_id"].as_str() == Some(jid.as_str())),
+            "the finished job must be recorded in history"
+        );
+        // The operation row must not stay queued either.
+        let op = ops.get(&jid).expect("operation");
+        assert_eq!(op["state"], json!("error"));
     }
 
     // RC-31: `shutdown()` only flipped the cancel flags, so `main` exited the

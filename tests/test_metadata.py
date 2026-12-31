@@ -1636,7 +1636,9 @@ class MetadataHandlerRouteTests(MatchPreviewV2Tests):
 
         with mock.patch("handlers.metadata.get_operation_service") as mock_ops:
             mock_ops.return_value.get.return_value = {"state": "weird"}
-            self.assertEqual(_match_preview_state_for_job("job-1"), "weird")
+            # PC-131: "weird" is not a match_preview state; unknown job states
+            # project onto the declared "error".
+            self.assertEqual(_match_preview_state_for_job("job-1"), "error")
 
 
 def test_download_media_for_type_helper():

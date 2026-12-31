@@ -66,11 +66,42 @@ pub fn facade_to_operation(state: &str) -> Option<&'static str> {
     }
 }
 
-pub fn job_result_state(state: Option<&str>) -> &str {
+/// Preview literals that may be copied straight from an operation state: every
+/// state the preview machines declare, minus their terminal pair.
+pub static PREVIEW_PASSTHROUGH: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+    let mut set = BTreeSet::new();
+    for name in ["setup_preview", "match_preview"] {
+        if let Some(machine) = MACHINES.get(name) {
+            for &state in &machine.states {
+                if state != "ready" && state != "error" {
+                    set.insert(state);
+                }
+            }
+        }
+    }
+    set
+});
+
+/// Project an operation state onto a preview record's state, for *declared*.
+///
+/// `None` (no linked job) and finished states read as `ready`; in-flight states
+/// pass through. Anything the target machine does not declare -- `cancelled`,
+/// or `interrupted` for a match preview, or a literal a newer build wrote --
+/// reads as `error`, because an undeclared state on the record renders as
+/// nothing in the UI.
+pub fn job_result_state_for<'a>(
+    state: Option<&'a str>,
+    declared: &BTreeSet<&'static str>,
+) -> &'a str {
     match state {
         None | Some("") | Some("done") | Some("partial") | Some("error") => "ready",
-        Some(other) => other,
+        Some(other) if declared.contains(other) => other,
+        Some(_) => "error",
     }
+}
+
+pub fn job_result_state(state: Option<&str>) -> &str {
+    job_result_state_for(state, &PREVIEW_PASSTHROUGH)
 }
 
 fn everything(states: &[&'static str]) -> BTreeSet<(Option<&'static str>, Option<&'static str>)> {
@@ -698,3 +729,52 @@ pub static MACHINES: LazyLock<BTreeMap<&'static str, Machine>> = LazyLock::new(|
 
     m
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_result_state_projects_onto_declared_preview_states() {
+        // Finished states read as ready so a completed preview stays usable.
+        for state in [None, Some(""), Some("done"), Some("partial"), Some("error")] {
+            assert_eq!(job_result_state(state), "ready");
+        }
+        for state in ["queued", "running", "cancelling"] {
+            assert_eq!(job_result_state(Some(state)), state);
+        }
+        // Undeclared literals must not reach the preview record.
+        assert_eq!(job_result_state(Some("cancelled")), "error");
+        assert_eq!(job_result_state(Some("weird")), "error");
+        assert_eq!(job_result_state(Some("interrupted")), "interrupted");
+    }
+
+    #[test]
+    fn job_result_state_for_only_returns_states_the_machine_declares() {
+        let setup = &MACHINES["setup_preview"].states;
+        let matched = &MACHINES["match_preview"].states;
+        assert_eq!(
+            job_result_state_for(Some("interrupted"), setup),
+            "interrupted"
+        );
+        assert_eq!(job_result_state_for(Some("interrupted"), matched), "error");
+        assert_eq!(job_result_state_for(Some("cancelled"), setup), "error");
+        assert_eq!(
+            job_result_state_for(Some("cancelling"), matched),
+            "cancelling"
+        );
+        let mut states: Vec<Option<&str>> = OPERATION_TERMINAL.iter().map(|s| Some(*s)).collect();
+        states.extend(OPERATION_ACTIVE.iter().map(|s| Some(*s)));
+        states.extend([None, Some(""), Some("weird")]);
+        for state in states {
+            assert!(
+                setup.contains(job_result_state_for(state, setup)),
+                "setup_preview does not declare the projection of {state:?}"
+            );
+            assert!(
+                matched.contains(job_result_state_for(state, matched)),
+                "match_preview does not declare the projection of {state:?}"
+            );
+        }
+    }
+}

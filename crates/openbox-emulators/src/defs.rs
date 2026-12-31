@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use openbox_platform::{
-    IS_LINUX, IS_MACOS, IS_WINDOWS, expand_user, home_dir, join_command, libretro_core_filename,
-    libretro_system_core_dir, resolve_native_executable, split_command, which,
+    IS_LINUX, IS_MACOS, IS_WINDOWS, expand_user, flatpak_app_installed, home_dir, join_command,
+    libretro_core_filename, libretro_system_core_dir, resolve_native_executable, split_command,
+    which,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -984,6 +985,32 @@ pub fn find_adapter<'a>(
     None
 }
 
+/// Memoized `flatpak info <app>` probe, held for `FLATPAK_PROBE_TTL`.
+///
+/// The probe spawns a process and `detect_adapter_prefix` runs per adapter per
+/// resolution, so a short window keeps the cost off the launch path while a
+/// Flatpak installed mid-session still shows up (PP-234).
+fn flatpak_app_installed_cached(app_id: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    const FLATPAK_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock()
+        && let Some((at, installed)) = guard.get(app_id)
+        && now.duration_since(*at) < FLATPAK_PROBE_TTL
+    {
+        return *installed;
+    }
+    let installed = flatpak_app_installed(app_id);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(app_id.to_owned(), (now, installed));
+    }
+    installed
+}
+
 pub fn detect_adapter_prefix(adapter: &Adapter) -> Vec<String> {
     if IS_MACOS && adapter.native_exe_macos.as_deref() == Some("") {
         return Vec::new();
@@ -998,6 +1025,11 @@ pub fn detect_adapter_prefix(adapter: &Adapter) -> Vec<String> {
         && let Some(fp) = adapter.flatpak_app_id.as_deref()
         && !fp.is_empty()
         && which("flatpak").is_some()
+        // `which("flatpak")` only proves the tool is installed, not the app: a
+        // `flatpak run` prefix for an app that is not installed let
+        // `detect_adapter_for_platform` prefer it over a later working adapter
+        // (PP-234).
+        && flatpak_app_installed_cached(fp)
     {
         return vec!["flatpak".to_owned(), "run".to_owned(), fp.to_owned()];
     }

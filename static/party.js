@@ -46,6 +46,19 @@ function clampPlayers(value) {
   return Math.max(2, Math.min(8, Math.round(n)));
 }
 
+// FE-126: one stepper for the session length, shared by the keyboard and the
+// gamepad. `minutes` is always one of SESSION_LENGTHS, and an unknown value
+// (a deck saved before the list changed) starts from the first entry.
+function stepMinutes(delta) {
+  const at = SESSION_LENGTHS.indexOf(minutes);
+  const from = at < 0 ? 0 : at;
+  const next = SESSION_LENGTHS[Math.max(0, Math.min(SESSION_LENGTHS.length - 1, from + delta))];
+  if (next === minutes) return;
+  minutes = next;
+  selectedDeck = '';
+  renderSetup();
+}
+
 function resolveQueueGames() {
   const byId = new Map();
   for (const game of AppState.games || []) {
@@ -134,14 +147,7 @@ function partyKeydown(event) {
     }
   } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
     event.preventDefault();
-    if (isSetupView()) {
-      const at = SESSION_LENGTHS.indexOf(minutes);
-      const next = event.key === 'ArrowDown'
-        ? SESSION_LENGTHS[Math.min(SESSION_LENGTHS.length - 1, (at < 0 ? 0 : at) + 1)]
-        : SESSION_LENGTHS[Math.max(0, (at < 0 ? 0 : at) - 1)];
-      minutes = next;
-      renderSetup();
-    }
+    if (isSetupView()) stepMinutes(event.key === 'ArrowDown' ? 1 : -1);
   } else if (event.key.toLowerCase() === 'n' && !isSetupView()) {
     event.preventDefault();
     nextRound();
@@ -163,6 +169,12 @@ function partyGamepad(edge) {
   }
   if (!isSetupView() && (edge('up') || edge('down'))) {
     if (edge('up')) nextRound();
+    return;
+  }
+  if (isSetupView() && (edge('up') || edge('down'))) {
+    // FE-126: the keyboard could step the session length and a pad could not, so
+    // a controller-only setup was stuck on the default length.
+    stepMinutes(edge('down') ? 1 : -1);
     return;
   }
   if ((edge('left') || edge('right')) && isSetupView()) {
@@ -301,15 +313,23 @@ function renderSetup() {
     }
     renderSetup();
   };
-  $('partyQuery').oninput = event => {
-    query = event.target.value;
+  // FE-126: dropping the deck selection has to take the Delete button with it.
+  // Editing the filter or the length cleared `selectedDeck` (and the select) but
+  // left `#partyDeleteDeck` on screen, and pressing it called deleteDeck() with
+  // nothing selected, which returned without a word.
+  const clearDeckSelection = () => {
     selectedDeck = '';
     if ($('partyDeck')) $('partyDeck').value = '';
+    if ($('partyDeleteDeck')) $('partyDeleteDeck').hidden = true;
+  };
+  $('partyQuery').oninput = event => {
+    query = event.target.value;
+    clearDeckSelection();
   };
   $('partyDeckName').oninput = event => { deckNameDraft = event.target.value; };
   $('partyFewer').onclick = () => { selectedDeck = ''; players = clampPlayers(players - 1); renderSetup(); $('partyBuild')?.focus(); };
   $('partyMore').onclick = () => { selectedDeck = ''; players = clampPlayers(players + 1); renderSetup(); $('partyBuild')?.focus(); };
-  $('partyMinutes').onchange = event => { selectedDeck = ''; minutes = Number(event.target.value) || 0; };
+  $('partyMinutes').onchange = event => { minutes = Number(event.target.value) || 0; clearDeckSelection(); };
   $('partySaveDeck').onclick = () => saveDeck();
   $('partyDeleteDeck').onclick = () => deleteDeck();
   $('partyBuild').onclick = () => buildQueue();
@@ -380,6 +400,22 @@ function renderWheel() {
   }
   const wheel = $('partyWheel');
   wheel.style.background = wheelGradient();
+  renderWheelLabels();
+  wheel.style.transform = 'rotate(0deg)';
+  currentRotation = 0;
+  renderHub();
+  renderUpNext();
+  syncPrimary();
+  $('partyPrimary')?.focus();
+}
+
+// FE-126: the slice labels are the only part of the wheel that depends on the
+// locale. Rebuilding the whole wheel to retranslate them reset its rotation to
+// 0° and put "Spin" back on the primary button while `spun` still said the round
+// was settled.
+function renderWheelLabels() {
+  const wheel = $('partyWheel');
+  if (!wheel || !queueGames.length) return;
   const n = queueGames.length;
   const seg = 360 / n;
   const labelCount = Math.min(n, 12);
@@ -389,12 +425,6 @@ function renderWheel() {
     labels += `<span class="party-slice-label" style="transform: rotate(${angle.toFixed(2)}deg) translateY(-9.5rem)">${escapeHtml(queueGames[i].name)}</span>`;
   }
   wheel.innerHTML = labels;
-  wheel.style.transform = 'rotate(0deg)';
-  currentRotation = 0;
-  renderHub();
-  renderUpNext();
-  setPrimary(t('party.spin'));
-  $('partyPrimary')?.focus();
 }
 
 function renderHub() {
@@ -428,6 +458,19 @@ function setPrimary(label) {
   if (btn) btn.textContent = label;
 }
 
+// FE-126: the primary button's label is a projection of the wheel's state, not a
+// reset. Every render path used to write "Spin" unconditionally, which left a
+// settled round offering "Spin" while `spun` made the press launch the winner.
+function primaryLabel() {
+  if (spinning) return t('party.spinning');
+  if (spun) return t('party.launch');
+  return t('party.spin');
+}
+
+function syncPrimary() {
+  setPrimary(primaryLabel());
+}
+
 function renderWinner() {
   const el = $('partyWinner');
   const game = currentGame();
@@ -435,7 +478,7 @@ function renderWinner() {
   el.innerHTML = `<div class="hero-kicker">${escapeHtml(t('party.winner'))}</div><h3>${escapeHtml(game.name)}</h3>`;
   renderHub();
   renderUpNext();
-  setPrimary(t('party.launch'));
+  syncPrimary();
 }
 
 function spinWheel() {
@@ -444,7 +487,7 @@ function spinWheel() {
   // resolve (and clamp) the winner before the wheel commits to an angle.
   if (!currentGame()) return;
   spinning = true;
-  setPrimary(t('party.spinning'));
+  syncPrimary();
   const n = queueGames.length;
   const seg = 360 / n;
   // Pointer sits at the top; rotate so the winner segment center lands under it.
@@ -507,7 +550,9 @@ if (typeof document !== 'undefined') {
   document.addEventListener('localechange', () => {
     if (!partyOverlayOpen() || spinning) return;
     if (isSetupView()) renderSetup();
-    else { renderHub(); renderWheel(); renderUpNext(); }
+    // FE-126: a language switch only needs new strings; transcribing the wheel
+    // and re-deriving the button label keeps the round the user is looking at.
+    else { renderHub(); renderWheelLabels(); syncPrimary(); renderUpNext(); }
   });
 }
 

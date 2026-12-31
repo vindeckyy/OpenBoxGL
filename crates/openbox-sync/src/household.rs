@@ -1010,6 +1010,13 @@ pub fn stats_sharing_enabled(state: &Value) -> bool {
     };
     let mut candidates = vec![obj];
     if let Some(s) = obj.get("settings").and_then(Value::as_object) {
+        // An explicit per-device toggle in Settings wins over any stale legacy
+        // alias: OR-ing six aliases across three objects meant turning sharing
+        // *off* did nothing while `household.share_stats` was still true
+        // (PP-269).
+        if s.get("household_stats_sharing") == Some(&Value::Bool(false)) {
+            return false;
+        }
         candidates.push(s);
     }
     if let Some(h) = obj.get(HOUSEHOLD_STATE_KEY).and_then(Value::as_object) {
@@ -1508,6 +1515,13 @@ fn store_record(
         }
         return Ok(checked);
     }
+    // Enforce the cap *before* inserting: writing record #10,001 left a bucket
+    // that every later read/write rejects as invalid, bricking household state.
+    if records.len() >= MAX_RECORDS {
+        return Err(SyncError::Validation(
+            "Too many household records.".to_owned(),
+        ));
+    }
     records.insert(eid.clone(), checked.clone());
     let mut rec_obj = Map::new();
     for (k, v) in &records {
@@ -1702,8 +1716,12 @@ pub fn record_member(
     avatar_color: &str,
     stats_shared: bool,
 ) -> Result<Value, SyncError> {
+    // Same cleaning `record_local` uses for the sync key: a padded " alice "
+    // produced the key `member:alice` while the payload kept the padding, so the
+    // leaderboard could not match a share to the profile (PP-268).
+    let cleaned_id = clean_id(Some(&Value::String(member_id.to_owned())), "member_id")?;
     let payload = json!({
-        "member_id": member_id,
+        "member_id": cleaned_id,
         "display_name": display_name,
         "avatar_color": if avatar_color.is_empty() { "blue" } else { avatar_color },
         "stats_shared": stats_shared,
@@ -2410,12 +2428,20 @@ pub fn challenge_progress(
         .get("deadline")
         .and_then(Value::as_str)
         .is_some_and(|dl| Timestamp::now() >= timestamp_key(dl) && !completed);
-    let status = if completed {
+    let stored_status = ch_p.get("status").and_then(Value::as_str).unwrap_or("open");
+    // An explicitly cancelled/closed challenge keeps its status: a past deadline
+    // or a completed result must not rewrite the user's own decision (PP-270).
+    let status = if matches!(
+        stored_status.to_lowercase().as_str(),
+        "cancelled" | "canceled" | "closed"
+    ) {
+        stored_status
+    } else if completed {
         "complete"
     } else if expired {
         "expired"
     } else {
-        ch_p.get("status").and_then(Value::as_str).unwrap_or("open")
+        stored_status
     };
     let ratio = if target > 0 {
         ((current as f64) / (target as f64)).min(1.0)
@@ -2488,17 +2514,32 @@ pub fn compute_leaderboard(
             if p_period != *want {
                 continue;
             }
-            if want != "all_time"
-                && let Some(ws) = p.get("window_start").and_then(Value::as_str)
-            {
-                let actual_start = parse_dt_opt(ws);
-                if actual_start != expected_start {
-                    continue;
-                }
-                if let Some(we) = p.get("window_end").and_then(Value::as_str)
-                    && parse_dt_opt(we).is_none_or(|e| actual_start.is_none_or(|s| e <= s))
-                {
-                    continue;
+            if want != "all_time" {
+                match p.get("window_start").and_then(Value::as_str) {
+                    Some(ws) => {
+                        let actual_start = parse_dt_opt(ws);
+                        if actual_start != expected_start {
+                            continue;
+                        }
+                        if let Some(we) = p.get("window_end").and_then(Value::as_str)
+                            && parse_dt_opt(we).is_none_or(|e| actual_start.is_none_or(|s| e <= s))
+                        {
+                            continue;
+                        }
+                    }
+                    None => {
+                        // A share without explicit bounds may come from an older
+                        // client, but accepting it unconditionally leaked stale
+                        // history into every bounded period forever; accept it
+                        // only while its creation still falls inside the period.
+                        let created = parse_dt_opt(
+                            item.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                        );
+                        if !created.is_some_and(|c| expected_start.is_some_and(|start| c >= start))
+                        {
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -2646,6 +2687,161 @@ mod stats_and_challenge_tests {
             record["payload"]["window_end"],
             json!("2027-01-01T00:00:00Z")
         );
+    }
+
+    fn share_record(
+        share_id: &str,
+        member_id: &str,
+        period: &str,
+        stats: Value,
+        sequence: i64,
+        created_at: &str,
+        window: Option<(&str, &str)>,
+    ) -> Value {
+        let mut payload = json!({
+            "share_id": share_id,
+            "member_id": member_id,
+            "period": period,
+            "stats": stats,
+        });
+        if let Some((start, end)) = window {
+            payload["window_start"] = json!(start);
+            payload["window_end"] = json!(end);
+        }
+        make_record(
+            "share",
+            "local",
+            sequence,
+            &format!("share:{share_id}"),
+            Some(&payload),
+            &[],
+            false,
+            Some(created_at),
+        )
+        .expect("share record")
+    }
+
+    fn sharer(member_id: &str, created_at: &str) -> Value {
+        make_record(
+            "member",
+            "local",
+            1,
+            &format!("member:{member_id}"),
+            Some(&json!({
+                "member_id": member_id,
+                "display_name": member_id,
+                "avatar_color": "blue",
+                "stats_shared": true,
+            })),
+            &[],
+            false,
+            Some(created_at),
+        )
+        .expect("member record")
+    }
+
+    // RC-41: an unbounded share (older client, or a `stats_override` record) was
+    // accepted by every bounded period forever, leaking stale history into the
+    // current leaderboard. Its `created_at` now has to fall inside the period.
+    #[test]
+    fn a_stale_unbounded_share_is_not_counted_in_a_later_period() {
+        let mut state = json!({"settings": {"household_stats_sharing": true}});
+        let member = sharer("m1", "1999-01-01T00:00:00Z");
+        // A future `created_at` is always inside the current period, so this
+        // share stands in for "created during the period under test".
+        let fresh = share_record(
+            "m1:daily:fresh",
+            "m1",
+            "daily",
+            json!({"completions": 2}),
+            2,
+            "2999-01-01T00:00:00Z",
+            None,
+        );
+        let stale = share_record(
+            "m1:daily:stale",
+            "m1",
+            "daily",
+            json!({"completions": 99}),
+            3,
+            "1999-01-01T00:00:00Z",
+            None,
+        );
+        merge_records(&mut state, &[member, fresh, stale]).expect("merge records");
+
+        let board = compute_leaderboard(&state, Some("daily"), 10).expect("leaderboard");
+        assert_eq!(
+            board["entries"][0]["completions"],
+            json!(2),
+            "a stale unbounded share leaked into the current day: {board}"
+        );
+
+        // Without a period filter every share still counts, stale or not.
+        let all_of_it = compute_leaderboard(&state, None, 10).expect("leaderboard");
+        assert_eq!(all_of_it["entries"][0]["completions"], json!(101));
+    }
+
+    #[test]
+    fn an_explicitly_bounded_share_is_judged_by_its_window() {
+        let mut state = json!({"settings": {"household_stats_sharing": true}});
+        let member = sharer("m1", "1999-01-01T00:00:00Z");
+        // A bounded share whose window starts long ago is stale regardless of
+        // how recent its `created_at` looks.
+        let stale_window = share_record(
+            "m1:daily:old-window",
+            "m1",
+            "daily",
+            json!({"completions": 99}),
+            2,
+            "2999-01-01T00:00:00Z",
+            Some(("1999-01-01T00:00:00Z", "1999-01-02T00:00:00Z")),
+        );
+        merge_records(&mut state, &[member, stale_window]).expect("merge records");
+        let board = compute_leaderboard(&state, Some("daily"), 10).expect("leaderboard");
+        assert_eq!(board["entries"], json!([]), "board={board}");
+    }
+
+    // RC-41: writing record #10,001 made the bucket invalid, so every later
+    // household read/write failed and the state was permanently bricked.
+    #[test]
+    fn store_record_refuses_to_exceed_the_record_cap() {
+        let mut records: HashMap<String, Value> = HashMap::new();
+        for index in 0..MAX_RECORDS {
+            records.insert(
+                format!("e{index}"),
+                json!({"event_id": format!("e{index}"), "sync_key": format!("share:s{index}"), "parents": []}),
+            );
+        }
+        let record = sharer("m1", "2026-01-01T00:00:00Z");
+        let mut state = json!({});
+        let err = store_record(&mut state, Map::new(), records, record, true)
+            .expect_err("the cap must be enforced");
+        assert!(
+            matches!(err, SyncError::Validation(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            state.get(HOUSEHOLD_STATE_KEY).is_none(),
+            "state must not be mutated when the cap is hit"
+        );
+    }
+
+    #[test]
+    fn re_storing_a_known_record_at_the_cap_still_succeeds() {
+        let record = sharer("m1", "2026-01-01T00:00:00Z");
+        let eid = record["event_id"].as_str().expect("event id").to_owned();
+        let mut records: HashMap<String, Value> = HashMap::new();
+        records.insert(eid, record.clone());
+        for index in 0..MAX_RECORDS - 1 {
+            records.insert(
+                format!("e{index}"),
+                json!({"event_id": format!("e{index}"), "sync_key": format!("share:s{index}"), "parents": []}),
+            );
+        }
+        let mut state = json!({});
+        let stored = store_record(&mut state, Map::new(), records, record, true)
+            .expect("an idempotent re-append must not fail at the cap");
+        assert_eq!(stored["kind"], json!("member"));
     }
 
     // ── PP-202: revoking published stats must work after opting out ────────
@@ -2844,5 +3040,60 @@ mod dag_depth_tests {
             record("head", json!(["left", "right", "gone"])),
         );
         check_record_dag(&values).expect("an acyclic graph must be accepted");
+    }
+}
+
+#[cfg(test)]
+mod pp268_270_tests {
+    use super::*;
+
+    /// An explicit opt-out in Settings beat a stale legacy alias (PP-269).
+    #[test]
+    fn an_explicit_stats_opt_out_wins_over_a_legacy_alias() {
+        let state = json!({
+            "settings": {"household_stats_sharing": false},
+            "household": {"share_stats": true},
+        });
+        assert!(!stats_sharing_enabled(&state));
+        // No explicit toggle: the legacy alias still opts in.
+        let legacy = json!({"household": {"share_stats": true}});
+        assert!(stats_sharing_enabled(&legacy));
+        assert!(!stats_sharing_enabled(&json!({})));
+        let board = compute_leaderboard(&json!({}), None, 50).expect("board");
+        assert_eq!(board["available"], json!(false));
+        assert_eq!(board["reason"], json!("stats_sharing_disabled"));
+    }
+
+    /// A padded member id was stored verbatim while the sync key was trimmed, so
+    /// the leaderboard could not match the share to the profile (PP-268).
+    #[test]
+    fn record_member_stores_a_trimmed_member_id() {
+        let mut state = json!({"settings": {}});
+        let record =
+            record_member(&mut state, "  alice  ", "Alice", "blue", false).expect("record");
+        assert_eq!(record["payload"]["member_id"], json!("alice"));
+        assert_eq!(record["sync_key"], json!("member:alice"));
+    }
+
+    /// A cancelled challenge past its deadline reported `expired` (PP-270).
+    #[test]
+    fn a_cancelled_challenge_keeps_its_status() {
+        let challenge = json!({
+            "challenge_id": "c1", "title": "Beat Chrono Trigger", "metric": "completions",
+            "target": 1, "created_by": "a", "status": "cancelled",
+            "deadline": "2000-01-01T00:00:00+00:00",
+        });
+        let progress = challenge_progress(&challenge, &[], None).expect("progress");
+        assert_eq!(progress["status"], json!("cancelled"));
+        assert_eq!(progress["title"], json!("Beat Chrono Trigger"));
+
+        let closed = json!({
+            "challenge_id": "c2", "title": "Closed", "metric": "completions",
+            "target": 1, "created_by": "a", "status": "closed",
+        });
+        assert_eq!(
+            challenge_progress(&closed, &[], None).expect("progress")["status"],
+            json!("closed")
+        );
     }
 }

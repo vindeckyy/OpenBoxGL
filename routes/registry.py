@@ -156,6 +156,7 @@ def _ensure_handlers_loaded() -> None:
         "handlers.jobs",
         "handlers.setup",
         "handlers.data",
+        "handlers.discovery",
         "handlers.wine",
         "handlers.faugus",
         "handlers.native",

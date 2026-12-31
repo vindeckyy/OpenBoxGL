@@ -259,7 +259,21 @@ pub fn which(binary: &str) -> Option<PathBuf> {
     }
     let as_path = Path::new(trimmed);
     if as_path.components().count() > 1 {
-        return is_executable(as_path).then(|| as_path.to_path_buf());
+        if is_executable(as_path) {
+            return Some(as_path.to_path_buf());
+        }
+        // Windows `shutil.which` probes `PATHEXT` for an explicit path too, so
+        // `which(r"C:\Tools\7z")` finds `7z.exe` instead of failing.
+        #[cfg(windows)]
+        {
+            for ext in WINDOWS_EXECUTABLE_SUFFIXES {
+                let with_ext = PathBuf::from(format!("{trimmed}{ext}"));
+                if is_executable(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+        return None;
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -426,6 +440,31 @@ pub fn open_path(target: &str) -> io::Result<()> {
     }
 }
 
+/// Render `path` for `explorer /select,<path>`.
+///
+/// `explorer` parses that single argument itself: it does not understand `/`
+/// separators, and a comma in the path makes it treat the remainder as a second
+/// selection, so such paths report `None` and the caller falls back to opening
+/// the containing folder.
+fn windows_select_argument(path: &Path) -> Option<String> {
+    let native = path.to_string_lossy().replace('/', "\\");
+    (!native.contains(',')).then_some(native)
+}
+
+/// Argument for macOS `/usr/bin/open -R <path>`.
+///
+/// `open` would read a leading `-` as a flag, so pass the resolved absolute path
+/// whenever one is available and fall back to a `./` prefix.
+fn macos_reveal_argument(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().into_owned();
+    if text.starts_with('-') {
+        format!("./{text}")
+    } else {
+        text
+    }
+}
+
 pub fn reveal_path(target: &Path) -> io::Result<()> {
     let path = expand_user(target);
     if external_open_disabled() {
@@ -436,16 +475,24 @@ pub fn reveal_path(target: &Path) -> io::Result<()> {
     }
     if IS_WINDOWS {
         if path.is_file() {
-            let mut cmd = Command::new("explorer");
-            cmd.arg(format!("/select,{}", path.to_string_lossy()));
-            return spawn_detached(cmd);
+            match windows_select_argument(&path) {
+                Some(native) => {
+                    let mut cmd = Command::new("explorer");
+                    cmd.arg(format!("/select,{native}"));
+                    return spawn_detached(cmd);
+                }
+                None => {
+                    let dir = path.parent().unwrap_or(path.as_path());
+                    return open_path(&dir.to_string_lossy());
+                }
+            }
         } else {
             return open_path(&path.to_string_lossy());
         }
     }
     if IS_MACOS && path.exists() {
         let mut cmd = Command::new("/usr/bin/open");
-        cmd.args(["-R", &path.to_string_lossy()]);
+        cmd.args(["-R", &macos_reveal_argument(&path)]);
         return spawn_detached(cmd);
     }
     let dir = if path.is_dir() {
@@ -647,4 +694,74 @@ pub fn flatpak_app_installed(app_id: &str) -> bool {
         64 * 1024,
     )
     .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique scratch directory under the system temp dir (the crate has no
+    /// `tempfile` dependency).
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openbox-shell-test-{}-{tag}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn windows_select_argument_normalizes_separators_and_rejects_commas() {
+        assert_eq!(
+            windows_select_argument(Path::new(r"C:\Games\Quake\save.sav")),
+            Some(r"C:\Games\Quake\save.sav".to_owned())
+        );
+        // Forward slashes are normalized for `explorer /select,`.
+        assert_eq!(
+            windows_select_argument(Path::new("C:/Games/Quake/save.sav")),
+            Some(r"C:\Games\Quake\save.sav".to_owned())
+        );
+        // A comma splits explorer's argument, so the caller must fall back.
+        assert_eq!(
+            windows_select_argument(Path::new(r"C:\Games\Quake, GOTY\save.sav")),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_reveal_argument_never_returns_a_flag_like_path() {
+        let dir = scratch_dir("reveal");
+        let file = dir.join("save.sav");
+        std::fs::write(&file, b"SAVE").expect("write");
+        // A resolvable path is passed as its canonical absolute form.
+        let arg = macos_reveal_argument(&file);
+        assert!(arg.starts_with('/'), "arg={arg}");
+        assert!(arg.ends_with("save.sav"), "arg={arg}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A missing relative path that starts with `-` keeps the `./` guard.
+        let arg = macos_reveal_argument(Path::new("-dash-start.sav"));
+        assert!(!arg.starts_with('-'), "arg={arg}");
+    }
+
+    #[test]
+    fn which_resolves_multi_component_paths_without_probing_path_var() {
+        let dir = scratch_dir("which");
+        let tool = dir.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let found = which(&tool.to_string_lossy()).expect("explicit path resolves");
+        assert_eq!(found, tool);
+        // A missing path stays unresolved rather than guessing.
+        let missing = dir.join("nope");
+        assert!(which(&missing.to_string_lossy()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

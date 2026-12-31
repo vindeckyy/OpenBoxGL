@@ -59,12 +59,38 @@ def _game_history_seconds(game_id: int, history: list[dict]) -> list[float]:
     return out
 
 
+def _naive_utc(value: datetime, other: datetime) -> datetime:
+    """Pair a stored naive timestamp with ``now`` without losing the difference.
+
+    Library timestamps are stored naive; a caller may pass an aware ``now``.
+    Subtracting those raises ``TypeError``, which the picker silently swallowed
+    and then discarded the timestamp entirely (PP-258).
+    """
+    if (value.tzinfo is None) == (other.tzinfo is None):
+        return value
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _days_since(value: datetime, now: datetime) -> int:
+    """Whole days between ``now`` and a stored timestamp, never negative."""
+    return max(0, (now - _naive_utc(value, now)).days)
+
+
+def _id_sort_key(value: Any) -> tuple:
+    """Total order over possibly-missing game ids (never raises on a tie)."""
+    if value is None:
+        return (1, "")
+    return (0, str(value))
+
+
 def _days_since_last_play(game: dict, history: list[dict], now: datetime) -> int | None:
     last = game.get("last_played")
     if last:
         try:
             dt = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-            return max(0, (now - dt).days)
+            return _days_since(dt, now)
         except (TypeError, ValueError):
             pass
     # Fallback to most recent history entry for this game.
@@ -75,13 +101,16 @@ def _days_since_last_play(game: dict, history: list[dict], now: datetime) -> int
             if started:
                 try:
                     dt = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
-                    if recent is None or dt > recent:
+                    if recent is None or _naive_utc(dt, now) > _naive_utc(recent, now):
                         recent = dt
                 except (TypeError, ValueError):
                     pass
     if recent is None:
         return None
-    return max(0, (now - recent).days)
+    try:
+        return _days_since(recent, now)
+    except TypeError:
+        return None
 
 
 def _path_usable(game: dict[str, Any]) -> bool:
@@ -535,7 +564,11 @@ def pick_games(
 
     # Only the top twelve can be selected.  Keep the deterministic ordering
     # while avoiding a full O(N log N) sort for very large libraries.
-    top = heapq.nsmallest(12, eligible, key=lambda x: (-x["score"], x["game"].get("id", 0)))
+    # `id: null` compared against `id: 1` raised TypeError and killed the whole
+    # pick; order by the id's text form, stringifying both sides (PP-258).
+    top = heapq.nsmallest(
+        12, eligible, key=lambda x: (-x["score"], _id_sort_key(x["game"].get("id")))
+    )
 
     # Weighted random selection: higher-scored games are more likely to be picked.
     picks = []
@@ -574,14 +607,21 @@ def pick_games(
         # F4b: a highly-rated unplayed backlog title gets the transparent
         # composite reason ("5★, unplayed, ~12h to beat").
         if item["user_rating"] >= 4 and item["unplayed_progress"]:
-            ttb = game.get("time_to_beat_hours") or round(_estimated_minutes_for_unplayed(game) / 60)
+            # `round(0.5)` is 0 (banker's rounding) and `round(1.5)` is 2, so a
+            # 30-minute puzzle/card/board game advertised "~0h to beat" (PP-258).
+            estimate = _estimated_minutes_for_unplayed(game) or 0
+            ttb = game.get("time_to_beat_hours") or max(1, round(estimate / 60))
             reason_key = "picker.reason.rated_backlog"
             reason_params = {"name": g_name, "stars": item["user_rating"], "ttb": ttb}
         elif play_count == 0:
             reason_key = "picker.reason.never_played"
-        elif game.get("favorite") and (days is None or days > 14):
+        elif game.get("favorite") and days is None:
+            # No stored play timestamp: "0 days ago" claimed a session that was
+            # never recorded (PP-258).
+            reason_key = "picker.reason.favorite_no_date"
+        elif game.get("favorite") and days > 14:
             reason_key = "picker.reason.favorite"
-            reason_params["days"] = days or 0
+            reason_params["days"] = days
         elif days is not None and days > 30:
             reason_key = "picker.reason.long_time"
             reason_params["days"] = days

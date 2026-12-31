@@ -19,7 +19,43 @@ ROOT = Path(__file__).resolve().parent.parent
 # 1.15 (ADR 0060): the What's New title hardcoded the version in every
 # locale and kept advertising 1.11 through two releases because this script did
 # not read the locale files. The string is now a template; these guard it.
-LOCALE_HARDCODED_VERSION_RE = re.compile(r"OpenBox\s+1\.\d+")
+# The pattern matches any hardcoded release number, not only 1.x: a translated
+# "OpenBox 3.2" used to sail past the old 1\.\d+ guard.
+LOCALE_HARDCODED_VERSION_RE = re.compile(r"OpenBox\s+(\d+\.\d+)")
+# Release numbers a locale may name on purpose: migration prose that describes
+# what an *older* OpenBox did ("OpenBox 2.1 serves /api/v2 only", "OpenBox 3.0
+# ... OpenBox 2.1"). These are history, not a claim about the shipped version,
+# so they are enumerated here instead of being rewritten into templates. Any
+# other hardcoded number, including the current release, fails the gate.
+LOCALE_HISTORICAL_VERSIONS = frozenset({"2.1", "3.0"})
+
+# 3.2.1 (IN-37): the macOS and Windows hosts each carried their own
+# NATIVE_HOST_VERSION literal, which sat at 1.13.1 while the app shipped 3.2.x
+# and printed that stale number into openbox-native.log. The literal is the
+# compile-time value a hand build reports, so it has to track the one declared
+# version like every other surface below.
+NATIVE_HOSTS = ("native/native_host_mac.m", "native/native_host_win.c")
+NATIVE_HOST_VERSION_RE = re.compile(
+    r'^#define NATIVE_HOST_VERSION\s+"([^"]*)"', re.MULTILINE
+)
+
+
+def hardcoded_locale_versions(content: str) -> list[str]:
+    """Release numbers a locale hardcodes that are not historical prose."""
+    return sorted({
+        match.group(1)
+        for match in LOCALE_HARDCODED_VERSION_RE.finditer(content)
+        if match.group(1) not in LOCALE_HISTORICAL_VERSIONS
+    })
+
+
+def native_host_version(name: str) -> str | None:
+    """The NATIVE_HOST_VERSION literal in one native host, or None."""
+    path = ROOT / name
+    if not path.is_file():
+        return None
+    found = NATIVE_HOST_VERSION_RE.search(path.read_text(encoding="utf-8"))
+    return found.group(1) if found else None
 
 
 def _doc_path(name: str) -> Path:
@@ -152,13 +188,23 @@ def main() -> int:
     # the client substitutes the live version; this guard stops it regressing.
     locales_dir = ROOT / "locales"
     for locale_path in sorted(locales_dir.glob("*.json")) if locales_dir.is_dir() else []:
-        content = locale_path.read_text(encoding="utf-8")
-        if LOCALE_HARDCODED_VERSION_RE.search(content):
+        hardcoded = hardcoded_locale_versions(locale_path.read_text(encoding="utf-8"))
+        if hardcoded:
             print(
-                f"{locale_path.name}: contains a hardcoded OpenBox 1.x version string; "
+                f"{locale_path.name}: contains a hardcoded OpenBox "
+                f"{', '.join(hardcoded)} version string; "
                 f"read the live version from the server payload instead"
             )
             failures.append(f"{locale_path.name} hardcoded version")
+
+    for name in NATIVE_HOSTS:
+        declared = native_host_version(name)
+        if declared is None:
+            print(f"{name}: no NATIVE_HOST_VERSION literal to verify")
+            failures.append(f"{name} NATIVE_HOST_VERSION")
+        elif declared != version:
+            print(f"{name}: NATIVE_HOST_VERSION is {declared}, expected {version}")
+            failures.append(f"{name} NATIVE_HOST_VERSION")
 
     # 2.0 (plan 16.3): the generated documents carry the version as well. They
     # are derived from the declared version, so a stale file means the release

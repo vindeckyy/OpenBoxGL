@@ -70,6 +70,20 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(_parse_env_line("PASSWORD=it's #note"), ("PASSWORD", "it's"))
         self.assertEqual(_parse_env_line("KEY=''"), ("KEY", ""))
 
+    def test_parse_env_line_honours_escaped_quotes_in_double_quoted_values(self):
+        from env_config import _parse_env_line
+        # The escaped quote must not terminate the value (it used to yield "foo\").
+        self.assertEqual(_parse_env_line('PASSWORD="foo\\"bar"'), ("PASSWORD", 'foo"bar'))
+        self.assertEqual(_parse_env_line('KEY="a\\"b" # note'), ("KEY", 'a"b'))
+        self.assertEqual(_parse_env_line('KEY="say \\"hi\\" twice"'), ("KEY", 'say "hi" twice'))
+        # A Windows path keeps its single backslashes, and ``\\`` collapses to one.
+        self.assertEqual(_parse_env_line('KEY="C:\\Users\\me"'), ("KEY", "C:\\Users\\me"))
+        self.assertEqual(_parse_env_line('KEY="C:\\\\temp"'), ("KEY", "C:\\temp"))
+        # Single-quoted values stay literal.
+        self.assertEqual(_parse_env_line("KEY='a\\\"b'"), ("KEY", 'a\\"b'))
+        # An unterminated quoted value falls back to the unquoted rules.
+        self.assertEqual(_parse_env_line('KEY="unterminated'), ("KEY", "unterminated"))
+
     def test_parse_env_line_accepts_export_prefix(self):
         from env_config import _parse_env_line
         self.assertEqual(_parse_env_line("export GITHUB_TOKEN=abc"), ("GITHUB_TOKEN", "abc"))
@@ -122,6 +136,47 @@ class EnvConfigTests(unittest.TestCase):
             env.chmod(0o600)
             with mock.patch("env_config.Path.cwd", return_value=current):
                 self.assertNotIn(env, discover_env_files())
+
+    def test_ensure_env_loaded_still_reads_data_dir_after_a_bare_bootstrap(self):
+        import env_config
+
+        with tempfile.TemporaryDirectory() as folder:
+            data_dir = Path(folder) / "data"
+            data_dir.mkdir()
+            env = data_dir / ".env"
+            env.write_text("SCREENSCRAPER_DEV_ID=data-dir-dev\n", encoding="utf-8")
+            env.chmod(0o600)
+            previous = os.environ.pop("SCREENSCRAPER_DEV_ID", None)
+            try:
+                # A credential lookup that runs before the data directory is
+                # known must not latch the bootstrap and hide ``<data_dir>/.env``.
+                env_config._env_bootstrapped = False
+                env_config._env_loaded_files.discard(str(env))
+                env_config.ensure_env_loaded()
+                self.assertTrue(env_config._env_bootstrapped)
+                self.assertNotIn(str(env), env_config._env_loaded_files)
+                env_config.ensure_env_loaded(data_dir)
+                self.assertIn(str(env), env_config._env_loaded_files)
+                self.assertEqual(os.environ.get("SCREENSCRAPER_DEV_ID"), "data-dir-dev")
+            finally:
+                os.environ.pop("SCREENSCRAPER_DEV_ID", None)
+                if previous is not None:
+                    os.environ["SCREENSCRAPER_DEV_ID"] = previous
+                env_config._env_loaded_files.discard(str(env))
+
+    def test_bootstrap_env_reads_each_file_once(self):
+        import env_config
+
+        with tempfile.TemporaryDirectory() as folder:
+            env = Path(folder) / ".env"
+            env.write_text("STRIPE_SECRET_KEY=once\n", encoding="utf-8")
+            env.chmod(0o600)
+            env_config._env_loaded_files.discard(str(env))
+            with mock.patch("env_config.discover_env_files", return_value=[env]):
+                env_config.bootstrap_env(None)
+                with mock.patch("env_config.load_dotenv") as loader:
+                    env_config.bootstrap_env(None)
+                    loader.assert_not_called()
 
     def test_load_dotenv_loads_screenscraper_credentials(self):
         with tempfile.TemporaryDirectory() as folder:

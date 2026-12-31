@@ -97,21 +97,31 @@ def _is_file(path: Path) -> bool:
         return False
 
 
+def _exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def scan_missing_paths(
     state: dict[str, Any],
     *,
     include_media: bool = True,
     limit: int = MAX_SCAN_ITEMS,
     is_file=None,
+    exists=None,
     game_ids=None,
 ) -> dict[str, Any]:
     """Return bounded missing-path rows for games and (optionally) media.
 
-    ``is_file`` is injectable so tests and callers can avoid repeated stat
-    calls on the same path across request cycles. ``game_ids`` limits the scan
-    to those games (the Launch Check's "Find moved files"); None means all.
+    ``is_file``/``exists`` are injectable so tests and callers can avoid
+    repeated stat calls on the same path across request cycles. ``game_ids``
+    limits the scan to those games (the Launch Check's "Find moved files"); None
+    means all.
     """
     checker = is_file or _is_file
+    exists_checker = exists or _exists
     items: list[dict[str, Any]] = []
     truncated = False
     games = state.get("games") if isinstance(state, dict) else None
@@ -130,7 +140,12 @@ def scan_missing_paths(
             raw = str(game.get(field) or "").strip()
             if not raw:
                 continue
-            if checker(Path(raw).expanduser()):
+            expanded = Path(raw).expanduser()
+            # A directory-valued ``path`` is a valid game record (macOS ``.app``
+            # bundles, PS3/Wii U/Switch folder dumps); only media fields must
+            # name an actual file.
+            present = exists_checker(expanded) if field == "path" else checker(expanded)
+            if present:
                 continue
             if len(items) >= limit:
                 truncated = True
@@ -189,15 +204,21 @@ def scan_candidates(
     return candidates
 
 
-def _match_keys(item: dict[str, Any]) -> list[str]:
-    """Return the basenames the missing item may match, most specific first."""
+def _match_keys(item: dict[str, Any]) -> tuple[str, str | None]:
+    """Return the basename a missing item must match, plus its weaker stem.
+
+    The stem is only used for game records and only when no candidate carries
+    the exact basename.
+    """
     missing = Path(str(item.get("path") or "")).name.casefold()
-    keys = [missing] if missing else []
-    if item.get("kind") == KIND_GAME and missing:
-        stem = Path(missing).stem
-        if stem and stem != missing:
-            keys.append(stem)
-    return keys
+    if not missing:
+        return "", None
+    if item.get("kind") != KIND_GAME:
+        return missing, None
+    stem = Path(missing).stem
+    if stem and stem != missing:
+        return missing, stem
+    return missing, None
 
 
 def plan_repair(
@@ -208,15 +229,19 @@ def plan_repair(
 ) -> dict[str, Any]:
     """Match missing basenames to folder candidates without guessing ties."""
     allowed = set(fields) if fields else None
+    # Exact basenames and stems are indexed separately: folding both into one
+    # map turned an unambiguous ``game.sfc`` into "ambiguous" as soon as the
+    # folder also held ``game.srm`` (same stem, different file).
     by_name: dict[str, list[dict[str, Any]]] = {}
+    by_stem: dict[str, list[dict[str, Any]]] = {}
     for candidate in candidates:
         if not isinstance(candidate, dict) or not candidate.get("name"):
             continue
         name = str(candidate["name"]).casefold()
         by_name.setdefault(name, []).append(candidate)
-        stem = Path(name).stem
-        if stem and stem != name:
-            by_name.setdefault(stem, []).append(candidate)
+        stem = Path(name).stem.casefold()
+        if stem:
+            by_stem.setdefault(stem, []).append(candidate)
 
     matches: list[dict[str, Any]] = []
     ambiguous: list[dict[str, Any]] = []
@@ -237,12 +262,20 @@ def plan_repair(
         }
         choices: list[dict[str, Any]] = []
         seen_paths = set()
-        for key in _match_keys(item):
-            for candidate in by_name.get(key, []):
-                if candidate["path"] in seen_paths:
-                    continue
-                seen_paths.add(candidate["path"])
-                choices.append(candidate)
+        missing_name, missing_stem = _match_keys(item)
+        # Exact filename matches win; only fall back to stem matches when no
+        # candidate carries the missing name.
+        if missing_name and missing_name in by_name:
+            pool = by_name[missing_name]
+        elif missing_stem:
+            pool = by_stem.get(missing_stem, [])
+        else:
+            pool = []
+        for candidate in pool:
+            if candidate["path"] in seen_paths:
+                continue
+            seen_paths.add(candidate["path"])
+            choices.append(candidate)
         choices.sort(key=lambda candidate: (len(str(candidate.get("relative") or "")), str(candidate.get("relative") or "")))
         if not choices:
             unmatched.append(row)
@@ -340,9 +373,12 @@ def apply_repair(
         if not checker(target):
             skipped.append({"reason": "missing_target", "id": index, "field": field, "path": str(target)})
             continue
-        current = str(game.get(field) or "")
-        from_value = str(row.get("from") or "")
-        if current and current != from_value:
+        current = str(game.get(field) or "").strip()
+        from_value = str(row.get("from") or "").strip()
+        # Compare stripped values and only when the preview named one: a padded
+        # `" /old/a.rom "` never matched its own preview row, and a field the user
+        # cleared to "" skipped the check entirely and was overwritten (PP-236).
+        if from_value and current != from_value:
             skipped.append({"reason": "changed_since_preview", "id": index, "field": field})
             continue
         if field in MEDIA_FIELDS and approve_media is not None:

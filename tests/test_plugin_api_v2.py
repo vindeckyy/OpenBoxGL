@@ -79,6 +79,13 @@ class ManifestV2Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "or newer"):
             self.read(v2_manifest(min_openbox="99.0.0"))
 
+    def test_a_min_openbox_release_candidate_is_not_newer_than_the_release(self):
+        """PC-115: "3.2-rc1" parsed as (3, 2, 1) and outranked the 3.2.0 release."""
+        from updates import VERSION
+
+        release_candidate = f"{VERSION}-rc1"
+        self.assertEqual(self.read(v2_manifest(min_openbox=release_candidate))["min_openbox"], release_candidate)
+
     def test_a_min_openbox_that_is_not_a_version_is_refused(self):
         with self.assertRaisesRegex(ValueError, "version number"):
             self.read(v2_manifest(min_openbox="soon"))

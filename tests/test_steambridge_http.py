@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -253,6 +254,68 @@ class SteamBridgeGridArtTests(unittest.TestCase):
 
         result, _ = self._apply(self.shortcuts, shortcut_side_effect=SteamBridgeError("no appid"))
         self.assertEqual(result["grid_art"], {"applied": 0, "skipped": 1})
+
+
+
+class SteamRootTests(unittest.TestCase):
+    """RH-195: a symlinked `~/.steam/steam` must not duplicate Steam roots."""
+
+    def _home(self, tempdir):
+        home = Path(tempdir)
+        real = home / ".local/share/Steam"
+        (real / "userdata/123/config").mkdir(parents=True)
+        (home / ".steam").mkdir(parents=True)
+        os.symlink(real, home / ".steam/steam")
+        return home, real
+
+    def test_steam_roots_are_deduplicated_by_real_path(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            home, real = self._home(tempdir)
+            with mock.patch.object(Path, "home", return_value=home):
+                roots = steambridge._steam_roots()
+            # The symlink and its target are the same install, so the account's
+            # shortcuts.vdf is listed once instead of twice.
+            self.assertEqual(roots[0], real)
+            self.assertNotIn(home / ".steam/steam", roots)
+            self.assertEqual(len(roots), 2)
+            with mock.patch.object(Path, "home", return_value=home):
+                self.assertEqual(
+                    steambridge._candidate_paths(),
+                    [real / "userdata/123/config/shortcuts.vdf"],
+                )
+                self.assertEqual(
+                    steambridge._grid_dirs(),
+                    [real / "userdata/123/config/grid"],
+                )
+
+    def test_an_unresolvable_root_keeps_its_own_spelling(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            home = Path(tempdir)
+            real = home / ".local/share/Steam"
+            real.mkdir(parents=True)
+            real_resolve = Path.resolve
+
+            def flaky_resolve(path, *args, **kwargs):
+                if path == real:
+                    raise OSError("unresolvable")
+                return real_resolve(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "home", return_value=home), mock.patch.object(
+                Path, "resolve", flaky_resolve
+            ):
+                roots = steambridge._steam_roots()
+            self.assertIn(real, roots)
+
+    def test_a_missing_steam_install_still_yields_a_fallback_root(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            home = Path(tempdir)
+            with mock.patch.object(Path, "home", return_value=home):
+                roots = steambridge._steam_roots()
+                self.assertTrue(roots)
+                self.assertEqual(
+                    steambridge._path({}),
+                    roots[0] / "userdata/0/config/shortcuts.vdf",
+                )
 
 
 if __name__ == "__main__":

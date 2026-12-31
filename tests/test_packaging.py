@@ -633,6 +633,71 @@ def test_build_appimage_validation():
     assert "gen_sbom.py" in build_script
     print("  Build AppImage validation: ok")
 
+
+def test_macos_sbom_inventories_the_bundled_binaries():
+    """IN-33: the macOS SBOM started below the bundle and lost both Mach-O files.
+
+    ``--appdir "$share"`` inventoried ``Contents/Resources/openbox`` only, so
+    ``OpenBox-<ver>-macos-sbom.json`` named neither ``Contents/MacOS/OpenBox``
+    (native host) nor ``Contents/MacOS/openbox-server`` (Rust server).
+    """
+    from scripts.verify_sbom_artifacts import inventory_problems, main as verify_main
+    from scripts.gen_sbom import build_sbom
+
+    build_script = (ROOT / "scripts" / "build_macos_app.sh").read_text(encoding="utf-8")
+    assert '--appdir "$bundle"' in build_script, "the macOS SBOM must inventory the whole .app"
+    assert '--appdir "$share"' not in build_script
+    assert "verify_sbom_artifacts.py" in build_script, \
+        "the packager must check that the SBOM names the bundled binaries"
+
+    with tempfile.TemporaryDirectory() as directory:
+        bundle = Path(directory) / "OpenBox.app"
+        (bundle / "Contents" / "MacOS").mkdir(parents=True)
+        (bundle / "Contents" / "MacOS" / "OpenBox").write_bytes(b"native host")
+        (bundle / "Contents" / "MacOS" / "openbox-server").write_bytes(b"rust server")
+        (bundle / "Contents" / "Resources" / "openbox").mkdir(parents=True)
+        (bundle / "Contents" / "Resources" / "openbox" / "index.html").write_text("ok", encoding="utf-8")
+        required = ["Contents/MacOS/OpenBox", "Contents/MacOS/openbox-server"]
+
+        whole = build_sbom("1.1.0", include_stdlib=False, appdir=bundle)
+        assert inventory_problems(whole, required) == []
+
+        # The pre-fix inventory root: the same bundle minus every Mach-O file.
+        resources_only = build_sbom(
+            "1.1.0", include_stdlib=False, appdir=bundle / "Contents" / "Resources" / "openbox"
+        )
+        assert inventory_problems(resources_only, required) == [
+            "Contents/MacOS/OpenBox: not in the SBOM inventory",
+            "Contents/MacOS/openbox-server: not in the SBOM inventory",
+        ]
+
+        sbom_path = Path(directory) / "sbom.json"
+        sbom_path.write_text(json.dumps(whole), encoding="utf-8")
+        assert verify_main([str(sbom_path), *required]) == 0
+        sbom_path.write_text(json.dumps(resources_only), encoding="utf-8")
+        assert verify_main([str(sbom_path), *required]) == 1
+
+    # A binary listed without a hash is still an unverifiable claim.
+    assert inventory_problems(
+        {"components": [{"type": "file", "name": "Contents/MacOS/OpenBox"}]},
+        ["Contents/MacOS/OpenBox"],
+    ) == ["Contents/MacOS/OpenBox: inventoried without a SHA-256 hash"]
+    print("  macOS SBOM binary inventory: ok")
+
+
+def test_macos_closing_message_does_not_claim_ad_hoc_for_a_developer_id_build():
+    """IN-33: the ad-hoc "Open Anyway" line printed for notarized builds too."""
+    build_script = (ROOT / "scripts" / "build_macos_app.sh").read_text(encoding="utf-8")
+    message_tail = build_script[build_script.index('say "Built $output"'):]
+    ad_hoc = 'say "The bundle is ad-hoc signed: the first launch needs Privacy & Security > Open Anyway."'
+    assert ad_hoc in message_tail, "the ad-hoc build must keep the Gatekeeper hint"
+    assert message_tail.index('if [ -n "$identity" ]; then') < message_tail.index(ad_hoc), (
+        "the ad-hoc hint must sit in the no-Developer-ID branch"
+    )
+    assert "It is notarized and stapled" in message_tail
+    print("  macOS signing message: ok")
+
+
 def _ci_job_block(job_name: str) -> str:
     content = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert f"{job_name}:" in content, f"missing CI job {job_name}"
@@ -1243,6 +1308,8 @@ def main():
     test_markdown_locations()
     test_sbom_hash_verification()
     test_build_appimage_validation()
+    test_macos_sbom_inventories_the_bundled_binaries()
+    test_macos_closing_message_does_not_claim_ad_hoc_for_a_developer_id_build()
     print("packaging self-test: ok")
 
 

@@ -49,7 +49,7 @@ from pkg.parity.parity_steamgrid import (
 from pkg.parity.parity_metadata_providers import APPLY_FIELDS, apply_candidate, search_all
 from pkg.parity.parity_premium import download_bytes
 from pkg.state.imports import start_media_queue_worker
-from pkg.state.machines import job_result_state
+from pkg.state.machines import MACHINES, job_result_state
 from pkg.state.operations import get_operation_service
 from routes.registry import route
 from webapp_state import DATA, JOB_MANAGER, MATCH_JOB, METADATA_DATABASE, METADATA_JOB, MEDIA_TYPES_ALL, PROCESS_LOCK, RUNNING, bump_media_epoch, game_from_payload, game_from_query, load_state_view, transact_state, update_steam_metadata
@@ -71,7 +71,7 @@ def _match_preview_state_for_job(job_id: str | None) -> str:
     operation = get_operation_service().get(job_id)
     if not operation:
         return "ready"
-    return job_result_state(str(operation.get("state") or ""))
+    return job_result_state(str(operation.get("state") or ""), MACHINES["match_preview"].states)
 
 
 class MetadataHandlers:

@@ -249,6 +249,9 @@ pub fn group_members(
     offset: usize,
     limit: usize,
 ) -> Value {
+    // Mirrors `group_members()` in pkg/parity/parity_launch_audit.py, including the
+    // `"key"` field name -- the Rust port answered `"group"`, so clients reading the
+    // documented shape got nothing (RH-181).
     let Some(games) = report
         .and_then(|r| r.get("groups"))
         .and_then(Value::as_array)
@@ -259,17 +262,19 @@ pub fn group_members(
         .and_then(|g| g.get("games"))
         .and_then(Value::as_array)
     else {
-        return json!({"group": group_key, "total": 0, "offset": offset, "limit": limit, "games": []});
+        return json!({"key": group_key, "games": [], "total": 0, "offset": offset, "limit": limit});
     };
     let total = games.len();
     let start = offset.min(total);
-    let end = (start + limit).min(total);
+    // `saturating_add`: a direct library caller may pass `usize::MAX` (the HTTP layer
+    // clamps to 500), which overflowed `start + limit` (RH-181).
+    let end = start.saturating_add(limit).min(total);
     json!({
-        "group": group_key,
+        "key": group_key,
+        "games": games[start..end],
         "total": total,
         "offset": offset,
         "limit": limit,
-        "games": games[start..end],
     })
 }
 
@@ -305,4 +310,44 @@ pub fn readiness_statuses(report: Option<&Value>, game_count: usize) -> Map<Stri
         }
     }
     statuses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn report(count: usize) -> Value {
+        let games: Vec<Value> = (0..count)
+            .map(|i| json!({"game_id": format!("g{i}")}))
+            .collect();
+        json!({"groups": [{"key": "missing-bios", "games": games}]})
+    }
+
+    /// RH-181: the members payload answered `"group"` where every other layer (and
+    /// `parity_launch_audit.group_members`) answers `"key"`.
+    #[test]
+    fn group_members_uses_the_documented_key_field() {
+        let out = group_members(Some(&report(3)), "missing-bios", 0, 50);
+        assert_eq!(out["key"], json!("missing-bios"));
+        assert_eq!(out["total"], json!(3));
+        assert_eq!(out["games"].as_array().unwrap().len(), 3);
+        assert!(out.get("group").is_none(), "{out}");
+
+        // An unknown group keeps the same shape.
+        let empty = group_members(Some(&report(3)), "nope", 0, 50);
+        assert_eq!(empty["key"], json!("nope"));
+        assert_eq!(empty["total"], json!(0));
+        assert_eq!(empty["games"], json!([]));
+    }
+
+    /// RH-181: `start + limit` overflowed `usize` for a direct library caller.
+    #[test]
+    fn group_members_survives_an_unbounded_limit() {
+        let out = group_members(Some(&report(4)), "missing-bios", 1, usize::MAX);
+        assert_eq!(out["total"], json!(4));
+        assert_eq!(out["games"].as_array().unwrap().len(), 3);
+        let far = group_members(Some(&report(4)), "missing-bios", usize::MAX, usize::MAX);
+        assert_eq!(far["games"], json!([]));
+    }
 }

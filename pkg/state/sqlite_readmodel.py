@@ -301,9 +301,16 @@ class SqliteReadModel:
             conn.commit()
 
     def invalidate(self) -> None:
-        """Mark the read model as stale; next query triggers a rebuild."""
+        """Mark the read model as stale; next query triggers a rebuild.
+
+        Bumps ``_generation`` as well as dropping the signature: a rebuild that
+        was already running when the write landed would otherwise publish its
+        own signature on resume and undo the invalidation, leaving the model
+        reporting itself fresh for the snapshot the write replaced.
+        """
         with self._lock:
             self._signature = None
+            self._generation += 1
 
     def ensure_fresh(self, state: dict[str, Any], signature: tuple[int, int, int]) -> None:
         """Rebuild if the signature has changed since the last rebuild."""

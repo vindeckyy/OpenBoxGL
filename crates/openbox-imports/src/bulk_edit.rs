@@ -351,24 +351,60 @@ pub fn platform_categories(settings: &Value) -> BTreeMap<String, String> {
     merged
 }
 
+/// No-Intro region markers, most preferred (lowest score) first.
+const REGION_RANK: &[(&str, i64)] = &[
+    ("world", 0),
+    ("usa", 1),
+    ("us", 1),
+    ("english", 1),
+    ("europe", 2),
+    ("eur", 2),
+    ("japan", 3),
+    ("jpn", 3),
+    ("asia", 4),
+];
+
+/// Contents of every `(...)` / `[...]` group in `text`.
+fn region_tags(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut tags = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let close = match bytes[i] {
+            b'(' => Some(b')'),
+            b'[' => Some(b']'),
+            _ => None,
+        };
+        if let Some(close) = close
+            && let Some(offset) = bytes[i + 1..].iter().position(|b| *b == close)
+        {
+            tags.push(&text[i + 1..i + 1 + offset]);
+            i += offset + 2;
+            continue;
+        }
+        i += 1;
+    }
+    tags
+}
+
+/// Region marker score for a ROM file name; lower is better, 5 means unknown.
+///
+/// Only parenthesised/bracketed No-Intro style tags count (`(USA)`,
+/// `(Japan, Europe)`, `[U]`). Matching anywhere in the name gave
+/// "Bust-A-Move (Europe)" the USA score because its title contains "us", so
+/// `pick_best_rom` preferred the wrong region (RH-191). Mirrors `region_score()` in
+/// `pkg/parity/parity_premium.py`.
 fn region_score(name: &str) -> i64 {
     let lowered = name.to_lowercase();
-    for (token, score) in [
-        ("world", 0),
-        ("usa", 1),
-        ("us", 1),
-        ("english", 1),
-        ("europe", 2),
-        ("eur", 2),
-        ("japan", 3),
-        ("jpn", 3),
-        ("asia", 4),
-    ] {
-        if lowered.contains(token) {
-            return score;
+    let mut best = 5;
+    for tag in region_tags(&lowered) {
+        for word in tag.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some((_, score)) = REGION_RANK.iter().find(|(token, _)| *token == word) {
+                best = best.min(*score);
+            }
         }
     }
-    5
+    best
 }
 
 pub fn rom_quality_score(path: &Path) -> i64 {
@@ -595,4 +631,61 @@ pub fn import_xbox360_folder(folder: &str, command: &str) -> Result<Vec<Value>, 
         }));
     }
     Ok(games)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// RH-191: `"us"` matched inside unrelated titles, so a European release scored as
+    /// USA and `pick_best_rom` preferred the wrong region.
+    #[test]
+    fn region_tokens_only_count_inside_bracket_tags() {
+        for (name, want) in [
+            ("Bust-A-Move (Europe).sfc", 2),
+            ("Crusader (Japan).rom", 3),
+            ("Just Dance (Europe).wbfs", 2),
+            ("Super Mario World (USA).sfc", 1),
+            ("Super Mario World (Japan).sfc", 3),
+            ("Chrono Trigger (USA, Japan).sfc", 1),
+            ("Sonic [U].md", 5),
+            ("Sonic (World).md", 0),
+            ("Sonic (Europe) [!].md", 2),
+            ("Sonic (En,Fr,De).md", 5),
+            ("Darius (Japan).zip", 3),
+            ("Untagged Game.sfc", 5),
+        ] {
+            assert_eq!(region_score(name), want, "{name}");
+        }
+    }
+
+    /// RH-191: `find_replace` on `progress` writes a value the game editor would refuse.
+    #[test]
+    fn find_replace_never_writes_an_unknown_progress_value() {
+        let mut games = vec![json!({"game_id": "g1", "progress": "Playing"})];
+        let err = find_replace(
+            &mut games,
+            &[json!("g1")],
+            "progress",
+            "Playing",
+            "Totally Finished",
+            false,
+        )
+        .expect_err("an unknown progress value must be refused");
+        assert!(err.message.contains("Unknown progress value"), "{err:?}");
+        assert_eq!(games[0]["progress"], json!("Playing"));
+
+        // A known value still applies.
+        find_replace(
+            &mut games,
+            &[json!("g1")],
+            "progress",
+            "Playing",
+            "Beaten",
+            false,
+        )
+        .expect("known progress value");
+        assert_eq!(games[0]["progress"], json!("Beaten"));
+    }
 }

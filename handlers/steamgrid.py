@@ -85,6 +85,27 @@ def _media_kinds(payload):
     return [str(kind) for kind in kinds]
 
 
+#: Game fields a client may ask the applier to write. Anything else -- "media",
+#: "id", "types" -- is not a metadata target, and the provider payload used to
+#: be copied onto the game record under whatever name the client sent.
+APPLY_FIELDS = frozenset({"name", "year"})
+DEFAULT_APPLY_FIELDS = ("name", "year")
+
+
+def _apply_field_names(raw):
+    """Clamp a client-supplied ``fields`` list to the metadata targets above."""
+    if not isinstance(raw, list):
+        return list(DEFAULT_APPLY_FIELDS)
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        field = item.strip()
+        if field in APPLY_FIELDS and field not in cleaned:
+            cleaned.append(field)
+    return cleaned
+
+
 def _slug_for(name, fallback):
     slug = "".join(char if char.isalnum() or char in "-_ " else "" for char in str(name or "")).strip().replace(" ", "-")[:60]
     return slug or fallback
@@ -203,7 +224,7 @@ def steamgrid_apply(handler, payload):
     if not stable_id:
         raise BadRequest("A stable game id is required.")
     steamgrid_id = payload.get("steamgrid_id")
-    fields = payload.get("fields") if isinstance(payload.get("fields"), list) else ["name", "year"]
+    fields = _apply_field_names(payload.get("fields"))
     media_kinds = _media_kinds(payload)
     replace_existing = bool(payload.get("replace_existing"))
 
@@ -232,7 +253,7 @@ def steamgrid_apply(handler, payload):
 
         def mutate(state):
             game = game_from_payload(state, {"game_id": stable_id})
-            apply_to_game(game, metadata, fields=[str(field) for field in fields])
+            apply_to_game(game, metadata, fields=fields)
             for field, value in downloaded.items():
                 game[field] = value
             return game.get("name", "")

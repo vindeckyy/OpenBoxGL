@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 use jiff::Timestamp;
+use openbox_io::atomic_write_bytes;
 use openbox_platform::resolve_non_strict;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -234,13 +236,7 @@ pub fn write_export(
         dt.minute(),
         dt.second()
     );
-    let mut path = export_dir.join(format!("{EXPORT_PREFIX}{stamp}.{fmt}"));
-    let mut counter = 1usize;
-    while path.exists() {
-        counter += 1;
-        path = export_dir.join(format!("{EXPORT_PREFIX}{stamp}-{counter}.{fmt}"));
-    }
-    if fmt == "json" {
+    let path = if fmt == "json" {
         let payload = json!({
             "application": "OpenBox",
             "kind": "library-export",
@@ -250,7 +246,7 @@ pub fn write_export(
             "games": rows,
         });
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        fs::write(&path, text).map_err(|e| e.to_string())?;
+        write_export_file(&export_dir, &stamp, fmt, text.as_bytes())?
     } else {
         let mut fields: Vec<&str> = EXPORT_GAME_FIELDS.to_vec();
         if include_media_paths {
@@ -263,10 +259,54 @@ pub fn write_export(
             wtr.write_record(&record).map_err(|e| e.to_string())?;
         }
         let data = wtr.into_inner().map_err(|e| e.to_string())?;
-        fs::write(&path, data).map_err(|e| e.to_string())?;
-    }
+        write_export_file(&export_dir, &stamp, fmt, &data)?
+    };
     prune_exports(&export_dir, EXPORT_KEEP);
     Ok(path)
+}
+
+/// Write one export file atomically with owner-only permissions.
+///
+/// `fs::write` left a half-written export behind on a crash and created it
+/// world-readable under the default umask. An exclusive `create_new` on the
+/// final name replaces the racy `while path.exists()` probe, so two concurrent
+/// exports can never overwrite each other; the bytes then land through
+/// `atomic_write_bytes`, so a crash can never leave a truncated export.
+fn write_export_file(
+    export_dir: &Path,
+    stamp: &str,
+    fmt: &str,
+    data: &[u8],
+) -> Result<PathBuf, String> {
+    let mut counter = 0usize;
+    loop {
+        let name = if counter == 0 {
+            format!("{EXPORT_PREFIX}{stamp}.{fmt}")
+        } else {
+            format!("{EXPORT_PREFIX}{stamp}-{counter}.{fmt}")
+        };
+        let candidate = export_dir.join(&name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                // Re-create through the atomic writer so a crash never leaves a
+                // truncated export behind.
+                atomic_write_bytes(&candidate, data, 0o600).map_err(|e| e.to_string())?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter += 1;
+                if counter > EXPORT_KEEP * 4 {
+                    return Err("Could not find a free export file name.".to_owned());
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 pub fn prune_exports(export_dir: &Path, keep: usize) {
@@ -390,6 +430,37 @@ mod export_path_tests {
         let name = "openbox-library-20260101-120000.json";
         fs::write(data.join(EXPORT_DIR_NAME).join(name), b"{}").expect("write export");
         assert!(approved_export_file(&data, name).is_some());
+        fs::remove_dir_all(&data).ok();
+    }
+
+    // RC-45: `write_export` used `fs::write`, leaving a half-written export on a
+    // crash and creating it world-readable under the default umask.
+    #[cfg(unix)]
+    #[test]
+    fn exports_are_written_atomically_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = temp_data_dir();
+        let rows = vec![json!({"game_id": "g1", "name": "Quake"})];
+        let first = write_export(&data, &rows, "json", false).expect("json export");
+        let second = write_export(&data, &rows, "csv", false).expect("csv export");
+        assert_ne!(first, second, "two exports must not share one path");
+        for path in [&first, &second] {
+            let meta = fs::metadata(path).expect("export metadata");
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "{} must be owner-only",
+                path.display()
+            );
+            assert!(meta.len() > 0, "{} must not be empty", path.display());
+            assert!(
+                !path.with_extension("tmp").exists(),
+                "no temp file may be left behind"
+            );
+        }
+        let text = fs::read_to_string(&first).expect("read export");
+        assert!(text.contains("\"kind\": \"library-export\""), "{text}");
         fs::remove_dir_all(&data).ok();
     }
 

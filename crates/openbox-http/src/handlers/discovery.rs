@@ -255,6 +255,34 @@ fn title_fallback(games: &[Value], query: &str, limit: usize) -> Vec<Value> {
     results
 }
 
+/// Lowercase search haystack for one game metadata field.
+///
+/// Python compares `str(game.get(field, "")).casefold()`, so an array (`genre:
+/// ["RPG"]`) or a number still matches. Reading only string values made Rust drop those
+/// games from filtered searches while Python kept them (RH-177).
+fn metadata_haystack(game: &Value, field: &str) -> String {
+    fn render(value: &Value, out: &mut String) {
+        match value {
+            Value::String(s) => out.push_str(s),
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    render(item, out);
+                }
+            }
+            Value::Null => {}
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut hay = String::new();
+    if let Some(value) = game.get(field) {
+        render(value, &mut hay);
+    }
+    hay.to_lowercase()
+}
+
 fn apply_filters(results: Vec<Value>, games: &[Value], filters: Option<&Value>) -> Vec<Value> {
     let Some(fmap) = filters.and_then(Value::as_object) else {
         return results;
@@ -299,11 +327,7 @@ fn apply_filters(results: Vec<Value>, games: &[Value], filters: Option<&Value>) 
                         .to_lowercase(),
                 ],
             };
-            let hay = game
-                .get(field)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_lowercase();
+            let hay = metadata_haystack(game, field);
             if !values.iter().any(|v| hay.contains(v)) {
                 ok = false;
                 break;
@@ -491,6 +515,40 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RH-177: a game whose `genre`/`platform` is an array or number matched nothing,
+    /// so a filtered DNA search dropped it while Python kept it.
+    #[test]
+    fn filters_match_non_string_metadata_fields() {
+        let games = vec![
+            json!({"game_id": "g1", "genre": ["RPG", "Action"], "platform": 7}),
+            json!({"game_id": "g2", "genre": "Shooter", "platform": "SNES"}),
+            json!({"game_id": "g3", "genre": null}),
+        ];
+        let results: Vec<Value> = games
+            .iter()
+            .map(|g| json!({"game_id": g["game_id"], "score": 1.0}))
+            .collect();
+
+        let filtered = apply_filters(results.clone(), &games, Some(&json!({"genre": "rpg"})));
+        let ids: Vec<&str> = filtered
+            .iter()
+            .filter_map(|r| r["game_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["g1"]);
+
+        // A numeric platform is searchable too.
+        let filtered = apply_filters(results.clone(), &games, Some(&json!({"platform": "7"})));
+        let ids: Vec<&str> = filtered
+            .iter()
+            .filter_map(|r| r["game_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["g1"]);
+
+        // A missing field is still an empty haystack: no false positives.
+        let filtered = apply_filters(results, &games, Some(&json!({"developer": "nobody"})));
+        assert!(filtered.is_empty());
+    }
 
     /// RH-106: the DNA index signature is Python's `(mtime_ns, size, ino)` 3-tuple, so
     /// an index written by either backend validates on the other.

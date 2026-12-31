@@ -12,6 +12,16 @@ from pkg.platform_compat import file_lock
 from saves import SAVE_SYNC_LOCK
 
 STAT_FIELDS = ("play_count", "playtime_seconds", "last_played", "progress", "rating", "favorite")
+#: Type-correct fallback for a stat the game does not carry; `favorite` used to
+#: default to "" so a merged record could hold the string "" for a boolean.
+STAT_DEFAULTS = {
+    "play_count": 0,
+    "playtime_seconds": 0,
+    "last_played": "",
+    "progress": "",
+    "rating": 0,
+    "favorite": False,
+}
 
 
 class CloudSyncError(Exception):
@@ -67,7 +77,10 @@ def _timestamp(value):
     try:
         parsed = datetime.fromisoformat(str(value))
         return parsed.timestamp()
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, OSError):
+        # Windows raises OSError instead of returning a negative epoch for a
+        # datetime before 1970, which crashed the first sync against a file
+        # written with an old timestamp.
         return 0.0
 
 
@@ -194,7 +207,7 @@ def _merge_game_stats(game, saved):
         _fill_favorite(game, saved)
     changed = before != {field: game.get(field) for field in STAT_FIELDS}
     merged = {
-        field: game.get(field, 0 if field in {"play_count", "playtime_seconds", "rating"} else "")
+        field: game.get(field, STAT_DEFAULTS[field])
         for field in STAT_FIELDS
     }
     return merged, changed
@@ -204,7 +217,9 @@ def _resolve_generated_at(remote, remote_generated, last_sync, timestamp):
     if remote_generated and last_sync >= remote_generated:
         generated_at = timestamp
     else:
-        generated_at = remote.get("generated_at", timestamp)
+        # "generated_at": "" is present but unusable. Returning it verbatim kept
+        # the file stamped empty forever, because every later sync copied it.
+        generated_at = str(remote.get("generated_at") or "").strip() or timestamp
     return generated_at
 
 
@@ -228,14 +243,19 @@ def sync_statistics(state, folder, now=None):
                     key: value for key, value in remote_games.items() if isinstance(value, dict)
                 }
                 changed = 0
+                applied = []
                 for game in state["games"]:
                     key = game_key(game)
                     saved, remote_key = _resolve_saved_record(remote_games, game, key)
-                    merged_record, record_changed = _merge_game_stats(game, saved)
+                    # Merge on a copy: the merge used to land on the live games
+                    # before the remote file was written, so a failed write left
+                    # the local stats updated with no last_cloud_sync record.
+                    merged_record, record_changed = _merge_game_stats(dict(game), saved)
                     changed += record_changed
                     merged[key] = merged_record
                     if remote_key != key:
                         merged.pop(remote_key, None)
+                    applied.append((game, merged_record))
                 generated_at = _resolve_generated_at(remote, remote_generated, last_sync, timestamp)
                 payload = {
                     "format": 1,
@@ -243,6 +263,11 @@ def sync_statistics(state, folder, now=None):
                     "games": merged,
                 }
                 atomic_write_text(target, json.dumps(payload, indent=2), mode=0o600)
+                # The monotonic rule is idempotent, so re-applying the merged
+                # record after a successful write settles local stats without
+                # ever moving them backwards.
+                for game, merged_record in applied:
+                    apply_synced_stats(game, merged_record)
     except CloudSyncError as error:
         record_cloud_sync_outcome(
             state, success=False, body=error.message, now=timestamp,

@@ -7,7 +7,7 @@ use jiff::civil::Date;
 use openbox_core::ApiError;
 use openbox_discovery::insights::{compute_heatmap, mastery_summary, summarize, wrapped_summary};
 use openbox_discovery::radio::{
-    entry_payload, managed_playlist, park_game, parked_ids, playlist_stale, radar, radio_payload,
+    managed_playlist, park_game, parked_ids, radar, radio_payload, reusable_playlist,
 };
 use openbox_discovery::story::game_story;
 use openbox_discovery::trophies::{record_new_awards, trophy_case, unrecorded_awards};
@@ -184,26 +184,14 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let has_games = state
-                .get("games")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
             if let Some(entry) = managed_playlist(&state)
-                && !playlist_stale(entry, None)
+                && let Some(pl) = reusable_playlist(entry, &state, None)
             {
-                let pl = entry_payload(entry, &state);
-                if pl
-                    .get("picks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                    || !has_games
-                {
-                    return Some(json_response(
-                        StatusCode::OK,
-                        &json!({"playlist": pl}),
-                        ctx.instance,
-                    ));
-                }
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({"playlist": pl}),
+                    ctx.instance,
+                ));
             }
             match ctx
                 .app

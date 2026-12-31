@@ -42,6 +42,18 @@ class TestStateImports(unittest.TestCase):
         self.assertEqual(result[0], "path")
         self.assertIn("rom.bin", result[1])
 
+    def test_game_identity_gameyfin_and_faugus(self):
+        """RH-188: both were keyed by path, which changes when Gameyfin installs."""
+        from pkg.state.imports import game_identity
+        self.assertEqual(
+            game_identity({"gameyfin_id": "gy-7", "path": "/games/not-installed"}),
+            ("gameyfin", "gy-7"),
+        )
+        self.assertEqual(
+            game_identity({"faugus_id": "42", "path": "/somewhere/else"}),
+            ("faugus", "42"),
+        )
+
     def test_game_identity_native_storefronts(self):
         from pkg.state.imports import _launcher_label, game_identity
         self.assertEqual(game_identity({"gog_id": "123"}), ("gog", "123"))

@@ -29,6 +29,25 @@ static SPACE_DOT_RE: LazyLock<Regex> =
 static NON_ALNUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("valid non alnum regex"));
 
+/// Drop redundant trailing separators without erasing a root.
+///
+/// `"/".trim_end_matches('/')` is `""`, and a Windows drive root `"c:\\"`
+/// trimmed the same way is the drive-relative `"c:"`; both collapsed two
+/// different roots into an empty/invalid identity (PP-254).
+fn strip_trailing_separators(folded: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    let trimmed = folded.trim_end_matches(sep);
+    if trimmed.is_empty() {
+        return folded.chars().take(1).collect();
+    }
+    if trimmed.ends_with(':') && trimmed.len() < folded.len() {
+        let mut root = trimmed.to_owned();
+        root.push(sep);
+        return root;
+    }
+    trimmed.to_owned()
+}
+
 pub fn normalize_path_identity(path: &str) -> String {
     if path.is_empty() {
         return String::new();
@@ -36,9 +55,7 @@ pub fn normalize_path_identity(path: &str) -> String {
     let expanded = expand_user(Path::new(path));
     let resolved =
         std::fs::canonicalize(&expanded).unwrap_or_else(|_| resolve_non_strict(&expanded));
-    let folded = path_identity_fold(&resolved.to_string_lossy());
-    let sep = std::path::MAIN_SEPARATOR;
-    folded.trim_end_matches(sep).to_owned()
+    strip_trailing_separators(&path_identity_fold(&resolved.to_string_lossy()))
 }
 
 pub fn normalize_rom_name(filename: &str) -> String {
@@ -297,9 +314,10 @@ pub fn detect_duplicate_identities(games: &[Value], include_cross_source: bool) 
 pub fn backfill_source_identity(games: &mut [Value]) -> usize {
     let mut count = 0usize;
     for game in games.iter_mut() {
-        if game
-            .as_object()
-            .is_some_and(|o| !o.contains_key("source_identity"))
+        // Presence was not enough: a record shipping `"source_identity": ""`
+        // (or `null`, or whitespace) has no identity and was never backfilled
+        // (PP-254).
+        if str_prop(game, "source_identity").is_empty()
             && let Some(ident) = normalize_identity(game)
             && let Some(obj) = game.as_object_mut()
         {
@@ -320,6 +338,15 @@ pub fn game_identity_key(game: &Value) -> Vec<String> {
     }
     if !sp("lutris_id").is_empty() {
         return vec!["lutris".into(), sp("lutris_id")];
+    }
+    // `source_identities` already keys Gameyfin and Faugus by their provider id; leaving
+    // them out here made the key fall back to `path`, which changes for a Gameyfin title
+    // between its uninstalled folder and its installed file (RH-188).
+    if !sp("gameyfin_id").is_empty() {
+        return vec!["gameyfin".into(), sp("gameyfin_id")];
+    }
+    if !sp("faugus_id").is_empty() {
+        return vec!["faugus".into(), sp("faugus_id")];
     }
     if !sp("gog_id").is_empty() {
         return vec!["gog".into(), sp("gog_id")];
@@ -350,6 +377,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// PP-254: `"/".trim_end_matches('/')` is `""`, so the filesystem root had the
+    /// same identity as "no path" and two roots could collide.
+    #[test]
+    fn a_root_path_keeps_its_separator_in_its_identity() {
+        let root = normalize_path_identity("/");
+        assert_eq!(root, "/");
+        assert!(!root.is_empty());
+        assert_eq!(strip_trailing_separators("/tmp/"), "/tmp");
+        assert_eq!(strip_trailing_separators("/"), "/");
+    }
+
+    /// PP-254: `"source_identity": ""` counted as "already identified", so a blank
+    /// record was never backfilled.
+    #[test]
+    fn blank_source_identity_is_backfilled() {
+        let mut games = vec![
+            json!({"source_identity": "", "steam_app_id": "10"}),
+            json!({"source_identity": null, "steam_app_id": "11"}),
+            json!({"source_identity": "   ", "steam_app_id": "12"}),
+            json!({"source_identity": "steam:13", "steam_app_id": "13"}),
+        ];
+        assert_eq!(backfill_source_identity(&mut games), 3);
+        assert_eq!(games[0]["source_identity"], json!("steam:10"));
+        assert_eq!(games[1]["source_identity"], json!("steam:11"));
+        assert_eq!(games[2]["source_identity"], json!("steam:12"));
+        assert_eq!(games[3]["source_identity"], json!("steam:13"));
+    }
+
     /// PP-185: an empty normalized ROM name produced `"snes:"`, which made every
     /// unrelated ROM of that system collide as a duplicate.
     #[test]
@@ -363,5 +418,22 @@ mod tests {
     fn populated_rom_names_still_identify() {
         let game = json!({"rom_name": "Sonic (USA).md", "source": "Genesis"});
         assert_eq!(source_identities(&game), vec!["Genesis:sonic.md"]);
+    }
+
+    /// RH-188: Gameyfin and Faugus titles were keyed by `path`, which changes for a
+    /// Gameyfin entry between its uninstalled folder and its installed file.
+    #[test]
+    fn gameyfin_and_faugus_titles_keep_a_stable_provider_key() {
+        let gameyfin = json!({
+            "gameyfin_id": "gy-7",
+            "path": "/games/not-installed/Big Title",
+            "name": "Big Title",
+        });
+        assert_eq!(game_identity_key(&gameyfin), vec!["gameyfin", "gy-7"]);
+        let faugus = json!({"faugus_id": "42", "path": "/different/install"});
+        assert_eq!(game_identity_key(&faugus), vec!["faugus", "42"]);
+        // A title with neither id still falls back to its path.
+        let plain = json!({"path": "/roms/game.sfc"});
+        assert_eq!(game_identity_key(&plain), vec!["path", "/roms/game.sfc"]);
     }
 }

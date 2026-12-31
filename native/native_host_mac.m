@@ -41,7 +41,9 @@ extern char **environ;
 /* Single-instance IPC runs on the main queue, so a stalled peer may not block
  * it for longer than this. */
 #define IPC_SOCKET_TIMEOUT_MS 500
-#define NATIVE_HOST_VERSION "1.13.1"
+/* Must equal VERSION in app/updates.py; scripts/check_version_sync.py fails
+ * the gate when the two drift apart. */
+#define NATIVE_HOST_VERSION "3.2.0"
 #define DEFAULT_WINDOW_WIDTH 1280
 #define DEFAULT_WINDOW_HEIGHT 780
 
@@ -1583,7 +1585,11 @@ static NSString *native_launch_body(NSString *value)
             NSString *canonical = [[NSString stringWithFormat:@"%@", path] stringByStandardizingPath];
             NSString *home = NSHomeDirectory();
             NSString *data = [self dataDirectory];
-            BOOL allowed = [canonical hasPrefix:[data stringByAppendingString:@"/"]] ||
+            /* The directories themselves are allowed, not only their children:
+             * "Open Data Folder" reveals $OPENBOX_DATA_DIR exactly, and
+             * hasPrefix:@"…/" alone rejected it. */
+            BOOL allowed = [canonical isEqualToString:data] || [canonical isEqualToString:home] ||
+                           [canonical hasPrefix:[data stringByAppendingString:@"/"]] ||
                            [canonical hasPrefix:[home stringByAppendingString:@"/"]];
             if (!allowed) {
                 fprintf(stderr, "native_host: reveal rejected path outside data/home dirs: '%s'\n",
@@ -1593,10 +1599,19 @@ static NSString *native_launch_body(NSString *value)
                     activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:canonical]]];
                 ok = YES;
             } else {
-                [[NSWorkspace sharedWorkspace]
-                    activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:
-                        [canonical stringByDeletingLastPathComponent]]]];
-                ok = YES;
+                /* The target is gone; revealing its parent is the useful
+                 * fallback, but only when that parent exists. Otherwise the
+                 * page is told nothing was revealed instead of ok:true for a
+                 * path that was never shown. */
+                NSString *parent = [canonical stringByDeletingLastPathComponent];
+                if (path_exists(parent)) {
+                    [[NSWorkspace sharedWorkspace]
+                        activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:parent]]];
+                    ok = YES;
+                } else {
+                    fprintf(stderr, "native_host: reveal found neither '%s' nor its parent\n",
+                            canonical.UTF8String);
+                }
             }
         }
     }

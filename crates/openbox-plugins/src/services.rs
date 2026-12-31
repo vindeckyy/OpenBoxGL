@@ -128,6 +128,10 @@ fn safe_i64(val: Option<&Value>) -> i64 {
             .or_else(|| n.as_f64().map(|f| f as i64))
             .unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        // 1.10.0 persisted `WaitResult` as `[code, timed_out]`; element 0 is the
+        // exit code. `_ => 0` reported every legacy failed launch as a success
+        // (PP-256).
+        Some(Value::Array(items)) => items.first().map_or(0, |v| safe_i64(Some(v))),
         _ => 0,
     }
 }
@@ -227,7 +231,7 @@ pub fn safe_media_url(raw_url: &str) -> Result<String, String> {
 }
 
 fn svc_library_query(params: &Map<String, Value>, state: &Value) -> Result<Value, String> {
-    let limit = int_param(params, "limit", MAX_LIBRARY_GAMES, MAX_LIBRARY_GAMES, 0)?;
+    let limit = int_param(params, "limit", MAX_LIBRARY_GAMES, MAX_LIBRARY_GAMES, 1)?;
     let query = str_param(params, "query", 200)?.to_lowercase();
     let platform = str_param(params, "platform", 80)?.to_lowercase();
     let mut rows = Vec::new();
@@ -395,13 +399,17 @@ fn svc_activity(state: &Value) -> Value {
 }
 
 fn svc_leaderboards(params: &Map<String, Value>, state: &Value) -> Result<Value, String> {
-    let limit = int_param(params, "limit", MAX_LEADERBOARD, MAX_LEADERBOARD, 0)?;
+    let limit = int_param(params, "limit", MAX_LEADERBOARD, MAX_LEADERBOARD, 1)?;
     let board = compute_leaderboard(state, None, limit.max(1))
         .map_err(|e| format!("Leaderboard is unavailable: {e}"))?;
+    // A board that omits `available` is an available board: `compute_leaderboard`
+    // always states the key, and the parity implementation defaults it to true
+    // (parity_plugin_services.py). Defaulting to false reported a working leaderboard
+    // as unavailable (RH-184).
     let available = board
         .get("available")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let raw_entries = board
         .get("entries")
         .and_then(Value::as_array)
@@ -425,7 +433,7 @@ fn svc_catalog_search(
         return Err("catalog.search needs a query.".to_owned());
     }
     let platform = str_param(params, "platform", 80)?;
-    let limit = int_param(params, "limit", MAX_CATALOG_DEFAULT, MAX_CATALOG, 0)?;
+    let limit = int_param(params, "limit", MAX_CATALOG_DEFAULT, MAX_CATALOG, 1)?;
     let Some(db) = metadata_db.filter(|p| p.is_file()) else {
         return Err("Metadata database is not available.".to_owned());
     };
@@ -463,7 +471,7 @@ fn svc_metadata_search(
     state: &Value,
     metadata_db: Option<&Path>,
 ) -> Result<Value, String> {
-    let limit = int_param(params, "limit", MAX_METADATA_DEFAULT, MAX_METADATA, 0)?;
+    let limit = int_param(params, "limit", MAX_METADATA_DEFAULT, MAX_METADATA, 1)?;
     let game = match params.get("game") {
         Some(v) if !v.is_null() => {
             if !v.is_object() {
@@ -532,7 +540,7 @@ fn svc_media_search(
     if !allowed.contains(kind.as_str()) {
         return Err(format!("Unsupported media kind: '{kind}'."));
     }
-    let limit = int_param(params, "limit", MAX_MEDIA_DEFAULT, MAX_MEDIA, 0)?;
+    let limit = int_param(params, "limit", MAX_MEDIA_DEFAULT, MAX_MEDIA, 1)?;
     let Some(game) = games_from_state(state)
         .into_iter()
         .find(|g| g.get("game_id").and_then(Value::as_str) == Some(game_id.as_str()))
@@ -672,6 +680,44 @@ pub fn execute_service_requests(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod pp256_tests {
+    use super::*;
+
+    /// 1.10.0 persisted `WaitResult` as `[code, timed_out]`; `_ => 0` reported
+    /// every legacy failed launch as a success (PP-256).
+    #[test]
+    fn a_legacy_exit_code_array_reports_its_code() {
+        let state = json!({
+            "history": [
+                {"game_id": "g1", "game": "A", "started": "2026-01-01T00:00:00", "exit_code": [1, false]},
+                {"game_id": "g2", "game": "B", "started": "2026-01-02T00:00:00", "exit_code": 0},
+                {"game_id": "g3", "game": "C", "started": "2026-01-03T00:00:00", "exit_code": []},
+            ],
+        });
+        let out = svc_activity(&state);
+        let codes: Vec<i64> = out["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| e["exit_code"].as_i64().unwrap_or(-1))
+            .collect();
+        // Newest first: g3 ([]) falls back to 0, g2 is 0, g1 is 1.
+        assert_eq!(codes, vec![0, 0, 1]);
+    }
+
+    /// `limit: 0` reached the provider as `max(1, 0)`, returned one row, and the
+    /// service sliced it away while still claiming `truncated: true` (PP-256).
+    #[test]
+    fn a_zero_limit_is_clamped_to_one() {
+        let params: Map<String, Value> = json!({"limit": 0}).as_object().cloned().unwrap();
+        assert_eq!(
+            int_param(&params, "limit", MAX_LIBRARY_GAMES, MAX_LIBRARY_GAMES, 1).unwrap(),
+            1
+        );
+    }
 }
 
 #[cfg(test)]

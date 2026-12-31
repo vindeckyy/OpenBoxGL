@@ -1136,14 +1136,17 @@ def compile_nodes(nodes, leftover):
 def parse_query(text, now=None):
     """Run the full pipeline; returns the parse-preview response dict."""
     tokens = tokenize(text)
-    nodes, leftover = parse_tokens(tokens, now=now)
+    nodes, leftover = parse_tokens(tokens, now=_coerce_now(now))
     result = compile_nodes(nodes, leftover)
     # Keep the user's complete phrase when the grammar did not claim any
     # tokens.  Stopwords are intentionally omitted from ``rules.query`` so
     # they do not become chips, but they are meaningful inside titles such as
     # "Life is Strange" and must remain part of the plain-text fallback.
+    # `word in STOPWORDS` compared the raw token, so the stopwords in
+    # "Life, is. Strange" (with punctuation) never matched and the whole phrase
+    # was dropped from the fallback search (PP-261).
     if not nodes and any(
-        kind == "word" and word in STOPWORDS for kind, word in tokens
+        kind == "word" and _clean(word) in STOPWORDS for kind, word in tokens
     ) and leftover:
         result["plain_query"] = " ".join(
             (text if kind == "phrase" else _clean(text))
@@ -1273,11 +1276,29 @@ def _evidence(game, words):
     return any(word in hay for word in words)
 
 
+def _coerce_now(now):
+    """Normalize a caller-supplied ``now`` to naive local time.
+
+    `_dt()` returns naive local time, so an aware `now` made every subtraction
+    raise `TypeError`, which `_days_between` swallowed as "no answer": every
+    `idle_days`, `played_within` and `added_days` clause then matched nothing
+    (PP-261).
+    """
+    if now is not None and getattr(now, "tzinfo", None) is not None:
+        return now.astimezone().replace(tzinfo=None)
+    return now
+
+
 def _days_between(now, then):
     try:
         return (now - then).days
     except TypeError:
-        return None
+        # A caller that reached this helper directly with an aware clock still
+        # gets the answer instead of a silent "no match".
+        try:
+            return (_coerce_now(now) - _coerce_now(then)).days
+        except (AttributeError, TypeError, ValueError):
+            return None
 
 
 def _flag_value(game, field):
@@ -1400,7 +1421,7 @@ def game_matches_query(game, parsed, now=None):
     clauses = parsed.get("clauses")
     if not isinstance(clauses, list):
         clauses = []
-    now = now or datetime.now()
+    now = _coerce_now(now) or datetime.now()
     return all(_clause_matches(game, clause, now)
                for clause in clauses if isinstance(clause, dict))
 
@@ -1409,5 +1430,5 @@ def filter_games_by_query(games, parsed, now=None):
     """Apply ``game_matches_query`` over a game iterable; list in, list out."""
     if not isinstance(parsed, dict):
         return list(games or [])
-    now = now or datetime.now()
+    now = _coerce_now(now) or datetime.now()
     return [game for game in games or [] if game_matches_query(game, parsed, now=now)]

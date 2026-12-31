@@ -94,6 +94,37 @@ class CrashReportTests(unittest.TestCase):
                     json.dump({"file_count": 3}, handle)
                 self.assertEqual(package_integrity_facts()["file_count"], 3)
 
+    def test_a_non_object_manifest_is_unreadable_not_a_crash(self):
+        """PC-113: ``payload.get`` raised AttributeError when the JSON was a list."""
+        with tempfile.TemporaryDirectory() as directory:
+            appimage = os.path.join(directory, "OpenBox.AppImage")
+            with open(appimage, "w", encoding="utf-8") as handle:
+                handle.write("appimage")
+            manifest = os.path.join(directory, "sbom-manifest.json")
+            with mock.patch.dict(os.environ, {"APPIMAGE": appimage}, clear=False):
+                for body in ("[1, 2, 3]", "\"manifest\"", "null"):
+                    with self.subTest(body=body):
+                        with open(manifest, "w", encoding="utf-8") as handle:
+                            handle.write(body)
+                        self.assertEqual(package_integrity_facts(), {"status": "failed", "reason": "manifest_unreadable"})
+
+    def test_a_non_object_library_json_still_reports_its_bytes(self):
+        """PC-113: a library.json holding a list raised AttributeError out of build_preview."""
+        with tempfile.TemporaryDirectory() as directory:
+            library = os.path.join(directory, "library.json")
+            with open(library, "w", encoding="utf-8") as handle:
+                handle.write("[{\"game_id\": \"g1\"}]")
+            preview = build_preview(directory)
+            self.assertEqual(preview["library_count"], 0)
+            self.assertEqual(preview["schema_version"], 0)
+            self.assertGreater(preview["system"]["library_bytes"], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "library.json"), "w", encoding="utf-8") as handle:
+                json.dump({"games": "not-a-list", "schema_version": None}, handle)
+            preview = build_preview(directory)
+            self.assertEqual(preview["library_count"], 0)
+            self.assertEqual(preview["schema_version"], 0)
+
     def test_disk_space_handles_os_error(self):
         with mock.patch("crash_report.shutil.disk_usage", side_effect=OSError("denied")):
             self.assertEqual(disk_space_facts("/tmp"), {"total_bytes": 0, "free_bytes": 0})

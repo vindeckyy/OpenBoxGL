@@ -288,7 +288,10 @@ def _storefront_rows(plugin_id, settings=None, *, action, collection,
     allowed = bool(installed_only), bool(uninstalled_only)
     entries = []
     next_cursor = cursor.strip()[:MAX_CURSOR_LENGTH]
-    seen = set()
+    # Seed `seen` with the caller's cursor: a plugin that echoes it back as
+    # `next_cursor` used to have the same page fetched twice before the cycle was
+    # detected (PP-252).
+    seen = {next_cursor} if next_cursor else set()
     pages = 0
     while pages < MAX_PAGES:
         payload = {

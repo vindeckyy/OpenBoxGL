@@ -80,8 +80,12 @@ pub fn validate_allowlisted_url(url: &str) -> Result<String, ApiError> {
         ApiError::deals_host_blocked(format!("Outbound Deal Radar host not allowlisted: {url}"))
     })?;
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    // The port is part of the allowlist: `https://store.steampowered.com:8443/`
+    // reaches a different service on the same host name, so only an omitted
+    // port or the HTTPS default 443 is accepted (PP-259).
     if parsed.scheme() != "https"
         || host != ALLOWED_HOST
+        || !parsed.port().is_none_or(|p| p == 443)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
@@ -138,13 +142,22 @@ fn ensure_deals_block(state: &mut Value) -> &mut Map<String, Value> {
     d
 }
 
-pub fn search_steam(query: &str, cc: &str) -> Result<Vec<Value>, ApiError> {
-    let q: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    if q.is_empty() || q.len() > 100 {
+/// Reject an empty or over-long search term.
+///
+/// Character count, not UTF-8 byte length: a 34-character CJK query is 102
+/// bytes and was rejected even though Python's `len(q)` accepts it (RH-200).
+fn validate_search_query(q: &str) -> Result<(), ApiError> {
+    if q.is_empty() || q.chars().count() > 100 {
         return Err(ApiError::bad_request(
             "Search query must be 1–100 characters.",
         ));
     }
+    Ok(())
+}
+
+pub fn search_steam(query: &str, cc: &str) -> Result<Vec<Value>, ApiError> {
+    let q: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    validate_search_query(&q)?;
     let store_cc = normalize_cc(cc);
     let url = format!(
         "https://{ALLOWED_HOST}/api/storesearch/?term={}&cc={store_cc}&l=en",
@@ -1176,6 +1189,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// PP-259: `https://store.steampowered.com:8443/` reaches a different
+    /// service on the allowlisted host name.
+    #[test]
+    fn a_non_default_port_is_not_allowlisted() {
+        assert!(validate_allowlisted_url("https://store.steampowered.com/api/appdetails").is_ok());
+        assert!(validate_allowlisted_url("https://store.steampowered.com:443/x").is_ok());
+        assert!(validate_allowlisted_url("https://store.steampowered.com:8443/x").is_err());
+        assert!(validate_allowlisted_url("http://store.steampowered.com/x").is_err());
+    }
+
+    // ── RH-200: the length guard counts characters, not UTF-8 bytes ────────
+    #[test]
+    fn a_short_multibyte_search_query_is_not_rejected_by_byte_length() {
+        // 34 CJK characters = 102 bytes but a valid 34-character query.
+        let cjk = "遊戲".repeat(17);
+        assert_eq!(cjk.chars().count(), 34);
+        assert!(cjk.len() > 100);
+        assert!(validate_search_query(&cjk).is_ok());
+        // The character limit itself still applies.
+        assert!(validate_search_query(&"語".repeat(100)).is_ok());
+        assert!(validate_search_query(&"語".repeat(101)).is_err());
+        assert!(validate_search_query("").is_err());
+        assert!(validate_search_query(&"a".repeat(100)).is_ok());
+        assert!(validate_search_query(&"a".repeat(101)).is_err());
+    }
 
     // ── PP-193: an empty price_overview is not "$0.00 free" ────────────────
     #[test]

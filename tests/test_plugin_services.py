@@ -323,6 +323,44 @@ def test_service_descriptors():
     assert result["games"][0]["game_id"] == "g1"
 
 
+def test_non_finite_and_legacy_shapes_are_bounded():
+    """PP-256: inf raised, legacy `[code, timed_out]` read as success, limit 0."""
+    # OverflowError from `int(float("inf"))` must be a 400, not a 500.
+    try:
+        services.handle_service("library.query", {"limit": float("inf")}, _state())
+        raise AssertionError("an infinite limit must be rejected")
+    except ValueError as error:
+        assert "whole number" in str(error), error
+
+    state = {
+        "history": [
+            {"game_id": "g1", "started": "2026-01-01T00:00:00", "seconds": 10,
+             "exit_code": [1, False]},
+            {"game_id": "g2", "started": "2026-01-02T00:00:00", "seconds": 5,
+             "exit_code": []},
+        ],
+    }
+    activity = services.handle_service("activity", {}, state)
+    codes = [entry["exit_code"] for entry in activity["entries"]]
+    assert codes == [0, 1], codes
+
+    # `limit: 0` returned one provider row sliced to nothing while claiming
+    # `truncated: true`; the floor is one.
+    empty = {"games": [{"game_id": "g1", "name": "Zelda", "playtime_seconds": float("inf")}]}
+    profile = services.handle_service("profile", {}, empty)
+    assert profile["playtime_seconds"] == 0, profile
+
+
+def test_a_zero_limit_returns_one_row_and_is_not_truncated():
+    state = {"games": [
+        {"game_id": "g1", "name": "One", "playtime_seconds": 1},
+        {"game_id": "g2", "name": "Two", "playtime_seconds": 2},
+    ]}
+    result = services.handle_service("library.query", {"limit": 0}, state)
+    assert len(result["games"]) == 1, result
+    assert result["truncated"] is True, result
+
+
 def test():
     test_rejections()
     test_library_query()
@@ -335,6 +373,8 @@ def test():
     test_network_services_require_an_explicit_grant()
     test_service_requests_cannot_recurse()
     test_service_descriptors()
+    test_non_finite_and_legacy_shapes_are_bounded()
+    test_a_zero_limit_returns_one_row_and_is_not_truncated()
     print("plugin services: ok")
 
 

@@ -380,7 +380,6 @@ struct CollectedFile {
     source_path: PathBuf,
     relpath: String,
     archive_rel: String,
-    size: u64,
     mtime: i64,
     mode: u32,
 }
@@ -486,7 +485,6 @@ fn collect_root_files(roots: &[Value]) -> Result<Vec<CollectedFile>, ApiError> {
                 source_path: file_path,
                 archive_rel: format!("roots/{root_idx}/{rel}"),
                 relpath: rel,
-                size,
                 mtime,
                 mode,
             });
@@ -687,7 +685,14 @@ pub fn load_index(data_dir: &Path) -> Value {
     })
 }
 
-fn copy_with_sha256(src: &Path, dest: &Path) -> Result<String, ApiError> {
+/// Stream `src` into `dest` (opened `O_NOFOLLOW`, hashed) and return the SHA-256
+/// hex digest plus the number of bytes actually written.
+///
+/// `max_bytes` caps the copy: a file that grew between the scan in
+/// [`collect_root_files`] and this copy cannot push the snapshot past
+/// [`MAX_SNAPSHOT_BYTES`], and the returned byte count (not the stale scanned
+/// size) is what callers record in the manifest.
+fn copy_with_sha256(src: &Path, dest: &Path, max_bytes: u64) -> Result<(String, u64), ApiError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
         set_mode(parent, 0o700);
@@ -720,12 +725,23 @@ fn copy_with_sha256(src: &Path, dest: &Path) -> Result<String, ApiError> {
     set_mode(dest, 0o600);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
+    let mut written: u64 = 0;
     loop {
         let n = reader
             .read(&mut buf)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         if n == 0 {
             break;
+        }
+        written = written.checked_add(n as u64).ok_or_else(|| {
+            ApiError::vault_limit_exceeded(
+                "Save Vault snapshot exceeds the 512 MiB per-snapshot limit.",
+            )
+        })?;
+        if written > max_bytes {
+            return Err(ApiError::vault_limit_exceeded(
+                "Save Vault snapshot exceeds the 512 MiB per-snapshot limit.",
+            ));
         }
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
@@ -734,7 +750,7 @@ fn copy_with_sha256(src: &Path, dest: &Path) -> Result<String, ApiError> {
     out.flush().map_err(|e| ApiError::internal(e.to_string()))?;
     out.sync_all()
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(hex::encode(hasher.finalize()))
+    Ok((hex::encode(hasher.finalize()), written))
 }
 
 fn prune_game_snapshots_locked(
@@ -873,13 +889,16 @@ pub fn create_snapshot_with_options(
                 ));
             }
             let dest = staging_dir.join(&item.archive_rel);
-            let digest = copy_with_sha256(&item.source_path, &dest)?;
-            total_bytes = total_bytes.saturating_add(item.size);
+            let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(total_bytes);
+            let (digest, copied) = copy_with_sha256(&item.source_path, &dest, remaining)?;
+            // Record what was actually written: the scanned `item.size` predates
+            // the copy and goes stale if the save grew or shrank in between.
+            total_bytes = total_bytes.saturating_add(copied);
             manifest_files.push(json!({
                 "root": item.root_idx,
                 "relpath": item.relpath,
                 "archive_rel": item.archive_rel,
-                "size": item.size,
+                "size": copied,
                 "mtime": item.mtime,
                 "mode": item.mode,
                 "sha256": digest,
@@ -1825,7 +1844,7 @@ pub fn restore_snapshot_with_options(
             let tmp_path = tmp.into_temp_path();
             let tmp_buf = tmp_path.to_path_buf();
             let kept = tmp_path.keep().map_err(|e| e.to_string())?;
-            let copy_res = copy_with_sha256(src, &kept).map_err(|e| e.message);
+            let copy_res = copy_with_sha256(src, &kept, MAX_SNAPSHOT_BYTES).map_err(|e| e.message);
             if let Err(e) = copy_res {
                 let _ = fs::remove_file(&kept);
                 return Err(e);
@@ -2113,6 +2132,31 @@ mod tests {
         }
         let ok = safe_snapshot_dir(&vault, "g1", "snap1").unwrap();
         assert_eq!(ok, resolve_non_strict(&vault.join("g1").join("snap1")));
+    }
+
+    #[test]
+    fn copy_with_sha256_caps_bytes_and_reports_what_it_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("slot1.srm");
+        let body = vec![7u8; 4096];
+        std::fs::write(&src, &body).unwrap();
+
+        // The digest and byte count describe the copy, not the earlier scan.
+        let dest = tmp.path().join("out/copy.srm");
+        let (digest, written) = copy_with_sha256(&src, &dest, MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(written, body.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(digest.len(), 64);
+
+        // A file that outgrew the remaining snapshot budget must abort the copy
+        // instead of silently writing past the per-snapshot limit.
+        let capped = tmp.path().join("out/capped.srm");
+        let err = copy_with_sha256(&src, &capped, (body.len() as u64) - 1).unwrap_err();
+        assert_eq!(err.code, "VAULT_LIMIT_EXCEEDED", "err={err:?}");
+        // The exact-size budget still succeeds (the cap is inclusive).
+        let exact = tmp.path().join("out/exact.srm");
+        let (_, written) = copy_with_sha256(&src, &exact, body.len() as u64).unwrap();
+        assert_eq!(written, body.len() as u64);
     }
 
     #[test]

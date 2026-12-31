@@ -11,11 +11,13 @@ def clean_extras(items, command):
     for item in items[:100]:
         if not isinstance(item, dict):
             continue
-        path = str(item.get("path", "")).strip()
+        # ``str(item.get("path", ""))`` turned an explicit JSON null into the
+        # string "None", which then passed the emptiness check as a real path.
+        path = str(item.get("path") or "").strip()
         if not path:
             continue
         record = {"name": str(item.get("name") or Path(path).stem).strip(), "path": path}
         if command:
-            record["command"] = str(item.get("command", "")).strip()
+            record["command"] = str(item.get("command") or "").strip()
         clean.append(record)
     return clean

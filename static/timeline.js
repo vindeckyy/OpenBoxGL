@@ -38,7 +38,16 @@ function renderTimelineTab(container) {
     container.querySelectorAll('.timeline-entry').forEach(el => {
       el.onclick = () => {
         const gameId = el.dataset.gameId;
-        if (gameId) document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId } }));
+        if (!gameId) return;
+        // FE-142: the timeline is a map to the game, not a destination. Selecting
+        // a row while #historyDialog was still modal put the selection behind it:
+        // the library re-rendered, the user saw the same dialog, and nothing
+        // appeared to happen. Close the hosting dialog first -- the patched
+        // HTMLDialogElement.close() still plays the exit animation and the
+        // dialog's own 'close' handler returns focus to the History button.
+        const dialog = el.closest('dialog');
+        if (dialog?.open) dialog.close();
+        document.dispatchEvent(new CustomEvent('app:show-game', { detail: { gameId } }));
       };
     });
   }).catch(e => { container.innerHTML = `<p>${escapeHtml(e.message)}</p>`; });

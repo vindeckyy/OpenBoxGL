@@ -99,6 +99,33 @@ class TruncationAndShapeTests(unittest.TestCase):
         commands = sorted(item["command"] for item in plan["changes"]["applications"]["value"])
         self.assertEqual(commands, ["run-a", "run-b"])
 
+    def test_a_blank_duplicate_does_not_block_a_later_real_value(self):
+        """`rating: 0` / `notes: " "` used to win and stop the fill."""
+        state = {
+            "history": [],
+            "playlists": [],
+            "trash": [],
+            "games": [
+                {"game_id": "g1", "name": "Game", "platform": "PC", "path": "/roms/a"},
+                {"game_id": "g2", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "rating": 0, "notes": "   ", "year": 0.0},
+                {"game_id": "g3", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "rating": 5, "notes": "Great game", "year": 1996},
+            ],
+        }
+        plan = merge_plan(state, [0, 1, 2])
+        self.assertEqual(plan["changes"]["rating"]["value"], 5)
+        self.assertEqual(plan["changes"]["rating"]["source"], 2)
+        self.assertEqual(plan["changes"]["notes"]["value"], "Great game")
+        self.assertEqual(plan["changes"]["year"]["value"], 1996)
+
+    def test_float_playtime_is_not_zeroed_in_the_summary_row(self):
+        from pkg.parity.parity_duplicates import game_row
+
+        row = game_row(0, {"game_id": "g1", "playtime_seconds": 5400.5, "ra_achievements_earned": 3.0}, {})
+        self.assertEqual(row["playtime_seconds"], 5400)
+        self.assertEqual(row["achievements"], 3)
+
     def test_a_value_only_differs_by_field_name_is_not_a_collision(self):
         """The old key joined *sorted values*, so name=A and path=A collided."""
         from pkg.parity.parity_duplicates import _union_list

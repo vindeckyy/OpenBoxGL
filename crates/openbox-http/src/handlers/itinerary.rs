@@ -15,7 +15,7 @@ use openbox_metadata::igdb;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::projection::find_game_index_in_state;
-use crate::handlers::shared::{RequestCtx, bool_field};
+use crate::handlers::shared::{RequestCtx, bool_field, transact_rejectable};
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
 fn query_as_payload(ctx: &RequestCtx<'_>) -> Map<String, Value> {
@@ -217,7 +217,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                             }
                                             Ok(Ok(project_live_itinerary(cur, None)))
                                         }
-                                        Err(err) => Ok(Err(err.message)),
+                                        // Abort instead of committing a no-op: the plan
+                                        // was never written, so caches and the read model
+                                        // must not be invalidated (RH-175). The job still
+                                        // fails with the same message through `.map_err`.
+                                        Err(err) => {
+                                            Err(openbox_store::StateError::Corrupt(err.message))
+                                        }
                                     }
                                 })
                                 .map_err(|e| e.to_string())?;
@@ -240,8 +246,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
 
             let data_dir = ctx.app.data_dir.clone();
-            match ctx.app.transact_state(|cur| {
-                let plan = build_itinerary(
+            // A rejected plan must not commit: an empty `itinerary.plan` would be
+            // written and every cache invalidated for a request that changed nothing
+            // (RH-175).
+            match transact_rejectable(&ctx.app, |cur| {
+                match build_itinerary(
                     cur,
                     horizon,
                     minutes,
@@ -250,20 +259,18 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     Some(&data_dir),
                     None,
                     None,
-                );
-                match plan {
-                    Ok(p) => {
+                ) {
+                    Ok(plan) => {
                         if let Some(root) = cur.as_object_mut() {
-                            root.insert("itinerary".into(), p);
+                            root.insert("itinerary".into(), plan);
                         }
-                        Ok(Ok(project_live_itinerary(cur, None)))
+                        Ok(project_live_itinerary(cur, None))
                     }
-                    Err(err) => Ok(Err(err)),
+                    Err(err) => Err(err),
                 }
             }) {
-                Ok((_, Ok(res))) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
-                Ok((_, Err(err))) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                Ok((_, res)) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
+                Err(rejection) => Some(rejection.response(ctx)),
             }
         }
         "/api/v2/itinerary/replan" => {
@@ -285,13 +292,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
             let body = payload.clone();
             let data_dir = ctx.app.data_dir.clone();
-            match ctx
-                .app
-                .transact_state(|cur| Ok(replan_itinerary(cur, &body, Some(&data_dir), None)))
-            {
-                Ok((_, Ok(res))) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
-                Ok((_, Err(err))) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            match transact_rejectable(&ctx.app, |cur| {
+                replan_itinerary(cur, &body, Some(&data_dir), None)
+            }) {
+                Ok((_, res)) => Some(json_response(StatusCode::OK, &res, ctx.instance)),
+                Err(rejection) => Some(rejection.response(ctx)),
             }
         }
         "/api/v2/itinerary/abandon" => match ctx.app.transact_state(|cur| {

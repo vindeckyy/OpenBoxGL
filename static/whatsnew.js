@@ -66,12 +66,13 @@ function ensureDialog() {
 
 /* The title carries a {version} placeholder so it can never go stale again:
    two releases shipped while every locale still hardcoded "1.11". The live
-   version comes from the settings payload the page already loaded. */
+   version comes from the settings payload the page already loaded.
+   FE-121: the substitution goes through t()'s own `{placeholder}` interpolation
+   instead of a hand-rolled `.replace`, so the one mechanism every other string
+   uses also covers a locale that reorders or repeats the placeholder. */
 function titleText() {
-  const template = t('whats_new.title');
   const version = AppState?.appSettings?.version;
-  if (typeof version !== 'string' || !version) return template.replace('{version}', '');
-  return template.replace('{version}', version);
+  return t('whats_new.title', { version: typeof version === 'string' ? version : '' });
 }
 
 function closeAndRun(dialogEl, fn) {
@@ -179,7 +180,11 @@ function renderCardActions(name) {
 function render() {
   ensureDialog();
   const tipKey = TIPS[tipIndex % TIPS.length];
-  dialog.innerHTML = `<div class="dialog-head"><h2>${escapeHtml(titleText())}</h2><button type="button" class="icon-button" data-whats-new-close aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="whats-new-content"><p class="description">${escapeHtml(t('whats_new.intro'))}</p><div class="whats-new-highlights">${HIGHLIGHTS.map(name => `<article class="detail-card"><h3>${escapeHtml(t(`whats_new.${name}_title`))}</h3><p>${escapeHtml(t(`whats_new.${name}_body`))}</p>${renderCardActions(name)}</article>`).join('')}</div><section class="whats-new-tip detail-card"><div class="dialog-head"><h3>${escapeHtml(t('whats_new.tip_label'))}</h3><button type="button" class="icon-button" data-whats-new-next>${escapeHtml(t('whats_new.next_tip'))}</button></div><p>${escapeHtml(t(tipKey))}</p></section></div><div class="dialog-actions"><button type="button" class="primary" data-whats-new-close>${escapeHtml(t('whats_new.dismiss'))}</button></div>`;
+  // FE-122: `wireDialogFocus` points `aria-labelledby` at `${dialog.id}Title` on
+  // the first open, and this innerHTML replacement is the only thing that ever
+  // rewrites the heading. Without the id, Next tip / `localechange` / a reopen
+  // left the dialog naming an element that no longer existed.
+  dialog.innerHTML = `<div class="dialog-head"><h2 id="whatsNewDialogTitle">${escapeHtml(titleText())}</h2><button type="button" class="icon-button" data-whats-new-close aria-label="${escapeHtml(t('common.close'))}">×</button></div><div class="whats-new-content"><p class="description">${escapeHtml(t('whats_new.intro'))}</p><div class="whats-new-highlights">${HIGHLIGHTS.map(name => `<article class="detail-card"><h3>${escapeHtml(t(`whats_new.${name}_title`))}</h3><p>${escapeHtml(t(`whats_new.${name}_body`))}</p>${renderCardActions(name)}</article>`).join('')}</div><section class="whats-new-tip detail-card"><div class="dialog-head"><h3>${escapeHtml(t('whats_new.tip_label'))}</h3><button type="button" class="icon-button" data-whats-new-next>${escapeHtml(t('whats_new.next_tip'))}</button></div><p>${escapeHtml(t(tipKey))}</p></section></div><div class="dialog-actions"><button type="button" class="primary" data-whats-new-close>${escapeHtml(t('whats_new.dismiss'))}</button></div>`;
   dialog.querySelectorAll('[data-whats-new-close]').forEach(button => { button.onclick = () => closeDialog(dialog); });
   dialog.querySelectorAll('[data-whats-new-action]').forEach(button => {
     button.onclick = () => closeAndRun(dialog, () => runHighlightAction(button.dataset.whatsNewAction));

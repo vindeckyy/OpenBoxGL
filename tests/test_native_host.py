@@ -1348,6 +1348,42 @@ class TestNativeHostAuditRegressions(unittest.TestCase):
                 f'{name}: the Homebrew PATH prepend must run before any lookup',
             )
 
+    def test_windows_load_geometry_frees_the_wide_path(self):
+        """IN-31: every startup leaked the UTF-16 geometry path buffer."""
+        geometry = self._function(self.windows, 'load_geometry(void)')
+        self.assertIn('wchar_t *wide_path = utf8_to_wide(g_geometry_path);', geometry)
+        self.assertIn('char *contents = read_secure_trimmed_file(wide_path);', geometry)
+        self.assertIn('free(wide_path);', geometry)
+        self.assertLess(geometry.index('read_secure_trimmed_file(wide_path)'),
+                        geometry.index('free(wide_path);'),
+                        'the borrowed path is freed after the read, never before')
+        # The leak: utf8_to_wide() allocated inline as an argument, so the only
+        # pointer to the buffer was the callee's parameter.
+        self.assertNotIn('utf8_to_wide(g_geometry_path) : NULL', geometry)
+        self.assertNotIn('read_secure_trimmed_file(g_geometry_path ?', geometry)
+
+    def test_mac_reveal_allows_the_directories_and_its_fallback(self):
+        """IN-32: exact $HOME/$DATA_DIR were rejected, missing paths reported ok."""
+        reveal = self._function(
+            self.mac, '- (void)handleReveal:(NSString *)identifier arguments:(NSDictionary *)arguments'
+        )
+        # "Open Data Folder" reveals the data dir itself, not a child of it.
+        self.assertIn('[canonical isEqualToString:data]', reveal)
+        self.assertIn('[canonical isEqualToString:home]', reveal)
+        self.assertIn('[canonical hasPrefix:[data stringByAppendingString:@"/"]]', reveal)
+        self.assertIn('[canonical hasPrefix:[home stringByAppendingString:@"/"]]', reveal)
+        # A path that no longer exists may fall back to its parent, but only
+        # when that parent exists: the page used to be told ok:true regardless.
+        fallback = reveal[reveal.index(
+            'NSString *parent = [canonical stringByDeletingLastPathComponent];'
+        ):]
+        self.assertIn('if (path_exists(parent)) {', fallback)
+        self.assertLess(fallback.index('if (path_exists(parent)) {'),
+                        fallback.index('ok = YES;'),
+                        'ok may only be claimed once the fallback is known to exist')
+        self.assertEqual(reveal.count('ok = YES;'), 2,
+                         'one success per branch: the target, or its existing parent')
+
 
 if __name__ == "__main__":
     unittest.main()

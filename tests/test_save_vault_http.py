@@ -349,6 +349,32 @@ class SaveVaultHttpTests(unittest.TestCase):
             release_save_op("g-1", token)
         clear_save_ops()
 
+    def test_restore_game_saves_rejects_a_missing_null_or_blank_backup(self):
+        """PC-120: ``payload["backup"]`` raised KeyError and ``str(None)`` became "None"."""
+        from handlers.data import DataHandlers
+
+        class FakeDataHandler(DataHandlers):
+            def __init__(self):
+                self.responses = []
+
+            def _save_management_off(self):
+                return False
+
+            def send_json(self, status, payload):
+                self.responses.append((status, payload))
+
+        handler = FakeDataHandler()
+        with mock.patch("handlers.data.load_state", return_value=self.state):
+            for payload in (
+                {"game_id": "g-1"},
+                {"game_id": "g-1", "backup": None},
+                {"game_id": "g-1", "backup": "   "},
+            ):
+                with self.subTest(payload=payload):
+                    with self.assertRaises(BadRequest) as raised:
+                        handler.restore_game_saves(payload)
+                    self.assertIn("backup", str(raised.exception))
+
     def test_large_restore_result_over_64kib_preserves_counts_failure_sample_and_partial_state(self):
         import json as _json
 

@@ -844,5 +844,26 @@ class UnplayedProgressTests(unittest.TestCase):
         self.assertFalse(parity_query.game_matches_query(game, parse("backlog"), now=NOW))
 
 
+    def test_an_aware_now_still_answers_date_clauses(self):
+        """PP-261: an aware `now` made every date clause return False."""
+        game = {"name": "Aged", "last_played": (NOW - timedelta(days=10)).isoformat()}
+        parsed = parse("not played in 5 days")
+        self.assertTrue(parity_query.game_matches_query(game, parsed, now=NOW))
+        aware = NOW.replace(tzinfo=timezone.utc)
+        self.assertTrue(parity_query.game_matches_query(game, parsed, now=aware))
+        self.assertEqual(
+            parity_query.filter_games_by_query([game], parsed, now=aware), [game]
+        )
+        # A mixed aware/naive pair answers instead of returning None.
+        self.assertIsNotNone(parity_query._days_between(aware, NOW))
+
+    def test_punctuated_stopwords_keep_the_plain_query(self):
+        """PP-261: `is.` never matched STOPWORDS, so "Life, is. Strange" lost it."""
+        parsed = parse("Life, is. Strange")
+        self.assertEqual(parsed["plain_query"], "life is strange")
+        game = {"name": "Life is Strange"}
+        self.assertTrue(parity_query.game_matches_query(game, parsed, now=NOW))
+
+
 if __name__ == "__main__":
     unittest.main()

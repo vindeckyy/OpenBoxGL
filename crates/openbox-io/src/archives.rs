@@ -245,6 +245,13 @@ pub fn validate_7z_member_record(record: &BTreeMap<String, String>) -> Result<Op
         .get("Attributes")
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
+    // `7z -slt` marks directories either in `Attributes` (`D drwxr-xr-x`) or with
+    // `Folder = +`; neither field is guaranteed, so accept both to keep valid
+    // directory entries from being rejected as unsized members.
+    let is_directory = record
+        .get("Folder")
+        .is_some_and(|v| matches!(v.trim(), "+" | "1" | "true" | "True"))
+        || attrs.split_whitespace().any(|tok| tok.starts_with('d'));
     let link_fields = ["Symbolic Link", "Hard Link", "Reparse Point"];
     if link_fields.iter().any(|k| record.contains_key(*k))
         || attrs.split_whitespace().any(|tok| tok.starts_with('l'))
@@ -255,7 +262,7 @@ pub fn validate_7z_member_record(record: &BTreeMap<String, String>) -> Result<Op
     if size_field.is_empty() {
         // A directory owns no member size of its own; every other entry has to
         // declare one so the expansion limits can see it.
-        if attrs.split_whitespace().any(|tok| tok.starts_with('d')) {
+        if is_directory {
             return Ok(Some(0));
         }
         return Err("Archive member size is missing.".to_owned());
@@ -608,6 +615,31 @@ mod tests {
             ("Attributes".to_owned(), "D drwxr-xr-x".to_owned()),
         ]);
         assert_eq!(validate_7z_member_record(&directory), Ok(Some(0)));
+        // Some 7z builds mark directories only with `Folder = +` (and emit an
+        // empty `Size = `), so both markers must keep the entry valid.
+        for record in [
+            BTreeMap::from([
+                ("Path".to_owned(), "roms".to_owned()),
+                ("Folder".to_owned(), "+".to_owned()),
+                ("Size".to_owned(), String::new()),
+            ]),
+            BTreeMap::from([
+                ("Path".to_owned(), "roms".to_owned()),
+                ("Folder".to_owned(), "+".to_owned()),
+            ]),
+        ] {
+            assert_eq!(validate_7z_member_record(&record), Ok(Some(0)));
+        }
+        // A file record may not omit its size, `Folder = -` included.
+        let file_without_size = BTreeMap::from([
+            ("Path".to_owned(), "roms".to_owned()),
+            ("Folder".to_owned(), "-".to_owned()),
+            ("Size".to_owned(), String::new()),
+        ]);
+        assert_eq!(
+            validate_7z_member_record(&file_without_size),
+            Err("Archive member size is missing.".to_owned())
+        );
         let member = BTreeMap::from([
             ("Path".to_owned(), "roms/game.sfc".to_owned()),
             ("Size".to_owned(), "12".to_owned()),

@@ -222,7 +222,7 @@ def _sync_envelope(state: dict[str, Any]) -> bool:
     if state.get("format") != STATE_FORMAT:
         state["format"] = STATE_FORMAT
         changed = True
-    if not LIBRARY_ID_RE.match(str(state.get("library_id") or "")):
+    if not LIBRARY_ID_RE.fullmatch(str(state.get("library_id") or "")):
         state["library_id"] = new_library_id()
         changed = True
     if not str(state.get("created_with") or "").strip():
@@ -1026,7 +1026,7 @@ class JsonStateStore:
             isinstance(raw, dict)
             and raw.get("schema_version") == STATE_SCHEMA_VERSION
             and raw.get("format") == STATE_FORMAT
-            and LIBRARY_ID_RE.match(str(raw.get("library_id") or ""))
+            and LIBRARY_ID_RE.fullmatch(str(raw.get("library_id") or ""))
             and all(key in raw for key in ("games", "profiles", "history", "settings", "playlists", "ui_state"))
             and isinstance(raw.get("games"), list)
             and isinstance(raw.get("queue"), list)
@@ -1352,9 +1352,19 @@ class JsonStateStore:
         return ordered
 
     def restore_snapshot(self, name: str) -> dict[str, Any]:
-        """Restore a named snapshot over the primary state file."""
+        """Restore a named snapshot over the primary state file.
+
+        A symlink inside the snapshot directory is refused: ``is_file()``
+        follows it, so a planted link was read as a candidate snapshot and then
+        written over library.json. Snapshots are hard links to the live file,
+        never symlinks.
+        """
         candidate = self.snapshots_dir / Path(name).name
-        if not candidate.is_file() or candidate.parent != self.snapshots_dir:
+        if (
+            candidate.parent != self.snapshots_dir
+            or candidate.is_symlink()
+            or not candidate.is_file()
+        ):
             raise StateCorruptError(f"Unknown snapshot: {name}")
         with self._thread_lock, self._file_lock(True):
             state, _ = normalize_state(self._read_unlocked(candidate))

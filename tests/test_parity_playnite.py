@@ -260,9 +260,24 @@ class DeeplinkTests(unittest.TestCase):
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("webbrowser.open"):
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("webbrowser.open"):
                 code = dispatch_uri("openbox://start", data_dir, open_browser=True)
             self.assertEqual(code, 0)
+
+    def test_dispatch_start_with_stale_server_files_returns_none(self):
+        """RH-186: leftover markers from a crashed server must boot, not open a dead tab."""
+        from pkg.parity.parity_deeplinks import dispatch_uri
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data_dir = Path(temporary)
+            (data_dir / "server.port").write_text("12345", encoding="utf-8")
+            (data_dir / "server.token").write_text("tok", encoding="utf-8")
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=False), \
+                 mock.patch("webbrowser.open") as opener:
+                code = dispatch_uri("openbox://start", data_dir, open_browser=True)
+            self.assertIsNone(code)
+            opener.assert_not_called()
 
     def test_dispatch_unknown_action(self):
         from pkg.parity.parity_deeplinks import dispatch_uri
@@ -351,7 +366,8 @@ class DeeplinkTests(unittest.TestCase):
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("webbrowser.open", side_effect=OSError("no browser")):
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("webbrowser.open", side_effect=OSError("no browser")):
                 code = dispatch_uri("openbox://start", data_dir, open_browser=True)
             self.assertEqual(code, 0)
 

@@ -15,6 +15,13 @@ use crate::handlers::discovery::dna_index_for_search;
 use crate::handlers::shared::RequestCtx;
 use crate::middleware::{api_error_response, json_response, state_error_response};
 
+/// Largest accepted `dna_boost`, mirroring `MAX_DNA_BOOST` in `handlers/picker.py`.
+///
+/// `dna_boost` multiplies every pick's score, so a value near `f64::MAX` overflowed the
+/// boost to `INFINITY` and `serde_json` serialized the pick's `score` as `null` (RH-179).
+/// 100x is far past any useful weighting and keeps `base * (1 + boost * ds / top)` finite.
+const MAX_DNA_BOOST: f64 = 100.0;
+
 /// One enumerated string choice (`mood`, `familiarity`, `scope`).
 ///
 /// Python runs a present value through `str()` and then validates it, so a
@@ -108,20 +115,20 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
     let dna_boost: f64 = match payload.get("dna_boost") {
         None | Some(Value::Null) => 0.0,
         Some(Value::Number(n)) => match n.as_f64() {
-            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(v) if v.is_finite() && (0.0..=MAX_DNA_BOOST).contains(&v) => v,
             _ => {
                 return Some(api_error_response(
-                    &ApiError::bad_request("dna_boost must be a finite number >= 0"),
+                    &ApiError::bad_request("dna_boost must be a finite number between 0 and 100"),
                     ctx.request_id,
                     ctx.instance,
                 ));
             }
         },
         Some(Value::String(s)) => match s.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            Ok(v) if v.is_finite() && (0.0..=MAX_DNA_BOOST).contains(&v) => v,
             Ok(_) => {
                 return Some(api_error_response(
-                    &ApiError::bad_request("dna_boost must be a finite number >= 0"),
+                    &ApiError::bad_request("dna_boost must be a finite number between 0 and 100"),
                     ctx.request_id,
                     ctx.instance,
                 ));
@@ -273,6 +280,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     {
                         let base = m.get("score").and_then(Value::as_f64).unwrap_or(0.0);
                         let next = ((base * (1.0 + dna_boost * ds / top)) * 100.0).round() / 100.0;
+                        // `dna_boost` is bounded, but keep the score serializable: a
+                        // non-finite value becomes `"score": null` (RH-179).
+                        if !next.is_finite() {
+                            continue;
+                        }
                         m.insert("score".into(), json!(next));
                         m.insert("dna_seed".into(), Value::Bool(true));
                     }

@@ -24,7 +24,7 @@ from urllib.request import Request
 
 from backend_io import provider_urlopen as urlopen
 
-from backend_io import read_limited
+from backend_io import atomic_write_text, read_limited
 from env_config import ensure_env_loaded, env_value
 from updates import VERSION
 
@@ -170,7 +170,10 @@ def ss_request(endpoint, params, *, timeout=30):
             last_error = _with_server_text(error) if status else error
             if status and status not in (429, 500, 502, 503, 504):
                 break
-            time.sleep(1.5 * (attempt + 1))
+            # No trailing sleep after the last attempt: a provider that timed out
+            # three times also cost the caller 4.5 s of pointless waiting (PP-246).
+            if attempt + 1 < _MAX_RETRIES:
+                time.sleep(1.5 * (attempt + 1))
             continue
         try:
             return json.loads(body)
@@ -203,8 +206,13 @@ def cache_put(cache_dir, params, payload):
     directory = Path(cache_dir) / "screenscraper"
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / f"{_cache_key(params)}.json").write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        # Atomic and 0600: two concurrent writers of the same key used to leave a
+        # truncated JSON file readable by other local users (PP-246).
+        atomic_write_text(
+            directory / f"{_cache_key(params)}.json",
+            json.dumps(payload, ensure_ascii=False),
+            mode=0o600,
+        )
     except OSError:
         pass
 
@@ -214,6 +222,15 @@ def cache_size(cache_dir):
     if not directory.is_dir():
         return 0
     return sum(1 for item in directory.iterdir() if item.is_file())
+
+
+def _object(payload):
+    """The JSON object a request returned, or ``{}`` for arrays/nulls/scalars.
+
+    A provider that answers with ``null`` or a list used to crash the caller on
+    ``.get`` with an `AttributeError` (PP-246).
+    """
+    return payload if isinstance(payload, dict) else {}
 
 
 # ── API operations ─────────────────────────────────────────────────────────
@@ -242,9 +259,9 @@ def search_games(name, system_id=None, limit=12):
     except (TypeError, ValueError):
         limit = 12
     payload = ss_request("jeuRecherche.php", {"recherche": name, "systemeid": system_id or "", "st": 0})
-    rows = (((payload.get("response") or {}).get("jeux")) or [])
+    rows = _object(_object(payload).get("response")).get("jeux")
     results = []
-    for row in rows[:limit]:
+    for row in (rows if isinstance(rows, list) else [])[:limit]:
         if not isinstance(row, dict):
             continue
         results.append({
@@ -319,7 +336,7 @@ def game_info(game_id=None, *, rom_path=None, system_id=None, cache_dir=None):
         if cached is not None:
             return _normalize_jeu(cached)
     payload = ss_request("jeuInfos.php", params)
-    jeu = ((payload.get("response") or {}).get("jeu")) or {}
+    jeu = _object(_object(_object(payload).get("response")).get("jeu"))
     if not jeu:
         raise ValueError("Game not found on ScreenScraper.")
     if cache_dir is not None:
@@ -366,7 +383,7 @@ def hash_lookup(rom_path, hashes, *, hash_kind, system_id=None, cache_dir=None):
         if cached is not None:
             return _normalize_jeu(cached)
     payload = ss_request("jeuInfos.php", params)
-    jeu = ((payload.get("response") or {}).get("jeu")) or {}
+    jeu = _object(_object(_object(payload).get("response")).get("jeu"))
     if not jeu:
         raise ValueError("Game not found on ScreenScraper.")
     if cache_dir is not None:
@@ -411,7 +428,7 @@ def confident_hash_match(rom_path, *, system_id=None, cache_dir=None):
 
 
 def _normalize_jeu(payload):
-    jeu = (payload.get("response") or {}).get("jeu") or {}
+    jeu = _object(_object(_object(payload).get("response")).get("jeu"))
     media_entries = []
     for media in jeu.get("medias") or []:
         if not isinstance(media, dict):

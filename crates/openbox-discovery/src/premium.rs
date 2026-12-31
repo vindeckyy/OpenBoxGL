@@ -206,13 +206,21 @@ pub fn apply_media_pack(state: &mut Value, pack_id: &str) -> Result<Value, Strin
             *settings = Value::Object(Map::new());
         }
         if let Some(sm) = settings.as_object_mut() {
-            let active = sm
+            // `active_media_packs` is user-editable state: a hand-edited `null`
+            // (or a bare id string) must be coerced to a list instead of
+            // silently dropping the selection. `as_array_mut()` returned `None`
+            // for `null`, so the pack was never recorded (PP-253).
+            let arr = sm
                 .entry("active_media_packs".to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = active.as_array_mut()
-                && !arr.iter().any(|v| v.as_str() == Some(pack_id))
+            if !arr.is_array() {
+                let carried = arr.as_str().map(str::to_owned);
+                *arr = Value::Array(carried.into_iter().map(Value::String).collect());
+            }
+            if let Some(list) = arr.as_array_mut()
+                && !list.iter().any(|v| v.as_str() == Some(pack_id))
             {
-                arr.push(Value::String(pack_id.to_owned()));
+                list.push(Value::String(pack_id.to_owned()));
             }
             if pack
                 .get("kinds")
@@ -609,6 +617,25 @@ mod tests {
         assert_eq!(region_score("Game (World).zip"), 0);
         assert_eq!(region_score("Game (USA, Europe).zip"), 1);
         assert_eq!(region_score("Game [Japan].zip"), 3);
+    }
+
+    /// PP-253: a hand-edited `"active_media_packs": null` dropped the selection
+    /// instead of recording it (and Python raised `TypeError`).
+    #[test]
+    fn a_null_active_media_pack_list_still_records_the_pack() {
+        let mut state = json!({"settings": {"active_media_packs": null}});
+        apply_media_pack(&mut state, "badges-core").expect("apply");
+        assert_eq!(
+            state["settings"]["active_media_packs"],
+            json!(["badges-core"])
+        );
+        let listed = list_media_packs(&state["settings"]);
+        let active: Vec<&str> = listed
+            .iter()
+            .filter(|p| p["active"] == json!(true))
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(active, vec!["badges-core"]);
     }
 
     #[test]

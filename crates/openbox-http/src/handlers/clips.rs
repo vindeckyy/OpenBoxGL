@@ -578,10 +578,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let sid_c = stable_id.clone();
             let snapshot = game.as_object().cloned().unwrap_or_default();
             let job_name = format!("reel:{stable_id}");
+            // `replace: false` mirrors `JOB_MANAGER.submit()` in `handlers/clips.py`: a
+            // second request for the same reel coalesces onto the in-flight job instead
+            // of cancelling it and re-rendering (RH-178).
             match ctx
                 .app
                 .jobs
-                .submit(&job_name, true, Some("reel"), None, move |_jctx| {
+                .submit(&job_name, false, Some("reel"), None, move |_jctx| {
                     let y = year.as_deref().filter(|s| !s.is_empty());
                     let mut res = create_reel(Some(&snapshot), &data_dir, y)?;
                     if let Some(obj) = res.as_object_mut() {
@@ -599,7 +602,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 )),
                 Err(e) => Some(api_error_response(
-                    &ApiError::conflict(e),
+                    &ApiError::job_state_conflict(e),
                     ctx.request_id,
                     ctx.instance,
                 )),

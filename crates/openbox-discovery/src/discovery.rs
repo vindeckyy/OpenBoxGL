@@ -262,6 +262,11 @@ fn discovery_lists_uncached(games: &[Value], limit: usize) -> Value {
     })
 }
 
+/// A trimmed, lowercased text value for cross-game field comparison (PP-244).
+fn norm_field(value: Option<&Value>) -> String {
+    val_str(value).trim().to_lowercase()
+}
+
 pub fn related_with_reasons(games: &[Value], selected: usize, limit: usize) -> Vec<Value> {
     let Some(base) = games.get(selected) else {
         return Vec::new();
@@ -271,11 +276,13 @@ pub fn related_with_reasons(games: &[Value], selected: usize, limit: usize) -> V
         .find_iter(&base_genre_str)
         .map(|m| m.as_str())
         .collect();
-    let base_series = val_str(base.get("series"));
-    let base_collection = val_str(base.get("collection"));
-    let base_dev = val_str(base.get("developer"));
-    let base_plat = val_str(base.get("platform"));
-    let base_pub = val_str(base.get("publisher"));
+    // Compare case-insensitively and stripped, like `genre`: "SEGA" and "Sega "
+    // never shared a reason while `genre` did (PP-244).
+    let base_series = norm_field(base.get("series"));
+    let base_collection = norm_field(base.get("collection"));
+    let base_dev = norm_field(base.get("developer"));
+    let base_plat = norm_field(base.get("platform"));
+    let base_pub = norm_field(base.get("publisher"));
 
     let mut ranked: Vec<(i64, String, usize, Vec<&'static str>, i64)> = Vec::new();
     for (index, game) in games.iter().enumerate() {
@@ -294,23 +301,23 @@ pub fn related_with_reasons(games: &[Value], selected: usize, limit: usize) -> V
             score += 2 * shared;
             reasons.push("shared genre");
         }
-        if !base_series.is_empty() && base_series == val_str(game.get("series")) {
+        if !base_series.is_empty() && base_series == norm_field(game.get("series")) {
             score += 8;
             reasons.push("same series");
         }
-        if !base_collection.is_empty() && base_collection == val_str(game.get("collection")) {
+        if !base_collection.is_empty() && base_collection == norm_field(game.get("collection")) {
             score += 5;
             reasons.push("same collection");
         }
-        if !base_dev.is_empty() && base_dev == val_str(game.get("developer")) {
+        if !base_dev.is_empty() && base_dev == norm_field(game.get("developer")) {
             score += 3;
             reasons.push("same developer");
         }
-        if !base_plat.is_empty() && base_plat == val_str(game.get("platform")) {
+        if !base_plat.is_empty() && base_plat == norm_field(game.get("platform")) {
             score += 2;
             reasons.push("same platform");
         }
-        if !base_pub.is_empty() && base_pub == val_str(game.get("publisher")) {
+        if !base_pub.is_empty() && base_pub == norm_field(game.get("publisher")) {
             score += 1;
             reasons.push("same publisher");
         }

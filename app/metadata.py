@@ -111,6 +111,13 @@ MEDIA_TYPE_MAP = {
     "cart_back": ("Cart - Back",),
     "disc": ("Disc", "Fanart - Disc"),
     "advertisement": ("Advertisement Flyer - Front", "Advertisement Flyer - Back"),
+    # `poster`/`square` are aspect variants of the box front/icon artwork
+    # (media_probe.MEDIA_TYPES_ALL) and fall back to the closest LaunchBox type.
+    # Without their own entry a media-queue job for them was remapped onto
+    # `cover`, so it could hand the existing cover path back as a "poster" and,
+    # with `overwrite`, replace the cover file on disk (PP-260).
+    "poster": ("Box - Front",),
+    "square": ("Icon", "Box - Front"),
     # No LBDB type ships manual scans; find_archive_manual handles this field.
     "manual": (),
 }
@@ -1345,17 +1352,22 @@ def find_archive_manual(game, media_root, opener=urlopen):
     if not archive.is_file() or archive.suffix.casefold() not in {".zip", ".7z", ".rar"}:
         return None
     try:
-        from archives import extract_game
-        extracted = extract_game(archive, Path(media_root).parent.parent / "cache" / "archives")
-        # extract_game returns the chosen launch file; its parent holds the other extracted members.
-        extraction_dir = Path(extracted).parent
+        from archives import extract_game, extraction_dir
+
+        cache_root = Path(media_root).parent.parent / "cache" / "archives"
+        # Extract (cached) for its side effect, then scan the extraction *root*:
+        # ``extract_game`` returns the chosen launch file, and that file can sit
+        # in a subdirectory (it is the largest member in the tree), so its
+        # parent missed a manual that shipped at the archive root.
+        extract_game(archive, cache_root)
+        extraction_dir_path = extraction_dir(archive, cache_root)
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError):
         # A 7z/unar exit code (CalledProcessError) or a timeout is a
         # SubprocessError, not an OSError: it escaped and failed the whole
         # metadata fetch for a game whose archive simply holds no manual.
         return None
     candidates = [
-        path for path in extraction_dir.rglob("*")
+        path for path in extraction_dir_path.rglob("*")
         if not path.is_symlink() and path.is_file()
         and path.name != ".complete"
         and path.suffix.casefold() in MANUAL_SUFFIXES

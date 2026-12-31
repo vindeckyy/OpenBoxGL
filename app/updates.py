@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlparse
@@ -43,6 +42,8 @@ from pkg.platform_compat import (
     try_file_lock,
     windows_install_dir,
 )
+# The zip-slip/bomb-safe extractor, shared with the archive cache (archives.py).
+from archives import safe_zip_extract
 
 logger = logging.getLogger("openbox")
 
@@ -423,7 +424,17 @@ def check_update(opener=None):
         with github_request(RELEASE_API, opener=opener) as response:
             release = json.loads(read_limited(response, 8 * 1024 * 1024))
     except HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")[:200]
+        # Bound and close the error body: read() with no size pulled a whole
+        # proxy error page into memory, and the response was never closed.
+        try:
+            detail = error.read(1024).decode("utf-8", errors="replace")[:200]
+        except (OSError, ValueError):
+            detail = ""
+        finally:
+            try:
+                error.close()
+            except OSError:
+                pass
         raise ValueError(f"GitHub releases request failed ({error.code}): {detail or error.reason}") from error
     except URLError as error:
         raise ValueError(f"Could not reach GitHub releases: {error.reason}") from error
@@ -628,9 +639,12 @@ def _install_update_macos_locked(
             verify_bundle = _verify_macos_bundle
         verify_bundle(staged_bundle)
         version = _macos_bundle_version(staged_bundle)
-        if version and str(update.get("latest") or "") != version:
+        latest = str(update.get("latest") or "")
+        # An unreadable Info.plist used to skip the check entirely, so a bundle
+        # with no version at all was applied as if it were the advertised one.
+        if latest and version != latest:
             raise ValueError(
-                f"The update archive holds version {version}, not {update.get('latest')}."
+                f"The update archive holds version {version or 'no version'}, not {latest}."
             )
 
         applier = data_dir / "updates" / "apply-update.sh"
@@ -743,6 +757,23 @@ def _install_update_appimage(update, destination=None, opener=None):
     return {"installed": update["latest"], "backup": str(backup)}
 
 
+def _escape_desktop_exec(raw):
+    """Escape a path for the ``Exec`` key of a ``.desktop`` file.
+
+    Two passes, because the Desktop Entry specification applies the general
+    string escape rule *before* the ``Exec`` quoting rule: a literal backslash
+    inside a quoted argument needs four backslashes in the file, not two,
+    otherwise the backslash produced by the first pass escapes the character
+    that follows it.
+    """
+    # Pass 1: `Exec` quoting. Reserved characters inside a quoted argument are
+    # escaped with a backslash.
+    quoted = "".join(f"\\{ch}" if ch in '\\"`$' else ch for ch in raw)
+    # Pass 2: general string escaping, plus '%', which would otherwise start a
+    # desktop-entry field code.
+    return "".join("\\\\" if ch == "\\" else "%%" if ch == "%" else ch for ch in quoted)
+
+
 def install_desktop_entry(appimage=None):
     """Install the platform's desktop integration for this copy of OpenBox."""
     if IS_WINDOWS:
@@ -755,11 +786,11 @@ def install_desktop_entry(appimage=None):
     if not appimage.is_file():
         raise ValueError("Desktop integration requires the OpenBox AppImage.")
     executable = str(appimage)
-    if "\n" in executable:
+    # A newline breaks the key file; a carriage return or NUL corrupts the value
+    # the same way and was accepted.
+    if any(character in executable for character in ("\n", "\r", "\0")):
         raise ValueError("The AppImage path is not valid for a desktop entry.")
-    executable = executable.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$")
-    # '%' starts a desktop-entry field code, so literal percent must double.
-    executable = executable.replace("%", "%%")
+    executable = _escape_desktop_exec(executable)
     applications = Path.home() / ".local/share/applications"
     icons = Path.home() / ".local/share/icons/hicolor/scalable/apps"
     applications.mkdir(parents=True, exist_ok=True)
@@ -960,8 +991,9 @@ if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
             )
             payload = scratch / "payload"
             payload.mkdir()
-            with zipfile.ZipFile(archive) as bundle:
-                bundle.extractall(payload)
+            # `extractall` trusted the archive's own paths, so a member named
+            # "../../x" wrote outside the scratch tree before the payload check.
+            safe_zip_extract(archive, payload)
             staged = _payload_root(payload)
             if not (staged / "web_app.py").is_file():
                 raise ValueError("The update archive is not an OpenBox installation.")

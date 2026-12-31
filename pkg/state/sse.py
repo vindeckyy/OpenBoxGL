@@ -264,6 +264,11 @@ def _close_sse_subscriber(subscriber):
         return
     try:
         subscriber.put_nowait(None)
+    except queue.Full:
+        # The queue is already full of events the reader will drain, so the
+        # sentinel is optional. Letting queue.Full escape killed the caller:
+        # broadcast_event() calls this from inside its own ``except queue.Full``.
+        LOGGER.warning("sse subscriber sentinel: queue is full")
     except (OSError, ValueError) as e:
         LOGGER.warning("sse subscriber sentinel: %s", e)
 
@@ -281,9 +286,15 @@ def broadcast_event(kind, payload):
     except (TypeError, ValueError):
         LOGGER.warning("Skipped non-serializable SSE event %s", kind)
         return
-    if len(encoded) > SSE_MAX_EVENT_BYTES:
-        data = json.dumps({"truncated": True, "bytes": len(encoded)}, separators=(",", ":"))
     event_kind = str(kind).replace("\r", "").replace("\n", "")[:64]
+
+    def framed_size(payload_text):
+        # The writer sizes the whole `event: ...\ndata: ...\n\n` frame, so a
+        # payload that fits only on its own was dropped as an oversized frame.
+        return len(f"event: {event_kind}\ndata: {payload_text}\n\n".encode("utf-8"))
+
+    if framed_size(data) > SSE_MAX_EVENT_BYTES:
+        data = json.dumps({"truncated": True, "bytes": len(encoded)}, separators=(",", ":"))
     with EVENT_SUBSCRIBERS_LOCK:
         subscribers = list(EVENT_SUBSCRIBERS)
     for subscriber in subscribers:

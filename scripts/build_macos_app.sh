@@ -3,10 +3,12 @@
 # universal Rust openbox-server binary, and the runtime assets (ADR 0115: zero
 # bundled CPython).
 #
-# The bundle is ad-hoc signed (no Developer ID, no notarization), so a
-# downloaded copy needs one user action the first time: Privacy & Security
-# > Open Anyway. The release signature (.sig plus .sha256) is what the
-# installer and the in-app updater verify.
+# The bundle is ad-hoc signed by default (no Developer ID, no notarization),
+# so a downloaded copy needs one user action the first time: Privacy & Security
+# > Open Anyway. OPENBOX_DEVELOPER_ID switches to a Developer ID signature and
+# OPENBOX_NOTARY_PROFILE adds notarization and stapling; the closing message
+# reports whichever applied. The release signature (.sig plus .sha256) is what
+# the installer and the in-app updater verify, in both cases.
 set -euo pipefail
 
 source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -249,12 +251,31 @@ ditto -c -k --sequesterRsrc --keepParent "$bundle" "$output"
 # the release smoke job verify it from the directory they downloaded into.
 ( cd "$(dirname "$output")" && shasum -a 256 "$(basename "$output")" > "$(basename "$output").sha256" )
 
+# The inventory is the whole bundle, not just Contents/Resources/openbox: the
+# SBOM shipped beside the archive has to name the two Mach-O binaries the
+# bundle contains, Contents/MacOS/OpenBox (native host) and
+# Contents/MacOS/openbox-server (Rust server), with their hashes.
 sbom="$(dirname "$output")/OpenBox-${version}-macos-sbom.json"
-python3 "$source_root/scripts/gen_sbom.py" --no-stdlib --version "$version" --appdir "$share" --out "$sbom" \
+python3 "$source_root/scripts/gen_sbom.py" --no-stdlib --version "$version" --appdir "$bundle" --out "$sbom" \
   || die "the SBOM could not be produced."
+python3 "$source_root/scripts/verify_sbom_artifacts.py" "$sbom" \
+    "Contents/MacOS/OpenBox" "Contents/MacOS/openbox-server" \
+  || die "the SBOM does not inventory the bundled binaries."
 
 say "Built $output"
 say "  bundle:  $bundle"
 say "  sha256:  $output.sha256"
 say "  sbom:    $sbom"
-say "The bundle is ad-hoc signed: the first launch needs Privacy & Security > Open Anyway."
+# Only an ad-hoc bundle (the default build) needs the Gatekeeper workaround.
+# A Developer ID build is notarized in CI, and sending that user to "Open
+# Anyway" points at a dialog that never appears.
+if [ -n "$identity" ]; then
+  say "The bundle is signed with $identity."
+  if [ -n "${OPENBOX_NOTARY_PROFILE:-}" ]; then
+    say "It is notarized and stapled: the first launch needs no approval."
+  else
+    say "It is not notarized: the first launch may still need Privacy & Security > Open Anyway."
+  fi
+else
+  say "The bundle is ad-hoc signed: the first launch needs Privacy & Security > Open Anyway."
+fi

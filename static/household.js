@@ -178,7 +178,11 @@ function exportRecords() {
   link.href = url;
   link.download = 'openbox-household-records.json';
   link.click();
-  URL.revokeObjectURL(url);
+  // FE-144: revoking the object URL synchronously, in the same task as the
+  // click that starts the download, cancelled it in WebKitGTK -- the webview
+  // resolves the blob after the handler returns, so the export produced no
+  // file. Same deferred revoke as moments.js's share download.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function openHousehold() {

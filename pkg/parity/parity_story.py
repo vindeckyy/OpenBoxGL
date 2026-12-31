@@ -12,6 +12,7 @@ is ``{kind, at, title, detail}`` sorted by timestamp then declaration order.
 
 from __future__ import annotations
 
+import math
 
 from catalog import normalize_manual_sessions, total_playtime_seconds
 from pkg.platform_compat import parse_utc_instant
@@ -39,7 +40,20 @@ def _stamp(value):
 
 
 def _num(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+    """Non-negative finite float seconds; booleans and junk read as ``0.0``.
+
+    Journal rows are user-editable JSON and a negative ``seconds`` is not a
+    duration: it used to decrement the milestone ``cumulative`` (hiding marks)
+    and format as ``-1.0h``. Clamp at the source, like Rust's ``num``.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return 0.0
+    number = float(value)
+    # `json.loads` accepts `Infinity`/`NaN`; neither is valid JSON, and a
+    # non-finite playtime would raise `OverflowError` out of `int(playtime)`.
+    if not math.isfinite(number):
+        return 0.0
+    return max(0.0, number)
 
 
 def _progress_key(value):

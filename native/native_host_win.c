@@ -55,8 +55,10 @@
  * the Windows CI job (.github/workflows/ci.yml). WEBVIEW2_SDK_VERSION must
  * match the SdkVersion default in scripts/build_native_host_windows.ps1;
  * the SDK's NuGet cache key is microsoft.web.webview2/<version>.
+ * NATIVE_HOST_VERSION must equal VERSION in app/updates.py;
+ * scripts/check_version_sync.py fails the gate when the two drift apart.
  */
-#define NATIVE_HOST_VERSION "1.13.1"
+#define NATIVE_HOST_VERSION "3.2.0"
 #define WEBVIEW2_SDK_VERSION "1.0.2651.64"
 
 #define WM_APP_NATIVE_REQUEST (WM_APP + 1)
@@ -1752,7 +1754,17 @@ stop_server(void)
 static void
 load_geometry(void)
 {
-    char *contents = read_secure_trimmed_file(g_geometry_path ? utf8_to_wide(g_geometry_path) : NULL);
+    if (!g_geometry_path) {
+        return;
+    }
+    /* utf8_to_wide() hands back a heap buffer; read_secure_trimmed_file()
+     * borrows it, so this call owns the free(). */
+    wchar_t *wide_path = utf8_to_wide(g_geometry_path);
+    if (!wide_path) {
+        return;
+    }
+    char *contents = read_secure_trimmed_file(wide_path);
+    free(wide_path);
     if (contents) {
         int width = 0, height = 0, maximized = 0;
         if (sscanf(contents, "%d %d %d", &width, &height, &maximized) == 3) {

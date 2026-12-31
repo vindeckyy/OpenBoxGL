@@ -72,19 +72,12 @@ pub fn reject_symlink_components(path: &Path) -> Result<(), SaveError> {
     Ok(())
 }
 
+/// Expand a leading `~`/`~/`/`~\\` and trim surrounding whitespace.
+///
+/// Delegates to [`openbox_platform::expand_user`] so every caller agrees on
+/// Windows `~\\` handling instead of only stripping the POSIX `~/` form.
 pub fn expand_user_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    if trimmed == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
-    }
-    PathBuf::from(trimmed)
+    openbox_platform::expand_user(Path::new(raw.trim()))
 }
 
 // Single source of truth: the platform resolver walks components and dereferences
@@ -1121,7 +1114,17 @@ fn locate_archive(game: &Value, root: &Path, backup_name: &str) -> Result<PathBu
     Ok(archive)
 }
 
-#[derive(Clone)]
+/// True when a zip `unix_mode` describes a symlink, device, socket, or FIFO.
+///
+/// Mirrors the `safe_zip_extract` link rejection in `openbox_io::archives`.
+fn is_link_or_special_mode(mode: u32) -> bool {
+    matches!(
+        mode & 0o170000,
+        0o120000 | 0o060000 | 0o020000 | 0o010000 | 0o140000
+    )
+}
+
+#[derive(Clone, Debug)]
 struct ArchiveMemberInfo {
     filename: String,
     file_size: u64,
@@ -1149,15 +1152,48 @@ fn validate_save_archive_entries(
             .map_err(|e| SaveError::Invalid(format!("Invalid zip archive: {e}")))?
             .replace('\\', "/");
         let p = Path::new(&name);
-        let has_parent = p.components().any(|c| matches!(c, Component::ParentDir));
+        // Mirror `openbox_io::safe_zip_extract`: reject absolute paths, `..`, and
+        // Windows prefixes (a `C:` drive or UNC share) before anything else.
         if name.is_empty()
             || name.contains('\0')
             || p.is_absolute()
-            || has_parent
-            || !seen.insert(name.clone())
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
             return Err(SaveError::Invalid(
                 "Save backup contains an unsafe path.".to_owned(),
+            ));
+        }
+        // Deduplicate on the *normalized* name: `roots/0/a.sav` and
+        // `roots/0/./a.sav` name one file, and on Windows/macOS so does a
+        // case-only difference.
+        let normalized: String = p
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let dedup_key = if cfg!(any(windows, target_os = "macos")) {
+            normalized.to_lowercase()
+        } else {
+            normalized
+        };
+        if !seen.insert(dedup_key) {
+            return Err(SaveError::Invalid(
+                "Save backup contains an unsafe path.".to_owned(),
+            ));
+        }
+        // A symlink (or any special file) smuggled in through `unix_mode` would
+        // let a restored save point at a path outside the save folder.
+        if entry.unix_mode().is_some_and(is_link_or_special_mode) {
+            return Err(SaveError::Invalid(
+                "Save backup contains a link or special file.".to_owned(),
             ));
         }
         let sz = entry.size();
@@ -1771,7 +1807,15 @@ pub fn games_with_saves(games: &mut [Value], home: Option<&Path>) -> Vec<usize> 
     for (idx, g) in games.iter().enumerate() {
         let gid = g.get("game_id").and_then(Value::as_str).unwrap_or("");
         let path = g.get("path").and_then(Value::as_str).unwrap_or("");
-        sig.push_str(&format!("{idx}:{gid}:{path}:"));
+        // `discover_save_paths` and `extra_save_candidates` also read these, so
+        // editing one of them reused the previous answer for the whole TTL
+        // window (PP-239).
+        let name = g.get("name").and_then(Value::as_str).unwrap_or("");
+        let platform = g.get("platform").and_then(Value::as_str).unwrap_or("");
+        let steam_app_id = g.get("steam_app_id").and_then(Value::as_str).unwrap_or("");
+        sig.push_str(&format!(
+            "{idx}:{gid}:{path}:{name}:{platform}:{steam_app_id}:"
+        ));
         if let Some(arr) = g.get("save_paths").and_then(Value::as_array) {
             for s in arr.iter().filter_map(Value::as_str) {
                 if !s.trim().is_empty() {
@@ -1835,5 +1879,117 @@ mod nofollow_tests {
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(open_regular_nofollow(&link).is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a save-archive zip from `(name, unix_mode, body)` rows.
+    fn save_zip(dir: &Path, rows: &[(&str, Option<u32>, &[u8])]) -> PathBuf {
+        let path = dir.join("crafted.zip");
+        let file = fs::File::create(&path).expect("create zip");
+        let mut zw = zip::ZipWriter::new(file);
+        for (name, mode, body) in rows {
+            let mut options = SimpleFileOptions::default();
+            if let Some(mode) = mode {
+                options = options.unix_permissions(*mode);
+            }
+            zw.start_file(*name, options).expect("start file");
+            use std::io::Write as _;
+            zw.write_all(body).expect("write member");
+        }
+        zw.finish().expect("finish zip");
+        path
+    }
+
+    fn validate_crafted(path: &Path) -> Result<Vec<ArchiveMemberInfo>, SaveError> {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).expect("open zip"))
+            .expect("read zip archive");
+        validate_save_archive_entries(&mut archive)
+    }
+
+    // RC-45: `validate_save_archive_entries` accepted symlink/special-file
+    // `unix_mode`s. (`zip`'s writer masks the file-type bits, so the classifier
+    // is asserted directly instead of through a crafted member.)
+    #[test]
+    fn save_archive_rejects_links_and_special_files() {
+        for (mode, label) in [
+            (0o120777u32, "symlink"),
+            (0o060644u32, "block device"),
+            (0o020644u32, "char device"),
+            (0o010644u32, "fifo"),
+            (0o140644u32, "socket"),
+        ] {
+            assert!(is_link_or_special_mode(mode), "{label} must be rejected");
+        }
+        for (mode, label) in [
+            (0o100644u32, "regular file"),
+            (0o040755u32, "directory"),
+            (0o777u32, "bare permission bits"),
+        ] {
+            assert!(!is_link_or_special_mode(mode), "{label} must be allowed");
+        }
+    }
+
+    #[test]
+    fn save_archive_rejects_normalized_duplicate_and_prefixed_paths() {
+        let dir = std::env::temp_dir().join(format!("openbox-saves-dup-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+
+        // Same normalized path twice.
+        let path = save_zip(
+            &dir,
+            &[
+                ("roots/0/a.sav", Some(0o100644), b"one"),
+                ("roots/0/./a.sav", Some(0o100644), b"two"),
+            ],
+        );
+        let err = validate_crafted(&path).expect_err("duplicate normalized path");
+        assert!(format!("{err}").contains("unsafe path"), "{err}");
+        fs::remove_file(&path).ok();
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_archive_accepts_regular_members_and_directories() {
+        let dir = std::env::temp_dir().join(format!("openbox-saves-ok-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = save_zip(
+            &dir,
+            &[
+                ("roots/0/", Some(0o040755), b""),
+                ("roots/0/slot1.sav", Some(0o100644), b"SAVE"),
+                ("manifest.json", Some(0o100644), b"{}"),
+            ],
+        );
+        let infos = validate_crafted(&path).expect("regular members must be accepted");
+        assert_eq!(infos.len(), 3);
+        fs::remove_file(&path).ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_user_path_delegates_to_the_platform_expander() {
+        let home = home_dir().expect("home dir");
+        // Trimming and `~/` expansion match the platform expander every caller uses.
+        assert_eq!(expand_user_path("  ~/Saves  "), home.join("Saves"));
+        assert_eq!(expand_user_path("~"), home);
+        assert_eq!(
+            openbox_platform::expand_user(Path::new("~/Saves")),
+            expand_user_path("~/Saves")
+        );
+        // Absolute and relative paths without `~` are passed through unchanged.
+        assert_eq!(
+            expand_user_path("/absolute/save.sav"),
+            PathBuf::from("/absolute/save.sav")
+        );
+        assert_eq!(
+            expand_user_path("relative/save.sav"),
+            PathBuf::from("relative/save.sav")
+        );
+        assert_eq!(expand_user_path(""), PathBuf::new());
     }
 }

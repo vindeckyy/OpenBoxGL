@@ -18,6 +18,7 @@ from pkg.parity.parity_steam_bridge import (
     shortcut_from_game,
 )
 from pkg.state.media_probe import approved_media_path
+from pkg.platform_compat import IS_WINDOWS, steam_candidate_roots, steam_install_roots
 from routes.registry import route
 from webapp_state import LOGGER, load_state_view
 
@@ -40,12 +41,38 @@ def _launcher_executable():
 
 
 def _steam_roots():
+    """Steam install roots that can hold a ``userdata`` tree, deduplicated.
+
+    ``~/.steam/steam`` is a symlink to ``~/.local/share/Steam`` on nearly every
+    Linux install, so listing both handed every caller each account's
+    ``shortcuts.vdf`` (and ``grid/`` directory) twice. Roots are deduplicated by
+    real path, keeping the first spelling: it is the conventional root and stays
+    available as ``_path()``'s ``[0]`` fallback.
+    """
     home = Path.home()
-    return (
-        home / ".local/share/Steam",
-        home / ".steam/steam",
-        home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-    )
+    roots = []
+    seen = set()
+    for candidate in _steam_root_candidates(home):
+        try:
+            key = candidate.resolve(strict=False)
+        except OSError:
+            key = candidate
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(candidate)
+    return tuple(roots)
+
+
+def _steam_root_candidates(home):
+    """Candidate Steam roots in platform order, never empty."""
+    if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
+        # `steam_install_roots()` reads the registry and `%ProgramFiles%` and
+        # only returns directories that exist, so keep the conventional
+        # spellings as a fallback for callers that index the list.
+        roots = list(steam_install_roots())
+        return roots or [home / "Steam", home / ".steam" / "steam"]
+    return steam_candidate_roots(home)
 
 
 def _candidate_paths():

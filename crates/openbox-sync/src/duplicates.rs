@@ -145,6 +145,50 @@ fn media_count(game: &Value) -> usize {
         .count()
 }
 
+/// Read a numeric field as a whole number, tolerating JSON floats and numeric
+/// strings the way Python's `int(value or 0)` does (a float truncates).
+fn int_field(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        Some(Value::Bool(b)) => i64::from(*b),
+        _ => 0,
+    }
+}
+
+/// Python truthiness for a JSON value (`bool(value)`).
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+/// Python-like emptiness, shared by the primary record and its duplicates.
+///
+/// The two sides used to disagree: the primary treated `0`/`0.0`/whitespace as
+/// empty while the duplicate check only looked at `null`/`""`, so a duplicate
+/// with `rating: 0` or `notes: " "` won and stopped the fill before a later
+/// duplicate's real value was considered.
+fn is_blank_value(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_none_or(|f| f == 0.0),
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(m)) => m.is_empty(),
+    }
+}
+
 pub fn game_row(index: usize, game: &Value, session_counts: &HashMap<String, usize>) -> Value {
     let gid = game.get("game_id").and_then(Value::as_str).unwrap_or("");
     json!({
@@ -153,11 +197,12 @@ pub fn game_row(index: usize, game: &Value, session_counts: &HashMap<String, usi
         "name": game.get("name").and_then(Value::as_str).unwrap_or(""),
         "platform": game.get("platform").and_then(Value::as_str).unwrap_or(""),
         "path": game.get("path").and_then(Value::as_str).unwrap_or(""),
-        "playtime_seconds": game.get("playtime_seconds").and_then(Value::as_i64).unwrap_or(0),
+        // JSON floats used to be dropped here, zeroing a 1.5h playtime.
+        "playtime_seconds": int_field(game.get("playtime_seconds")),
         "sessions": session_counts.get(gid).copied().unwrap_or(0),
-        "achievements": game.get("ra_achievements_earned").and_then(Value::as_i64).unwrap_or(0),
+        "achievements": int_field(game.get("ra_achievements_earned")),
         "media": media_count(game),
-        "favorite": game.get("favorite").and_then(Value::as_bool).unwrap_or(false),
+        "favorite": truthy(game.get("favorite")),
         "progress": game.get("progress").and_then(Value::as_str).unwrap_or(""),
     })
 }
@@ -470,27 +515,16 @@ pub fn merge_plan(state: &Value, indexes: &[usize]) -> Result<Value, String> {
         }
     }
     for field in SCALAR_FILL_FIELDS {
-        let has_cur = match primary.get(*field) {
-            None | Some(Value::Null) => false,
-            Some(Value::String(s)) => !s.trim().is_empty(),
-            Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Array(a)) => !a.is_empty(),
-            Some(Value::Object(m)) => !m.is_empty(),
-        };
-        if has_cur {
+        if !is_blank_value(primary.get(*field)) {
             continue;
         }
         for &idx in &duplicates {
-            if let Some(val) = games[idx].get(*field) {
-                let empty = val.is_null()
-                    || val.as_str().is_some_and(str::is_empty)
-                    || val.as_array().is_some_and(Vec::is_empty)
-                    || val.as_object().is_some_and(Map::is_empty);
-                if !empty {
-                    changes.insert((*field).into(), json!({"value": val, "source": idx}));
-                    break;
-                }
+            let candidate = games[idx].get(*field);
+            if !is_blank_value(candidate)
+                && let Some(val) = candidate
+            {
+                changes.insert((*field).into(), json!({"value": val, "source": idx}));
+                break;
             }
         }
     }
@@ -688,6 +722,58 @@ mod playlist_merge_tests {
             "platform": "PC",
             "path": path,
         })
+    }
+
+    // RC-40: the duplicate-fill loop only rejected `null`/`""`, so a duplicate
+    // with `rating: 0` or `notes: " "` won and stopped the fill before a later
+    // duplicate's real value was considered.
+    #[test]
+    fn a_blank_duplicate_does_not_block_a_later_real_value() {
+        let state = json!({
+            "history": [],
+            "playlists": [],
+            "trash": [],
+            "games": [
+                {"game_id": "g1", "name": "Game", "platform": "PC", "path": "/roms/a"},
+                {"game_id": "g2", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "rating": 0, "notes": "   ", "year": 0.0},
+                {"game_id": "g3", "name": "Game", "platform": "PC", "path": "/roms/a",
+                 "rating": 5, "notes": "Great game", "year": 1996},
+            ],
+        });
+        let plan = merge_plan(&state, &[0, 1, 2]).expect("plan");
+        let changes = plan["changes"].as_object().expect("changes");
+        // The primary is the record with the most history; with none, the
+        // highest index wins the tie-break, so pin the fill by value.
+        assert_eq!(changes["rating"]["value"], json!(5), "plan={plan}");
+        assert_eq!(changes["rating"]["source"], json!(2));
+        assert_eq!(changes["notes"]["value"], json!("Great game"));
+        assert_eq!(changes["year"]["value"], json!(1996));
+    }
+
+    #[test]
+    fn playtime_floats_are_not_zeroed_in_the_summary_row() {
+        let counts = HashMap::new();
+        let row = game_row(
+            0,
+            &json!({"game_id": "g1", "playtime_seconds": 5400.5, "ra_achievements_earned": 3.0}),
+            &counts,
+        );
+        assert_eq!(row["playtime_seconds"], json!(5400));
+        assert_eq!(row["achievements"], json!(3));
+    }
+
+    #[test]
+    fn a_truthy_non_bool_favorite_is_reported_as_favorite() {
+        let counts = HashMap::new();
+        assert_eq!(
+            game_row(0, &json!({"game_id": "g1", "favorite": 1}), &counts)["favorite"],
+            json!(true)
+        );
+        assert_eq!(
+            game_row(1, &json!({"game_id": "g2", "favorite": "yes"}), &counts)["favorite"],
+            json!(true)
+        );
     }
 
     // PP-39: `_identity_groups` maps two rows that share one `game_id`, and

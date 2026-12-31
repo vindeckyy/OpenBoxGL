@@ -439,5 +439,44 @@ class CurrencyAwareDealsTests(unittest.TestCase):
         self.assertEqual(item["lowest_retained_cents"], 1200)
 
 
+class DealRadarPp259Tests(unittest.TestCase):
+    """PP-259: unpaced polling without a cancel handle, and non-443 ports."""
+
+    def test_a_non_default_port_is_not_allowlisted(self):
+        self.assertEqual(
+            pd.validate_allowlisted_url("https://store.steampowered.com/api/appdetails"),
+            "https://store.steampowered.com/api/appdetails",
+        )
+        self.assertEqual(
+            pd.validate_allowlisted_url("https://store.steampowered.com:443/x"),
+            "https://store.steampowered.com:443/x",
+        )
+        for blocked in (
+            "https://store.steampowered.com:8443/x",
+            "http://store.steampowered.com/x",
+        ):
+            with self.assertRaises(pd.DealsHostBlocked):
+                pd.validate_allowlisted_url(blocked)
+
+    def test_pacing_does_not_depend_on_a_cancel_handle(self):
+        sleeps = []
+        watchlist = [
+            {"id": f"w{index}", "appid": str(1000 + index), "name": f"Game {index}"}
+            for index in range(3)
+        ]
+        state = {"deals": {"watchlist": watchlist}}
+        with mock.patch.object(pd, "fetch_steam_appdetails", return_value={"status": "no_price"}), \
+                mock.patch.object(pd.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            result = pd.refresh_deals_pass(
+                Path(tempfile.mkdtemp()),
+                state,
+                {"deals_enabled": True},
+                commit_fn=lambda fn: fn(state),
+                spacing_seconds=0.25,
+            )
+        self.assertEqual(result["polled"], 3)
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+
 if __name__ == "__main__":
     unittest.main()

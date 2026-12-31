@@ -112,15 +112,16 @@ pub fn display_progress(value: Option<&Value>) -> String {
 
 pub fn clean_user_rating(value: Option<&Value>) -> Result<i64, ApiError> {
     let rating = match value {
+        // Whole numbers only: `5.9` used to truncate to `5` and pass, while
+        // `clean_price_cents` refuses non-integers outright (RH-190). A bool is not a
+        // rating either -- `true` silently became one star.
         Some(Value::Number(n)) => n
             .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
             .ok_or_else(|| ApiError::bad_request("User rating must be an integer from 0 to 5."))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<i64>()
             .map_err(|_| ApiError::bad_request("User rating must be an integer from 0 to 5."))?,
-        Some(Value::Bool(b)) => i64::from(*b),
         _ => {
             return Err(ApiError::bad_request(
                 "User rating must be an integer from 0 to 5.",
@@ -822,9 +823,11 @@ pub fn apply_progress_automation(game: &mut Map<String, Value>, settings: &Value
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    // `saturating_mul`: an extreme `progress_automation_play_minutes` overflowed i64 in
+    // debug builds and wrapped in release (RH-190).
     if play_minutes > 0
         && allowed.contains("Playing")
-        && playtime >= play_minutes * 60
+        && playtime >= play_minutes.saturating_mul(60)
         && (cur_prog.is_empty() || cur_prog == "Paused")
     {
         game.insert("progress".into(), Value::String("Playing".to_owned()));
@@ -866,4 +869,47 @@ pub fn game_media_paths(game: &Value) -> Vec<String> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// RH-190: `5.9` truncated to `5` and `true` became one star. A rating is a whole
+    /// number, exactly like `clean_price_cents`.
+    #[test]
+    fn a_user_rating_must_be_a_whole_number() {
+        for (value, want) in [
+            (json!(0), Some(0)),
+            (json!(5), Some(5)),
+            (json!("3"), Some(3)),
+            (json!(" 4 "), Some(4)),
+            (json!(5.9), None),
+            (json!(true), None),
+            (json!(false), None),
+            (json!(-1), None),
+            (json!(6), None),
+            (json!("many"), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(
+                clean_user_rating(Some(&value)).ok(),
+                want,
+                "clean_user_rating({value})"
+            );
+        }
+        assert!(clean_user_rating(None).is_err());
+    }
+
+    /// RH-190: an extreme `progress_automation_play_minutes` overflowed `* 60`.
+    #[test]
+    fn an_extreme_play_minutes_setting_does_not_overflow() {
+        let mut game = json!({"game_id": "g1", "progress": "", "playtime_seconds": 3600});
+        let mut obj = game.as_object_mut().expect("object").clone();
+        let settings = json!({"settings": {"progress_automation_play_minutes": i64::MAX}});
+        apply_progress_automation(&mut obj, &settings);
+        game = Value::Object(obj);
+        assert_eq!(game["progress"], json!(""));
+    }
 }

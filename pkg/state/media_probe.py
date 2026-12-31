@@ -242,14 +242,27 @@ def media_probe_path(path):
         return False
 
 
+def _sanitize_cache_key(value):
+    """``(path, data dir, media roots)`` -- the inputs the approval verdict uses.
+
+    ``sanitize_media_path`` answers "is this path under an approved media root",
+    and the roots come from the data directory and ``OPENBOX_MEDIA_ROOTS``. Keyed
+    on the path alone, a verdict survived a change to either of those: a path
+    approved for one data directory still read as approved after the process was
+    pointed at another (portable mode, a second profile, or a test).
+    """
+    return (value, str(_ns("DATA", DATA).parent), os.environ.get(MEDIA_ROOTS_ENV, ""))
+
+
 def sanitize_media_path(path):
     approved_fn = _ns("approved_media_path", approved_media_path)
     max_san = _ns("_SANITIZE_MEDIA_PATH_MAX", _SANITIZE_MEDIA_PATH_MAX)
     value = str(path or "").strip()
     if not value:
         return ""
+    key = _sanitize_cache_key(value)
     with _SANITIZE_MEDIA_PATH_LOCK:
-        cached = _SANITIZE_MEDIA_PATH_CACHE.get(value)
+        cached = _SANITIZE_MEDIA_PATH_CACHE.get(key)
         if cached is not None:
             return cached
     try:
@@ -259,7 +272,7 @@ def sanitize_media_path(path):
     with _SANITIZE_MEDIA_PATH_LOCK:
         if len(_SANITIZE_MEDIA_PATH_CACHE) >= max_san:
             _SANITIZE_MEDIA_PATH_CACHE.clear()
-        _SANITIZE_MEDIA_PATH_CACHE[value] = result
+        _SANITIZE_MEDIA_PATH_CACHE[key] = result
     return result
 
 

@@ -513,6 +513,31 @@ class SteamgridHandlerTest(unittest.TestCase):
         self.assertEqual(game.get("steamgrid_id"), 9)
         self.assertEqual(game.get("name"), "Alpha Remapped")
 
+    def test_apply_only_writes_allowlisted_metadata_fields(self):
+        """PC-123: an arbitrary client field name was copied onto the game record."""
+        game = {"game_id": "game-a", "name": "Alpha", "platform": "SNES"}
+        state = {"games": [game], "settings": {}}
+        metadata = {"id": 9, "name": "Alpha Remapped", "media": [{"kind": "cover", "url": "https://sg/c.png"}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(self.module, "provider_available", return_value=True), \
+             mock.patch.object(self.module.openbox, "load_state", return_value=state), \
+             mock.patch.object(self.module, "game_from_payload", side_effect=lambda state_, payload_: game), \
+             mock.patch.object(self.module, "game_info", return_value=metadata), \
+             mock.patch.object(self.module, "choose_media", return_value={}), \
+             mock.patch.object(self.module, "transact_state", side_effect=lambda mutate: (None, mutate(state))), \
+             mock.patch.object(self.module, "bump_media_epoch"), \
+             mock.patch.object(self.module, "JOB_MANAGER", self.job_manager()), \
+             mock.patch.object(self.module.openbox, "DATA", Path(tmp)):
+            self.module.steamgrid_apply(
+                self.handler(),
+                {"id": "game-a", "steamgrid_id": 9, "fields": ["media", "id", "types", "year"]},
+            )
+        self.assertEqual(game["name"], "Alpha", "name was not requested")
+        self.assertNotIn("year", game)  # allowed but absent from the provider payload
+        self.assertNotIn("media", game)
+        self.assertNotIn("types", game)
+        self.assertNotEqual(game.get("id"), 9)
+
     def test_apply_uses_exact_media_url(self):
         """Thumbnail chooser: media_urls overrides the choose_media top pick."""
         game = {"game_id": "game-a", "name": "Alpha", "platform": "SNES"}

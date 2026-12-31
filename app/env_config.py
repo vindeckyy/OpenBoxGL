@@ -46,6 +46,47 @@ def _secure_env_file(path):
     )
 
 
+def _closing_quote_index(value):
+    """Return the index of the quote closing a quoted value, or ``-1``.
+
+    A backslash escapes the following character inside double-quoted values, so
+    ``PASSWORD="foo\\"bar"`` keeps the escaped quote in the value instead of
+    ending the value at it.  Single-quoted values are taken literally.
+    """
+    quote = value[0]
+    index = 1
+    while index < len(value):
+        char = value[index]
+        if quote == '"' and char == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if char == quote:
+            return index
+        index += 1
+    return -1
+
+
+def _unescape_double_quoted(value):
+    """Resolve ``\\"`` and ``\\\\`` escapes; keep every other backslash verbatim."""
+    out = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and index + 1 < len(value):
+            following = value[index + 1]
+            if following in ('"', "\\"):
+                out.append(following)
+                index += 2
+                continue
+            out.append(char)
+            out.append(following)
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _parse_env_line(line):
     line = line.strip()
     if not line or line.startswith("#") or "=" not in line:
@@ -56,11 +97,12 @@ def _parse_env_line(line):
     if key.startswith("export") and key[6:7].isspace():
         key = key[6:].strip()
     value = value.strip()
-    closing = value.find(value[0], 1) if value[:1] in ("'", '"') else -1
+    closing = _closing_quote_index(value) if value[:1] in ("'", '"') else -1
     if closing != -1:
-        # A quoted value is taken verbatim up to its matching closing quote;
-        # anything after it (such as a trailing comment) is ignored.
-        value = value[1:closing]
+        # A quoted value is taken up to its matching closing quote; anything
+        # after it (such as a trailing comment) is ignored.
+        raw = value[1:closing]
+        value = _unescape_double_quoted(raw) if value[0] == '"' else raw
     else:
         if value[:1] in ("'", '"'):
             value = value[1:]
@@ -140,17 +182,29 @@ def discover_env_files(*extra_roots):
 
 
 _env_bootstrapped = False
+# ``.env`` files whose allowlisted keys are already visible to ``os.environ``.
+# Tracking individual files (instead of one global "bootstrapped" bit) keeps a
+# credential lookup that ran with no data directory from suppressing a later
+# ``<data_dir>/.env`` load, while still reading every file at most once.
+_env_loaded_files = set()
 
 
 def bootstrap_env(data_dir=None):
     global _env_bootstrapped
     for path in discover_env_files(data_dir, Path(data_dir).parent if data_dir else None):
+        key = str(path)
+        if key in _env_loaded_files:
+            continue
+        _env_loaded_files.add(key)
         load_dotenv(path)
     _env_bootstrapped = True
 
 
 def ensure_env_loaded(data_dir=None):
-    if not _env_bootstrapped:
+    # A bare bootstrap (no data directory) must not suppress a later
+    # ``<data_dir>/.env`` load, so any call carrying a data directory re-runs the
+    # (idempotent) bootstrap; already-loaded files are skipped inside it.
+    if data_dir is not None or not _env_bootstrapped:
         bootstrap_env(data_dir)
 
 

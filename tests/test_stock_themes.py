@@ -264,6 +264,11 @@ CONTRAST_PAIRS = [
     ("border-control", "surface-card", 3.0, "control boundary on a card (FE-99, WCAG 1.4.11)"),
     ("focus", "surface-card", 3.0, "focus ring"),
     ("badge-danger-fg", "surface-card", 4.5, "danger text"),
+    # FE-123: `--danger` is a fill (measured against `--on-danger`); danger *text*
+    # goes through `--danger-fg`, which has to clear AA on the page and the card.
+    ("danger-fg", "bg", 4.5, "danger text on the page (FE-123)"),
+    ("danger-fg", "surface-card", 4.5, "danger text on a card (FE-123)"),
+    ("danger-fg", "surface-field", 4.5, "danger text in a field (FE-123)"),
     ("section-muted", "surface-deep", 4.5, "ratio count"),
     ("badge-progress-fg", "lifecycle-bg", 4.5, "progress badge"),
     ("gold", "surface-deep", 4.5, "achievement text"),

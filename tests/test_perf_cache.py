@@ -466,6 +466,47 @@ class PerfCacheTests(unittest.TestCase):
         finally:
             webapp_state._SANITIZE_MEDIA_PATH_MAX = orig_max
 
+    def test_sanitize_media_path_cache_is_keyed_on_the_data_dir_and_roots(self):
+        """An approval must not survive a change to the roots it was judged against.
+
+        The cache was keyed on the path alone, so a media file approved for one
+        data directory stayed approved after the process pointed at another
+        (portable mode, a second profile) and for any ``OPENBOX_MEDIA_ROOTS``.
+        """
+        import webapp_state
+        from webapp_state import sanitize_media_path, _SANITIZE_MEDIA_PATH_CACHE
+
+        media_p = self.root / "media" / "keyed.png"
+        media_p.write_bytes(b"png")
+        self.assertEqual(sanitize_media_path(str(media_p)), str(media_p))
+        self.assertTrue(_SANITIZE_MEDIA_PATH_CACHE)
+
+        other_data = self.root / "other-data"
+        other_data.mkdir(exist_ok=True)
+        previous = webapp_state.DATA
+        try:
+            webapp_state.DATA = other_data / "library.json"
+            self.assertEqual(
+                sanitize_media_path(str(media_p)), "",
+                "a path approved for one data directory must not stay approved for another",
+            )
+        finally:
+            webapp_state.DATA = previous
+        # Back on the original data directory the cached approval is valid again.
+        self.assertEqual(sanitize_media_path(str(media_p)), str(media_p))
+
+        extra_root = self.root / "extra-media"
+        extra_root.mkdir(exist_ok=True)
+        outside = extra_root / "clip.png"
+        outside.write_bytes(b"png")
+        with mock.patch.dict(os.environ, {"OPENBOX_MEDIA_ROOTS": str(extra_root)}):
+            self.assertEqual(sanitize_media_path(str(outside)), str(outside))
+            with mock.patch.dict(os.environ, {"OPENBOX_MEDIA_ROOTS": ""}):
+                self.assertEqual(
+                    sanitize_media_path(str(outside)), "",
+                    "a path approved under OPENBOX_MEDIA_ROOTS must not stay approved once it is unset",
+                )
+
     def test_platform_category_cache_and_bounding(self):
         import webapp_state
         from webapp_state import category_for_platform, _PLATFORM_CATEGORY_CACHE
@@ -645,6 +686,25 @@ class FacetCacheTests(unittest.TestCase):
         self.assertGreater(len(result2["facets"]), 0)
         # degraded result is partial vs full
         self.assertLessEqual(len(result["facets"]), len(result2["facets"]))
+
+    def test_degraded_facets_are_not_cached(self):
+        """A budget-truncated result must not be served for the full library.
+
+        Caching ``degraded=True`` pinned the partial facet list for this
+        (field, limit, library) key until the epoch bumped, so a request that
+        once ran short of budget kept returning truncated counts.
+        """
+        from pkg.state.cache import FACET_CACHE
+        games = [{"game_id": f"g{i}", "platform": f"P{i % 5}", "hidden": False} for i in range(200)]
+        with mock.patch("pkg.state.cache.time.monotonic", side_effect=[0.0, 1.0]):
+            short = FACET_CACHE.compute_facets(games, "platform", limit=10, budget_ms=0.001)
+        self.assertTrue(short["degraded"])
+        self.assertEqual(len(FACET_CACHE._store), 0, "degraded result must not be cached")
+        full = FACET_CACHE.compute_facets(games, "platform", limit=10, budget_ms=1000.0)
+        self.assertFalse(full["degraded"])
+        self.assertEqual(full["code"], "OK")
+        self.assertEqual(len(full["facets"]), 5)
+        self.assertGreater(len(full["facets"]), len(short["facets"]))
 
     def test_facet_cache_uses_time_monotonic_budget(self):
         import time

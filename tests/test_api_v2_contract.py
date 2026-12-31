@@ -99,6 +99,50 @@ class RetiredSurfaceTests(unittest.TestCase):
         self.assertEqual(raised.exception.detail["use"], "/api/host/launch")
 
 
+class RouteTableIntegrityTests(unittest.TestCase):
+    """Every table entry must name a handler that exists, and every mixin must load (PC-107)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import web_app
+
+        cls.handler = web_app.Handler
+
+    def test_every_table_spec_resolves_to_a_callable(self):
+        import importlib
+
+        dangling = []
+        for table, method in ((routes.GET_TABLE, "GET"), (routes.POST_TABLE, "POST")):
+            for path, spec in table.items():
+                if "." in spec:
+                    module_name, _, attr = spec.rpartition(".")
+                    try:
+                        target = getattr(importlib.import_module(module_name), attr)
+                    except (ImportError, AttributeError):
+                        dangling.append(f"{method} {path} -> {spec} (module attribute missing)")
+                        continue
+                else:
+                    target = getattr(self.handler, spec, None)
+                if not callable(target):
+                    dangling.append(f"{method} {path} -> {spec}")
+        self.assertEqual(dangling, [], "route tables point at handlers that do not exist")
+
+    def test_every_handler_mixin_is_imported_by_the_registry(self):
+        import inspect
+
+        from routes.registry import _ensure_handlers_loaded
+
+        source = inspect.getsource(_ensure_handlers_loaded)
+        mixins = {
+            base.__module__
+            for base in self.handler.__mro__
+            if base.__module__.startswith("handlers.")
+        }
+        self.assertTrue(mixins)
+        missing = sorted(module for module in mixins if f'"{module}"' not in source)
+        self.assertEqual(missing, [], "_ensure_handlers_loaded() would never import these handler modules")
+
+
 class VisibilityTests(unittest.TestCase):
     def test_public_routes_must_live_under_v2(self):
         with self.assertRaises(ValueError):

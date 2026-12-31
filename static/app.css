@@ -7,6 +7,13 @@
       --border-control:#786B58; --border-card:#5E5345; --focus:#5FD3C4;
       --brand:#FF7A1A; --active:#FF7A1A; --action:#F58A2E; --action-ink:#1A120A; --white:#fff; --ink-strong:var(--white); --on-active:#1A120A; --on-danger:#ffffff; --border-input:var(--muted); --state-hover:#ffffff14; --state-press:#ffffff26;
       --gold:#F2C14E; --rating:#F2A65A; --launch-shadow:#FF7A1A44; --danger:#B8473F;
+      /* FE-123: --danger is a *fill*: it is measured against --on-danger (white on
+         #B8473F is 5.24:1) and only ever painted behind text. As text on --bg it
+         would be 3.69:1, short of AA 4.5:1 -- and the same 3.0-3.4:1 against the
+         card and field surfaces. Danger *text* uses --danger-fg, which measures
+         9.70:1 on --bg and 8.53:1 on --surface-card. Every stock theme redeclares
+         it, so a theme's own red stays in charge. */
+      --danger-fg:#ff9d9d;
       --green:#74D08A;
       --cover-title-start:#3A2A1C; --empty-action:#F58A2E; --achievement:#F2B55C;
       --lifecycle-bg:#3A2A18; --lifecycle-kicker:#F2C14E; --bigbox-bg:#241A10;
@@ -385,7 +392,7 @@
     .settings-panels > .check { grid-column:1/-1; }
     .settings-search-sticky { position:sticky; top:calc(var(--space-md) * -1); z-index:var(--z-popover); margin:calc(var(--space-md) * -1) calc(var(--space-md) * -1) var(--space-xs); padding:var(--space-md) var(--space-md) var(--space-xs); background:var(--panel); border-bottom:1px solid var(--line); }
     .settings-danger-zone { margin-top:var(--space-sm); padding:var(--space-sm) var(--space-md); border:1px solid var(--badge-danger-border); border-radius:var(--radius-cover); background:var(--surface-card); display:grid; gap:var(--space-xs); justify-items:start; }
-    .danger-button { color:var(--badge-danger-fg); border-color:var(--badge-danger-border); }
+    .danger-button { color:var(--danger-fg); border-color:var(--badge-danger-border); }
     .danger-button:hover { background:var(--danger); color:var(--on-danger); border-color:var(--danger); }
     .game-editor-nav { display:flex; flex-wrap:wrap; gap:var(--space-xs); padding:var(--space-sm) var(--space-md); border-bottom:1px solid var(--line); background:var(--editor-nav-bg); }
     .game-editor-nav-item { border:0; border-radius:4px; padding:var(--space-xs) var(--space-sm); color:var(--nav-muted); background:transparent; font-size:var(--font-body-small); }
@@ -432,6 +439,10 @@
     .field { display:block; margin-bottom:var(--space-sm); }
     .field[hidden], .media-rare[hidden], .platforms[hidden] { display:none; }
     .field span { display:block; color:var(--label-muted); font-size:var(--font-label); margin-bottom:var(--space-2xs); }
+    /* FE-138: a caption that names one control is a real <label for> now (a label
+       may not wrap an input *and* its Browse button), so it needs the same
+       treatment `.field span` used to give it. */
+    .field > .field-label { display:block; color:var(--label-muted); font-size:var(--font-label); margin-bottom:var(--space-2xs); }
     input,select,textarea {
       width:100%; border:1px solid var(--border-input); border-radius:3px; background:var(--surface-field); color:var(--ink-strong); padding:var(--space-xs) var(--space-sm);
     }
@@ -458,7 +469,7 @@
     .platform::before { content:""; width:7px; height:7px; border-radius:var(--radius-hairline); background:var(--section-muted); }
     .platform:hover,.platform.active { background:var(--surface-hover); color:var(--ink-strong); }
     .platform.active::before { background:var(--active); }
-    .platform.is-excluded { color:var(--badge-danger-fg); text-decoration:line-through; }
+    .platform.is-excluded { color:var(--danger-fg); text-decoration:line-through; }
     .platform.is-excluded::before { background:var(--badge-danger-fg); }
     .library { min-width:0; padding:var(--space-md) var(--space-lg) 0; overflow:auto; scrollbar-gutter:stable; background:var(--surface-deep); }
     .library-head {
@@ -587,7 +598,7 @@
     .moment-card-head time { flex-shrink:0; color:var(--moments-muted); font-size:var(--font-micro); }
     .moment-trigger { display:inline-block; margin-top:var(--space-2xs); color:var(--moments-accent); font-size:var(--font-micro); text-transform:uppercase; letter-spacing:.06em; }
     .moment-card p { margin:var(--moments-gap) 0 0; color:var(--text-soft); font-size:var(--font-meta); line-height:var(--leading-relaxed); white-space:pre-wrap; overflow-wrap:anywhere; }
-    .moment-warning { color:var(--badge-danger-fg) !important; }
+    .moment-warning { color:var(--danger-fg) !important; }
     .moment-actions { display:flex; flex-wrap:wrap; gap:var(--moments-gap); margin-top:var(--moments-gap); }
     .moment-actions .icon-button { padding:var(--space-2xs) var(--space-xs); font-size:var(--font-micro); }
     .moments-empty { display:grid; gap:var(--moments-gap); place-items:center; padding:var(--space-xl) var(--space-sm); border:var(--moments-border-width) dashed var(--moments-card-border); border-radius:var(--moments-radius); color:var(--moments-muted); text-align:center; line-height:var(--leading-relaxed); }
@@ -653,6 +664,10 @@
     .dialog-head h2 { margin:0; font-size:var(--font-dialog); line-height:var(--leading-tight); }
     .dialog-head button { min-width:34px; min-height:34px; margin-left:auto; border:0; background:transparent; color:var(--dialog-close); font-size:var(--font-subtitle); }
     .help-dialog { width:min(760px,94vw); }
+    /* FE-138: `dialog` has padding:0 and the netplay lobby had no padded body, so
+       its text touched the border and a long room list grew past the viewport. */
+    .netplay-dialog { width:min(680px,92vw); }
+    .netplay-body { padding:var(--space-md); max-height:calc(90vh - 8rem); overflow:auto; display:grid; gap:var(--space-sm); }
     .help-body { padding:var(--space-md); max-height:calc(90vh - 8rem); overflow:auto; }
     .help-body h3 { margin:0; color:var(--text); font-size:var(--font-dialog); }
     .help-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-sm); margin-top:var(--space-sm); }
@@ -776,7 +791,7 @@
     .activity-row-type { color:var(--activity-row-type-fg); font-size:var(--font-meta); }
     .activity-row-meta { display:flex; flex-wrap:wrap; gap:var(--space-xs); color:var(--activity-elapsed-fg); font-size:var(--font-meta); }
     .activity-row-message,.activity-row-error { margin:0; font-size:var(--font-body-small); line-height:var(--leading-normal); }
-    .activity-row-error { color:var(--badge-danger-fg); }
+    .activity-row-error { color:var(--danger-fg); }
     .activity-row-actions { display:flex; flex-wrap:wrap; gap:var(--space-2xs); }
     .activity-badge { display:inline-flex; align-items:center; padding:var(--space-2xs) var(--space-xs); border-radius:999px; border:1px solid var(--badge-pending-border); font-size:var(--font-micro); font-weight:700; text-transform:capitalize; }
     .activity-badge-active { color:var(--badge-progress-fg); border-color:var(--badge-pending-border); background:var(--badge-pending-bg); }
@@ -787,7 +802,7 @@
     .activity-items { display:grid; gap:var(--space-2xs); padding-top:var(--space-2xs); border-top:1px solid var(--line); }
     .activity-item { display:grid; gap:var(--space-3xs); padding:var(--space-xs); border-radius:6px; background:var(--surface-field); font-size:var(--font-body-small); line-height:var(--leading-normal); }
     .activity-item-state { color:var(--activity-elapsed-fg); font-size:var(--font-meta); text-transform:capitalize; }
-    .activity-item-error { color:var(--badge-danger-fg); }
+    .activity-item-error { color:var(--danger-fg); }
     /* F18 Setup Center slice */
     .setup-stepper { margin-bottom:var(--space-sm); }
     .setup-step-list { display:flex; flex-wrap:wrap; gap:var(--space-xs); margin:0; padding:0; list-style:none; }
@@ -801,7 +816,7 @@
     .setup-advanced-toggle { display:block; margin:var(--space-2xs) 0 0; border:0; background:transparent; color:var(--brand); font-size:var(--font-label); text-decoration:underline; text-underline-offset:2px; }
     .setup-welcome { padding:var(--space-md); border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--surface-card); }
     .setup-kicker { margin:0 0 var(--space-2xs); color:var(--brand); font-size:var(--font-label); text-transform:uppercase; letter-spacing:.04em; }
-    .setup-error { display:flex; align-items:center; justify-content:space-between; gap:var(--space-sm); padding:var(--space-sm) var(--space-md); border:1px solid var(--badge-danger-border); border-radius:var(--radius-panel); background:var(--surface-card); color:var(--badge-danger-fg); }
+    .setup-error { display:flex; align-items:center; justify-content:space-between; gap:var(--space-sm); padding:var(--space-sm) var(--space-md); border:1px solid var(--badge-danger-border); border-radius:var(--radius-panel); background:var(--surface-card); color:var(--danger-fg); }
     .setup-panel { display:grid; gap:var(--space-md); }
     .setup-summary-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:var(--space-xs); }
     .setup-stat { display:grid; gap:var(--space-3xs); padding:var(--space-sm); border:1px solid var(--setup-stat-border); border-radius:8px; background:var(--setup-stat-bg); }
@@ -822,7 +837,7 @@
     .setup-preview-row,.setup-decision-row,.setup-readiness-row { display:grid; gap:var(--space-xs); padding:var(--space-md); border:1px solid var(--setup-stat-border); border-radius:8px; background:var(--setup-preview-row-bg); }
     .setup-preview-head,.setup-decision-head,.setup-readiness-head { display:flex; flex-wrap:wrap; gap:var(--space-xs); justify-content:space-between; align-items:flex-start; }
     .setup-preview-platform,.setup-readiness-status { color:var(--setup-stat-label-fg); font-size:var(--font-meta); text-transform:capitalize; }
-    .setup-preview-warnings { margin:0; color:var(--badge-danger-fg); font-size:var(--font-body-small); line-height:var(--leading-normal); }
+    .setup-preview-warnings { margin:0; color:var(--danger-fg); font-size:var(--font-body-small); line-height:var(--leading-normal); }
     .setup-merge-diff { display:grid; gap:var(--space-xs); }
     .setup-merge-field { display:grid; grid-template-columns:90px 1fr 1fr auto; gap:var(--space-2xs); font-size:var(--font-body-small); }
     .setup-merge-current { background:var(--setup-merge-current-bg); padding:var(--space-2xs) var(--space-2xs); border-radius:4px; }
@@ -925,7 +940,7 @@
     .emulator-health-row { border:1px solid var(--border-card); padding:var(--space-sm); margin:var(--space-xs) 0; display:flex; justify-content:space-between; align-items:center; }
     .emulator-health-badges { display:flex; gap:var(--gap-tight); font-size:0.85rem; }
     .emulator-health-ok { color:var(--brand); }
-    .emulator-health-missing { color:var(--badge-danger-fg); }
+    .emulator-health-missing { color:var(--danger-fg); }
     .emulator-health-hint { color:var(--muted); }
     .emulator-health-fix { border:1px solid var(--focus); color:var(--focus); }
     .setup-install-chip { padding:var(--space-2xs) var(--space-xs); border:1px solid var(--focus); border-radius:999px; background:var(--surface-hover); color:var(--focus); font-size:var(--font-label); cursor:pointer; }
@@ -1265,6 +1280,9 @@
        tooltip was laid out against the dialog box instead. */
     .constellation-canvas { position:relative; width:100%; height:60vh; border:1px solid var(--border-card); border-radius:var(--radius-panel); background:var(--bg); cursor:grab; }
     .constellation-canvas:active { cursor:grabbing; }
+    /* FE-138: the <canvas> carried the same class as its wrap, so it drew a second
+       border and a second set of rounded corners inside the first. */
+    .constellation-surface { display:block; width:100%; height:100%; border:0; border-radius:0; background:transparent; }
     .constellation-controls { display:flex; flex-wrap:wrap; gap:var(--space-sm); align-items:center; }
     .constellation-legend { display:flex; gap:var(--space-xs); flex-wrap:wrap; }
     .constellation-legend span { display:inline-flex; align-items:center; gap:var(--space-2xs); font-size:var(--font-body-small); }

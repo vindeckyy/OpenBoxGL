@@ -231,7 +231,11 @@ class FacetCache:
         items = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))
         facets = [{"value": value, "count": count} for value, count in items[:limit]]
         result = {"facets": facets, "degraded": degraded, "code": FACET_DEGRADED if degraded else "OK", "epoch": self.epoch}
-        self.set(key, result)
+        # A degraded result is only a prefix of the real answer: caching it would
+        # pin truncated facet counts for this (field, limit, library) key until
+        # the next epoch bump, i.e. the exact case the budget was meant to survive.
+        if not degraded:
+            self.set(key, result)
         return result
 
     def get_facets(self, games, field: str, limit: int = 40, budget_ms: float | None = None):
@@ -780,6 +784,28 @@ def _achievement_sources(game, ra_cache, data_parent, plugin_entry, overrides):
     return sources
 
 
+def _projection_count_key(value):
+    """Hashable stand-in for a sub-collection length in the projection cache key.
+
+    ``len(game["memories"])`` used to raise ``TypeError`` for a library that
+    stored a count (or any plugin-written non-list) where a list belongs, which
+    took down the projection for every game in the request. Non-list values key
+    on their type instead -- they all project to an empty list, so the looser key
+    cannot collide with a list of the same length.
+    """
+    if isinstance(value, list):
+        return ("len", len(value))
+    return ("type", type(value).__name__)
+
+
+def _safe_int(value, default=0):
+    """``int(value)`` that never raises, for hostile persisted field values."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _project_game(game, index, media_set, save_indices, video_priority, settings, media_epoch,
                   plugin_stats=None, achievement_overrides=None):
     from pkg.state.media_probe import probe_path, sanitize_document_records, sanitize_media_path
@@ -815,19 +841,26 @@ def _project_game(game, index, media_set, save_indices, video_priority, settings
         game.get("manual_entry"),
         game.get("launch_confirm"),
         game.get("gamescope_preset"),
-        tuple(sorted((game.get("launch_env") or {}).items())) if isinstance(game.get("launch_env"), dict) else (),
+        tuple(sorted((str(key), str(value)) for key, value in game.get("launch_env").items())) if isinstance(game.get("launch_env"), dict) else (),
         game_id, ra_game_id, ra_cache_key,
         repr(achievement_sources), repr(plugin_entry),
         game.get("ra_achievements_earned"), game.get("ra_achievements_earned_hardcore"),
         game.get("ra_achievements_total"), game.get("ra_progress_pct"), game.get("ra_mastered"),
-        len(game.get("memories") or []),
-        len(game.get("moments") or []),
-        len(game.get("clips") or []),
+        _projection_count_key(game.get("memories")),
+        _projection_count_key(game.get("moments")),
+        _projection_count_key(game.get("clips")),
     )
-    with _GAME_PROJECTION_LOCK:
-        cached = _GAME_PROJECTION_CACHE.get(ckey)
-        if cached is not None:
-            return cached
+    cached = None
+    try:
+        with _GAME_PROJECTION_LOCK:
+            cached = _GAME_PROJECTION_CACHE.get(ckey)
+    except TypeError:
+        # An unhashable value where a scalar belongs (a list in ``favorite``, a
+        # dict in ``user_rating``) means "cannot cache this game", not "fail the
+        # request". Project it fresh and skip the store below.
+        ckey = None
+    if cached is not None:
+        return cached
 
     cov = san_med(game.get("cover", ""))
     bg = san_med(game.get("background", ""))
@@ -945,7 +978,7 @@ def _project_game(game, index, media_set, save_indices, video_priority, settings
         memories.append({
             "path": safe_memory_path,
             "sha256": str(memory.get("sha256") or ""),
-            "bytes": int(memory.get("bytes") or 0),
+            "bytes": _safe_int(memory.get("bytes") or 0),
             "source": str(memory.get("source") or ""),
             "taken_at": str(memory.get("taken_at") or ""),
             "imported_at": str(memory.get("imported_at") or ""),
@@ -1141,10 +1174,11 @@ def _project_game(game, index, media_set, save_indices, video_priority, settings
         "legacy_game_ids": list(game.get("legacy_game_ids", [])) if isinstance(game.get("legacy_game_ids"), list) else [],
     }
     max_proj = _ns("_GAME_PROJECTION_MAX", _GAME_PROJECTION_MAX)
-    with _GAME_PROJECTION_LOCK:
-        if len(_GAME_PROJECTION_CACHE) >= max_proj:
-            _GAME_PROJECTION_CACHE.clear()
-        _GAME_PROJECTION_CACHE[ckey] = proj
+    if ckey is not None:
+        with _GAME_PROJECTION_LOCK:
+            if len(_GAME_PROJECTION_CACHE) >= max_proj:
+                _GAME_PROJECTION_CACHE.clear()
+            _GAME_PROJECTION_CACHE[ckey] = proj
     return proj
 
 
