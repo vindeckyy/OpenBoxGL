@@ -776,9 +776,14 @@ mod tests {
             "snapshot must record a backup"
         );
         // contained_path canonicalizes the batch root (macOS tempdirs live
-        // under the /var -> /private/var symlink), so compare canonical forms.
+        // under the /var -> /private/var symlink; Windows canonical form is
+        // the verbatim long path), so compare canonical forms on both sides.
         let batch = fs::canonicalize(cache.join(UNDO_DIRECTORY).join("b1")).unwrap();
-        assert!(backup.starts_with(&batch), "{backup:?} not under {batch:?}");
+        let backup_canon = fs::canonicalize(&backup).unwrap_or_else(|_| backup.clone());
+        assert!(
+            backup_canon.starts_with(&batch),
+            "{backup:?} not under {batch:?}"
+        );
         assert!(!cache.join("escaped-cover.png").exists());
     }
 
