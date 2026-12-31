@@ -765,12 +765,12 @@ mod macos_impl {
         // at byte 28 and p_pid at byte 32; verify the pid matches before
         // trusting the state byte. No waitid: probing child state must
         // not disturb a stopped (paused) game process.
-        let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         let mut buf = [0u8; 1024];
         let mut size = buf.len();
         let rc = unsafe {
             libc::sysctl(
-                mib.as_ptr(),
+                mib.as_mut_ptr(),
                 mib.len() as libc::c_uint,
                 buf.as_mut_ptr().cast(),
                 &mut size,
