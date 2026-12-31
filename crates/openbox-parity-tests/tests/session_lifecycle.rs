@@ -1092,11 +1092,15 @@ async fn a2_original_process_pause_resume_and_stop_while_paused() {
     assert_eq!(s3, 200);
 
     // Stopping a paused process must resume it before SIGTERM so it actually terminates cleanly.
+    // On Windows the controlled game is windowless: graceful stop (taskkill
+    // without /F) cannot close it and never escalates by design (RC-20), so
+    // use kill there, matching the Python session test.
+    let stop_action = if cfg!(windows) { "kill" } else { "stop" };
     let (s4, _) = api_post(
         &router,
         "tok",
         "/api/v2/session/control",
-        json!({"launch_id": lid, "action": "stop"}),
+        json!({"launch_id": lid, "action": stop_action}),
     )
     .await;
     assert_eq!(s4, 200);
@@ -1576,6 +1580,10 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
     assert!(wait_for_file(&rst_ready, Duration::from_secs(5)));
     let _ = fs::remove_file(&rst_ready);
     control_game_session(&app, &rst_lid1, "restart").unwrap();
+    // Windowless on Windows: graceful restart cannot close it (RC-20), so let
+    // it exit on its own; finalization must still relaunch the fresh session.
+    #[cfg(windows)]
+    touch_signal(&rst_go);
     assert!(
         wait_for_file(&rst_ready, Duration::from_secs(5)),
         "restart action must spawn a fresh session after finalizing the first"
