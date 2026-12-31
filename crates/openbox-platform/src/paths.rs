@@ -28,6 +28,39 @@ const MACOS_SYSTEM_LINK_ROOTS: &[&str] = &["/private/", "/System/Volumes/Data/"]
 #[error("{0}")]
 pub struct UnsafeIdentifier(pub String);
 
+/// Stable identity for a file, so hardlink aliases collapse to one entry:
+/// device/inode on Unix, volume serial + file index on Windows. `None` when
+/// the platform does not report one (callers fall back to the canonical path).
+pub fn file_identity_key(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: handle is a live open file; info is a valid out pointer.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some(format!("{}:{index}", info.dwVolumeSerialNumber))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Return `value` if safe to use as a single path component.
 pub fn safe_identifier(value: &str, field: &str) -> Result<String, UnsafeIdentifier> {
     let text = value.trim();

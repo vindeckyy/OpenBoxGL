@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openbox_io::{ArchiveLimits, atomic_write_text, safe_zip_extract};
-use openbox_platform::{expand_user, file_lock, safe_identifier, which};
+use openbox_platform::{expand_user, file_identity_key, file_lock, safe_identifier, which};
 use openbox_runtime::AppState;
 use openbox_runtime::media_probe::{MEDIA_PATH_FIELDS, MEDIA_TYPES_ALL};
 use parking_lot::Mutex;
@@ -89,29 +89,14 @@ fn canonical_path_loose(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Stable identity for a file: device/inode on Unix, volume/file index on
-/// Windows (so hardlink aliases collapse there too), canonical path as the
-/// fallback when the platform does not report an index.
+/// Stable identity for a file (see `openbox_platform::file_identity_key`),
+/// falling back to the canonical path when the platform reports none.
 fn file_identity(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(format!("{}:{}", meta.dev(), meta.ino()))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        match (meta.volume_serial_number(), meta.file_index()) {
-            (Some(volume), Some(index)) => Some(format!("{volume}:{index}")),
-            _ => Some(canonical_path_loose(path).to_string_lossy().into_owned()),
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = meta;
-        Some(canonical_path_loose(path).to_string_lossy().into_owned())
-    }
+    fs::metadata(path).ok()?;
+    Some(
+        file_identity_key(path)
+            .unwrap_or_else(|| canonical_path_loose(path).to_string_lossy().into_owned()),
+    )
 }
 
 fn inside_roots(path: &Path, roots: &[PathBuf]) -> bool {
