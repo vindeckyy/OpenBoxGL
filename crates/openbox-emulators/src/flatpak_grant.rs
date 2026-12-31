@@ -31,7 +31,15 @@ pub fn unsafe_grant_delimiter(folder: &str) -> Option<char> {
     if let Some(ch) = folder.chars().find(|c| GRANT_DELIMITERS.contains(c)) {
         return Some(ch);
     }
-    if !cfg!(windows) && folder.contains(':') {
+    // A drive-letter colon (`C:\\...`) is the one legal colon; any other
+    // colon is Flatpak's permission separator, on every platform. Flatpak
+    // grants only ever name Linux paths, so this is not cfg!(windows)-gated.
+    let mut chars = folder.chars();
+    let drive_colon = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && matches!(chars.next(), Some('\\' | '/'));
+    let rest = if drive_colon { &folder[2..] } else { folder };
+    if rest.contains(':') {
         return Some(':');
     }
     None

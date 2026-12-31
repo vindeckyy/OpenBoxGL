@@ -653,7 +653,14 @@ pub fn core_path_from_startup_args(
                 libretro_core_filename(&core)
             ));
         }
-        if candidate.starts_with('/') {
+        // Windows definitions name the core next to the executable
+        // (`{EmulatorDir}\\cores\\x_libretro.dll`) or by UNC/drive path;
+        // all of those are concrete core paths, not bare filenames.
+        if candidate.starts_with('/')
+            || candidate.starts_with('\\')
+            || candidate.starts_with("{EmulatorDir}")
+            || Path::new(candidate).is_absolute()
+        {
             return Some(candidate.to_owned());
         }
     }

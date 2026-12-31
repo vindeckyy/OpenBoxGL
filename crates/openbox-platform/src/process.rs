@@ -759,20 +759,30 @@ mod macos_impl {
             return true;
         }
         // proc_pidinfo does not reliably report a zombie child on macOS
-        // (the task port is gone), so also ask the kernel directly: an
-        // exited-but-unreaped child of ours answers waitid(WNOWAIT)
-        // without being reaped. A live child reports si_pid 0, and a
-        // non-child fails with ECHILD, so neither is a false positive.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // (the task port is gone), so ask sysctl for the kinfo_proc, the
+        // same record `ps` reads. Layout (64-bit <sys/sysctl.h>):
+        // extern_proc starts with three pointers and p_flag, so p_stat is
+        // at byte 28 and p_pid at byte 32; verify the pid matches before
+        // trusting the state byte. No waitid: probing child state must
+        // not disturb a stopped (paused) game process.
+        let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = [0u8; 1024];
+        let mut size = buf.len();
         let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            libc::sysctl(
+                mib.as_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
             )
         };
-        rc == 0 && info.si_pid == pid
+        if rc != 0 || size < 36 {
+            return false;
+        }
+        let record_pid = i32::from_ne_bytes(buf[32..36].try_into().unwrap());
+        record_pid == pid && buf[28] == 5
     }
 
     pub fn start_token(pid: i32) -> Option<String> {

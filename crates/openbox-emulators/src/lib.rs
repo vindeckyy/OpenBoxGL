@@ -132,7 +132,10 @@ mod tests {
                 .core_path
                 .as_deref()
                 .unwrap_or_else(|| panic!("{} has no core_path", adapter.adapter_id));
-            assert!(core.ends_with(".so") || core.ends_with(".dylib"), "{core}");
+            assert!(
+                core.ends_with(".so") || core.ends_with(".dylib") || core.ends_with(".dll"),
+                "{core}"
+            );
         }
 
         // Health follows the file system: a missing core is never reported green.

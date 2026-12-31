@@ -300,7 +300,9 @@ fn resolve_core_path(core: &str, emulator_path: &str) -> Option<String> {
         let parent = Path::new(emulator_path).parent()?;
         return Some(format!("{}{rest}", parent.to_string_lossy()));
     }
-    if core.starts_with('\\') || Path::new(core).is_absolute() {
+    // A leading `/` is absolute in the definition's own terms even on
+    // Windows, where Path::is_absolute also demands a drive or UNC prefix.
+    if core.starts_with('/') || core.starts_with('\\') || Path::new(core).is_absolute() {
         return Some(core.to_owned());
     }
     None
