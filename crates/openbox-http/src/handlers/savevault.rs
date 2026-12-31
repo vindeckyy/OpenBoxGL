@@ -724,7 +724,7 @@ mod tests {
             Some(json!({"game_id": "g-1", "snapshot_id": snap_id, "dry_run": true})),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
+        assert_eq!(st, StatusCode::OK, "dry-run restore failed: {dry}");
         assert_eq!(dry["would_change"], json!(true));
         let digest = dry["preview_digest"].as_str().unwrap().to_owned();
 

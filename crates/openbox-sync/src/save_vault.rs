@@ -1215,7 +1215,12 @@ fn locate_snapshot(
 /// platform path folding so `fs::canonicalize` paths stored in older snapshots
 /// match `resolve_non_strict` paths on Windows (NEW-RC-01).
 fn normalized_save_root_key(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    // Manifest roots are stored canonicalized, which on Windows expands
+    // 8.3 short names (RUNNER~1 -> runneradmin) and adds the verbatim
+    // prefix, while configured save_paths keep the short form. Canonicalize
+    // here too so both sides of the comparison name the same directory.
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy();
     let stripped = if cfg!(windows) {
         if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{rest}")
