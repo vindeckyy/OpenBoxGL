@@ -45,7 +45,8 @@ pub fn file_identity_key(path: &Path) -> Option<String> {
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
         let file = fs::File::open(path).ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zero is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: handle is a live open file; info is a valid out pointer.
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok == 0 {
