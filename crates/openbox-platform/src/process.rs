@@ -755,7 +755,24 @@ mod macos_impl {
 
     /// `SZOMB` (state 5 in `<sys/proc.h>`): exited, not yet reaped.
     pub fn is_zombie(pid: i32) -> bool {
-        bsd_info(pid).is_some_and(|b| b.pbi_status == 5)
+        if bsd_info(pid).is_some_and(|b| b.pbi_status == 5) {
+            return true;
+        }
+        // proc_pidinfo does not reliably report a zombie child on macOS
+        // (the task port is gone), so also ask the kernel directly: an
+        // exited-but-unreaped child of ours answers waitid(WNOWAIT)
+        // without being reaped. A live child reports si_pid 0, and a
+        // non-child fails with ECHILD, so neither is a false positive.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        rc == 0 && info.si_pid == pid
     }
 
     pub fn start_token(pid: i32) -> Option<String> {

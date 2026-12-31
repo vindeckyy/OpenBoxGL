@@ -1359,6 +1359,7 @@ mod tests {
         app.store.save(&st).unwrap();
         app.invalidate_caches();
         openbox_metadata::lbdb::save_match_preview(&app.data_dir, &preview_doc("pv-ro")).unwrap();
+        #[cfg(unix)]
         let data_dir = app.data_dir.clone();
         app.load_state().unwrap();
         let (status, body) = {
@@ -1531,6 +1532,7 @@ mod tests {
             },
         ]);
         app.store.save(&st).unwrap();
+        #[cfg(unix)]
         let data_dir = app.data_dir.clone();
         app.load_state().unwrap();
         #[cfg(unix)]
