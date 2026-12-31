@@ -1579,9 +1579,25 @@ async fn a3_reattach_pid_reuse_deleted_reordered_simultaneous_restart_and_shutdo
     let rst_lid1 = rst_launch["launch_id"].as_str().unwrap().to_owned();
     assert!(wait_for_file(&rst_ready, Duration::from_secs(5)));
     let _ = fs::remove_file(&rst_ready);
-    control_game_session(&app, &rst_lid1, "restart").unwrap();
     // Windowless on Windows: graceful restart cannot close it (RC-20), so let
     // it exit on its own; finalization must still relaunch the fresh session.
+    // Point the relaunch at a fresh wait-file first, or the new session would
+    // see the old go signal and exit before it can be observed running.
+    #[cfg(windows)]
+    {
+        let rst_go2 = tmp.path().join("rst_go2.sig");
+        app.transact_state(|st| {
+            st["games"][0]["launch"] = Value::String(format!(
+                "{} --ready-file {} --wait-file {}",
+                shell_quote(&game_bin),
+                shell_quote(&rst_ready),
+                shell_quote(&rst_go2)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+    control_game_session(&app, &rst_lid1, "restart").unwrap();
     #[cfg(windows)]
     touch_signal(&rst_go);
     assert!(
