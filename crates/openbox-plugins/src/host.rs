@@ -547,20 +547,16 @@ pub fn sandboxed_command(
     if share_net {
         command.push("--share-net".to_owned());
     }
+    command.extend(["--ro-bind".to_owned(), "/".to_owned(), "/".to_owned()]);
+    // A missing mount point cannot be created on the sandbox's read-only root;
+    // mask only directories that exist on this host.
+    for masked in ["/home", "/tmp", "/run", "/mnt", "/media"] {
+        if Path::new(masked).is_dir() {
+            command.push("--tmpfs".to_owned());
+            command.push(masked.to_owned());
+        }
+    }
     command.extend([
-        "--ro-bind".to_owned(),
-        "/".to_owned(),
-        "/".to_owned(),
-        "--tmpfs".to_owned(),
-        "/home".to_owned(),
-        "--tmpfs".to_owned(),
-        "/tmp".to_owned(),
-        "--tmpfs".to_owned(),
-        "/run".to_owned(),
-        "--tmpfs".to_owned(),
-        "/mnt".to_owned(),
-        "--tmpfs".to_owned(),
-        "/media".to_owned(),
         "--proc".to_owned(),
         "/proc".to_owned(),
         "--dev".to_owned(),

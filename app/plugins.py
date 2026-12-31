@@ -241,16 +241,14 @@ def _sandboxed_command(package_root, entry, hook, *, share_net=False, api_versio
     # travelling in that payload. No legitimate plugin reads the data directory
     # from disk, and this makes the documented guarantee true.
     data_dir = resolved_data_dir().resolve()
-    command.extend([
-        "--ro-bind", "/", "/",
-        "--tmpfs", "/home",
-        "--tmpfs", "/tmp",
-        "--tmpfs", "/run",
-        "--tmpfs", "/mnt",
-        "--tmpfs", "/media",
-        "--proc", "/proc",
-        "--dev", "/dev",
-    ])
+    command.extend(["--ro-bind", "/", "/"])
+    # A missing mount point cannot be created on the read-only root inside the
+    # sandbox (`bwrap: Can't create file /media: Read-only file system`), so
+    # mask only directories that exist on this host.
+    for masked in ("/home", "/tmp", "/run", "/mnt", "/media"):
+        if Path(masked).is_dir():
+            command.extend(["--tmpfs", masked])
+    command.extend(["--proc", "/proc", "--dev", "/dev"])
     # Only add the mask when the directory is not already covered by one of the
     # tmpfs entries above; a redundant --tmpfs would needlessly hide it twice.
     if _needs_data_dir_mask(data_dir.as_posix()):

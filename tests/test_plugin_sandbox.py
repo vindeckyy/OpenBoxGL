@@ -122,11 +122,16 @@ class SandboxMasksDataDirTests(unittest.TestCase):
             f"{expected} is not under any masked prefix: {masked}",
         )
 
-    def test_still_keeps_the_original_five_masks(self):
+    def test_masks_every_existing_prefix_and_skips_missing_mounts(self):
         command = _build("/srv/openbox-data")
         masked = _masked_paths(command)
         for path in plugins.SANDBOX_MASKED_PREFIXES:
-            self.assertIn(path, masked, command)
+            if Path(path).is_dir():
+                self.assertIn(path, masked, command)
+            else:
+                # A missing mount point cannot be created on bwrap's read-only
+                # root, so it must be skipped instead of failing the sandbox.
+                self.assertNotIn(path, masked, command)
 
     def test_mask_does_not_change_the_plugin_payload_contract(self):
         """The mask is safe because the payload still arrives on stdin."""
