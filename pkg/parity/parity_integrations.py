@@ -590,23 +590,36 @@ def _hiscore_import_folder(import_dir) -> Path:
 
 
 def import_highscores(game, import_dir, home=None):
-    folder = _hiscore_import_folder(import_dir)
-    manifest = folder / "highscores.json"
-    if manifest.is_file():
-        try:
-            payload = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise ValueError("High score bundle is invalid.") from error
-        files = payload.get("files", []) if isinstance(payload, dict) else []
+    raw_input = str(import_dir or "").strip()
+    if not raw_input:
+        raise ValueError("An import folder is required.")
+    candidate = Path(raw_input).expanduser()
+    if not candidate.is_absolute():
+        raise ValueError("The import folder must be an absolute path.")
+    if user_symlink_component(candidate) is not None:
+        raise ValueError("The import folder may not contain symlinks.")
+    if candidate.is_file() and candidate.suffix.casefold() in HISCORE_EXTENSIONS:
+        folder = candidate.parent
+        files = [str(candidate)]
     else:
-        # A bundle without a manifest is a folder of `.hi` files, nothing more:
-        # globbing every regular file copied unrelated documents into the
-        # high-score folder.
-        files = [
-            str(path)
-            for path in folder.glob("*")
-            if path.is_file() and path.suffix.casefold() in HISCORE_EXTENSIONS
-        ]
+        folder = _hiscore_import_folder(import_dir)
+        manifest = folder / "highscores.json"
+        if manifest.is_file():
+            try:
+                payload = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError("High score bundle is invalid.") from error
+            raw_files = payload.get("files") if isinstance(payload, dict) else None
+            files = [f for f in (raw_files if isinstance(raw_files, list) else []) if isinstance(f, str)]
+        else:
+            # A bundle without a manifest is a folder of `.hi` files, nothing more:
+            # globbing every regular file copied unrelated documents into the
+            # high-score folder.
+            files = [
+                str(path)
+                for path in folder.glob("*")
+                if path.is_file() and path.suffix.casefold() in HISCORE_EXTENSIONS
+            ]
     # ``source`` is bounded below by relative_to(folder_resolved), but ``rom``
     # was not bounded at all: it reaches the *destination* filename, so a
     # crafted rom_name of "../../../.config/openbox-game-launcher/x" made this
@@ -641,7 +654,7 @@ def import_highscores(game, import_dir, home=None):
             target, source.name if rom in source.name else f"{rom}-{source.name}"
         )
         with source.open("rb") as stream:
-            atomic_copy_stream(stream, destination, mode=0o600)
+            atomic_copy_stream(stream, destination, mode=0o600, max_bytes=16 * 1024 * 1024)
         restored.append(str(destination))
     if not restored:
         raise FileNotFoundError("No high score files were found in the import bundle.")

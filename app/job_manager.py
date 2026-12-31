@@ -48,10 +48,11 @@ OPERATION_TYPE_BY_NAME = {
     "saves-restore": "saves.restore",
     "save-vault-auto": "saves.backup",
     "trail-refresh": "metadata.apply",
-    "trail-rebuild": "library.dna_rebuild",
+    "trail-rebuild": "metadata.apply",
     "deals-refresh": "storefront.scan",
     "itinerary-plan": "setup.scan",
     "dna-index-rebuild": "library.dna_rebuild",
+    "library-health-scan": "library.health_scan",
 }
 
 
@@ -389,10 +390,26 @@ class JobManager:
             return self._names_by_id.get(str(job_id))
 
     def cancel_by_id(self, job_id: str) -> bool:
-        name = self.name_for_operation_id(job_id)
+        with self._lock:
+            name = self._names_by_id.get(str(job_id))
         if not name:
             return False
-        return self.cancel(name)
+        return self.cancel(name, expected_job_id=str(job_id))
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """Wait up to *timeout* seconds for in-flight job futures to finish.
+
+        Returns ``True`` when every snapshotted future completed before the
+        deadline, ``False`` otherwise.
+        """
+        from concurrent.futures import wait as _wait_futures
+
+        with self._lock:
+            pending = [future for future in self._futures.values() if not future.done()]
+        if not pending:
+            return True
+        _done, not_done = _wait_futures(pending, timeout=max(0.0, float(timeout)))
+        return not not_done
 
     def _operation_for_job(self, job_id: str):
         try:
@@ -516,6 +533,7 @@ class JobManager:
             )
         except Exception:
             LOGGER.exception("Failed to finish operation %s", job_id)
+        return op_state
 
     def set_observer(self, observer):
         """Register a callback `observer(job)` invoked after a job finishes."""
@@ -574,10 +592,13 @@ class JobManager:
         return notification or {}
 
     def _notify(self, job):
+        op_state = None
         try:
-            self._sync_operation_finish(job.get("job_id"), job)
+            op_state = self._sync_operation_finish(job.get("job_id"), job)
         except Exception:
             LOGGER.exception("Failed to sync terminal operation state for %s", job.get("job_id"))
+        if op_state and isinstance(job, dict) and job.get("state") == "done" and op_state != "done":
+            job = {**job, "state": op_state}
         observer = self._observer
         if observer is not None:
             try:
@@ -755,7 +776,7 @@ class JobManager:
         with self._lock:
             self._futures[job_id] = future
             future.add_done_callback(self._drop_future)
-            return dict(self._jobs[name])
+            return dict(job)
 
     def _run_job(self, name, job_id, worker, max_attempts, backoff_seconds, cancel_event):
         """Execute one submitted job: retry loop, cancellation, and archiving."""
@@ -855,13 +876,15 @@ class JobManager:
                     self._futures.pop(job_id, None)
                     break
 
-    def cancel(self, name):
+    def cancel(self, name, expected_job_id=None):
         notification = None
         with self._lock:
             job = self._jobs.get(name)
             if not job or job.get("state") not in LEGACY_JOB_MACHINE.active:
                 return False
             job_id = job.get("job_id")
+            if expected_job_id is not None and str(job_id) != str(expected_job_id):
+                return False
             event = self._cancel_events.get(job_id)
             if event:
                 event.set()

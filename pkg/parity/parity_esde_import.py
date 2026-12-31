@@ -260,7 +260,7 @@ def _path_key(value: Any) -> str:
     # Windows paths are case-insensitive, so they fold to a comparison key. Only ASCII
     # lowercasing keeps the length identical to ``_path_text``, which lets a caller slice
     # an original-case suffix with an offset taken from the key.
-    if re.match(r"^(?:[A-Za-z]:/|//)", normalized):
+    if re.match(r"^(?:[A-Za-z]:(?:/|$)|//)", normalized):
         return normalized.lower()
     return normalized
 
@@ -274,14 +274,15 @@ def _map_path(value: Any, options: dict[str, Any]) -> str:
         mappings = []
     candidate_key = _path_key(candidate)
     for mapping in sorted((item for item in mappings if isinstance(item, dict)), key=lambda item: len(str(item.get("source") or "")), reverse=True):
-        source = str(mapping.get("source") or "").strip().replace("\\", "/").rstrip("/")
+        raw_source = str(mapping.get("source") or "").strip().replace("\\", "/")
+        source = "/" if raw_source == "/" else raw_source.rstrip("/")
         destination = os.path.expanduser(str(mapping.get("destination") or "").strip()).replace("\\", "/").rstrip("/")
         if not source or not destination:
             continue
         source_key = _path_key(source)
         if candidate_key == source_key:
             return destination
-        if candidate_key.startswith(source_key + "/"):
+        if candidate_key.startswith(source_key if source_key == "/" else source_key + "/"):
             # Slice the suffix from the original-case text, not the folded key:
             # ``D:/Roms/SNES/Chrono Trigger.sfc`` used to become
             # ``/games/snes/chrono trigger.sfc``, which no case-sensitive filesystem has.

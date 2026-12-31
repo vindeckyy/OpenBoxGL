@@ -770,6 +770,7 @@ def compact_journal(state: dict[str, Any], *, now: Any = None) -> dict[str, Any]
             if isinstance(event, dict) and event.get("event_id")
         }
         protected = _protected_ancestors(state, events, protected)
+    protected &= set(events)
     cutoff = now_dt - timedelta(days=JOURNAL_RETENTION_DAYS)
     expired = {
         event["event_id"]

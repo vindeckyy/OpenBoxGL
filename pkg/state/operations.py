@@ -338,7 +338,9 @@ class OperationService:
     def _prune_locked(self) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
         finished_states = TERMINAL_STATES
-        kept: list[str] = []
+        active: list[str] = []
+        terminal: list[str] = []
+        evicted: list[str] = []
         for job_id in self._order:
             doc = self._operations.get(job_id)
             if not doc:
@@ -346,14 +348,30 @@ class OperationService:
             finished_at = doc.get("finished_at")
             if doc["state"] in finished_states and finished_at:
                 try:
-                    finished = datetime.fromisoformat(str(finished_at))
+                    finished = datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+                    if finished.tzinfo is None:
+                        finished = finished.replace(tzinfo=timezone.utc)
+                    else:
+                        finished = finished.astimezone(timezone.utc)
                 except ValueError:
                     finished = None
                 if finished is not None and finished < cutoff:
-                    self._operations.pop(job_id, None)
+                    evicted.append(job_id)
                     continue
-            kept.append(job_id)
-        self._order = kept[:MAX_OPERATIONS]
+                terminal.append(job_id)
+            elif doc["state"] in finished_states:
+                terminal.append(job_id)
+            else:
+                active.append(job_id)
+        keep_terminal = max(0, MAX_OPERATIONS - len(active))
+        if len(terminal) > keep_terminal:
+            evicted.extend(terminal[keep_terminal:])
+            terminal = terminal[:keep_terminal]
+        for job_id in evicted:
+            self._operations.pop(job_id, None)
+            self._last_persist.pop(job_id, None)
+            self._last_sse.pop(job_id, None)
+        self._order = active + terminal
 
     def persist(self) -> bool:
         # Hold the lock across "snapshot + write". Writing outside it lets two

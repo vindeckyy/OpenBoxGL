@@ -27,6 +27,13 @@ from pathlib import Path
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
 
+def _measure_bytes(payload: dict) -> int:
+    try:
+        return len((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _write(stream, payload: dict) -> int:
     """Write one protocol line; a non-JSON payload becomes an error line.
 
@@ -114,10 +121,11 @@ def main() -> int:
         if not isinstance(result, dict):
             written += _write(protocol, {"id": request_id, "type": "error", "error": "Plugin result must be an object."})
             continue
-        written += _write(protocol, {"id": request_id, "type": "result", "result": result})
-        if written > MAX_OUTPUT_BYTES:
+        encoded_len = _measure_bytes({"id": request_id, "type": "result", "result": result})
+        if written + encoded_len > MAX_OUTPUT_BYTES:
             _write(protocol, {"id": request_id, "type": "error", "error": "PLUGIN_OUTPUT_TOO_LARGE"})
             return 1
+        written += _write(protocol, {"id": request_id, "type": "result", "result": result})
     return 0
 
 

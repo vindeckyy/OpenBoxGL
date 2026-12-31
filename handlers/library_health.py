@@ -518,7 +518,7 @@ def health_undo(handler, payload):
     kind = inverse.get("kind")
     undone_count = 0
 
-    if kind in ("trash_restore", "artwork_doctor"):
+    if kind == "trash_restore":
         def claim(current):
             # Claim the undo inside the transaction so two concurrent undos
             # cannot both run the destructive restore.
@@ -527,8 +527,6 @@ def health_undo(handler, payload):
                 raise BadRequest("Fix was already undone.")
             engine.mark_fix_undone(current, fix_id)
         transact_state(claim)
-
-    if kind == "trash_restore":
         from handlers.library import LibraryHandlers
         restore = LibraryHandlers._api_post_api_v2_library_trash_restore
         for trash_id in inverse.get("trash_ids", []) or []:
@@ -570,6 +568,9 @@ def health_undo(handler, payload):
         handler.send_json(200, {"undone": True, "fix_id": fix_id, "restored": undone_count})
         return
     elif kind == "artwork_doctor":
+        # Resolve batch_id BEFORE claiming `undone`, otherwise calling undo
+        # while the Artwork Doctor job is still running permanently locks out
+        # undo once the batch finishes (NEW-PC-03).
         job_id = inverse.get("job_id")
         batch_id = _hygiene_batch_for_job(job_id)
         if not batch_id:
@@ -577,10 +578,30 @@ def health_undo(handler, payload):
                                     "action": "artwork_doctor",
                                     "detail": "The Artwork Doctor job has no undo batch yet; undo it from the Artwork Doctor batches list."})
             return
+
+        def claim_artwork(current):
+            live = _journal_entry(current, fix_id)
+            if live is None or live.get("undone"):
+                raise BadRequest("Fix was already undone.")
+            engine.mark_fix_undone(current, fix_id)
+        transact_state(claim_artwork)
         from handlers import steamgrid
         shim = _Shim()
-        steamgrid.steamgrid_hygiene_undo(shim, {"batch_id": batch_id})
+        try:
+            steamgrid.steamgrid_hygiene_undo(shim, {"batch_id": batch_id})
+        except Exception:
+            def unclaim(current):
+                live = _journal_entry(current, fix_id)
+                if live is not None:
+                    live["undone"] = False
+            transact_state(unclaim)
+            raise
         if shim.status != 200:
+            def unclaim_status(current):
+                live = _journal_entry(current, fix_id)
+                if live is not None:
+                    live["undone"] = False
+            transact_state(unclaim_status)
             raise BadRequest(f"Artwork undo failed: {(shim.payload or {}).get('error', 'unknown')}.")
         payload_out = shim.payload or {}
         # `restored` is a list of {game_id, field, action} records; the integer

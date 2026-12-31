@@ -510,7 +510,16 @@ def _chip_display(value):
             # `dict.__str__` used to leak `{'op': 'contains_any', ...}` raw JSON
             # into the chip (PP-257).
             return f"not any of: {joined}" if operator == "not_contains_any" else f"any of: {joined}"
-        return ", ".join(sorted(str(key) for key in value))
+        parts = []
+        for field in sorted(value):
+            raw = value[field]
+            if isinstance(raw, list):
+                joined = ", ".join(str(item) for item in raw if str(item or "").strip())
+                if joined:
+                    parts.append(f"{field}: {joined}")
+            elif raw not in (None, ""):
+                parts.append(f"{field}: {raw}")
+        return "; ".join(parts) if parts else ", ".join(sorted(str(key) for key in value))
     if isinstance(value, list):
         return ", ".join(str(item) for item in value)
     return str(value)
@@ -576,6 +585,12 @@ def chips_to_rules(chips):
                 rules[key] = items
         elif isinstance(value, dict) and str(value.get("op") or "").strip() in TEXT_OPERATORS:
             rules[key] = value
+        elif key == "exclude" and isinstance(value, dict):
+            cleaned_exclude = {
+                str(k): v for k, v in value.items() if str(k).strip() and v not in (None, "", [])
+            }
+            if cleaned_exclude:
+                rules[key] = cleaned_exclude
         else:
             # `None` rendered as the literal text "None" before (PP-257).
             text = "" if value is None else str(value).strip()

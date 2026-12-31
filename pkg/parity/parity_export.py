@@ -80,20 +80,31 @@ def build_export_games(state: dict, scope: str = "all", scope_name: str = "") ->
     ]
 
 
+def _format_export_value(value):
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(json.dumps(item, ensure_ascii=False, sort_keys=True))
+            else:
+                parts.append(str(item))
+        return ";".join(parts)
+    return value if value is not None else ""
+
+
 def export_row(game: dict, include_media_paths: bool = False) -> dict:
     """Project one game onto the export field set."""
     row = {}
     for field in EXPORT_GAME_FIELDS:
+        if field == "install_dir" and not include_media_paths:
+            continue
         value = game.get(field)
-        if isinstance(value, list):
-            value = ";".join(str(item) for item in value)
-        row[field] = value if value is not None else ""
+        if field == "installed" and value is None and "store_installed" in game:
+            value = game.get("store_installed")
+        row[field] = _format_export_value(value)
     if include_media_paths:
         for field in EXPORT_MEDIA_FIELDS:
-            value = game.get(field)
-            if isinstance(value, list):
-                value = ";".join(str(item) for item in value)
-            row[field] = value if value is not None else ""
+            row[field] = _format_export_value(game.get(field))
     return row
 
 
@@ -203,12 +214,19 @@ def list_exports(data_dir: Path) -> list[dict]:
 
 def approved_export_file(data_dir: Path, name: str) -> Path | None:
     """Return the export path for *name* if it is a real, contained export file."""
+    from pkg.platform_compat import user_symlink_component
+
     candidate = str(name or "").strip()
     if not EXPORT_NAME_RE.match(candidate):
         return None
-    path = Path(data_dir) / EXPORT_DIR_NAME / candidate
-    if path.parent.resolve() != (Path(data_dir) / EXPORT_DIR_NAME).resolve():
+    export_dir = Path(data_dir) / EXPORT_DIR_NAME
+    path = export_dir / candidate
+    if user_symlink_component(export_dir) is not None or user_symlink_component(path) is not None:
         return None
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return None
-    return path
+    resolved_dir = export_dir.resolve()
+    resolved = path.resolve()
+    if resolved.parent != resolved_dir:
+        return None
+    return resolved

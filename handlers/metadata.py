@@ -527,11 +527,15 @@ class MetadataHandlers:
 
     def steam_metadata(self, payload):
         state = load_state()
-        target = copy.deepcopy(game_from_payload(state, payload))
+        original = copy.deepcopy(game_from_payload(state, payload))
+        target = copy.deepcopy(original)
         update_steam_metadata(target)
+        changed = {k: v for k, v in target.items() if original.get(k) != v}
+
         def mutate(state):
-            game = game_from_payload(state, {"game_id": target.get("game_id"), **payload})
-            game.update(target)
+            game = game_from_payload(state, {"game_id": target.get("game_id")})
+            game.update(changed)
+
         transact_state(mutate)
         self.send_json(200, {"ok": True})
 
@@ -565,8 +569,11 @@ class MetadataHandlers:
                 METADATA_JOB.clear()
                 METADATA_JOB.update(job)
 
-        JOB_MANAGER.submit("metadata", worker)
-        self.send_json(202, {"state":"downloading"})
+        submitted = JOB_MANAGER.submit("metadata", worker)
+        resp = {"state": "downloading"}
+        if isinstance(submitted, dict) and submitted.get("job_id"):
+            resp["job_id"] = submitted["job_id"]
+        self.send_json(202, resp)
 
     def match_metadata(self, payload):
         """Auto-match every unmatched game by exact title to the LBDB."""

@@ -378,16 +378,20 @@ def game_from_payload(state, payload):
     if game is not None:
         return game
     if str(payload.get("game_id") or payload.get("stable_game_id") or "").strip():
-        raise IndexError("Game not found")
+        from api_errors import MissingGameError
+        raise MissingGameError("Game not found")
     raw_id = payload.get("id")
     if raw_id is None:
-        raise IndexError("Game not found")
+        from api_errors import MissingGameError
+        raise MissingGameError("Game not found")
     try:
         index = int(raw_id)
     except (TypeError, ValueError) as error:
-        raise IndexError("Game not found") from error
+        from api_errors import MissingGameError
+        raise MissingGameError("Game not found") from error
     if index < 0 or index >= len(games):
-        raise IndexError("Game not found")
+        from api_errors import MissingGameError
+        raise MissingGameError("Game not found")
     return games[index]
 
 
@@ -425,7 +429,9 @@ def reattach_session(session, state=None):
     game = game or {}
     started_value = str(session.get("start_time") or "").strip()
     try:
-        started = datetime.fromisoformat(started_value)
+        started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
+        if started.tzinfo is not None:
+            started = started.astimezone().replace(tzinfo=None)
     except ValueError:
         started = datetime.now()
     entry = {
@@ -476,10 +482,12 @@ def _resolve_start_game(state, index, stable_game_id):
     if stable_game_id:
         selected = res_game(state, {"stable_game_id": stable_game_id}, fallback_index=index)
         if selected is None:
-            raise IndexError("Game not found")
+            from api_errors import MissingGameError
+            raise MissingGameError("Game not found")
         index = state["games"].index(selected)
     elif index is None or index < 0 or index >= len(state["games"]):
-        raise IndexError("Game not found")
+        from api_errors import MissingGameError
+        raise MissingGameError("Game not found")
     return copy.deepcopy(state["games"][index]), index
 
 
@@ -1181,7 +1189,7 @@ def finish_session(launch_id, game_index, started, process, lease):
                             zip_outcome = {"status": "no_saves", "job_id": None, "snapshot_id": None, "backup": None, "reason": "No configured save paths currently exist.", "captured_at": None, "from_this_launch": True}
                         except PermissionError:
                             zip_outcome = {"status": "skipped", "job_id": None, "snapshot_id": None, "backup": None, "reason": "Permission denied accessing save files; automatic backup skipped.", "captured_at": None, "from_this_launch": True}
-                        except OSError as error:
+                        except (OSError, ValueError) as error:
                             zip_outcome = {"status": "failed", "job_id": None, "snapshot_id": None, "backup": None, "reason": str(error), "captured_at": None, "from_this_launch": True}
 
                     if want_vault:

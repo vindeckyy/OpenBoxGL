@@ -11,7 +11,7 @@ import time
 import zipfile
 from pathlib import Path, PureWindowsPath
 
-from pkg.platform_compat import user_symlink_component
+from pkg.platform_compat import file_lock, user_symlink_component
 
 
 MAX_ARCHIVE_MEMBERS = 25_000
@@ -347,44 +347,47 @@ def extract_game(archive_path, cache_root, member=""):
     if not complete.is_file():
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.extracting-", dir=destination.parent))
-        snapshot = None
-        try:
-            if archive.suffix.lower() == ".zip":
-                flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-                source_fd = os.open(archive, flags)
+        lock_path = destination.with_suffix(".lock")
+        with file_lock(lock_path, exclusive=True):
+            if not complete.is_file():
+                snapshot = None
                 try:
-                    source_info = os.fstat(source_fd)
-                    if not stat.S_ISREG(source_info.st_mode):
-                        raise ValueError("Archive source must be a regular file.")
-                    if source_info.st_size > MAX_ARCHIVE_TOTAL_BYTES:
-                        raise ValueError("Archive source is too large.")
-                    with os.fdopen(source_fd, "rb") as source_file:
-                        source_fd = -1
-                        safe_zip_extract(source_file, staging)
+                    if archive.suffix.lower() == ".zip":
+                        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                        source_fd = os.open(archive, flags)
+                        try:
+                            source_info = os.fstat(source_fd)
+                            if not stat.S_ISREG(source_info.st_mode):
+                                raise ValueError("Archive source must be a regular file.")
+                            if source_info.st_size > MAX_ARCHIVE_TOTAL_BYTES:
+                                raise ValueError("Archive source is too large.")
+                            with os.fdopen(source_fd, "rb") as source_file:
+                                source_fd = -1
+                                safe_zip_extract(source_file, staging)
+                        finally:
+                            if source_fd >= 0:
+                                os.close(source_fd)
+                    else:
+                        snapshot = _snapshot_archive(archive, destination.parent)
+                        extractor = shutil.which("7z") or shutil.which("7zz")
+                        if not extractor:
+                            raise FileNotFoundError("7z or 7zz is required to extract this archive.")
+                        validate_7z_paths(extractor, snapshot)
+                        subprocess.run(
+                            # See _read_7z_listing: -p- plus a closed stdin so an
+                            # encrypted archive fails instead of waiting on a prompt.
+                            [extractor, "x", "-y", "-snl-", "-snh-", "-p-", f"-o{staging}", str(snapshot)],
+                            check=True, capture_output=True, timeout=300, stdin=subprocess.DEVNULL,
+                        )
+                    _validate_extracted_tree(staging)
+                    (staging / ".complete").touch()
+                    if destination.exists():
+                        shutil.rmtree(destination)
+                    staging.replace(destination)
+                except Exception:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
                 finally:
-                    if source_fd >= 0:
-                        os.close(source_fd)
-            else:
-                snapshot = _snapshot_archive(archive, destination.parent)
-                extractor = shutil.which("7z") or shutil.which("7zz")
-                if not extractor:
-                    raise FileNotFoundError("7z or 7zz is required to extract this archive.")
-                validate_7z_paths(extractor, snapshot)
-                subprocess.run(
-                    # See _read_7z_listing: -p- plus a closed stdin so an
-                    # encrypted archive fails instead of waiting on a prompt.
-                    [extractor, "x", "-y", "-snl-", "-snh-", "-p-", f"-o{staging}", str(snapshot)],
-                    check=True, capture_output=True, timeout=300, stdin=subprocess.DEVNULL,
-                )
-            _validate_extracted_tree(staging)
-            (staging / ".complete").touch()
-            if destination.exists():
-                shutil.rmtree(destination)
-            staging.replace(destination)
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-        finally:
-            if snapshot is not None:
-                snapshot.unlink(missing_ok=True)
+                    if snapshot is not None:
+                        snapshot.unlink(missing_ok=True)
     return choose_game_file(destination, member)

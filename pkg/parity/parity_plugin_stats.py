@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import logging
 from pathlib import Path
 import re
@@ -106,6 +107,8 @@ def _clean_item(raw):
     item_id = raw.get("id")
     title = raw.get("title")
     if isinstance(item_id, (int, float)) and not isinstance(item_id, bool):
+        if isinstance(item_id, float) and not math.isfinite(item_id):
+            return None
         item_id = str(int(item_id))
     if not isinstance(item_id, str) or not item_id.strip():
         return None
@@ -121,7 +124,8 @@ def _clean_item(raw):
         item["description"] = description.strip()[:MAX_TEXT]
     points = raw.get("points")
     if isinstance(points, (int, float)) and not isinstance(points, bool):
-        item["points"] = max(0, min(100_000, int(points)))
+        if not isinstance(points, float) or math.isfinite(points):
+            item["points"] = max(0, min(100_000, int(points)))
     icon = _clean_icon_url(raw.get("icon_url"))
     if icon:
         item["icon_url"] = icon
@@ -143,8 +147,11 @@ def _clean_icon_url(value) -> str:
     text = value.strip()
     if not text or len(text) > 2000:
         return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return ""
     try:
         parsed = urlsplit(text)
+        _ = parsed.port
     except ValueError:
         return ""
     if parsed.scheme.casefold() != "https":

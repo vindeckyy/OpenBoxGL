@@ -90,7 +90,7 @@ def install_all_emulators(run=subprocess.run, which=shutil.which):
         try:
             install_emulator(status["app_id"], run=run, which=which)
             installed.append(status["name"])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             errors.append(f"{status['name']}: {error}")
     return {"installed": installed, "errors": errors}
 
@@ -120,7 +120,7 @@ def update_all_emulators(run=subprocess.run, which=shutil.which, skip=()):
         try:
             update_emulator(status["app_id"], run=run, which=which)
             updated.append(status["name"])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             errors.append(f"{status['name']}: {error}")
     return {"updated": updated, "errors": errors}
 

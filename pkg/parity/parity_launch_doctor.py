@@ -627,9 +627,13 @@ def run_preflight_checks(game, profiles, data_dir, *, which=None, run=None, deep
 
     active_adapter = adapter
     if active_adapter is None and platform:
-        from pkg.parity.parity_emulator_defs import detect_adapter_for_platform
+        from pkg.parity.parity_emulator_defs import _registry, detect_adapter_for_platform
 
         active_adapter = detect_adapter_for_platform(platform, which=which)
+        if active_adapter is None and not launch_command and not (profiles or {}).get(platform):
+            plat_adapters = _registry()["by_platform"].get(platform, [])
+            if plat_adapters:
+                active_adapter = plat_adapters[0]
 
     # Validate startup_args tokens for active adapter if present
     if active_adapter and active_adapter.get("startup_args"):

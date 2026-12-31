@@ -477,6 +477,13 @@ _SANITIZE_MEDIA_PATH_CACHE = CACHE_EPOCH.sanitize_media_path
 STATE_VIEW_CACHE = {"signature": None, "state": None}
 
 
+def bump_plugin_epoch():
+    """Advance PLUGIN_EPOCH under PLUGIN_EPOCH_LOCK (NEW-PC-08)."""
+    with PLUGIN_EPOCH_LOCK:
+        PLUGIN_EPOCH["value"] += 1
+        return PLUGIN_EPOCH["value"]
+
+
 def bump_media_epoch():
     """Invalidate browser media caches by bumping the version suffix in media URLs."""
     CACHE_EPOCH._invalidate_all(bump_media=True)
@@ -955,8 +962,15 @@ def _project_game(game, index, media_set, save_indices, video_priority, settings
     display_playtime = max(0, observed_seconds, plugin_seconds)
     last_played = str(game.get("last_played") or "")
     plugin_last_played = str(plugin_entry.get("last_played") or "") if isinstance(plugin_entry, dict) else ""
-    if plugin_last_played and plugin_last_played > last_played:
-        last_played = plugin_last_played
+    if plugin_last_played:
+        from pkg.platform_compat import parse_utc_instant
+
+        pl_dt = parse_utc_instant(plugin_last_played)
+        cur_dt = parse_utc_instant(last_played) if last_played else None
+        if pl_dt is not None and (cur_dt is None or pl_dt > cur_dt):
+            last_played = plugin_last_played
+        elif pl_dt is None and not last_played:
+            last_played = plugin_last_played
 
     documents = san_doc(game.get("documents", []))
     raw_screenshots = game.get("screenshots", [])
@@ -1252,7 +1266,7 @@ def _build_public_state():
     data_parent = _ns("DATA", DATA).parent
 
     with state_lock:
-        state = load_ro()
+        state = _ns("load_state", load_state)() if "load_state" in globals() else load_ro()
         state_signature = openbox.STATE_STORE.signature()
     raw_games = _filter_plugin_storefront_games(state["games"], data_parent)
     # Indices below are positions in ``raw_games``, so the save scan has to see
@@ -1382,7 +1396,7 @@ def _public_state_cached():
     with PUBLIC_STATE_LOCK:
         signature = _public_state_signature()
         if PUBLIC_STATE_CACHE["raw"] is not None and PUBLIC_STATE_CACHE["signature"] == signature:
-            return PUBLIC_STATE_CACHE
+            return dict(PUBLIC_STATE_CACHE)
     token = BUILDING_PUBLIC_STATE.set(True)
     try:
         payload = build_pub()
@@ -1399,17 +1413,20 @@ def _public_state_cached():
             if leg_id:
                 games_by_id[str(leg_id)] = game
         games_by_id[str(game.get("id"))] = game
+    snapshot = {
+        "signature": signature,
+        "payload": payload,
+        "raw": raw,
+        "raw_gzip": raw_gzip,
+        "games_by_id": games_by_id,
+    }
     with PUBLIC_STATE_LOCK:
-        if PUBLIC_STATE_CACHE["raw"] is not None and PUBLIC_STATE_CACHE["signature"] == signature:
-            return PUBLIC_STATE_CACHE
-        PUBLIC_STATE_CACHE.update({
-            "signature": signature,
-            "payload": payload,
-            "raw": raw,
-            "raw_gzip": raw_gzip,
-            "games_by_id": games_by_id,
-        })
-        return PUBLIC_STATE_CACHE
+        current_sig = _public_state_signature()
+        if PUBLIC_STATE_CACHE["raw"] is not None and PUBLIC_STATE_CACHE["signature"] == current_sig:
+            return dict(PUBLIC_STATE_CACHE)
+        if signature == current_sig:
+            PUBLIC_STATE_CACHE.update(snapshot)
+        return snapshot
 
 
 def public_state():
@@ -1433,12 +1450,12 @@ def public_state_etag():
 
 def load_state_view():
     """Read-only library snapshot reused across requests until the file changes."""
-    load_ro = _ns("load_state_readonly", load_state_readonly)
+    load_safe = _ns("load_state_readonly", load_state_readonly)
     with STATE_VIEW_LOCK:
         signature = openbox.STATE_STORE.signature()
         if STATE_VIEW_CACHE["state"] is not None and STATE_VIEW_CACHE["signature"] == signature:
             return copy.deepcopy(STATE_VIEW_CACHE["state"])
-    raw = load_ro()
+    raw = load_safe()
     detached = copy.deepcopy(dict(raw))
     with STATE_VIEW_LOCK:
         if STATE_VIEW_CACHE["state"] is not None and STATE_VIEW_CACHE["signature"] == signature:

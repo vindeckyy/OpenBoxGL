@@ -261,21 +261,22 @@ def _validated_address(host: str, port) -> str:
     between ``assert_public_url()`` and the connection.
     """
     del port  # the port on the connection object is authoritative
-    for address in _addresses_for_host(str(host or "").strip()):
-        if is_public_ip(address):
-            if address.version == 6:
-                return f"[{address}]"
-            return str(address)
-    raise ValueError("Downloads may only target public addresses.")
+    addresses = _addresses_for_host(str(host or "").strip())
+    if not addresses or any(not is_public_ip(address) for address in addresses):
+        raise ValueError("Downloads may only target public addresses.")
+    # socket.create_connection expects bare IP literals without brackets,
+    # including for IPv6 addresses.
+    return str(addresses[0])
 
 
 def _is_proxied(request) -> bool:
     """True when a proxy handler rewrote the request to a different endpoint."""
     try:
         host = urlparse(str(getattr(request, "full_url", "") or "")).hostname or ""
+        raw_conn = str(getattr(request, "host", "") or "").strip()
+        connection_host = urlparse(f"http://{raw_conn}").hostname or ""
     except ValueError:
         return True
-    connection_host = str(getattr(request, "host", "") or "").split(":", 1)[0]
     return connection_host.casefold() != host.casefold()
 
 

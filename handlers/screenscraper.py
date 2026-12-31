@@ -285,21 +285,25 @@ class ScreenScraperHandlers:
             media_root = DATA.parent / "media" / "screenscraper" / slug
             downloaded = {}
             for kind, url in media_urls.items():
-                url = clean_media_url(url)
-                if not url:
-                    continue
                 field = "screenshots" if kind == "screenshots" else kind
                 if not replace_existing and original.get(field):
                     continue
                 if kind == "screenshots":
+                    raw_shots = url if isinstance(url, list) else [url]
                     paths = []
-                    for index, shot_url in enumerate(url):
+                    for index, shot_url in enumerate(raw_shots):
+                        cleaned = clean_media_url(shot_url)
+                        if not cleaned:
+                            continue
                         try:
-                            paths.append(download_bytes(shot_url, media_root / "screenshots" / f"ss-{index}{_ext_for(shot_url, '.jpg')}"))
+                            paths.append(download_bytes(cleaned, media_root / "screenshots" / f"ss-{index}{_ext_for(cleaned, '.jpg')}"))
                         except (OSError, ValueError):
                             continue
                     if paths:
                         downloaded[field] = paths
+                    continue
+                url = clean_media_url(url)
+                if not url:
                     continue
                 try:
                     downloaded[field] = download_bytes(url, media_root / f"{kind}{_ext_for(url, _MEDIA_EXT.get(kind, '.jpg'))}")
@@ -314,6 +318,9 @@ class ScreenScraperHandlers:
                 return game.get("name", "")
 
             _, name = transact_state(mutate)
+            if downloaded:
+                from webapp_state import bump_media_epoch
+                bump_media_epoch()
             return {"applied": True, "game": name, "media": sorted(downloaded)}
 
         job = JOB_MANAGER.submit("screenscraper-apply", worker)

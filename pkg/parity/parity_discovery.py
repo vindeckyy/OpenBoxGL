@@ -104,7 +104,7 @@ def _discovery_lists_uncached(games, limit=12):
             return True
         sources = game.get("achievement_sources")
         return isinstance(sources, dict) and any(
-            isinstance(entry, dict) and (int(entry.get("total") or 0) > 0 or int(entry.get("earned") or 0) > 0)
+            isinstance(entry, dict) and (_number(entry.get("total")) > 0 or _number(entry.get("earned")) > 0)
             for entry in sources.values()
         )
 

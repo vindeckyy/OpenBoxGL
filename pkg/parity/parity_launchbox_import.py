@@ -414,7 +414,7 @@ def _overwrite_fields(options: dict[str, Any]) -> set[str]:
     return {str(field) for field in value} if isinstance(value, (list, tuple, set)) else set()
 
 
-_IDENTITY_FIELDS = frozenset({"launchbox_source_id", "source_identity", "source_identities"})
+_IDENTITY_FIELDS = frozenset({"launchbox_source_id", "launchbox_emulator_id", "source_identity", "source_identities"})
 
 
 def _merged_identities(target: dict[str, Any], imported: dict[str, Any]) -> list[str]:

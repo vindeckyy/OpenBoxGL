@@ -313,7 +313,7 @@ def fetch_steam_appdetails(
     query = urlencode({
         "appids": aid,
         "cc": store_cc,
-        "filters": "name,price_overview,header_image",
+        "filters": "basic,price_overview",
     })
     url = f"https://{ALLOWED_HOST}/api/appdetails?{query}"
     payload = _steam_get(url, opener=opener)

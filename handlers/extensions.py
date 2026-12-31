@@ -1,5 +1,6 @@
 """ExtensionsHandlers capability handlers. Plugins, themes, playlists, filter presets, and webhooks."""
 
+from pkg.state.cache import bump_plugin_epoch
 import email.utils
 import hashlib
 import json
@@ -403,7 +404,7 @@ class ExtensionsHandlers:
         if "trusted" not in body:
             raise ValueError("trusted is required.")
         trusted = set_plugin_trust(DATA.parent / "plugins", plugin_id, bool(body.get("trusted")))
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"id": plugin_id, "trusted": trusted})
         return
 
@@ -413,7 +414,7 @@ class ExtensionsHandlers:
         body = payload if isinstance(payload, dict) else {}
         plugin_id = str(body.get("id") or "").strip()
         granted = set_plugin_permissions(DATA.parent / "plugins", plugin_id, body.get("permissions") or [])
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"id": plugin_id, "permissions": granted})
         return
 
@@ -457,7 +458,7 @@ class ExtensionsHandlers:
             elif value in (None, "", "••••") and current.get(name):
                 values[name] = current[name]
         set_plugin_settings(DATA.parent / "plugins", plugin_id, values)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {
             "id": plugin_id,
             **get_plugin_settings_public(DATA.parent / "plugins", plugin_id),
@@ -492,7 +493,7 @@ class ExtensionsHandlers:
         plugin_id = str(body.get("id") or "").strip()
         values = body.get("values") or {}
         merged = set_plugin_data(DATA.parent / "plugins", plugin_id, values)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"id": plugin_id, "data": merged})
         return
 
@@ -517,7 +518,7 @@ class ExtensionsHandlers:
             _forget_plugin_source(root, manifest["id"])
         else:
             manifest = install_plugin(_installed_local_package(root, plugin_id), root)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"plugin": manifest, "repaired": True})
         return
 
@@ -705,7 +706,7 @@ class ExtensionsHandlers:
         source = str(payload.get("path", ""))
         manifest = install_plugin(source, root)
         _remember_plugin_source(root, manifest["id"], source)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"plugin":manifest})
 
     def toggle_plugin(self, payload):
@@ -717,7 +718,7 @@ class ExtensionsHandlers:
         )
         if not enabled:
             self._drop_plugin_games(plugin_id)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"enabled":enabled})
 
     def remove_plugin(self, payload):
@@ -726,7 +727,7 @@ class ExtensionsHandlers:
         plugin_id = remove_plugin(root, plugin_id)
         _forget_plugin_source(root, plugin_id)
         self._drop_plugin_games(plugin_id)
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"removed":plugin_id})
 
     def _drop_plugin_games(self, plugin_id):
@@ -892,7 +893,7 @@ class ExtensionsHandlers:
             archive = download_plugin_package(entry, temporary)
             manifest = install_plugin(archive, root)
         _forget_plugin_source(root, manifest["id"])
-        PLUGIN_EPOCH["value"] += 1
+        bump_plugin_epoch()
         self.send_json(200, {"plugin": manifest})
 
     def open_themes_folder(self):

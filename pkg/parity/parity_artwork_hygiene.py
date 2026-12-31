@@ -136,7 +136,7 @@ def image_dimensions(path):
         with Path(path).open("rb") as handle:
             header = handle.read(64)
             if header[:2] == b"\xff\xd8":
-                return _jpeg_size(handle.read())
+                return _jpeg_size(header + handle.read(256 * 1024))
             handle.seek(0)
             blob = handle.read(65536)
     except OSError:

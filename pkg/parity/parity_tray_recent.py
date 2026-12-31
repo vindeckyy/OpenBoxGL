@@ -49,13 +49,18 @@ def recent_games(state, limit=RECENT_LIMIT):
         game_id = str(session.get("game_id") or "")
         if not game_id or game_id in seen:
             continue
-        name = session.get("game") or games.get(game_id, {}).get("name")
+        game = games.get(game_id)
+        if (games and game is None) or (game is not None and game.get("hidden")):
+            continue
+        name = (game or {}).get("name") or session.get("game") or ""
         seen.add(game_id)
         entries.append((_clean_name(name), game_id))
         if len(entries) >= limit:
             return entries
     played = []
     for game in games.values():
+        if game.get("hidden"):
+            continue
         game_id = str(game.get("game_id") or game.get("id") or "")
         if not game_id or game_id in seen or not game.get("last_played"):
             continue

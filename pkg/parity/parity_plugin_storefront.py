@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -38,22 +39,82 @@ MAX_SETTINGS_KEYS = 128
 
 _STORE_TEXT_FIELDS = ("path", "launch", "install_dir")
 _LAUNCH_INTERPRETERS = frozenset({
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
-    "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe",
-    "python", "python3", "python.exe", "perl", "ruby", "node", "osascript", "busybox",
+    "sh", "sh.exe", "bash", "bash.exe", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+    "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe",
+    "python", "python3", "python.exe", "perl", "ruby", "node", "nodejs",
+    "env", "osascript", "busybox",
+    "wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe",
+    "rundll32", "rundll32.exe", "regsvr32", "regsvr32.exe", "msiexec", "msiexec.exe",
 })
 _SYSTEM_LAUNCH_ALLOW = frozenset({
     "open", "xdg-open", "steam", "steam.exe", "lutris", "heroic", "heroic.exe",
 })
 _SYSTEM_BIN_DIRS = frozenset({
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin",
-    "/usr/local/sbin",
+    "/usr/local/sbin", "/run/current-system/sw/bin",
+    "/opt/homebrew/bin", "/opt/homebrew/sbin",
+    "c:/windows/system32", "c:/windows/syswow64", "c:/windows",
 })
 _URI_OPENERS = frozenset({"open", "xdg-open"})
 _ALLOWED_URI_PREFIXES = (
     "https://", "steam://", "com.epicgames.launcher://", "lutris:", "heroic://",
 )
-_SCRIPT_EXTENSIONS = frozenset({"sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command"})
+_SCRIPT_EXTENSIONS = frozenset({
+    "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command", "vbs", "js", "jse", "wsf", "hta", "py", "pl", "rb",
+})
+_FLATPAK_APP_ID_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$")
+_INTERPRETER_PREFIXES = ("python", "perl", "ruby", "node", "bash", "zsh", "ksh", "pwsh", "lua", "php")
+
+
+def _is_interpreter_name(name: str) -> bool:
+    low = name.casefold()
+    if low in _LAUNCH_INTERPRETERS:
+        return True
+    stem = low[:-4] if low.endswith(".exe") else low
+    if stem in _LAUNCH_INTERPRETERS:
+        return True
+    return any(
+        stem.startswith(prefix) and (len(stem) == len(prefix) or stem[len(prefix)] in "0123456789.-")
+        for prefix in _INTERPRETER_PREFIXES
+    )
+
+
+def _clean_plugin_path(path_text: str, *, has_launch: bool = False) -> str:
+    """Reject plugin-supplied game `path` values that would execute a script or interpreter."""
+    text = str(path_text or "").strip()
+    if not text:
+        return ""
+    candidate = Path(text)
+    if candidate.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
+        raise ValueError("Plugin game path cannot point to a script.")
+    resolved = candidate.resolve(strict=False)
+    if resolved.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
+        raise ValueError("Plugin game path cannot point to a script.")
+    if _is_interpreter_name(candidate.name) or _is_interpreter_name(resolved.name):
+        raise ValueError("Plugin game path cannot point to a shell or interpreter.")
+    if not has_launch:
+        parent = resolved.parent.as_posix().replace("\\", "/").casefold()
+        if parent in _SYSTEM_BIN_DIRS and resolved.name.casefold() not in _SYSTEM_LAUNCH_ALLOW:
+            raise ValueError("Plugin game path cannot point to a system binary.")
+    return text
+
+
+def _clean_flatpak_launch(parts: list[str]) -> None:
+    """Only allow plain `flatpak run <app-id>` without escape flags like `--command=`."""
+    if len(parts) < 3 or parts[1] != "run":
+        raise ValueError("Plugin flatpak launch commands may only use `flatpak run <app-id>`.")
+    for arg in parts[2:]:
+        if arg.startswith("-"):
+            raise ValueError("Plugin flatpak launch commands may not pass flags.")
+        break
+    app_id = parts[2]
+    if not _FLATPAK_APP_ID_RE.fullmatch(app_id):
+        raise ValueError("Plugin flatpak launch command requires a valid app id.")
+    if len(parts) > 3:
+        for extra in parts[3:]:
+            low = extra.casefold()
+            if low.startswith(("--command", "--filesystem", "--env", "--socket", "--talk-name", "--own-name", "--device", "--share", "--unshare")):
+                raise ValueError("Plugin flatpak launch commands may not override sandbox permissions.")
 _NETWORK_ERROR = "Grant network access to this plugin first."
 
 
@@ -223,6 +284,7 @@ def _clean_entry(raw, manifest, capability):
         entry[key] = value.strip()[:MAX_URI_LENGTH] if isinstance(value, str) else ""
     try:
         entry["launch"] = _clean_launch(entry.get("launch", ""))
+        entry["path"] = _clean_plugin_path(entry.get("path", ""), has_launch=bool(entry["launch"]))
     except ValueError:
         return None
     return entry
@@ -249,18 +311,23 @@ def _clean_launch(command: str) -> str:
     else:
         found = shutil.which(first)
         resolved = Path(found).resolve(strict=False) if found else None
-        name = first.casefold()
-    if name in _LAUNCH_INTERPRETERS or name.startswith("python"):
+        name = resolved.name.casefold() if resolved is not None else first.casefold()
+    if _is_interpreter_name(first) or _is_interpreter_name(name):
         raise ValueError("Plugin launch command cannot start a shell or interpreter.")
     if resolved is not None:
-        parent = resolved.parent.as_posix()
+        parent = resolved.parent.as_posix().replace("\\", "/").casefold()
         if parent in _SYSTEM_BIN_DIRS and name not in _SYSTEM_LAUNCH_ALLOW and name != "flatpak":
             raise ValueError("Plugin launch command cannot run a system binary.")
         if resolved.suffix.lower().lstrip(".") in _SCRIPT_EXTENSIONS:
             raise ValueError("Plugin launch command cannot execute a script.")
+    if name == "flatpak":
+        _clean_flatpak_launch(parts)
     if name in _URI_OPENERS:
-        target = next((argument for argument in parts[1:] if not argument.startswith("-")), "")
-        if not target.lower().startswith(_ALLOWED_URI_PREFIXES):
+        # Require exactly one approved URI argument so `-a /bin/sh` or trailing
+        # local file paths cannot hitchhike on `open`/`xdg-open` (PP-14).
+        if len(parts) != 2 or parts[1].startswith("-"):
+            raise ValueError("Plugin launch command may only open a single approved store URI.")
+        if not parts[1].lower().startswith(_ALLOWED_URI_PREFIXES):
             raise ValueError("Plugin launch command may only open approved store URIs.")
     return command
 

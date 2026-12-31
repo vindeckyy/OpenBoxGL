@@ -1,5 +1,6 @@
 """HealthHandlers capability handlers. Log, diagnostic, backup, and update endpoints."""
 
+from pkg.state.cache import bump_plugin_epoch
 import json
 import copy
 import urllib.parse
@@ -20,7 +21,7 @@ from pkg.parity.parity_backup import (
 )
 from pkg.parity.parity_redact import detach_state_view, redact_state_for_export
 from updates import check_update, install_desktop_entry, install_update
-from webapp_state import JOB_MANAGER, PLUGIN_EPOCH, RUNNING, approved_backup_file, bump_media_epoch, clear_file_probe_cache, load_state_view, sync_cloud, transact_state
+from webapp_state import JOB_MANAGER, RUNNING, approved_backup_file, bump_media_epoch, clear_file_probe_cache, load_state_view, sync_cloud, transact_state
 
 # Sync recovery snapshots are a local safety copy, not a user backup: they get
 # their own folder/prefix so `keep` only ever prunes this family.
@@ -224,7 +225,7 @@ class HealthHandlers:
             # have to move with it.
             invalidate_state_cache()
             clear_file_probe_cache()
-            PLUGIN_EPOCH["value"] += 1
+            bump_plugin_epoch()
             SQLITE_READ_MODEL.invalidate()
             SQLITE_READ_MODEL.schedule_rebuild()
             restored = result["items"]

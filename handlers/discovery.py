@@ -142,6 +142,17 @@ def dna_index_for_search(state):
         _last_build_ms = (time.perf_counter() - started) * 1000.0
         return index, False, False
     stale = not parity_dna.signature_matches(index, signature)
+    if stale:
+        # PC-24: estimate library drift cheaply before running a synchronous
+        # reconcile so bulk imports/restores serve stale and rebuild in background.
+        current_ids = {str(g.get("game_id") or "") for g in games if g.get("game_id")}
+        indexed_docs = index.get("documents") if isinstance(index, dict) else None
+        if isinstance(indexed_docs, dict):
+            indexed_ids = set(indexed_docs.keys())
+            est_changed = len(current_ids.symmetric_difference(indexed_ids))
+            if est_changed / max(1, len(games)) > HEAVY_DRIFT_RATIO:
+                _submit_rebuild_job(reason="signature-mismatch")
+                return index, True, False
     index, changed = reconcile_index(index, games, locale, signature)
     if changed:
         try:
@@ -225,6 +236,7 @@ class DiscoveryHandlers:
         locale = _locale_for(state)
         index, degraded, building = dna_index_for_search(state)
         if index is None:
+            rebuild_snap = JOB_MANAGER.snapshot("dna-index-rebuild") if building else {}
             self.send_json(
                 200,
                 {
@@ -234,6 +246,7 @@ class DiscoveryHandlers:
                     "anchor": None,
                     "degraded": True,
                     "building": building,
+                    "job_id": rebuild_snap.get("job_id") if isinstance(rebuild_snap, dict) else None,
                 },
             )
             return

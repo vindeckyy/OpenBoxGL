@@ -48,6 +48,10 @@ def validate_grant(app_id, folder) -> tuple[str, str]:
     if app not in known_flatpak_ids():
         raise BadRequest("That Flatpak app is not one OpenBox has a definition for.")
     text = str(folder or "").strip()
+    if unsafe_grant_delimiter(text):
+        raise BadRequest(
+            "That folder's name contains a character Flatpak reads as part of the grant (`;`, `:` or a line break); rename it first."
+        )
     if not text or not Path(text).is_absolute():
         raise BadRequest("The folder must be an absolute path.")
     resolved = Path(text).resolve()

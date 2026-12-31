@@ -232,6 +232,11 @@ def plan_repair(
     # Exact basenames and stems are indexed separately: folding both into one
     # map turned an unambiguous ``game.sfc`` into "ambiguous" as soon as the
     # folder also held ``game.srm`` (same stem, different file).
+    _non_rom_suffixes = frozenset({
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg",
+        ".srm", ".sav", ".state", ".sta", ".nv", ".hi", ".mem",
+        ".txt", ".nfo", ".md", ".pdf", ".json", ".xml", ".cfg", ".ini", ".log",
+    })
     by_name: dict[str, list[dict[str, Any]]] = {}
     by_stem: dict[str, list[dict[str, Any]]] = {}
     for candidate in candidates:
@@ -239,8 +244,9 @@ def plan_repair(
             continue
         name = str(candidate["name"]).casefold()
         by_name.setdefault(name, []).append(candidate)
+        suffix = Path(name).suffix.casefold()
         stem = Path(name).stem.casefold()
-        if stem:
+        if stem and suffix not in _non_rom_suffixes:
             by_stem.setdefault(stem, []).append(candidate)
 
     matches: list[dict[str, Any]] = []

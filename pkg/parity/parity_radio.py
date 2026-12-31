@@ -91,6 +91,9 @@ def _parse_dt(value: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
+        raw = str(value)
+        if "T" in raw or " " in raw:
+            return dt.astimezone(timezone.utc)
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 

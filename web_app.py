@@ -422,11 +422,12 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
         return False
 
     def handle_unauthorized(self):
+        request_id = getattr(self, "_request_id", "") or secrets.token_hex(4)
         retry = self._record_auth_failure()
         if retry:
             self.send_json(
                 429,
-                {"error": "Too many authentication failures. Try again later.", "code": "RATE_LIMITED", "retry_after": retry},
+                {"error": "Too many authentication failures. Try again later.", "code": "RATE_LIMITED", "request_id": request_id, "retry_after": retry},
                 extra_headers={"Retry-After": str(retry)},
             )
         else:
@@ -435,11 +436,11 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
             if retry:
                 self.send_json(
                     429,
-                    {"error": "Too many authentication failures. Try again later.", "code": "RATE_LIMITED", "retry_after": retry},
+                    {"error": "Too many authentication failures. Try again later.", "code": "RATE_LIMITED", "request_id": request_id, "retry_after": retry},
                     extra_headers={"Retry-After": str(retry)},
                 )
             else:
-                self.send_json(403, {"error": "Unauthorized"})
+                self.send_json(403, {"error": "Unauthorized", "code": "UNAUTHORIZED", "request_id": request_id})
 
     def body(self):
         raw_length = self.headers.get("Content-Length", "0")
@@ -664,6 +665,7 @@ class Handler(LibraryHandlers, ImportsHandlers, MediaHandlers, MetadataHandlers,
     def _handle_request(self, method):
         path = urlparse(self.path).path
         request_id = secrets.token_hex(4)
+        self._request_id = request_id
         LOGGER.debug("HTTP %s %s started [%s]", method, path, request_id)
         if not self._loopback_host():
             self.send_json(403, {"error": "Request host is not allowed.", "code": "BAD_HOST", "request_id": request_id})
@@ -1165,9 +1167,13 @@ def main():
         JOB_MANAGER.shutdown(wait=False, cancel_futures=True)
         # A save-vault snapshot or backup restore that is already running has to
         # notice the cancel flag and release its locks; exiting first abandons it
-        # mid-write.
-        if not JOB_MANAGER.drain(timeout=5.0):
-            LOGGER.warning("in-flight jobs did not finish before shutdown")
+        # mid-write. Guard teardown so a drain error never skips closing the
+        # server or removing server.token/server.port.
+        try:
+            if not JOB_MANAGER.drain(timeout=5.0):
+                LOGGER.warning("in-flight jobs did not finish before shutdown")
+        except Exception:
+            LOGGER.exception("failed while draining in-flight jobs during shutdown")
         server.server_close()
         (DATA.parent / "server.token").unlink(missing_ok=True)
         (DATA.parent / "server.port").unlink(missing_ok=True)

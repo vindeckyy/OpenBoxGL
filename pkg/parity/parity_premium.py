@@ -280,8 +280,9 @@ def download_steam_trailer(game, media_root, opener=urlopen):
         headers={"User-Agent": "OpenBox/1"},
     )
     # A plain `urlopen` follows a redirect to any host, including plain HTTP and
-    # private addresses; the provider opener pins this call to Steam over HTTPS.
-    with provider_urlopen(request, timeout=20) as response:
+    # private addresses; use provider_urlopen unless the caller supplied a test opener.
+    fetch = provider_urlopen if opener is urlopen else opener
+    with fetch(request, timeout=20) as response:
         payload = json.loads(read_limited(response, 4 * 1024 * 1024))
     record = payload.get(app_id) if isinstance(payload, dict) else None
     # `"data": null` / `"movies": null` used to raise AttributeError out of the
@@ -326,18 +327,22 @@ def download_gog_media(game, media_root, opener=urlopen):
     if not app_id:
         raise ValueError("Heroic/GOG app id required.")
     slug = app_id.replace("gog_", "")
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", slug):
+    if slug in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", slug):
         raise ValueError("GOG app id is invalid.")
     from pkg.platform_compat import UnsafeIdentifier, contained_path
+    gog_base = (Path(media_root) / "gog").resolve(strict=False)
     try:
-        root = contained_path(Path(media_root) / "gog", slug)
+        root = contained_path(gog_base, slug)
     except UnsafeIdentifier as error:
         raise ValueError("GOG media path escapes the media root.") from error
+    if root == gog_base:
+        raise ValueError("GOG app id is invalid.")
     request = Request(
         f"https://embed.gog.com/games/ajax/filtered?mediaType=game&search={quote(slug)}",
         headers={"User-Agent": "OpenBox/1"},
     )
-    with opener(request, timeout=20) as response:
+    fetch = provider_urlopen if opener is urlopen else opener
+    with fetch(request, timeout=20) as response:
         payload = json.loads(read_limited(response, 4 * 1024 * 1024))
     products = payload.get("products", []) if isinstance(payload, dict) else []
     product = next((item for item in products if str(item.get("id", "")) == slug or slug in str(item.get("slug", ""))), None)
@@ -367,11 +372,15 @@ def archive_rom_bytes(path: Path):
             largest = max(files, key=lambda info: info.file_size)
             if largest.file_size > MAX_ROM_ARCHIVE_BYTES:
                 raise ValueError("ROM archive member is too large.")
-            return archive.read(largest)
+            with archive.open(largest) as stream:
+                data = stream.read(MAX_ROM_ARCHIVE_BYTES + 1)
+            if len(data) > MAX_ROM_ARCHIVE_BYTES:
+                raise ValueError("ROM archive member is too large.")
+            return data
     if suffix == ".7z":
         if py7zr is None:
             process = subprocess.run(
-                ["7z", "e", "-so", str(path)], capture_output=True, check=False, timeout=300,
+                ["7z", "e", "-so", "--", str(path)], capture_output=True, check=False, timeout=300,
             )
             if process.returncode != 0 or not process.stdout:
                 raise ValueError("Install py7zr or 7z to hash ROMs inside .7z archives.")
@@ -473,15 +482,19 @@ def enhanced_ra_profile(progress, credentials):
     beaten = profile.get("Awarded")
     if beaten is None:
         beaten = progress.get("beaten", progress.get("earned", 0))
+    earned = int(progress.get("earned", 0) or 0)
+    earned_hc = int(progress.get("earned_hardcore", 0) or 0)
+    total = int(progress.get("total", 0) or 0)
     return {
         **progress,
         "beaten": int(beaten or 0),
-        "mastered": int(progress.get("earned_hardcore", 0)),
+        "mastered": bool(total > 0 and earned_hc >= total),
+        "progress_pct": round((earned / total) * 100.0, 1) if total > 0 else 0.0,
         "points_earned": int(profile.get("TotalPoints", 0) or 0),
         "points_total": int(profile.get("TotalTruePoints", 0) or 0),
         "motivation": profile.get("Motivation", ""),
         "rich_presence": profile.get("RichPresenceMsg", ""),
-        "commitment_label": f"{progress.get('earned', 0)}/{progress.get('total', 0)} unlocked",
+        "commitment_label": f"{earned}/{total} unlocked",
     }
 
 

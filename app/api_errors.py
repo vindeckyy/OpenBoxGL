@@ -30,6 +30,10 @@ class BadRequest(ApiError):
     code = "BAD_REQUEST"
 
 
+class MissingGameError(BadRequest, IndexError):
+    """Raised when a game lookup misses; subclasses IndexError for legacy callers."""
+
+
 class V1ApiRemoved(ApiError):
     """The /api/v1 surface was removed in 2.1 (ADR 0103)."""
 

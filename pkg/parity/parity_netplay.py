@@ -78,8 +78,12 @@ def _players(value: Any) -> int:
         number = value
     elif isinstance(value, float) and value.is_integer():
         number = int(value)
-    elif isinstance(value, str) and value.strip().lstrip("+").isdigit():
-        number = int(value.strip())
+    elif isinstance(value, str):
+        text = value.strip().lstrip("+")
+        if text.isascii() and text.isdigit():
+            number = int(text)
+        else:
+            return 0
     else:
         return 0
     return number if 0 <= number <= MAX_PLAYERS else 0
@@ -109,8 +113,12 @@ def _valid_port(value: Any) -> int:
         port = value
     elif isinstance(value, float) and value.is_integer():
         port = int(value)
-    elif isinstance(value, str) and value.strip().isdigit():
-        port = int(value.strip())
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            port = int(text)
+        else:
+            return 0
     else:
         return 0
     return port if 1 <= port <= 65535 else 0
@@ -124,11 +132,14 @@ def _row(entry: Any) -> dict[str, Any] | None:
         return None
     if not _is_true(fields.get("connectable")):
         return None
-    host = _valid_host(fields.get("mitm_ip") or fields.get("ip"))
-    if not host:
-        return None
-    port = _valid_port(fields.get("mitm_port") or fields.get("port"))
-    if not port:
+    mitm_host = _valid_host(fields.get("mitm_ip"))
+    mitm_port = _valid_port(fields.get("mitm_port"))
+    if mitm_host and mitm_port:
+        host, port = mitm_host, mitm_port
+    else:
+        host = _valid_host(fields.get("ip"))
+        port = _valid_port(fields.get("port"))
+    if not host or not port:
         return None
     return {
         "host": host,
@@ -171,7 +182,11 @@ def _decode(response: Any) -> Any:
     return json.loads(text)
 
 
-def lobby(opener: Callable[..., Any] = urlopen, now: Callable[[], float] | float | None = None) -> dict[str, Any]:
+def lobby(opener: Callable[..., Any] | None = None, now: Callable[[], float] | float | None = None) -> dict[str, Any]:
+    if opener is None or opener is urlopen:
+        from backend_io import provider_urlopen
+
+        opener = provider_urlopen
     """Return ``{available, rows}`` for the public RetroArch lobby list."""
     global _CACHE
     current = _clock(now)

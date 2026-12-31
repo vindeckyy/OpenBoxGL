@@ -215,14 +215,14 @@ def build_graph(games, history, kinds=None, limit=400):
         nodes.append({
             "i": i,
             "game_id": game_id,
-            "id": game.get("id"),
+            "id": game.get("id") if game.get("id") is not None else i,
             "name": str(game.get("name") or ""),
             "platform": game.get("platform", ""),
             "year": game.get("year", ""),
             "playtime_seconds": _playtime(game),
             "degree": 0,
             "cover": game.get("cover", ""),
-            "has_cover": bool(game.get("has_cover")),
+            "has_cover": bool(game.get("has_cover") or str(game.get("cover") or "").strip()),
         })
 
     # Pre-compute co-played pairs if requested.

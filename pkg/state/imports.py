@@ -165,16 +165,20 @@ def _merge_tracked_snapshot(game):
 def _merge_imported_game(target, source, *, add_launcher):
     """Merge *source* into *target*; True when the merged game changed."""
     before = _merge_tracked_snapshot(target)
+    was_installed = bool(target.get("store_installed"))
     if add_launcher:
         _append_unique_application(target, _application_for_game(source))
     _merge_source_fields(target, source)
     for field in ("cover", "background", "clear_logo", "fanart", "banner", "icon"):
         if source.get(field) and not target.get(field):
             target[field] = source[field]
-    if source.get("store_installed") and not target.get("store_installed"):
+    if source.get("store_installed") and not was_installed:
         for field in ("path", "launch", "platform", "install_dir"):
             if source.get(field):
                 target[field] = source[field]
+        target["store_installed"] = True
+    elif was_installed and add_launcher:
+        # Cross-source merge of an uninstalled entry must not mark an installed game uninstalled (PC-50).
         target["store_installed"] = True
     return before != _merge_tracked_snapshot(target)
 
@@ -293,7 +297,6 @@ def merge_imported_games(imported, identity_fn):
         legacy_existing = {identity_fn(game) for game in state["games"]}
         new_games = []
         timestamp = datetime.now().isoformat(timespec="seconds")
-        default_progress = state.get("settings", {}).get("progress_on_first_play", "Playing")
         for game in filtered:
             # Keep caller-owned importer records detached from the committed
             # state.  The warm state store retains the transaction object, so
@@ -327,8 +330,6 @@ def merge_imported_games(imported, identity_fn):
                     exact.setdefault(key, target)
                 continue
             game["added_at"] = timestamp
-            if default_progress and not game.get("progress"):
-                game["progress"] = default_progress
             normalize_video_fields(game)
             new_games.append(game)
             legacy_existing.add(identity_fn(game))

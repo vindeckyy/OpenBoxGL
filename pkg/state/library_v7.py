@@ -668,6 +668,9 @@ def repair_library(data_dir: Path, *, refresh_backup: bool = False) -> dict[str,
     read_model = data_dir / "sqlite_readmodel.db"
     read_model_removed = read_model.exists()
     read_model.unlink(missing_ok=True)
+    # Remove WAL/SHM sidecars too so reopening never replays stale WAL frames (PC-49).
+    for suffix in ("-wal", "-shm"):
+        (data_dir / f"sqlite_readmodel.db{suffix}").unlink(missing_ok=True)
     if refresh_backup:
         atomic_write_bytes(data_dir / f"{PRIMARY_NAME}.bak", primary.read_bytes())
     if _media_manifest_enabled(state):

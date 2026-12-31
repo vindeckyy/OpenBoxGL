@@ -478,8 +478,6 @@ def validate_record_set(records: Iterable[dict[str, Any]], known_records: Iterab
     """Validate a bounded record set, duplicate identities, and its DAG."""
     values = _bounded_records(records, "Household records")
     known_values = _bounded_records(known_records, "Known household records")
-    if len(values) + len(known_values) > MAX_RECORDS:
-        raise SyncValidationError("Too many household records.")
     known: dict[str, dict[str, Any]] = {}
     for item in known_values:
         checked = validate_record(item)
@@ -499,6 +497,8 @@ def validate_record_set(records: Iterable[dict[str, Any]], known_records: Iterab
             continue
         result[ident] = checked
     combined = {**known, **result}
+    if len(combined) > MAX_RECORDS:
+        raise SyncValidationError("Too many household records.")
     for checked in result.values():
         for parent in checked["parents"]:
             if parent not in combined:
@@ -575,7 +575,11 @@ def _household_transport_lock(folder: str | os.PathLike[str], *, create: bool = 
         return
     lock_path = target / HOUSEHOLD_LOCK_FILENAME
     try:
-        with lock_path.open("a+", encoding="utf-8") as lock_file:
+        if lock_path.is_symlink():
+            raise SyncFolderError("Household lock file may not be a symlink.")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        with os.fdopen(fd, "a+", encoding="utf-8") as lock_file:
             _best_effort_chmod(lock_path, 0o600)
             acquired = False
             try:
@@ -956,14 +960,17 @@ def _record_order_key(record: dict[str, Any]) -> tuple[Any, int, str, str]:
 
 def _heads(records: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
     by_key: dict[str, list[str]] = {}
+    referenced: dict[str, set[str]] = {}
     for ident, record in records.items():
-        by_key.setdefault(record["sync_key"], []).append(ident)
+        key = record["sync_key"]
+        by_key.setdefault(key, []).append(ident)
+        refs = referenced.setdefault(key, set())
+        for parent in record.get("parents") or ():
+            refs.add(str(parent))
     result = {}
     for key, identifiers in by_key.items():
-        result[key] = sorted(
-            ident for ident in identifiers
-            if not any(ident != other and _is_ancestor(ident, other, records) for other in identifiers)
-        )
+        refs = referenced.get(key, set())
+        result[key] = sorted(ident for ident in identifiers if ident not in refs)
     return result
 
 

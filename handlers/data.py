@@ -176,7 +176,7 @@ class DataHandlers:
         ).strip()
         try:
             path = approved_media_path(path_text, must_exist=True)
-        except ValueError:
+        except (OSError, ValueError):
             raise PlatformDocumentNotFound("Startup video not found") from None
         if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
             raise PlatformDocumentNotFound("Startup video not found") from None
@@ -231,7 +231,7 @@ class DataHandlers:
             raise PlatformDocumentNotFound("Platform video not found") from None
         try:
             path = approved_media_path(path_text, must_exist=True)
-        except ValueError:
+        except (OSError, ValueError):
             raise PlatformDocumentNotFound("Platform video not found") from None
         if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
             raise PlatformDocumentNotFound("Platform video not found") from None
@@ -252,7 +252,7 @@ class DataHandlers:
         path_text = str(payload.get("path", "")).strip()
         try:
             path = approved_media_path(path_text, must_exist=True)
-        except ValueError:
+        except (OSError, ValueError):
             raise BadRequest("Platform video must be an approved media file.") from None
         if not path.is_file() or path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"}:
             raise BadRequest("Platform video must be an existing video file.")

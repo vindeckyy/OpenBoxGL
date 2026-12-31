@@ -178,7 +178,7 @@ def _game_stats(games: Any, history_ids: set[str], stats: dict[str, int]) -> Non
         playtime = _int(total_playtime_seconds(game))
         stats["total_playtime"] += playtime
         stats["max_game_playtime"] = max(stats["max_game_playtime"], playtime)
-        if game.get("has_cover"):
+        if game.get("has_cover") or str(game.get("cover") or "").strip():
             stats["cover_games"] += 1
         progress = str(game.get("progress") or "").lower()
         if any(marker in progress for marker in FINISHED_MARKERS):

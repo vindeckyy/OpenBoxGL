@@ -368,11 +368,27 @@ def _transport_root(folder: str | os.PathLike[str]) -> Path:
     return root / SYNC_DIRECTORY
 
 
+def _best_effort_chmod(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def sync_folder(folder: str | os.PathLike[str], *, create: bool = False) -> Path:
     target = _transport_root(folder)
+    events_dir = target / EVENT_DIRECTORY
+    if target.is_symlink() or events_dir.is_symlink():
+        raise SyncFolderError("Sync folder may not contain symlinks.")
+    if target.exists() and not target.is_dir():
+        raise SyncFolderError("Sync folder path is not a directory.")
+    if events_dir.exists() and not events_dir.is_dir():
+        raise SyncFolderError("Sync events path is not a directory.")
     if create:
         try:
-            (target / EVENT_DIRECTORY).mkdir(parents=True, exist_ok=True)
+            events_dir.mkdir(parents=True, exist_ok=True)
+            _best_effort_chmod(target, 0o700)
+            _best_effort_chmod(events_dir, 0o700)
         except OSError as error:
             raise SyncFolderError(f"Unable to create sync folder: {target}") from error
     return target

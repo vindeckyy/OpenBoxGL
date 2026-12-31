@@ -60,8 +60,7 @@ def get_db_connection(database_path):
         conn = sqlite3.connect(str(path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA query_only=ON;")
         except sqlite3.Error:
             pass
         conns[key] = conn
@@ -168,57 +167,61 @@ def element_values(element):
 
 def build_database(metadata_zip, destination):
     destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(".tmp")
     temporary.unlink(missing_ok=True)
     database = sqlite3.connect(temporary)
-    database.executescript("""
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        CREATE TABLE games (
-            database_id INTEGER PRIMARY KEY, name TEXT, normalized TEXT, platform TEXT,
-            release_date TEXT, developer TEXT, publisher TEXT, genre TEXT, overview TEXT,
-            series TEXT, esrb TEXT, max_players TEXT, cooperative TEXT
-        );
-        CREATE TABLE images (database_id INTEGER, filename TEXT, type TEXT, region TEXT);
-        CREATE INDEX game_lookup ON games(normalized, platform);
-        CREATE INDEX image_lookup ON images(database_id, type);
-    """)
-    with zipfile.ZipFile(metadata_zip) as package:
-        for member in package.namelist():
-            if not member.casefold().endswith(".xml"):
-                continue
-            with package.open(member) as source:
-                for _, element in ElementTree.iterparse(source, events=("end",)):
-                    tag = element.tag.rsplit("}", 1)[-1]
-                    if tag not in {"Game", "GameImage"}:
-                        continue
-                    values = element_values(element)
-                    try:
-                        database_id = int(values.get("DatabaseID", ""))
-                    except ValueError:
+    try:
+        database.executescript("""
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=NORMAL;
+            CREATE TABLE games (
+                database_id INTEGER PRIMARY KEY, name TEXT, normalized TEXT, platform TEXT,
+                release_date TEXT, developer TEXT, publisher TEXT, genre TEXT, overview TEXT,
+                series TEXT, esrb TEXT, max_players TEXT, cooperative TEXT
+            );
+            CREATE TABLE images (database_id INTEGER, filename TEXT, type TEXT, region TEXT);
+            CREATE INDEX game_lookup ON games(normalized, platform);
+            CREATE INDEX image_lookup ON images(database_id, type);
+        """)
+        with zipfile.ZipFile(metadata_zip) as package:
+            for member in package.namelist():
+                if not member.casefold().endswith(".xml"):
+                    continue
+                with package.open(member) as source:
+                    for _, element in ElementTree.iterparse(source, events=("end",)):
+                        tag = element.tag.rsplit("}", 1)[-1]
+                        if tag not in {"Game", "GameImage"}:
+                            continue
+                        values = element_values(element)
+                        try:
+                            database_id = int(values.get("DatabaseID", ""))
+                        except ValueError:
+                            element.clear()
+                            continue
+                        if tag == "Game" and values.get("Name"):
+                            database.execute(
+                                "INSERT OR REPLACE INTO games VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (
+                                    database_id, values["Name"], normalized(values["Name"]), values.get("Platform", ""),
+                                    values.get("ReleaseDate", ""), values.get("Developer", ""), values.get("Publisher", ""),
+                                    values.get("Genres") or values.get("Genre", ""), values.get("Overview", ""),
+                                    values.get("Series", ""), values.get("ESRB", ""), values.get("MaxPlayers", ""),
+                                    values.get("Cooperative", ""),
+                                ),
+                            )
+                        elif tag == "GameImage" and values.get("FileName"):
+                            database.execute(
+                                "INSERT INTO images VALUES (?,?,?,?)",
+                                (database_id, Path(values["FileName"]).name, values.get("Type", ""), values.get("Region", "")),
+                            )
                         element.clear()
-                        continue
-                    if tag == "Game" and values.get("Name"):
-                        database.execute(
-                            "INSERT OR REPLACE INTO games VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                database_id, values["Name"], normalized(values["Name"]), values.get("Platform", ""),
-                                values.get("ReleaseDate", ""), values.get("Developer", ""), values.get("Publisher", ""),
-                                values.get("Genres") or values.get("Genre", ""), values.get("Overview", ""),
-                                values.get("Series", ""), values.get("ESRB", ""), values.get("MaxPlayers", ""),
-                                values.get("Cooperative", ""),
-                            ),
-                        )
-                    elif tag == "GameImage" and values.get("FileName"):
-                        database.execute(
-                            "INSERT INTO images VALUES (?,?,?,?)",
-                            (database_id, Path(values["FileName"]).name, values.get("Type", ""), values.get("Region", "")),
-                        )
-                    element.clear()
-    database.commit()
-    database.close()
-    destination.parent.mkdir(parents=True, exist_ok=True)
+        database.commit()
+    finally:
+        database.close()
     close_db_connections(destination)
+    for sidecar in (Path(f"{destination}-wal"), Path(f"{destination}-shm")):
+        sidecar.unlink(missing_ok=True)
     temporary.replace(destination)
 
 
@@ -723,7 +726,7 @@ def classify_game_match(database_path, game, *, rejected_ids=None):
 
     best = ranked[0][2]
     best_score = ranked[0][3]
-    alternatives = [_alternative_entry(row, title, platform) for row in ranked[1:6]]
+    alternatives = [_alternative_entry(row[2], title, platform) for row in ranked[1:6]]
     if best_score["title_similarity"] >= 0.90 and best_score["token_overlap"] >= 0.80 and best_score["platform_exact"]:
         match_class = "likely"
     elif best_score["title_similarity"] >= 0.75 and best_score["token_overlap"] >= 0.75:
@@ -1168,6 +1171,8 @@ def _apply_match_decisions_locked(preview_id, decision_items, *, revision=None, 
     decisions = dict(preview.get("decisions") or {})
     never_rejections = []
     for entry in decision_items:
+        if not isinstance(entry, dict):
+            raise BadRequest("Each decision entry must be an object.")
         game_id = str(entry.get("game_id") or "")
         action = str(entry.get("action") or "")
         database_id = entry.get("database_id")
@@ -1219,7 +1224,9 @@ def persist_never_rejections(transact_state, rejections):
 
     def mutate(state):
         for game_id, database_id in rejections:
-            game = next(item for item in state["games"] if str(item.get("game_id")) == game_id)
+            game = next((item for item in state["games"] if str(item.get("game_id")) == game_id), None)
+            if game is None:
+                continue
             existing = [str(item) for item in (game.get("rejected_launchbox_ids") or [])]
             if database_id not in existing:
                 existing.append(database_id)
@@ -1242,6 +1249,8 @@ def _apply_fields(game, record, database_id, field_allow_list, media_allow_list,
         "description": ("description", "overview"),
     }
     for field in field_allow_list:
+        if field not in mapping:
+            raise BadRequest(f"Unknown metadata field: {field}")
         target, source = mapping[field]
         value = record.get(source)
         if field == "year":

@@ -1050,6 +1050,17 @@ def match_extension(name, extensions):
     return None
 
 
+def stem_for_extension(name, extension=None):
+    """Strip the matched (possibly compound) extension from ``name``."""
+    text = str(name)
+    if extension:
+        ext = str(extension)
+        dotted = ext if ext.startswith(".") else f".{ext}"
+        if len(text) > len(dotted) and text.casefold().endswith(dotted.casefold()):
+            return text[: -len(dotted)]
+    return Path(text).stem
+
+
 def build_platform_by_extension(adapters=None):
     adapters = adapters or _registry()["adapters"]
     mapping = {}

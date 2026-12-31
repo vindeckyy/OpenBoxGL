@@ -302,21 +302,27 @@ def game_hash(game):
     else:
         data = rom_data(path)
     data = _as_rom_bytes(data, source="ROM")
-    if platform in {"nes", "nintendo entertainment system"} and data.startswith(b"NES\x1a"):
-        data = data[16:]
-    elif platform in {"snes", "super nintendo entertainment system"} and len(data) % 8192 == 512:
-        data = data[512:]
-    elif platform == "atari 7800" and data.startswith(b"\x01ATARI7800"):
-        data = data[128:]
-    elif platform == "atari lynx" and data.startswith(b"LYNX\x00"):
-        data = data[64:]
-    elif platform in {"pc engine", "turbografx-16"} and len(data) % (128 * 1024) == 512:
-        data = data[512:]
-    elif platform == "nintendo 64" and path.suffix.casefold() == ".v64":
-        data = _swap_word_order(data, 2)
-    elif platform == "nintendo 64" and path.suffix.casefold() == ".n64":
-        data = _swap_word_order(data, 4)
-    elif platform not in RAW_MD5 and platform not in {"arcade", "nintendo 64"}:
+    if platform in {"nes", "nintendo entertainment system"}:
+        if data.startswith(b"NES\x1a"):
+            data = data[16:]
+    elif platform in {"snes", "super nintendo entertainment system"}:
+        if len(data) % 8192 == 512:
+            data = data[512:]
+    elif platform == "atari 7800":
+        if data.startswith(b"\x01ATARI7800"):
+            data = data[128:]
+    elif platform == "atari lynx":
+        if data.startswith(b"LYNX\x00"):
+            data = data[64:]
+    elif platform in {"pc engine", "turbografx-16"}:
+        if len(data) % (128 * 1024) == 512:
+            data = data[512:]
+    elif platform == "nintendo 64":
+        if path.suffix.casefold() == ".v64":
+            data = _swap_word_order(data, 2)
+        elif path.suffix.casefold() == ".n64":
+            data = _swap_word_order(data, 4)
+    elif platform not in RAW_MD5 and platform != "arcade":
         raise ValueError("Automatic matching is unavailable for this platform. Enter a RetroAchievements Game ID in Edit metadata.")
     return hashlib.md5(data).hexdigest()
 

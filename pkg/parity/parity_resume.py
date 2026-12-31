@@ -1542,7 +1542,7 @@ def _select_thumbnail(state_dir: Path, game: dict, data_parent, picked: Path) ->
     for cand_name in _thumbnail_candidate_names(picked):
         found = _safe_state_file(state_dir, cand_name)
         if found is not None:
-            return found.name
+            return cand_name
     for key in ("screenshot", "cover", "background", "thumbnail"):
         source = _approved_thumbnail_source(game.get(key), data_parent)
         if source is None:
@@ -1855,7 +1855,7 @@ def collect_resume_state(
         "staged_files": [],
         "rom_stem": rom_stem,
     }
-    return collect_resume_capture(fallback_armed, settings, game, data_parent=data_parent, session_confirmed=True, limits=limits)["meta"]
+    return collect_resume_capture(fallback_armed, settings, game, data_parent=data_parent, session_confirmed=bool(session_confirmed), limits=limits)["meta"]
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 """SessionHandlers capability handlers. Launch, session lifecycle, running/history, shutdown, recovery, and Big Box."""
 
+from pkg.state.cache import bump_plugin_epoch
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -9,7 +10,8 @@ from pkg.parity.launch_tokens import build_launch_args
 from pkg.parity.parity_insights import timeline_groups
 from pkg.platform_compat import IS_WINDOWS, launch_kwargs, open_path, split_command, user_symlink_component
 from routes.registry import route
-from webapp_state import EVENT_SEQUENCE, PLUGIN_EPOCH, PROCESS_LOCK, RUNNING, SESSION_EVENTS, STATE_LOCK, bump_media_epoch, clear_file_probe_cache, control_game_session, game_from_payload, load_state_view, start_game
+from pkg.state import registry as _state_registry
+from webapp_state import PROCESS_LOCK, RUNNING, SESSION_EVENTS, STATE_LOCK, bump_media_epoch, clear_file_probe_cache, control_game_session, game_from_payload, load_state_view, start_game
 
 _BIGBOX_ENTERED = False
 
@@ -25,7 +27,7 @@ def _invalidate_after_out_of_band_restore():
 
     invalidate_state_cache()
     clear_file_probe_cache()
-    PLUGIN_EPOCH["value"] += 1
+    bump_plugin_epoch()
     SQLITE_READ_MODEL.invalidate()
     SQLITE_READ_MODEL.schedule_rebuild()
     bump_media_epoch()
@@ -45,7 +47,7 @@ class SessionHandlers:
                 "running": list(RUNNING.values()),
                 "abandoned": abandoned,
                 "events": [event for event in SESSION_EVENTS if event["id"] > after],
-                "last_event": EVENT_SEQUENCE,
+                "last_event": _state_registry.EVENT_SEQUENCE,
             }
         self.send_json(200, payload)
         return

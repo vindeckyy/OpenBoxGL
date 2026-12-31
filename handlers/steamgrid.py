@@ -354,25 +354,27 @@ def steamgrid_hygiene_fix(handler, payload):
         batch_id = uuid.uuid4().hex
         records = []
         results = []
-        for index, target in enumerate(targets):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            if cancel_event is not None:
-                cancel_event.progress(processed=index, current=index, total=len(targets), applied=len(records))
-            entry = {"game_id": target["game_id"], "name": target["name"], "field": target["field"]}
-            game = next((item for item in games if str(item.get("game_id")) == target["game_id"]), None)
-            if game is None:
-                entry["status"] = "game_missing"
+        try:
+            for index, target in enumerate(targets):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if cancel_event is not None:
+                    cancel_event.progress(processed=index, current=index, total=len(targets), applied=len(records))
+                entry = {"game_id": target["game_id"], "name": target["name"], "field": target["field"]}
+                game = next((item for item in games if str(item.get("game_id")) == target["game_id"]), None)
+                if game is None:
+                    entry["status"] = "game_missing"
+                    results.append(entry)
+                    continue
+                try:
+                    _hygiene_replace_one(game, target, batch_id, records, entry)
+                except (OSError, ValueError) as error:
+                    entry["status"] = "error"
+                    entry["error"] = str(error)
                 results.append(entry)
-                continue
-            try:
-                _hygiene_replace_one(game, target, batch_id, records, entry)
-            except ValueError as error:
-                entry["status"] = "error"
-                entry["error"] = str(error)
-            results.append(entry)
-        if records:
-            write_undo_manifest(_cache_dir(), batch_id, records, provider=PROVIDER_ATTRIBUTION)
+        finally:
+            if records:
+                write_undo_manifest(_cache_dir(), batch_id, records, provider=PROVIDER_ATTRIBUTION)
         applied = sum(1 for entry in results if entry.get("status") == "applied")
         return {
             "batch_id": batch_id,
@@ -460,7 +462,7 @@ def steamgrid_hygiene_undo(handler, payload):
                 continue
             try:
                 game = game_from_payload(state, {"game_id": stable_id})
-            except BadRequest:
+            except (BadRequest, IndexError):
                 continue
             if record.get("action") == "restored":
                 previous = previous_by_key.get((stable_id, field), "")

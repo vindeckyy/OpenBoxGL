@@ -324,15 +324,26 @@ def delete_platform(state: dict, name: str, *, delete_media: bool = False, media
     if not removed:
         raise ValueError(f"Platform not found: {name}")
     from handlers.library import _trash_entry_for  # local import avoids a cycle at module load
+    from state_store import prune_trash
 
     trash = state.setdefault("trash", [])
+    removed_ids = set()
     for index, game in enumerate(list(games)):
         if not isinstance(game, dict) or str(game.get("platform") or "") != name:
             continue
+        gid = str(game.get("game_id") or "").strip()
+        if gid:
+            removed_ids.add(gid)
         entry = _trash_entry_for(state, game, index=index)
         entry["trashed_at"] = datetime.now().isoformat(timespec="seconds")
         trash.append(entry)
-    state["games"] = [game for game in games if not (isinstance(game, dict) and str(game.get("platform") or "") == name)]
+    state["trash"] = prune_trash(trash)
+    kept_games = [game for game in games if not (isinstance(game, dict) and str(game.get("platform") or "") == name)]
+    state["games"] = kept_games
+    if removed_ids and isinstance(state.get("playlists"), list):
+        for playlist in state["playlists"]:
+            if isinstance(playlist, dict) and playlist.get("type", "manual") == "manual" and isinstance(playlist.get("members"), list):
+                playlist["members"] = [m for m in playlist["members"] if str(m) not in removed_ids]
     settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
     for key in _PLATFORM_SETTING_MAPS:
         mapping = settings.get(key)
@@ -351,6 +362,35 @@ def delete_platform(state: dict, name: str, *, delete_media: bool = False, media
     if delete_media:
         media_base = (media_root or _media_root()).resolve()
         root = media_base / name
+        kept_media: set[Path] = set()
+        try:
+            from pkg.state.media_probe import MEDIA_FIELDS
+        except ImportError:
+            MEDIA_FIELDS = (
+                "cover", "background", "box_back", "box_spine", "box_3d", "clear_logo",
+                "fanart", "banner", "icon", "poster", "square", "title_screen",
+                "cart_front", "cart_back", "disc", "advertisement", "manual",
+                "video", "video_snap", "video_theme", "video_trailer", "video_recording", "music",
+            )
+        for game in kept_games:
+            if not isinstance(game, dict):
+                continue
+            for field in MEDIA_FIELDS:
+                raw_val = str(game.get(field) or "").strip()
+                if raw_val:
+                    try:
+                        kept_media.add(Path(raw_val).expanduser().resolve(strict=False))
+                    except (OSError, RuntimeError):
+                        pass
+            shots = game.get("screenshots")
+            if isinstance(shots, list):
+                for shot in shots:
+                    raw_shot = str(shot or "").strip()
+                    if raw_shot:
+                        try:
+                            kept_media.add(Path(raw_shot).expanduser().resolve(strict=False))
+                        except (OSError, RuntimeError):
+                            pass
         try:
             if root.is_symlink():
                 raise ValueError("Platform media root is a symlink; refusing to delete outside the media root.")
@@ -362,8 +402,15 @@ def delete_platform(state: dict, name: str, *, delete_media: bool = False, media
                 # nested symlink cannot delete files outside the media root.
                 for current, dirs, files in os.walk(root, followlinks=False):
                     for filename in files:
+                        file_path = Path(current) / filename
+                        if not file_path.is_symlink():
+                            try:
+                                if file_path.resolve(strict=False) in kept_media:
+                                    continue
+                            except (OSError, RuntimeError):
+                                pass
                         try:
-                            (Path(current) / filename).unlink()
+                            file_path.unlink()
                             media_deleted += 1
                         except OSError:
                             continue

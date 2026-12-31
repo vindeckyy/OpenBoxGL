@@ -499,7 +499,7 @@ def backup_saves(game, root, label="manual", *, allow_empty=False, emulator_id=N
                         if file.is_symlink():
                             raise ValueError(f"Save backup source contains a symlink: {file}")
                         if file.is_file():
-                            relative = str(file.relative_to(source))
+                            relative = file.relative_to(source).as_posix()
                             record(index, relative, f"roots/{index}/{relative}", file)
             package.writestr("manifest.json", json.dumps({**manifest, "entries": entries}))
 
@@ -625,12 +625,13 @@ def preview_restore(game, root, backup_name, selected=None):
             entries_by_archive = {}
             for entry in manifest_entries:
                 if isinstance(entry, dict) and isinstance(entry.get("archive"), str):
-                    entries_by_archive.setdefault(entry["archive"], entry)
+                    norm_key = entry["archive"].replace("\\", "/")
+                    entries_by_archive.setdefault(norm_key, entry)
             add = []
             overwrite = []
             unchanged = 0
             for info, destination, *_rest in destinations:
-                entry = entries_by_archive.get(info.filename, {})
+                entry = entries_by_archive.get(info.filename.replace("\\", "/"), {})
                 backup_sha = entry.get("sha256") if isinstance(entry.get("sha256"), str) else ""
                 if not destination.exists() or not destination.is_file():
                     add.append({

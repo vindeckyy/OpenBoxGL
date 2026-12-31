@@ -574,7 +574,7 @@ def terminate_process_tree(pid, *, force: bool = False, pgid=None) -> bool:
         pid = int(pid)
     except (TypeError, ValueError):
         return False
-    if pid <= 1:
+    if pid <= 1 or (not IS_WINDOWS and pid == os.getpid()):
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
         return _windows_terminate_tree(pid, force=force)
@@ -603,7 +603,7 @@ def suspend_process_tree(pid, *, pgid=None) -> bool:
         pid = int(pid)
     except (TypeError, ValueError):
         return False
-    if pid <= 1:
+    if pid <= 1 or (not IS_WINDOWS and pid == os.getpid()):
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
         return _windows_suspend_resume_tree(pid, suspend=True)
@@ -632,7 +632,7 @@ def resume_process_tree(pid, *, pgid=None) -> bool:
         pid = int(pid)
     except (TypeError, ValueError):
         return False
-    if pid <= 1:
+    if pid <= 1 or (not IS_WINDOWS and pid == os.getpid()):
         return False
     if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
         return _windows_suspend_resume_tree(pid, suspend=False)
@@ -700,7 +700,9 @@ def _group_target(pid: int, pgid=None) -> int | None:
         derived = process_group_id(pid)
         candidate = derived if derived > 1 else None
     if candidate is None:
-        return pid if pid > 1 else None
+        candidate = pid if pid > 1 else None
+    if candidate is None:
+        return None
     if own is not None and candidate == own:
         return None
     return candidate

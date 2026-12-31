@@ -136,10 +136,10 @@ def _media_types():
         from pkg.state.media_probe import MEDIA_TYPES_ALL
     except ImportError:
         MEDIA_TYPES_ALL = {"cover"}
-    return [
+    return sorted(
         field for field in MEDIA_TYPES_ALL
         if field != "cover" and field not in _OPTIONAL_MEDIA_FIELDS
-    ]
+    )
 
 
 def _issue(dimension, code, index, game, *, points, detail="", reason="", legacy=None):
@@ -490,7 +490,14 @@ def merge_incremental(snapshot, games, state, dirty_ids, *, probe: Callable | No
     # partner keeps a stale "duplicate" deduction (and a rename can make two
     # untouched games collide). Rebuild that dimension from the identities the
     # library actually has instead of patching it per game.
-    deductions = [row for row in kept if not _is_duplicate_row(row)]
+    deductions = []
+    for row in kept:
+        if _is_duplicate_row(row):
+            continue
+        gid = str(row.get("game_id") or "")
+        if gid in by_id:
+            row = {**row, "index": by_id[gid][0]}
+        deductions.append(row)
     deductions += [
         _issue_to_deduction(issue) for issue in fresh if not _is_duplicate_row(issue)
     ]

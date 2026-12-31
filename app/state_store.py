@@ -1470,7 +1470,8 @@ class JsonStateStore:
             # file lock is taken once here rather than through _ensure_loaded(),
             # whose own _file_lock() would deadlock on POSIX flock.
             signature = self._signature()
-            if self._cached_state is None or signature != self._cached_signature:
+            reloaded = self._cached_state is None or signature != self._cached_signature
+            if reloaded:
                 loaded, changed = self._load_unlocked()
                 if changed:
                     self._write_unlocked(loaded)
@@ -1490,8 +1491,9 @@ class JsonStateStore:
             # a full commit cannot land between this mutation and its
             # publication and then be overwritten by it at flush time.
             with self._coalesce_lock:
-                if self._coalesce_pending_state is None:
-                    # The file this batch is built from; see _flush_coalesced.
+                if reloaded or self._coalesce_pending_state is None:
+                    # The file this batch is built from; refresh on reload so a
+                    # second write after an external change is not dropped (NEW-PC-07).
                     self._coalesce_base_signature = self._signature()
                 self._coalesce_pending_state = pending
                 self._register_exit_flush()

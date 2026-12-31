@@ -725,17 +725,23 @@ _SECRET_ENV_MARKERS = (
     "OPENBOX_", "RETROACHIEVEMENTS_", "EMUMOVIES_", "GITHUB_", "STRIPE_",
     "IGDB_", "GAMEYFIN_", "SCREENSCRAPER_", "STEAMGRIDDB_",
 )
-# `AUTH` also appears in variables that carry no credential of their own; an
-# ssh-agent socket must survive or a launch that signs in fails for no reason.
-_SECRET_ENV_KEEP = frozenset({"SSH_AUTH_SOCK"})
+# `AUTH` and `COOKIE` also appear in session plumbing variables that carry no
+# OpenBox credential of their own; dropping XAUTHORITY/ICEAUTHORITY/PULSE_COOKIE
+# breaks X11/XWayland windows and PulseAudio/PipeWire audio on Linux.
+_SECRET_ENV_KEEP = frozenset({
+    "SSH_AUTH_SOCK",
+    "XAUTHORITY",
+    "ICEAUTHORITY",
+    "PULSE_COOKIE",
+})
 
 
 def _strip_secret_env(env: dict) -> None:
     """Drop OpenBox credential variables before they are copied into a game."""
     for key in list(env):
-        if key in _SECRET_ENV_KEEP:
-            continue
         upper = key.upper()
+        if upper in _SECRET_ENV_KEEP:
+            continue
         if any(marker in upper for marker in _SECRET_ENV_MARKERS):
             env.pop(key, None)
 

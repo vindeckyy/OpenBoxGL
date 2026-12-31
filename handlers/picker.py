@@ -91,8 +91,20 @@ class PickerHandlers:
             playlist = next((p for p in playlists if p.get("name") == scope_name), None)
             if playlist is None:
                 raise BadRequest(f"playlist not found: {scope_name}")
-            members = set(str(m) for m in playlist.get("members", []))
-            games = [g for g in raw_games if isinstance(g, dict) and (str(g.get("id")) in members or str(g.get("game_id")) in members)]
+            rules = playlist.get("rules")
+            if isinstance(rules, dict) and rules:
+                from pkg.parity.parity_filter_presets import filter_games
+
+                games = filter_games(
+                    [g for g in raw_games if isinstance(g, dict)],
+                    rules,
+                )
+            else:
+                members = set(str(m) for m in playlist.get("members", []))
+                games = [
+                    g for g in raw_games
+                    if isinstance(g, dict) and (str(g.get("id")) in members or str(g.get("game_id")) in members)
+                ]
         else:
             games = [g for g in raw_games if isinstance(g, dict)]
 

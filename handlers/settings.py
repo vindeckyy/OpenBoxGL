@@ -504,7 +504,7 @@ def _clean_media_video(value):
         return ""
     try:
         path = approved_media_path(text, must_exist=True)
-    except ValueError:
+    except (OSError, ValueError):
         raise ValueError("Startup video must be inside an approved media directory.") from None
     if path.suffix.lower() not in {".mp4", ".webm", ".ogv", ".ogg", ".mkv"} or not path.is_file():
         raise ValueError("Startup video must be an existing video file.")
@@ -525,7 +525,7 @@ def _clean_video_settings(merged):
             continue
         try:
             candidate = approved_media_path(text, must_exist=True)
-        except ValueError:
+        except (OSError, ValueError):
             raise ValueError(
                 f"Platform video must be inside an approved media directory: {text}"
             ) from None
@@ -637,7 +637,7 @@ def _clean_library_music(merged):
         return ""
     try:
         path = approved_media_path(library_music, must_exist=True)
-    except ValueError:
+    except (OSError, ValueError):
         raise ValueError(
             "Library music path must be inside an approved media directory."
         ) from None
@@ -714,7 +714,7 @@ def _clean_storefront(merged):
     clean = {}
     for key, raw in storefront_auto_import.items():
         key = str(key).strip().casefold()
-        if not key or len(key) > 80 or (key not in {"steam", "heroic", "lutris", "gameyfin", "gog", "ea", "ubisoft"} and not key.startswith("plugin:")):
+        if not key or len(key) > 80 or (key not in {"steam", "heroic", "epic", "lutris", "gameyfin", "gog", "ea", "ubisoft"} and not key.startswith("plugin:")):
             continue
         if isinstance(raw, bool):
             clean[key] = {"enabled": raw, "platform": "", "include_uninstalled": False}
@@ -750,8 +750,13 @@ def _clean_gameyfin(merged):
     gameyfin_install_dir = str(merged.get("gameyfin_install_dir", "")).strip()
     if gameyfin_install_dir:
         install_path = Path(gameyfin_install_dir).expanduser()
-        install_path.mkdir(parents=True, exist_ok=True)
-        if not install_path.is_absolute() or not install_path.is_dir():
+        if not install_path.is_absolute():
+            raise ValueError(f"Gameyfin install folder must be an absolute path: {install_path}")
+        from pkg.platform_compat import user_symlink_component
+
+        if user_symlink_component(install_path) is not None:
+            raise ValueError("Gameyfin install folder may not contain symlinks.")
+        if install_path.exists() and not install_path.is_dir():
             raise ValueError(f"Gameyfin install folder is invalid: {install_path}")
         gameyfin_install_dir = str(install_path)
     return gameyfin_url, gameyfin_install_dir
@@ -761,7 +766,14 @@ def _clean_ludusavi(merged):
     ludusavi_backup_path = str(merged.get("ludusavi_backup_path", "")).strip()
     if ludusavi_backup_path:
         backup_path = Path(ludusavi_backup_path).expanduser()
-        backup_path.mkdir(parents=True, exist_ok=True)
+        if not backup_path.is_absolute():
+            raise ValueError(f"Ludusavi backup folder must be an absolute path: {backup_path}")
+        from pkg.platform_compat import user_symlink_component
+
+        if user_symlink_component(backup_path) is not None:
+            raise ValueError("Ludusavi backup folder may not contain symlinks.")
+        if backup_path.exists() and not backup_path.is_dir():
+            raise ValueError(f"Ludusavi backup folder is invalid: {backup_path}")
         ludusavi_backup_path = str(backup_path)
     return ludusavi_backup_path
 
@@ -1336,7 +1348,17 @@ class SettingsHandlers:
                 from pkg.parity.parity_library_sync import bootstrap_local_catalog
                 bootstrap_local_catalog(state)
         state = update_state_with_result(mutate)[0]
+        from pkg.state.cache import invalidate_state_cache
+
+        invalidate_state_cache()
         committed_settings = state.get("settings", {}) if isinstance(state, dict) else {}
+        for folder_key in ("gameyfin_install_dir", "ludusavi_backup_path"):
+            raw_dir = str((committed_settings or {}).get(folder_key) or "").strip()
+            if raw_dir:
+                try:
+                    Path(raw_dir).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    LOGGER.warning("Could not create configured folder %s", folder_key, exc_info=True)
         if any(
             bool(existing_settings.get(key)) != bool((committed_settings or {}).get(key))
             for key in ("tray_enabled", "minimize_to_tray")
@@ -1380,15 +1402,22 @@ class SettingsHandlers:
         try:
             from backend_io import atomic_write_text
 
+            earned = int(progress.get("earned") or 0)
+            earned_hc = int(progress.get("earned_hardcore") or 0)
+            total = int(progress.get("total") or 0)
+            progress_pct = round((earned / total) * 100.0, 1) if total > 0 else 0.0
+            mastered = bool(total > 0 and earned_hc >= total)
+            progress["progress_pct"] = progress_pct
+            progress["mastered"] = mastered
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(
                 cache_path,
                 json.dumps({
-                    "earned": progress.get("earned", 0),
-                    "earned_hardcore": progress.get("earned_hardcore", 0),
-                    "total": progress.get("total", 0),
-                    "progress_pct": progress.get("progress_pct", 0),
-                    "mastered": progress.get("mastered", False),
+                    "earned": earned,
+                    "earned_hardcore": earned_hc,
+                    "total": total,
+                    "progress_pct": progress_pct,
+                    "mastered": mastered,
                     "beaten": progress.get("beaten", 0),
                     "achievements": (progress.get("achievements") or [])[:500],
                 }),

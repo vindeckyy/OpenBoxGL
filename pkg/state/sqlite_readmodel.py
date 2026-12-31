@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -244,10 +245,33 @@ class SqliteReadModel:
                 LOGGER.debug("Skipping superseded read-model rebuild (generation %s)", generation)
                 return
             conn = self._connect()
-            conn.execute("DELETE FROM games")
             games = state.get("games", [])
             if not isinstance(games, list):
                 games = []
+
+            def _opt_int(val):
+                if val in (None, ""):
+                    return None
+                try:
+                    return int(str(val).strip()[:4]) if isinstance(val, str) and not val.strip().lstrip("-").isdigit() else int(val)
+                except (TypeError, ValueError):
+                    return None
+
+            def _safe_int(val):
+                try:
+                    return int(val or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            def _opt_float(val):
+                if val in (None, ""):
+                    return None
+                try:
+                    num = float(val)
+                    return num if math.isfinite(num) else None
+                except (TypeError, ValueError):
+                    return None
+
             rows = []
             for game in games:
                 if not isinstance(game, dict):
@@ -269,17 +293,17 @@ class SqliteReadModel:
                     str(game.get("publisher") or ""),
                     str(game.get("series") or ""),
                     str(game.get("region") or ""),
-                    int(game.get("year") or 0) if game.get("year") else None,
+                    _opt_int(game.get("year")),
                     1 if game.get("favorite") else 0,
                     1 if game.get("hidden") else 0,
                     1 if game.get("installed") else 0,
                     1 if game.get("broken") else 0,
                     1 if game.get("portable") else 0,
-                    int(game.get("play_count") or 0),
-                    int(game.get("playtime_seconds") or 0),
+                    _safe_int(game.get("play_count")),
+                    _safe_int(game.get("playtime_seconds")),
                     str(game.get("last_played") or ""),
                     str(game.get("date_added") or ""),
-                    float(game.get("rating") or 0) if game.get("rating") else None,
+                    _opt_float(game.get("rating")),
                     str(game.get("progress") or ""),
                     str(game.get("esrb") or ""),
                     str(game.get("controller_support") or ""),
@@ -288,17 +312,18 @@ class SqliteReadModel:
                     json.dumps(game, ensure_ascii=False),
                     library_order,
                 ))
-            conn.executemany(
-                """INSERT OR REPLACE INTO games (
-                    game_id, name, title, platform, genre, developer, publisher,
-                    series, region, year, favorite, hidden, installed, broken,
-                    portable, play_count, playtime_seconds, last_played,
-                    date_added, rating, progress, esrb, controller_support,
-                    sort_title, description, raw_json, library_order
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                rows,
-            )
-            conn.commit()
+            with conn:
+                conn.execute("DELETE FROM games")
+                conn.executemany(
+                    """INSERT OR REPLACE INTO games (
+                        game_id, name, title, platform, genre, developer, publisher,
+                        series, region, year, favorite, hidden, installed, broken,
+                        portable, play_count, playtime_seconds, last_played,
+                        date_added, rating, progress, esrb, controller_support,
+                        sort_title, description, raw_json, library_order
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    rows,
+                )
 
     def invalidate(self) -> None:
         """Mark the read model as stale; next query triggers a rebuild.
@@ -400,7 +425,9 @@ class SqliteReadModel:
         except Exception:
             LOGGER.exception("The background read-model rebuild failed")
             return
-        if signature is None or not self.is_fresh(signature):
+        with self._lock:
+            sig_matches = signature is not None and self._signature == signature
+        if not sig_matches:
             return
         # The parity check is the safety net: a projection that disagrees with
         # the canonical state must not answer a read.

@@ -70,7 +70,7 @@ def _naive_utc(value: datetime, other: datetime) -> datetime:
         return value
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
-    return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _days_since(value: datetime, now: datetime) -> int:
@@ -120,6 +120,8 @@ def _path_usable(game: dict[str, Any]) -> bool:
     ROM entry (``path_exists: false`` with no ``store_installed`` key) is
     unlaunchable and must be excluded.
     """
+    if game.get("store_catalog") and not game.get("store_installed"):
+        return False
     return not (game.get("path_exists") is False and not game.get("store_installed"))
 
 
@@ -301,7 +303,12 @@ def _eligibility(game: dict, history: list[dict], criteria: dict, now: datetime)
 
     # Scope is applied at the games list level before calling _eligibility.
 
-    max_players = int(game.get("max_players") or 1)
+    raw_players = game.get("max_players")
+    try:
+        max_players = max(1, int(raw_players or 1))
+    except (TypeError, ValueError):
+        nums = [int(n) for n in re.findall(r"\d+", str(raw_players or ""))]
+        max_players = max(1, max(nums)) if nums else 1
     if players > 1 and max_players < players:
         return False, None, {}
 
@@ -316,7 +323,10 @@ def _eligibility(game: dict, history: list[dict], criteria: dict, now: datetime)
     elif mood not in ("any", "party") and not _genre_matches_mood(genre, mood):
         return False, None, {}
 
-    play_count = int(game.get("play_count") or 0)
+    try:
+        play_count = max(0, int(game.get("play_count") or 0))
+    except (TypeError, ValueError):
+        play_count = 0
     if familiarity == "new" and play_count > 0:
         return False, None, {}
     user_rating = _clean_user_rating(game)
@@ -365,7 +375,10 @@ def _eligibility(game: dict, history: list[dict], criteria: dict, now: datetime)
 def _score(game: dict, history: list[dict], criteria: dict, now: datetime) -> float:
     """Additive score; higher is a stronger recommendation."""
     score = 0.0
-    play_count = int(game.get("play_count") or 0)
+    try:
+        play_count = max(0, int(game.get("play_count") or 0))
+    except (TypeError, ValueError):
+        play_count = 0
 
     # Never played is a strong novelty signal.
     if play_count == 0:
@@ -376,7 +389,12 @@ def _score(game: dict, history: list[dict], criteria: dict, now: datetime) -> fl
     # Favorite or high rating.
     if game.get("favorite"):
         score += 10.0
-    rating = float(game.get("rating") or 0)
+    try:
+        rating = float(game.get("rating") or 0)
+        if not math.isfinite(rating):
+            rating = 0.0
+    except (TypeError, ValueError):
+        rating = 0.0
     if rating:
         score += rating * 3.0
     # F4b: personal star ratings outrank critic metadata ratings.
@@ -406,7 +424,12 @@ def _score(game: dict, history: list[dict], criteria: dict, now: datetime) -> fl
 
     # Player fit.
     players = criteria.get("players") or 1
-    max_players = int(game.get("max_players") or 1)
+    raw_players = game.get("max_players")
+    try:
+        max_players = max(1, int(raw_players or 1))
+    except (TypeError, ValueError):
+        nums = [int(n) for n in re.findall(r"\d+", str(raw_players or ""))]
+        max_players = max(1, max(nums)) if nums else 1
     if players > 1 and max_players >= players:
         score += 3.0
 
@@ -447,7 +470,13 @@ def pick_games(
             continue
         if not _path_usable(game):
             continue
-        max_players = int(game.get("max_players") or 1)
+        raw_players = game.get("max_players")
+        try:
+            max_players = int(raw_players or 1)
+        except (TypeError, ValueError):
+            nums = [int(n) for n in re.findall(r"\d+", str(raw_players or ""))]
+            max_players = max(nums) if nums else 1
+        max_players = max(1, max_players)
         if players > 1 and max_players < players:
             continue
         raw_genre = game.get("genre")
@@ -641,7 +670,7 @@ def pick_games(
             "id": game.get("id"),
             "game_id": game.get("game_id") or str(game.get("id", "")),
             "name": g_name,
-            "has_cover": bool(game.get("has_cover")),
+            "has_cover": bool(game.get("has_cover") or str(game.get("cover") or "").strip()),
             "cover": game.get("cover", ""),
             "cover_kind": "cover",
             "score": round(item["score"], 2),

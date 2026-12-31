@@ -554,10 +554,13 @@ def _scan_files_source(source: dict) -> tuple[list[dict], str]:
         digest.update(file_fingerprint(path).encode())
         if not path.is_file():
             continue
-        platform = PLATFORM_BY_EXTENSION.get(path.suffix.lower(), "Imported")
+        from pkg.parity.parity_emulator_defs import match_extension, stem_for_extension
+
+        matched_ext = match_extension(path.name, PLATFORM_BY_EXTENSION)
+        platform = PLATFORM_BY_EXTENSION.get(matched_ext, "Imported") if matched_ext else "Imported"
         games.append(
             {
-                "name": path.stem,
+                "name": stem_for_extension(path.name, matched_ext) if matched_ext else path.stem,
                 "platform": platform,
                 "genre": "",
                 "path": str(path),
@@ -887,6 +890,11 @@ def create_preview_record(
                 "id": str(source.get("id") or source.get("path") or ""),
                 "label": str(source.get("label") or source.get("type") or ""),
                 "path": source.get("path"),
+                **{
+                    k: source[k]
+                    for k in ("recursive", "paths", "dat_path", "set_type", "adapter_id", "emulator_id", "include_uninstalled")
+                    if k in source
+                },
             }
             for source in sources
         ],
@@ -1021,6 +1029,11 @@ def _exclusion_entries(game: dict, source: dict) -> list[tuple[str, str, str]]:
         value = str(game.get(field) or "").strip()
         if value:
             entries.append((name, value, ""))
+    if not entries:
+        rom_name = str(game.get("rom_name") or "").strip()
+        src_name = str(game.get("source") or "").strip()
+        if rom_name and src_name:
+            entries.append((src_name, rom_name, ""))
     if not entries:
         source_key = str(source.get("type") or "").strip().casefold()
         external_id = str(source.get("id") or "").strip() or str(game.get("path") or "").strip()

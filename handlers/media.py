@@ -728,11 +728,18 @@ class MediaHandlers:
     def obs_attach(self, payload):
         video_path = str(payload.get("path", "")).strip()
         state = load_state()
-        target = copy.deepcopy(game_from_payload(state, payload))
+        original = copy.deepcopy(game_from_payload(state, payload))
+        from pkg.state.media_probe import approved_media_path
+
+        video_path = str(approved_media_path(video_path, must_exist=True))
+        target = copy.deepcopy(original)
         path = attach_recording(target, video_path)
+        changed = _changed_game_fields(target, original)
+
         def mutate(state):
             game = game_from_payload(state, {"game_id": target.get("game_id")})
-            game.update(target)
+            game.update(changed)
+
         transact_state(mutate)
         bump_media_epoch()
         self.send_json(200, {"path": path, "obs": obs_recording_status()})

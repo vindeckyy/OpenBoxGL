@@ -1,6 +1,7 @@
 """openbox:// URI parsing and local launcher helpers."""
 
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -92,18 +93,34 @@ def build_launch_url(base_url, action, **params):
 
 
 def api_request(host, port, token, path, method="GET", body=None):
+    import ipaddress
+
+    host_str = str(host or "").strip().strip("[]")
+    if host_str.casefold() != "localhost":
+        try:
+            addr = ipaddress.ip_address(host_str)
+        except ValueError as error:
+            raise ValueError("Deeplink API requests may only target loopback.") from error
+        if not addr.is_loopback:
+            raise ValueError("Deeplink API requests may only target loopback.")
     data = None
     headers = {"X-OpenBox-Token": token}
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", hdrs, fp)
+
     request = urllib.request.Request(
         f"http://{host}:{port}{path}",
         data=data,
         headers=headers,
         method=method,
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    opener = urllib.request.build_opener(_NoRedirect())
+    with opener.open(request, timeout=30) as response:
         return json.loads(read_limited(response, 4 * 1024 * 1024).decode())
 
 
@@ -181,21 +198,26 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
                 pass
         return 0
     needs_token = action in {"launch", "resume"}
-    if not port or (needs_token and not token):
+    if not port or (needs_token and not token) or not _server_responds(host, port, token):
         port, token = _start_server_and_wait(data_dir, host=host, token=token)
         if not port:
             print("OpenBox could not start its local server.", file=sys.stderr)
             return 1
+    def _with_token(url):
+        if not token:
+            return url
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}token={urllib.parse.quote(token, safe='')}"
     try:
         if action in {"showgame", "game", "launch"}:
             game_id = str(parsed.get("id", "")).strip()
             if not game_id:
                 raise ValueError("Game id is required.")
             if action == "launch":
-                body = {"id": int(game_id)} if game_id.isdigit() else {"game_id": game_id}
+                body = {"id": int(game_id)} if (game_id.isascii() and game_id.isdigit()) else {"game_id": game_id}
                 api_request(host, port, token, "/api/v2/launch", "POST", body)
             else:
-                url = build_launch_url(f"http://{host}:{port}", "showgame", id=game_id)
+                url = _with_token(build_launch_url(f"http://{host}:{port}", "showgame", id=game_id))
                 if open_browser:
                     import webbrowser
                     webbrowser.open(url)
@@ -206,15 +228,15 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
             game_id = str(parsed.get("id", "")).strip()
             if not game_id:
                 raise ValueError("Game id is required.")
-            body = {"id": int(game_id)} if game_id.isdigit() else {"game_id": game_id}
+            body = {"id": int(game_id)} if (game_id.isascii() and game_id.isdigit()) else {"game_id": game_id}
             api_request(host, port, token, "/api/v2/resume", "POST", body)
             return 0
         if action in {"moment", "clip"}:
             # Dispatch shells: the in-app consumers land with T1-ui (moment) and
             # T3-obs (clip); open the deeplink URL so the SPA handles it.
-            url = build_launch_url(
+            url = _with_token(build_launch_url(
                 f"http://{host}:{port}", action, id=str(parsed.get("id", "")).strip()
-            )
+            ))
             if open_browser:
                 import webbrowser
                 webbrowser.open(url)
@@ -223,7 +245,7 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
             return 0
         if action == "search":
             query = parsed.get("query", "")
-            url = build_launch_url(f"http://{host}:{port}", "search", query=query)
+            url = _with_token(build_launch_url(f"http://{host}:{port}", "search", query=query))
             if open_browser:
                 import webbrowser
                 webbrowser.open(url)
@@ -231,7 +253,7 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
                 print(url)
             return 0
         if action in {"bigbox", "fullscreen"}:
-            url = build_launch_url(f"http://{host}:{port}", "bigbox")
+            url = _with_token(build_launch_url(f"http://{host}:{port}", "bigbox"))
             if open_browser:
                 import webbrowser
                 webbrowser.open(url)
@@ -239,7 +261,7 @@ def dispatch_uri(uri, data_dir, host="127.0.0.1", port=None, token=None, open_br
                 print(url)
             return 0
         if action == "settings":
-            url = build_launch_url(f"http://{host}:{port}", "settings")
+            url = _with_token(build_launch_url(f"http://{host}:{port}", "settings"))
             if open_browser:
                 import webbrowser
                 webbrowser.open(url)
@@ -294,9 +316,12 @@ def _start_server_and_wait(data_dir, *, host="127.0.0.1", token=""):
     try:
         import subprocess
 
+        child_env = dict(os.environ)
+        child_env["OPENBOX_DATA_DIR"] = str(data_dir)
         subprocess.Popen(
             [sys.executable, str(web_app), "--no-browser"],
             cwd=str(root),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -405,5 +430,6 @@ def launcher_menu_items(games):
     ]
     for game in games[:40]:
         if isinstance(game, dict) and game.get("name"):
-            items.append({"id": f"launch:{game.get('id', 0)}", "label": game.get("name", "Game")})
+            label = " ".join(str(game.get("name", "Game")).replace("\t", " ").splitlines()).strip()
+            items.append({"id": f"launch:{game.get('id', 0)}", "label": label or "Game"})
     return items

@@ -402,7 +402,8 @@ def _resolve_bulk_indexes(games, ids):
     if not selected:
         raise ValueError("Select at least one game.")
     if selected[0] < 0 or selected[-1] >= len(games):
-        raise IndexError("A selected game no longer exists.")
+        from api_errors import MissingGameError
+        raise MissingGameError("A selected game no longer exists.")
     return selected
 
 

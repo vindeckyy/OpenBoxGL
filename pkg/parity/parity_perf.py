@@ -63,7 +63,7 @@ def _run_ryzenadj(extra_args, which=shutil.which, run=subprocess.run):
 def _tdp_args(tdp_w):
     """Build ryzenadj args for a TDP limit in watts (mW internally)."""
     mw = int(round(float(tdp_w) * 1000))
-    return ["-stapm-limit=" + str(mw)]
+    return ["--stapm-limit=" + str(mw)]
 
 
 def _make_idempotent_restore(profile_name, state):

@@ -88,10 +88,13 @@ def load_local_catalog():
         return []
 
 
-def fetch_plugin_catalog(opener=urlopen):
+def fetch_plugin_catalog(opener=None):
     try:
+        from backend_io import guarded_urlopen
         request = Request(REMOTE_CATALOG, headers={"User-Agent": "OpenBox/1"})
-        with opener(request, timeout=20) as response:
+        fetch = guarded_urlopen if opener is None else opener
+        kwargs = {"timeout": 20, "https_only": True} if opener is None else {"timeout": 20}
+        with fetch(request, **kwargs) as response:
             raw = read_limited(response, 4 * 1024 * 1024)
         if hashlib.sha256(raw).hexdigest() != REMOTE_CATALOG_SHA256:
             raise ValueError("The remote plugin catalog failed its pinned checksum.")

@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from archives import safe_zip_extract
 from backend_io import atomic_write_text
-from pkg.platform_compat import file_lock, resolved_data_dir
+from pkg.platform_compat import file_lock, resolved_data_dir, user_symlink_component
 
 
 # Capability declarations are additive on top of the frozen v1 hook set
@@ -251,15 +251,24 @@ def _sandboxed_command(package_root, entry, hook, *, share_net=False, api_versio
     command.extend(["--proc", "/proc", "--dev", "/dev"])
     # Only add the mask when the directory is not already covered by one of the
     # tmpfs entries above; a redundant --tmpfs would needlessly hide it twice.
-    if _needs_data_dir_mask(data_dir.as_posix()):
+    if _needs_data_dir_mask(data_dir.as_posix()) and data_dir.is_dir():
         command.extend(["--tmpfs", data_dir.as_posix()])
     # A Python interpreter below a masked path (pyenv under /home, a venv in
     # /tmp) disappears inside the sandbox: every bind after the tmpfs mounts it
-    # again. Without this, a perfectly usable host looked like "bubblewrap is
-    # unavailable" and every plugin was skipped.
-    interpreter_dir = Path(sys.executable).resolve().parent
-    if not _needs_data_dir_mask(interpreter_dir.as_posix()):
-        command.extend(["--ro-bind", interpreter_dir.as_posix(), interpreter_dir.as_posix()])
+    # again. Bind both the resolved executable directory and sys.prefix /
+    # sys.base_prefix when under a masked prefix, and execute the resolved path
+    # so a venv symlink under /home still launches cleanly (PC-62 / NEW-PC-06).
+    resolved_executable = Path(sys.executable).resolve()
+    interpreter_binds: list[Path] = []
+    for candidate in (resolved_executable.parent, Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve()):
+        if not candidate.is_dir():
+            continue
+        posix = candidate.as_posix()
+        if not _needs_data_dir_mask(posix) and posix != data_dir.as_posix() and data_dir not in candidate.parents:
+            if candidate not in interpreter_binds:
+                interpreter_binds.append(candidate)
+    for bind_dir in interpreter_binds:
+        command.extend(["--ro-bind", bind_dir.as_posix(), bind_dir.as_posix()])
     command.extend([
         "--dir", "/opt/openbox",
         "--dir", "/opt/openbox/plugin",
@@ -290,7 +299,7 @@ def _sandboxed_command(package_root, entry, hook, *, share_net=False, api_versio
             ])
     command.extend([
         "--chdir", "/tmp",
-        sys.executable,
+        resolved_executable.as_posix(),
         "-B",
         f"/opt/openbox/runner/{runner_name}",
         f"/opt/openbox/plugin/{relative_entry}",
@@ -303,12 +312,27 @@ def _sandbox_available():
     command = shutil.which("bwrap")
     if not command:
         return False
-    # Probe with the interpreter the sandbox is actually going to run. Probing
-    # /usr/bin/true reported "no sandbox" on hosts without it (NixOS) and on any
-    # host whose interpreter lives under a masked path, so every plugin was
-    # skipped even though bubblewrap worked.
+    # Mirror the real mount masks and resolved interpreter binds so the probe
+    # matches what `_sandboxed_command` actually executes (NEW-PC-06).
+    data_dir = resolved_data_dir().resolve()
+    resolved_executable = Path(sys.executable).resolve()
+    probe_cmd = [command, "--die-with-parent", "--new-session", "--unshare-all", "--ro-bind", "/", "/"]
+    for masked in ("/home", "/tmp", "/run", "/mnt", "/media"):
+        if Path(masked).is_dir():
+            probe_cmd.extend(["--tmpfs", masked])
+    if _needs_data_dir_mask(data_dir.as_posix()) and data_dir.is_dir():
+        probe_cmd.extend(["--tmpfs", data_dir.as_posix()])
+    seen: set[Path] = set()
+    for candidate in (resolved_executable.parent, Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve()):
+        if not candidate.is_dir() or candidate in seen:
+            continue
+        posix = candidate.as_posix()
+        if not _needs_data_dir_mask(posix) and posix != data_dir.as_posix() and data_dir not in candidate.parents:
+            seen.add(candidate)
+            probe_cmd.extend(["--ro-bind", posix, posix])
+    probe_cmd.extend([resolved_executable.as_posix(), "-c", ""])
     probe = subprocess.run(
-        [command, "--die-with-parent", "--new-session", "--unshare-all", "--ro-bind", "/", "/", sys.executable, "-c", ""],
+        probe_cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=5,
@@ -640,7 +664,7 @@ def _check_setting_value(name, field, value):
     return number
 
 
-def validate_plugin_settings(schema, values):
+def validate_plugin_settings(schema, values, *, allow_missing_required=False):
     """Hand-rolled validator for the settings JSON-Schema subset.
 
     Applies defaults, rejects unknown keys, and returns cleaned values.
@@ -660,6 +684,8 @@ def validate_plugin_settings(schema, values):
         elif "default" in field:
             value = field["default"]
         elif name in schema.get("required", []):
+            if allow_missing_required:
+                continue
             raise ValueError(f"Setting {name!r} is required.")
         else:
             continue
@@ -677,13 +703,40 @@ def _package_files(root):
     )
 
 
+def _contained_plugin_dir_only(directory, plugin_id):
+    """Validate containment of a plugin directory without requiring a manifest.
+
+    Used by checksum helpers so package hashing refuses traversal, symlinks,
+    reserved ids, and root escapes while still supporting minimal test fixtures.
+    """
+    text = str(plugin_id or "").strip()
+    if (
+        not text
+        or text in (".", "..")
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+        or text in RESERVED_PLUGIN_IDS
+    ):
+        raise ValueError("Plugin id is invalid.")
+    root = Path(directory)
+    candidate = root / text
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise ValueError("Plugin is not installed.")
+    resolved_root = root.resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != resolved_root:
+        raise ValueError("Plugin directory escapes the plugins root.")
+    return resolved
+
+
 def _legacy_plugin_checksum(directory, plugin_id):
     """The digest grants recorded before the framing change used: raw contents, no file framing.
 
     Only to tell a user that an old grant must be approved again. It never grants trust,
     because it matches a package whose bytes were moved between files.
     """
-    root = Path(directory) / str(plugin_id)
+    root = _contained_plugin_dir_only(directory, plugin_id)
     digest = hashlib.sha256()
     for path in _package_files(root):
         digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
@@ -723,7 +776,7 @@ def plugin_checksum(directory, plugin_id):
     Computed at trust-prompt time for manual installs; a mismatch against the
     recorded checksum re-prompts, so updates cannot inherit old trust.
     """
-    root = Path(directory) / str(plugin_id)
+    root = _contained_plugin_dir_only(directory, plugin_id)
     digest = hashlib.sha256()
     for path in _package_files(root):
         # Frame each file as path NUL + sha256(content). Hashing raw content
@@ -839,11 +892,11 @@ def plugin_settings_values(directory, manifest):
     if not isinstance(stored, dict):
         stored = {}
     try:
-        return validate_plugin_settings(schema, stored)
+        return validate_plugin_settings(schema, stored, allow_missing_required=True)
     except ValueError:
         # A schema update that invalidates stored values falls back to
         # defaults rather than breaking the plugin.
-        return validate_plugin_settings(schema, {})
+        return validate_plugin_settings(schema, {}, allow_missing_required=True)
 
 
 def get_plugin_settings(directory, plugin_id):
@@ -1121,10 +1174,14 @@ def resolve_plugin_notification(manifest, notification, *, locale="en"):
             str(name)[:64]: str(value)[:200]
             for name, value in list(params.items())[:32]
         }
-        try:
-            message = template.format(**safe_params)
-        except (KeyError, ValueError, IndexError):
-            message = template
+        # Safe literal placeholder substitution only: never pass untrusted plugin
+        # templates to `str.format`, which permits `{x:9999999999}` OOM and
+        # `{x.__class__}` attribute traversal (PC-34).
+        message = re.sub(
+            r"\{([a-zA-Z0-9_]+)\}",
+            lambda m: safe_params.get(m.group(1), m.group(0)),
+            str(template),
+        )
     if not message:
         raw_message = notification.get("message")
         message = raw_message if isinstance(raw_message, str) else ""
@@ -1543,13 +1600,15 @@ def list_plugins(directory):
     if root.is_dir():
         candidates = [
             path for path in sorted(root.iterdir())
-            if path.is_dir() and not path.name.startswith(".") and path.name not in RESERVED_PLUGIN_IDS
+            if not path.is_symlink() and path.is_dir() and not path.name.startswith(".") and path.name not in RESERVED_PLUGIN_IDS
         ]
     sandbox = sandbox_status() if candidates else "ready"
     plugins = []
     for path in candidates:
         try:
             manifest = read_manifest(path)
+            if str(manifest.get("id") or "") != path.name:
+                raise ValueError("Plugin manifest id does not match its directory.")
         except ValueError as error:
             invalid = {
                 "id": path.name,
@@ -1732,6 +1791,13 @@ def _run_plugin_process(command, request, *, timeout, env):
         except subprocess.TimeoutExpired:  # pragma: no cover - kill is immediate
             process.kill()
             process.wait()
+        # Re-check final sizes after exit so a plugin that writes >4 MiB and exits
+        # before the 20 ms poll loop fires still trips the payload limit (NEW-PC-04).
+        if (
+            os.fstat(stdout_file.fileno()).st_size > MAX_PLUGIN_OUTPUT_V2
+            or os.fstat(stderr_file.fileno()).st_size > MAX_PLUGIN_OUTPUT_V2
+        ):
+            oversized = True
         stdout_file.seek(0)
         stdout = stdout_file.read(MAX_PLUGIN_OUTPUT_V2 + 1)
         stderr_file.seek(0, 2)
@@ -1753,7 +1819,10 @@ def _invoke_hook_v2(root, manifest, hook, payload, *, timeout=None):
     """
     package_root = root / manifest["id"]
     entry = package_root / manifest["entry"]
-    payload = _hook_payload(root, manifest, hook, payload)
+    try:
+        payload = _hook_payload(root, manifest, hook, payload)
+    except (OSError, ValueError) as error:
+        return None, str(error)
     injected_data = payload.get("plugin_data") if isinstance(payload, dict) else None
     request = json.dumps({"id": "1", "type": "invoke", "hook": hook, "payload": payload})
     if len(request.encode("utf-8")) > MAX_PLUGIN_PAYLOAD:
@@ -1826,9 +1895,9 @@ def _plugin_environment():
 
 def install_plugin(source, directory):
     source, root = Path(source).expanduser(), Path(directory)
-    if source.is_symlink():
-        # A symlinked source is resolved by copytree/zipfile, so the "no
-        # symlinks inside the package" check below never saw the link itself.
+    if source.is_symlink() or user_symlink_component(source) is not None:
+        # A symlinked source or ancestor is resolved by copytree/zipfile, so the
+        # "no symlinks inside the package" check below never saw the link itself.
         raise ValueError("Plugin source may not be a symlink.")
     if not source.exists() or (not source.is_dir() and source.suffix.casefold() != ".zip"):
         raise ValueError("Plugin path must be a directory or ZIP package.")
@@ -1866,20 +1935,21 @@ def install_plugin(source, directory):
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        try:
-            if updated:
-                destination.replace(backup)
-            staging.replace(destination)
-        except Exception:
-            # A failed update must not leave the plugin uninstalled.
-            if updated and backup and not destination.exists() and backup.exists():
-                backup.replace(destination)
-            raise
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
-            if backup and backup.exists() and destination.exists():
-                shutil.rmtree(backup, ignore_errors=True)
+        with _plugin_state_lock(root):
+            try:
+                if updated:
+                    destination.replace(backup)
+                staging.replace(destination)
+            except Exception:
+                # A failed update must not leave the plugin uninstalled.
+                if updated and backup and not destination.exists() and backup.exists():
+                    backup.replace(destination)
+                raise
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                if backup and backup.exists() and destination.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
     return {**manifest, "updated":updated}
 
 

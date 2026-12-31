@@ -315,7 +315,14 @@ def _ttb_plus_hours(words, now=None):
 
 
 def _rating_rated(words, now=None):
-    return _clause(kind="rating_min", value=float(words[1].rstrip("+")))
+    import math
+    try:
+        val = float(words[-1].rstrip("+"))
+    except (IndexError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return _clause(kind="rating_min", value=val)
 
 
 def _decimal_word(word):

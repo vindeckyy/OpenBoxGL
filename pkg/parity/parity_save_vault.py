@@ -159,14 +159,16 @@ def _safe_snapshot_dir(vault_dir: Path, game_key: str, folder_name: str) -> Path
             raise VaultPathEscape(f"Invalid snapshot {label}.")
     _reject_symlinks(vault_dir)
     resolved_vault = vault_dir.resolve(strict=False)
-    base = (resolved_vault / game_key).resolve(strict=False)
+    raw_base = resolved_vault / game_key
+    _reject_symlinks(raw_base)
+    base = raw_base.resolve(strict=False)
     if base == resolved_vault or not base.is_relative_to(resolved_vault):
         raise VaultPathEscape("Snapshot game key escapes vault directory.")
-    candidate = (base / folder_name).resolve(strict=False)
+    raw_candidate = base / folder_name
+    _reject_symlinks(raw_candidate)
+    candidate = raw_candidate.resolve(strict=False)
     if not candidate.is_relative_to(base) or candidate == base:
         raise VaultPathEscape("Snapshot path escapes vault directory.")
-    _reject_symlinks(base)
-    _reject_symlinks(candidate)
     return candidate
 
 
@@ -953,7 +955,7 @@ def restore_snapshot(
             snapshot_id,
             include_removals=include_removals,
             home=home,
-            limit=None,
+            limit=PREVIEW_BUCKET_LIMIT if dry_run else None,
         )
         preview_digest = str(diff.get("preview_digest") or "")
         would_change = bool(diff.get("would_change"))
