@@ -58,7 +58,29 @@ DAYPART_HOURS = {"morning": (5, 12), "afternoon": (12, 17), "evening": (17, 23)}
 
 
 def _now(now: datetime | None) -> datetime:
-    return now if now is not None else datetime.now(timezone.utc)
+    """UTC-aware clock, tolerating a naive caller-supplied ``now``.
+
+    ``_parse_dt`` always returns aware UTC values, so a naive ``now`` (e.g.
+    ``datetime.now()`` or a literal) used to raise
+    ``TypeError: can't compare offset-naive and offset-aware datetimes`` out of
+    ``build_habit_model``/``playlist_stale`` (PP-210).
+    """
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _local_hour(moment: datetime) -> int:
+    """Hour of ``moment`` in the user's local zone.
+
+    Dayparts ("evening platformer player") are a local-time concept.  Bucketing
+    a UTC hour put a 20:00 EST session in "night" while the fit compared the
+    current UTC hour, so the genre fit collapsed to 0.0 exactly when the user
+    was in their habit (PP-210).
+    """
+    return moment.astimezone().hour
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -164,8 +186,15 @@ def build_habit_model(
     by_key = {_game_key(g): g for g in games if isinstance(g, dict) and _game_key(g)}
     window_start = now - timedelta(days=RADIO_WINDOW_DAYS)
 
+    # Every habit bucket is keyed by ``_norm(genre)`` / ``_norm(platform)``.
+    # Keying by the raw spelling split "RPG" and "rpg" (the same genre from two
+    # metadata providers) into two half-strength buckets, silently dropping the
+    # affinity to ~0.0. The label maps keep the first raw spelling so the
+    # user-facing chips still read "RPG" instead of "rpg".
     genre_seconds: Counter[str] = Counter()
     platform_seconds: Counter[str] = Counter()
+    genre_labels: dict[str, str] = {}
+    platform_labels: dict[str, str] = {}
     dayparts: Counter[str] = Counter()
     genre_dayparts: dict[str, Counter[str]] = {}
     lengths: list[float] = []
@@ -185,7 +214,7 @@ def build_habit_model(
             lengths.append(seconds)
         age_days = max(0.0, (now - started).total_seconds() / 86400.0)
         weight = 0.5 ** (age_days / RADIO_HALF_LIFE_DAYS)
-        part = _daypart(started.hour)
+        part = _daypart(_local_hour(started))
         dayparts[part] += weight
         key = str(entry.get("game_id") or "")
         if key:
@@ -195,11 +224,17 @@ def build_habit_model(
             continue
         observed[key] += seconds
         for genre in _genres(game):
-            genre_seconds[genre] += seconds * weight
-            genre_dayparts.setdefault(genre, Counter())[part] += weight
+            key = _norm(genre)
+            if not key:
+                continue
+            genre_labels.setdefault(key, genre)
+            genre_seconds[key] += seconds * weight
+            genre_dayparts.setdefault(key, Counter())[part] += weight
         platform = str(game.get("platform") or "").strip()
         if platform:
-            platform_seconds[platform] += seconds * weight
+            platform_key = _norm(platform)
+            platform_labels.setdefault(platform_key, platform)
+            platform_seconds[platform_key] += seconds * weight
 
     finished: Counter[str] = Counter()
     abandoned: Counter[str] = Counter()
@@ -213,10 +248,14 @@ def build_habit_model(
         days = _days_since_last_play(game, days_for, now)
         if _is_completed(game) or (estimate_seconds and playtime >= 0.8 * estimate_seconds):
             for genre in _genres(game):
-                finished[genre] += 1
+                key = _norm(genre)
+                if key:
+                    finished[key] += 1
         elif days is not None and days >= 30:
             for genre in _genres(game):
-                abandoned[genre] += 1
+                key = _norm(genre)
+                if key:
+                    abandoned[key] += 1
     completion = {
         genre: finished[genre] / (finished[genre] + abandoned[genre])
         for genre in set(finished) | set(abandoned)
@@ -225,14 +264,18 @@ def build_habit_model(
 
     loved = _recently_loved(games, days_for, observed, now)
 
-    top_genre = max(genre_seconds, key=genre_seconds.get) if genre_seconds else ""
-    top_platform = max(platform_seconds, key=platform_seconds.get) if platform_seconds else ""
+    top_genre = genre_labels.get(max(genre_seconds, key=genre_seconds.get), "") if genre_seconds else ""
+    top_platform = (
+        platform_labels.get(max(platform_seconds, key=platform_seconds.get), "") if platform_seconds else ""
+    )
     return {
         "now": now,
         "sessions": sessions,
         "enough": sessions >= MIN_SESSIONS_FOR_HABIT,
         "genre_seconds": dict(genre_seconds),
         "platform_seconds": dict(platform_seconds),
+        "genre_labels": dict(genre_labels),
+        "platform_labels": dict(platform_labels),
         "dayparts": dict(dayparts),
         "genre_dayparts": {g: dict(c) for g, c in genre_dayparts.items()},
         "median_session_min": _median(lengths) / 60.0,
@@ -339,14 +382,24 @@ def _freshness(game: dict, days_for: dict[str, set], now: datetime) -> float:
 
 def _genre_daypart_fit(model: dict, game: dict, now: datetime) -> float:
     """Share of this game's genre sessions in the current daypart (0.5 neutral)."""
-    part = _daypart(now.hour)
+    part = _daypart(_local_hour(now))
     shares = []
     for genre in _genres(game):
-        counts = model.get("genre_dayparts", {}).get(genre) or {}
+        key = _norm(genre)
+        if not key:
+            continue
+        counts = model.get("genre_dayparts", {}).get(key) or {}
         total = sum(counts.values())
         if total > 0:
             shares.append(counts.get(part, 0.0) / total)
     return max(shares) if shares else 0.5
+
+
+def _display_genre(model: dict, key: str) -> str:
+    """Human spelling for a normalized genre key (falls back to the key)."""
+    if not key:
+        return ""
+    return (model.get("genre_labels") or {}).get(key) or key
 
 
 def score_candidates(
@@ -377,13 +430,22 @@ def score_candidates(
             if weight > best_sim:
                 best_sim, source = weight, loved
         genres = _genres(game)
-        genre_aff = max(
-            (model["genre_seconds"].get(g, 0.0) / top_genre_seconds for g in genres),
-            default=0.0,
-        )
+        genre_aff = 0.0
+        matched_genre = ""
+        for genre in genres:
+            genre_key = _norm(genre)
+            if not genre_key:
+                continue
+            aff = model["genre_seconds"].get(genre_key, 0.0) / top_genre_seconds
+            if aff > genre_aff:
+                genre_aff, matched_genre = aff, genre_key
         platform = str(game.get("platform") or "").strip()
-        plat_aff = model["platform_seconds"].get(platform, 0.0) / top_platform_seconds if platform else 0.0
-        completion = model["completion"].get(_primary_genre(game), 0.5)
+        plat_key = _norm(platform)
+        plat_aff = model["platform_seconds"].get(plat_key, 0.0) / top_platform_seconds if plat_key else 0.0
+        # Completion is a per-genre stat: use the genre that actually matched,
+        # never the game's *first* genre (a "Puzzle, RPG" game is not a Puzzle
+        # habit match just because Puzzle is listed first).
+        completion = model["completion"].get(matched_genre or _norm(_primary_genre(game)), 0.5)
         minutes = _effective_minutes(game)
         median = model.get("median_session_min") or 0.0
         session_fit = min(1.0, 4.0 * median / minutes) if median and minutes else 0.7
@@ -406,6 +468,7 @@ def score_candidates(
                 "similar_to": source,
                 "habit_fit": habit_fit,
                 "genre_aff": genre_aff,
+                "matched_genre": matched_genre,
                 "platform_aff": plat_aff,
                 "completion": completion,
                 "session_fit": session_fit,
@@ -424,9 +487,9 @@ def _reasons(cand: dict, model: dict, now: datetime) -> list[dict]:
     median = model.get("median_session_min") or 0.0
     if cand["session_fit"] >= 0.9 and median and cand["effective_minutes"] <= 2 * median and cand["effective_minutes"] <= 90:
         reasons.append({"key": "radio.reason.short", "params": {"minutes": int(round(cand["effective_minutes"]))}})
-    genre = _primary_genre(game)
+    genre = _display_genre(model, cand.get("matched_genre") or _norm(_primary_genre(game)))
     if genre and cand["genre_aff"] >= 0.3:
-        if cand["completion"] >= 0.5 and genre in model.get("completion", {}):
+        if cand["completion"] >= 0.5 and (cand.get("matched_genre") or _norm(genre)) in model.get("completion", {}):
             reasons.append({"key": "radio.reason.genre_finish", "params": {"genre": genre}})
         else:
             reasons.append({"key": "radio.reason.genre_habit", "params": {"genre": genre}})
@@ -446,10 +509,10 @@ def _reasons(cand: dict, model: dict, now: datetime) -> list[dict]:
         if days is not None and days >= FRESH_UNPLAYED_DAYS:
             reasons.append({"key": "radio.reason.fresh", "params": {"days": days}})
     if not reasons:
-        if genre:
-            reasons.append({"key": "radio.reason.genre_habit", "params": {"genre": genre}})
-        else:
-            reasons.append({"key": "radio.reason.fresh", "params": {"days": _days_since_added(game, now) or 0}})
+        # No habit, similarity or freshness signal fired. Never invent one:
+        # "you play a lot of <genre>" with 0.0 affinity and "unplayed for 0
+        # days" on a game with plays are both lies about the data.
+        reasons.append({"key": "radio.reason.fallback_fresh", "params": {}})
     return reasons[:3]
 
 
@@ -464,7 +527,7 @@ def _diverse(cands: list[dict], limit: int) -> list[dict]:
     seen: set[tuple[str, str]] = set()
     rest: list[dict] = []
     for cand in cands:
-        signature = (_primary_genre(cand["game"]), str(cand["game"].get("platform") or ""))
+        signature = (_norm(_primary_genre(cand["game"])), _norm(cand["game"].get("platform")))
         if len(picked) < limit and cand["score"] >= floor and signature not in seen:
             seen.add(signature)
             picked.append(cand)
@@ -700,7 +763,10 @@ def entry_payload(entry: dict, state: dict) -> dict[str, Any]:
         if not isinstance(stored, dict):
             continue
         game = by_key.get(str(stored.get("game_id") or ""))
-        if game is None:
+        # Re-check eligibility against the live record: a game that was hidden,
+        # completed, or uninstalled after the pick was stored must not be served
+        # from the cached playlist for the full RADIO_STALE_DAYS window (PP-209).
+        if game is None or not _eligible(game):
             continue
         picks.append(
             {

@@ -494,23 +494,51 @@ def undo_batch(cache_dir, batch_id, media_root=None):
 
 
 def list_undo_batches(cache_dir, limit=20):
+    """Newest-first list of restorable undo journals.
+
+    Copes with a hand-edited, truncated, or concurrently deleted journal and
+    with dangling symlinks in the journal directory: a corrupt file must not
+    take down ``GET /api/v2/steamgrid/hygiene/report`` (PP-197).  ``limit`` is
+    applied up front so ``limit=0`` returns nothing.
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 20
+    if limit <= 0:
+        return []
     root = undo_root(cache_dir)
     if not root.is_dir():
         return []
+    dated = []
+    try:
+        candidates = list(root.glob("*.json"))
+    except OSError:
+        return []
+    for path in candidates:
+        try:
+            dated.append((path.stat().st_mtime, path))
+        except OSError:
+            # Dangling symlink or deleted between glob and stat.
+            continue
+    dated.sort(key=lambda item: item[0], reverse=True)
     batches = []
-    for path in sorted(root.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+    for _mtime, path in dated:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
             continue
         if payload.get("consumed"):
             continue
+        records = payload.get("records")
         batches.append({
             "batch_id": payload.get("batch_id", path.stem),
             "created_at": payload.get("created_at", ""),
             "provider": payload.get("provider", ""),
-            "count": len(payload.get("records", [])),
+            "count": len(records) if isinstance(records, list) else 0,
         })
-        if len(batches) >= int(limit):
+        if len(batches) >= limit:
             break
     return batches

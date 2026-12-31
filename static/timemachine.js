@@ -3,11 +3,16 @@ import { $, escapeHtml } from './util.js';
 import { api, notify } from './state.js';
 import { t } from './i18n.js';
 import { confirmAction } from './dialogs.js';
+import { refresh } from './library.js';
 
 let bound = false;
 let eventOffset = 0;
 let eventRows = [];
-let loadingEvents = false;
+// FE-112: `loadingEvents` used to *drop* a second load instead of superseding
+// the first, so changing a filter while a page was in flight did nothing and
+// the in-flight request then rendered the old query. A generation counter lets
+// the newest request win: it is the only one allowed to write.
+let eventsSeq = 0;
 
 function dialog() {
   return $('timeMachineDialog');
@@ -86,8 +91,8 @@ function renderEvents(result) {
   body.querySelectorAll('[data-tm-revert]').forEach(button => {
     button.onclick = () => previewRevert(button);
   });
-  // S44: no `{once: true}` -- a click swallowed by the loadingEvents guard used
-  // to consume the listener and kill pagination until the dialog reopened.
+  // S44: no `{once: true}` -- the old in-flight guard swallowed a click and
+  // consumed the listener with it, killing pagination until the dialog reopened.
   const loadMore = $('tmLoadMore');
   if (loadMore) loadMore.onclick = () => loadEvents(false);
 }
@@ -130,24 +135,23 @@ function eventQuery(offset) {
 }
 
 async function loadEvents(reset = true) {
-  if (loadingEvents) return;
   const body = $('timeMachineEventsBody');
   if (!body) return;
+  const request = ++eventsSeq;
   if (reset) {
     eventOffset = 0;
     eventRows = [];
     body.innerHTML = `<p class="muted">${escapeHtml(t('time_machine.loading'))}</p>`;
   }
-  loadingEvents = true;
   try {
     const result = await api(`/api/v2/library/time-machine/events?${eventQuery(eventOffset)}`);
+    if (request !== eventsSeq) return;
     eventRows = reset ? (result.events || []) : [...eventRows, ...(result.events || [])];
     eventOffset = eventRows.length;
     renderEvents({ ...result, events: eventRows });
   } catch (error) {
+    if (request !== eventsSeq) return;
     body.innerHTML = `<p class="muted">${escapeHtml(error.message || String(error))}</p>`;
-  } finally {
-    loadingEvents = false;
   }
 }
 
@@ -222,6 +226,13 @@ async function previewRevert(button) {
       body: JSON.stringify({ event_id: button.dataset.tmRevert, fields }),
     });
     const plan = preview.plan || {};
+    // FE-112: an empty plan means nothing would change. The confirmation said
+    // "this reverts the record" and then applied nothing, so the dialog asked
+    // for consent to a destructive-sounding no-op.
+    if (plan.noop === true || (!plan.changes?.length && plan.noop !== false)) {
+      notify(t('time_machine.no_changes'));
+      return;
+    }
     if (!await confirmAction({
       title: t('time_machine.revert_title'),
       message: t('time_machine.revert_message'),
@@ -242,6 +253,9 @@ async function previewRevert(button) {
       }),
     });
     notifyRevert(result);
+    // FE-112: the revert rewrites journal records in state, so the library it
+    // came from was left showing the pre-revert values until the next refresh.
+    await refresh();
     await loadEvents(true);
   } catch (error) {
     notifyRevertError(error);

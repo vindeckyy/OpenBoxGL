@@ -604,7 +604,7 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
             custom = str(source.get("path") or "").strip()
             games, fingerprint = _scan_list_source(
                 source,
-                lambda: import_scummvm(path=custom) if custom else import_scummvm(),
+                lambda custom=custom: import_scummvm(path=custom) if custom else import_scummvm(),
                 source_type="scummvm",
                 label="ScummVM",
             )
@@ -614,7 +614,7 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
             custom = str(source.get("path") or "").strip()
             games, fingerprint = _scan_list_source(
                 source,
-                lambda: import_rpcs3_hdd(path=custom) if custom else import_rpcs3_hdd(),
+                lambda custom=custom: import_rpcs3_hdd(path=custom) if custom else import_rpcs3_hdd(),
                 source_type="rpcs3",
                 label="RPCS3",
             )
@@ -624,7 +624,7 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
             custom = str(source.get("path") or "").strip()
             games, fingerprint = _scan_list_source(
                 source,
-                lambda: import_vita3k(path=custom) if custom else import_vita3k(),
+                lambda custom=custom: import_vita3k(path=custom) if custom else import_vita3k(),
                 source_type="vita3k",
                 label="Vita3K",
             )

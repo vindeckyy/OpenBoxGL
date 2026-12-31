@@ -48,6 +48,7 @@ from pkg.parity.parity_steamgrid import (
 )
 from pkg.parity.parity_metadata_providers import APPLY_FIELDS, apply_candidate, search_all
 from pkg.parity.parity_premium import download_bytes
+from pkg.state.imports import start_media_queue_worker
 from pkg.state.machines import job_result_state
 from pkg.state.operations import get_operation_service
 from routes.registry import route
@@ -82,15 +83,39 @@ class MetadataHandlers:
         state_view = load_state_view()
         games = state_view["games"]
         matched = sum(bool(game.get("launchbox_db_id")) for game in games)
-        def _missing(field):
-            return sum(not Path(str(game.get(field) or "")).is_file() for game in games)
+        fields = sorted(MEDIA_TYPES_ALL)
+        # Coverage counts a game as covered when one of its stored paths is an
+        # *approved* media path that still exists. Two bugs hid behind the old
+        # `Path(str(game.get(field) or "")).is_file()` probe: `screenshots` is a
+        # list on every game, so `str(list)` never named a file and
+        # `with_screenshots` was permanently 0, and raw paths outside the media
+        # roots were counted as present. The shared batch probe sanitizes every
+        # path once and reads through the file-probe cache, so polling this
+        # endpoint no longer stats the whole library.
+        from pkg.state.media_probe import media_probe_paths_batch
+
+        values = []
+        for field in fields:
+            for game in games:
+                value = game.get(field)
+                if isinstance(value, (list, tuple)):
+                    values.extend(str(item or "") for item in value)
+                else:
+                    values.append(str(value or ""))
+        probed = media_probe_paths_batch(values)
+
+        def _covered(game, field):
+            value = game.get(field)
+            values = value if isinstance(value, (list, tuple)) else [value]
+            return any(probed.get(str(item or ""), False) for item in values if item)
+
         coverage = {
             "games": len(games),
             "matched_games": matched,
             "matched_ratio": round(matched / len(games), 4) if games else 0.0,
         }
-        for field in sorted(MEDIA_TYPES_ALL):
-            coverage[f"with_{field}"] = len(games) - _missing(field)
+        for field in fields:
+            coverage[f"with_{field}"] = sum(1 for game in games if _covered(game, field))
         self.send_json(200, {"ready":METADATA_DATABASE.is_file(), "job":job, "match_job":match_job, "coverage":coverage})
         return
 
@@ -159,6 +184,10 @@ class MetadataHandlers:
             from pkg.parity.parity_plugin_providers import plugin_metadata_apply
 
             updated = plugin_metadata_apply(plugin_id, target, candidate.get("id"), overwrite=overwrite)
+            # The plugin apply queues media instead of writing paths; without
+            # waking the worker the queue sat idle until an unrelated action
+            # started it (PP-182).
+            start_media_queue_worker()
         else:
             updated = apply_candidate(target, candidate, overwrite=overwrite)
         def mutate(state):
@@ -920,13 +949,29 @@ def _auto_scrape_media_worker(cancel_event, import_batch_id, media_types, overwr
                     changes_by_id[stable_id] = changes
             except Exception as error:
                 errors.append(f"{original.get('name', stable_id)}: {error}")
+        applied_ids, gone_ids = [], []
         if changes_by_id:
             def mutate(state, changes_by_id=changes_by_id):
+                applied_ids.clear()
+                gone_ids.clear()
                 for stable_id, changes in changes_by_id.items():
-                    game_from_payload(state, {"game_id": stable_id}).update(changes)
+                    try:
+                        game_from_payload(state, {"game_id": stable_id}).update(changes)
+                    except (IndexError, KeyError, ValueError):
+                        # The game was deleted (or re-ided) while the scrape ran.
+                        # One vanished game must not roll back the media every
+                        # other game in the batch just downloaded.
+                        gone_ids.append(stable_id)
+                        continue
+                    applied_ids.append(stable_id)
+
             transact_state(mutate)
-            bump_media_epoch()
-        summary["lbdb"] = {"updated": len(changes_by_id), "errors": errors[-10:]}
+            for stable_id in gone_ids:
+                errors.append(f"{stable_id}: game is no longer in the library")
+            # Media landed for at least one game, so every client has to refetch.
+            if applied_ids:
+                bump_media_epoch()
+        summary["lbdb"] = {"updated": len(applied_ids), "errors": errors[-10:]}
     # Optional SteamGridDB fill runs regardless of LBDB availability.
     summary["steamgrid"] = _auto_scrape_steamgrid_fill(import_batch_id, media_types, cancel_event)
     return summary
@@ -1056,14 +1101,20 @@ def _api_post_api_v2_metadata_scrape_settings(handler, payload):
 
 def _lbdb_media_candidates(database_id, kind_for_type):
     """Image candidates for one LaunchBox database id, as ``{kind, type, url, region}`` dicts."""
-    connection = sqlite3.connect(METADATA_DATABASE)
     try:
-        rows = connection.execute(
-            "SELECT type, filename, region FROM images WHERE database_id = ? ORDER BY type, region",
-            (database_id,),
-        ).fetchall()
-    finally:
-        connection.close()
+        connection = sqlite3.connect(METADATA_DATABASE)
+        try:
+            rows = connection.execute(
+                "SELECT type, filename, region FROM images WHERE database_id = ? ORDER BY type, region",
+                (database_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        # A missing, truncated, or locked database used to escape as a plain
+        # sqlite3.Error and surface as a 500. It is the same "download the
+        # database again" condition the routes already answer with 409.
+        raise Conflict("The metadata database could not be read; download it again.") from error
     return [
         {
             "kind": kind_for_type[str(image_type or "")],

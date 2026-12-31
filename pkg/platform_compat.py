@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
@@ -251,6 +251,52 @@ def parse_timestamp(value):
 
 # A wedged Flatpak or D-Bus session must not block a status or launch request.
 FLATPAK_PROBE_TIMEOUT_SECONDS = 5
+
+
+def parse_utc_instant(value):
+    """Parse an ISO-8601 stamp as an aware UTC instant, or return None.
+
+    Unlike :func:`parse_timestamp`, a value without an offset is treated as UTC
+    (not local time), which is what date-only values and explicit API stamps
+    mean. Offsets are preserved by converting to UTC.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def int_nonneg(value, default: int = 0) -> int:
+    """Coerce *value* to a non-negative int, never raising.
+
+    Cache files (``cache/retroachievements/*.json``, state written by older
+    versions) are user-editable JSON: a single ``"points": "?"`` or
+    ``"total": "10.0"`` used to raise ``ValueError`` straight out of a
+    read-only analytics route. Booleans are not counts, so they read as
+    *default*; numeric strings (including float strings) are accepted.
+    """
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        # `int(float("inf"))` overflows rather than raising ValueError, so the
+        # non-finite case has to be caught here too.
+        try:
+            parsed = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return default
+    return max(0, parsed)
 
 
 def flatpak_app_installed(app_id, *, run=None, flatpak="flatpak") -> bool:

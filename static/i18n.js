@@ -68,18 +68,25 @@ async function loadLocale(locale) {
 // Only the singular is required in practice: a key that has no `_one` variant
 // keeps its existing plural text, so this does not force a translation pass
 // across every counted string in the app.
-function pluralVariant(key, params) {
+function pluralVariant(key, params, strings) {
   if (!params || typeof params.count !== 'number' || !Number.isFinite(params.count)) return null;
-  return deepGet(_strings, `${key}_${params.count === 1 ? 'one' : 'many'}`)
-    ?? deepGet(_enStrings || _strings, `${key}_${params.count === 1 ? 'one' : 'many'}`);
+  return deepGet(strings, `${key}_${params.count === 1 ? 'one' : 'many'}`);
 }
 
+// Lookup order, one locale at a time: variant, then base, then the same two in
+// English. FE-100: the English *variant* used to be consulted before the active
+// locale's *base* key, so a translated string was replaced by an English plural
+// whenever English happened to own a `_one`/`_many` form -- for example the
+// German "Ein Spiel bewertet" became "1 game scored".
 function t(key, params) {
-  const variant = pluralVariant(key, params);
+  const variant = pluralVariant(key, params, _strings);
   if (variant != null && typeof variant === 'string') return interpolate(variant, params);
   const val = deepGet(_strings, key);
   if (val != null && typeof val === 'string') return interpolate(val, params);
-  const enVal = deepGet(_enStrings || _strings, key);
+  const enStrings = _enStrings || _strings;
+  const enVariant = pluralVariant(key, params, enStrings);
+  if (enVariant != null && typeof enVariant === 'string') return interpolate(enVariant, params);
+  const enVal = deepGet(enStrings, key);
   if (enVal != null && typeof enVal === 'string') return interpolate(enVal, params);
   return key;
 }

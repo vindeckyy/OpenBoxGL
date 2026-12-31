@@ -227,7 +227,12 @@ function scheduleSmartSearch(query) {
 export function dnaMoreLikeThis(name) {
   const input = $('sidebarSearch');
   if (!input) return;
-  setDnaSearchMode('smart');
+  // FE-116: the default `search: true` made setDnaSearchMode() schedule a smart
+  // search for whatever was already in #sidebarSearch -- 250ms later that query
+  // resolved and replaced the "more like this" results. Ask it not to search,
+  // and cancel any timer the last keystroke left running.
+  setDnaSearchMode('smart', { search: false });
+  clearTimeout(_timer);
   input.value = `games like ${name}`;
   input.focus();
   runSmartSearch(input.value.trim());
@@ -236,13 +241,19 @@ export function dnaMoreLikeThis(name) {
 /* Big Box (couch) integration: feeds the existing #bigBoxHybridSearch input,
    no on-screen keyboard work. Why-chips render as subtitle lines. */
 let _bbTimer = null;
+// FE-116: cancelling stopped the pending timer but not the request it had
+// already sent, so a rapid query change could deliver the older result last and
+// the Big Box shelf painted games from the query the user had moved past.
+let _bbSeq = 0;
 
 export function cancelBigBoxSmartSearch() {
+  _bbSeq += 1;
   if (_bbTimer) { clearTimeout(_bbTimer); _bbTimer = null; }
 }
 
 export function scheduleBigBoxSmartSearch(query, filters, onDone) {
   cancelBigBoxSmartSearch();
+  const request = _bbSeq;
   _bbTimer = setTimeout(async () => {
     _bbTimer = null;
     try {
@@ -250,8 +261,10 @@ export function scheduleBigBoxSmartSearch(query, filters, onDone) {
         method: 'POST',
         body: JSON.stringify({ query, limit: 50, filters: filters || {} }),
       });
+      if (request !== _bbSeq) return;
       onDone(null, payload || {});
     } catch (error) {
+      if (request !== _bbSeq) return;
       onDone(error, null);
     }
   }, DEBOUNCE_MS);

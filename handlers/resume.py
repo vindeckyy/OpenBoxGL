@@ -144,18 +144,22 @@ def resume_launch(handler, payload):
         )
     stable_id = str(game.get("game_id") or "")
     games = state.get("games") or []
+    # Revalidate "the latest checkpoint" instead of pinning the file name read
+    # above: the status probe runs before the launch reservation, so a session
+    # finishing in between would otherwise be checked against the new
+    # state.json hash and fail with a bogus 409 RESUME_STATE_CORRUPT (PP-203).
     try:
         entry = (
             start_game(
                 stable_game_id=stable_id,
-                resume=status["state"]["file"],
+                resume=True,
                 allow_stale=allow_stale,
                 expected_capture_id=expected_capture_id,
             )
             if stable_id
             else start_game(
                 games.index(game),
-                resume=status["state"]["file"],
+                resume=True,
                 allow_stale=allow_stale,
                 expected_capture_id=expected_capture_id,
             )
@@ -168,8 +172,9 @@ def resume_launch(handler, payload):
         "ok": True,
         "resumed_from_state": True,
         "launch_id": entry.get("launch_id", ""),
-        "state_file": status["state"]["file"],
-        "capture_id": current_capture_id,
+        # What the launch actually loaded, not the pre-lock probe.
+        "state_file": entry.get("resume_state_file") or status["state"]["file"],
+        "capture_id": entry.get("resume_capture_id") or current_capture_id,
     })
 
 

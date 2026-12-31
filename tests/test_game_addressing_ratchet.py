@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Measured on 2026-10-08. Lower these as call sites migrate; never raise them.
 ALLOWED_ID_ONLY_GAME_CALLS = 0
-ALLOWED_BARE_FROMISOFORMAT = 29
+ALLOWED_BARE_FROMISOFORMAT = 26
 
 GAME_ROUTE_RE = re.compile(
     r"/api/v2/(favorite|game\b|v2/library/trash|screenshot|extra/launch|ra/game|saves/|metadata/|storefront/|library/)"

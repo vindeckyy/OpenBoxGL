@@ -1546,5 +1546,24 @@ class FallbackBranchTests(unittest.TestCase):
             self.assertEqual(pc.libretro_core_filename(""), "")
 
 
+class IntNonNegTests(unittest.TestCase):
+    """PP-217: the shared cache-field coercion never raises."""
+
+    def test_malformed_values_degrade_instead_of_raising(self):
+        from pkg.platform_compat import int_nonneg
+
+        self.assertEqual(int_nonneg(None), 0)
+        self.assertEqual(int_nonneg("?"), 0)
+        self.assertEqual(int_nonneg("10.0"), 10)
+        self.assertEqual(int_nonneg("12.5"), 12)
+        self.assertEqual(int_nonneg(-5), 0)
+        # Booleans are not counts.
+        self.assertEqual(int_nonneg(True), 0)
+        # Non-finite floats overflow `int()` rather than raising ValueError.
+        self.assertEqual(int_nonneg(float("inf")), 0)
+        self.assertEqual(int_nonneg(float("nan")), 0)
+        self.assertEqual(int_nonneg("?", 7), 7)
+
+
 if __name__ == "__main__":
     unittest.main()

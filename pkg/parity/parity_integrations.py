@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.request import urlopen
@@ -209,38 +210,80 @@ def download_bezel(platform, dest_dir, opener=urlopen):
     extract_to = dest / platform.replace(" ", "_")
     if extract_to.is_symlink():
         raise ValueError("Bezel extraction destination may not be a symlink.")
+    if extract_to.exists() and not extract_to.is_dir():
+        raise ValueError(f"Bezel extraction destination {extract_to} is not a directory.")
     # Stage first: a corrupt or unsafe archive must not destroy the working bezel set.
-    staging = dest / f".{extract_to.name}.extracting"
-    if staging.exists():
-        shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=True)
+    # `mkdtemp` rather than a fixed name: two concurrent downloads for the same
+    # platform used to share one staging dir, and the loser's cleanup deleted the
+    # winner's extraction (or `mkdir` raised on a stale/broken-symlink leftover).
+    staging = Path(tempfile.mkdtemp(prefix=f".{extract_to.name}.extracting-", dir=dest))
     try:
         safe_zip_extract(archive, staging)
+        # Promote atomically, keeping the working set until the rename lands: the
+        # old directory moves aside first and is restored if the rename fails.
+        previous = None
         if extract_to.exists():
-            shutil.rmtree(extract_to)
-        staging.replace(extract_to)
+            previous = Path(tempfile.mkdtemp(prefix=f".{extract_to.name}.previous-", dir=dest))
+            previous.rmdir()
+            extract_to.replace(previous)
+        try:
+            staging.replace(extract_to)
+        except OSError:
+            if previous is not None:
+                previous.replace(extract_to)
+            raise
+        if previous is not None:
+            shutil.rmtree(previous, ignore_errors=True)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return str(extract_to)
 
 
+def _stored_emumovies_credentials(path: Path):
+    """The credentials saved in ``emumovies.json`` as a two-key dict, or ``{}``.
+
+    `UnicodeDecodeError` (invalid UTF-8 bytes) and `json.JSONDecodeError` both
+    derive from `ValueError`, and only the latter was caught, so a corrupt file
+    crashed `/api/state` through `pkg/state/cache.py`. A file holding a username
+    with no password is not a usable pair either: EmuMovies authenticates with
+    HTTP Basic and needs both halves.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "").strip()
+    if not username or not password:
+        return {}
+    return {"username": username, "password": password}
+
+
 def load_emumovies_credentials(data_dir):
-    path = Path(data_dir) / "emumovies.json"
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        if isinstance(data, dict) and data.get("username"):
-            return data
+    stored = _stored_emumovies_credentials(Path(data_dir) / "emumovies.json")
+    if stored:
+        return stored
     from env_config import emumovies_from_env
     return emumovies_from_env()
 
 
 def save_emumovies_credentials(data_dir, username, password):
     path = Path(data_dir) / "emumovies.json"
-    secure_text_write(path, json.dumps({"username": username, "password": password}, indent=2))
+    secret = str(password or "").strip()
+    if not secret:
+        # A blank password means "keep the saved one": Settings only sends the
+        # password when the user retypes it, and writing `""` used to silently
+        # wipe a working EmuMovies account.
+        secret = str(_stored_emumovies_credentials(path).get("password") or "")
+    secure_text_write(path, json.dumps({
+        "username": str(username or "").strip(),
+        "password": secret,
+    }, indent=2))
     return {"configured": True}
 
 
@@ -264,7 +307,9 @@ def capture_screenshot(dest_path, window_hint=""):
     if shutil.which("gnome-screenshot"):
         commands.append(["gnome-screenshot"] + (["-w", "-f", str(dest)] if window else ["-f", str(dest)]))
     if shutil.which("spectacle"):
-        commands.append(["spectacle", "-a" if window else "-b", "-n", "-o", str(dest)])
+        # `-b` (background) is independent of the capture mode: without it
+        # Spectacle opens its interactive GUI and blocks until the timeout.
+        commands.append(["spectacle", "-b"] + (["-a"] if window else ["-f"]) + ["-n", "-o", str(dest)])
     if shutil.which("scrot"):
         commands.append(["scrot", "-u", str(dest)] if window else ["scrot", str(dest)])
     if shutil.which("import"):
@@ -564,12 +609,10 @@ def import_highscores(game, import_dir, home=None):
     # name comes from library metadata, which a DAT import or a provider can
     # set. Validate *before* creating the target directory, so a refused
     # restore does not touch the filesystem at all.
-    rom = safe_filename_component(
-        # `game.get("path", "")` is None for a stored `"path": null`, and
-        # `Path(None)` raised TypeError before the name ever reached the validator.
-        _highscore_rom_name(game) or "game",
-        field="rom_name",
-    )
+    raw_rom = str(game.get("rom_name") or "").strip()
+    if not raw_rom:
+        raw_rom = Path(str(game.get("path") or "")).stem
+    rom = safe_filename_component(raw_rom or "game", field="rom_name")
     target = mame_highscore_path(home)
     target.mkdir(parents=True, exist_ok=True)
     restored = []

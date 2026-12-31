@@ -279,12 +279,17 @@ def apply_repair(
     *,
     selection: Iterable[Any] | None = None,
     is_file=None,
+    approve_media=None,
 ) -> dict[str, Any]:
     """Apply a reviewed plan to state; stale or missing targets are skipped.
 
     Every row is re-validated here because the transaction may run after the
     preview (files can move, records can be edited). Selection keys are
     ``(id, field)`` pairs or plain game ids.
+
+    ``approve_media`` is the media-root gate for media rows: the folder a user
+    picks is any folder on disk, so a repair could otherwise persist a path
+    outside the approved media roots that every later media read rejects.
     """
     checker = is_file or _is_file
     selected_ids: set[Any] | None = None
@@ -340,6 +345,12 @@ def apply_repair(
         if current and current != from_value:
             skipped.append({"reason": "changed_since_preview", "id": index, "field": field})
             continue
+        if field in MEDIA_FIELDS and approve_media is not None:
+            try:
+                target = Path(approve_media(str(target)))
+            except (OSError, ValueError):
+                skipped.append({"reason": "unapproved_media", "id": index, "field": field, "path": str(target)})
+                continue
         if current == str(target):
             continue
         game[field] = str(target)

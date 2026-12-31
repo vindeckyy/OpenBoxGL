@@ -468,19 +468,17 @@ class LibraryHandlers:
             payload = public_state()
             total_count = len(payload["games"])
             paginated_games = payload["games"][offset:offset + limit]
-            
+
+            # Reuse the full projection and swap only the games slice, so a page
+            # carries every sibling key (smart_collections, continue_shelf,
+            # discovery, ra_hardcore, ...) and a new key can never be dropped
+            # here again.
             response_payload = {
+                **payload,
                 "games": paginated_games,
                 "total_count": total_count,
                 "offset": offset,
                 "limit": limit,
-                "playlists": payload.get("playlists", []),
-                "filter_presets": payload.get("filter_presets", []),
-                "settings": payload.get("settings", {}),
-                "media_epoch": payload.get("media_epoch", 0),
-                "ra_configured": payload.get("ra_configured", False),
-                "startup_errors": payload.get("startup_errors", []),
-                "source_labels": payload.get("source_labels", {}),
             }
             self.send_json(200, response_payload)
             return
@@ -879,6 +877,18 @@ class LibraryHandlers:
 
     def bulk_wizard(self, payload):
         changes = bulk_wizard_changes(payload.get("changes", {}))
+        if "progress" in changes:
+            # The wizard edits N games at once, so it has to honour the same
+            # settings.progress_values whitelist the single-game editor does;
+            # otherwise a bulk step could write a progress value the library
+            # itself says is retired.
+            allowed = _allowed_progress()
+            progress = canon_progress(changes["progress"])
+            if progress not in PROGRESS:
+                raise ValueError("Unknown progress value.")
+            if progress and progress not in allowed:
+                raise ValueError("Progress value is not allowed by the current progress whitelist.")
+            changes = {**changes, "progress": progress}
         migrate_media = payload.get("migrate_media") is True
         def mutate(state):
             return _bulk_update_with_media(state, payload.get("ids"), changes, migrate_media)
@@ -975,10 +985,16 @@ class LibraryHandlers:
         def mutate(state):
             scan = scan_missing_paths(state, include_media=include_media, game_ids=scope)
             plan = plan_repair(scan["items"], candidates, fields=fields)
-            return apply_repair(state, plan["matches"], selection=selection)
+            return apply_repair(
+                state, plan["matches"], selection=selection, approve_media=approved_media_path,
+            )
 
         _, result = transact_state(mutate)
         clear_file_probe_cache()
+        # Relinked media is new content for every client; bump the epoch so
+        # they refetch instead of serving their cached 404s.
+        if any(row.get("field") in MEDIA_PATH_FIELDS for row in result.get("applied") or []):
+            bump_media_epoch()
         self.send_json(200, result)
 
     def _repair_request(self, payload):

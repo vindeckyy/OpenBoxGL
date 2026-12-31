@@ -25,8 +25,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from backend_io import apply_mode as _apply_mode
 from backend_io import atomic_write_text
-from pkg.platform_compat import lock_handle
+from pkg.platform_compat import lock_handle, parse_timestamp, parse_utc_instant
 from pkg.parity.parity_library_sync import (
     SyncValidationError,
     SyncFolderError,
@@ -524,6 +525,18 @@ def _bounded_records(records: Iterable[dict[str, Any]], label: str) -> list[Any]
     return result
 
 
+def _best_effort_chmod(path: str | os.PathLike[str], mode: int) -> None:
+    """Apply an owner-only mode without failing on filesystems that refuse it.
+
+    ``cloud_folder`` is frequently a FAT32/exFAT stick, an SMB/CIFS share, or an
+    rclone/FUSE mount, where ``chmod`` raises ``PermissionError`` or
+    ``OSError(EOPNOTSUPP)``.  Aborting there broke every household pull/publish
+    (PP-201); the Rust transport already ignores ``set_permissions`` errors
+    (``crates/openbox-sync/src/saves.rs::set_mode``).
+    """
+    _apply_mode(path, mode)
+
+
 def household_sync_folder(folder: str | os.PathLike[str], *, create: bool = False) -> Path:
     """Return the versioned Household transport namespace below ``folder``."""
     root = Path(folder).expanduser()
@@ -538,8 +551,8 @@ def household_sync_folder(folder: str | os.PathLike[str], *, create: bool = Fals
             if events.is_symlink() or events.exists() and not events.is_dir():
                 raise SyncFolderError("Household sync event directory is not a directory.")
             events.mkdir(parents=True, exist_ok=True)
-            os.chmod(target, 0o700)
-            os.chmod(events, 0o700)
+            _best_effort_chmod(target, 0o700)
+            _best_effort_chmod(events, 0o700)
         except OSError as error:
             raise SyncFolderError(f"Unable to create household sync folder: {target}") from error
     return target
@@ -563,7 +576,7 @@ def _household_transport_lock(folder: str | os.PathLike[str], *, create: bool = 
     lock_path = target / HOUSEHOLD_LOCK_FILENAME
     try:
         with lock_path.open("a+", encoding="utf-8") as lock_file:
-            os.chmod(lock_path, 0o600)
+            _best_effort_chmod(lock_path, 0o600)
             acquired = False
             try:
                 with lock_handle(lock_file):
@@ -636,7 +649,7 @@ def _write_household_record_at_root(target: Path, record: dict[str, Any]) -> Pat
         raise SyncValidationError(f"Immutable household record differs from existing file: {target_path.name}")
     try:
         atomic_write_text(target_path, encoded, mode=0o600)
-        os.chmod(target_path, 0o600)
+        _best_effort_chmod(target_path, 0o600)
     except OSError as error:
         raise SyncFolderError("Unable to publish household record.") from error
     return target_path
@@ -683,29 +696,38 @@ def _is_ancestor(older: str, newer: str, records: dict[str, dict[str, Any]]) -> 
 
 
 def _timestamp_key(value: Any) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
+    parsed = parse_utc_instant(value)
+    if parsed is None:
         return datetime.min.replace(tzinfo=timezone.utc)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return parsed
 
 
 def _activity_datetime(value: Any) -> datetime | None:
-    """Parse an activity timestamp, accepting legacy naive/date-only values."""
+    """Parse an activity timestamp, accepting legacy naive/date-only values.
+
+    ``pkg/state/launch.py`` writes naive **local** timestamps (``last_played``,
+    ``history[].started``), matching the app-wide ``parse_timestamp`` contract.
+    Labelling them UTC made every session in a UTC+ zone look like it happened
+    in the future relative to the UTC window end, so daily/weekly/monthly stats
+    silently dropped all recent activity (PP-200).  A bare ``YYYY-MM-DD`` has no
+    timezone of its own and stays UTC midnight.
+    """
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str) and value.strip():
         raw = value.strip()
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
+        if len(raw) == 10:
+            try:
+                return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        parsed = parse_timestamp(raw)
+        if parsed is None:
             return None
     else:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
     return parsed.astimezone(timezone.utc)
 
 
@@ -746,7 +768,24 @@ def _stats_window(period: Any, now: Any = None) -> tuple[str, datetime | None, d
         start = datetime.combine(week_start, datetime.min.time(), tzinfo=timezone.utc)
     else:  # monthly
         start = datetime(calendar_date.year, calendar_date.month, 1, tzinfo=timezone.utc)
+    if end <= start:
+        # An instant that lands exactly on a period boundary (a share created at
+        # UTC midnight) collapses the half-open window to zero width, which the
+        # payload validator rejects as an invalid window (PP-199).  Report the
+        # calendar period's exclusive end instead.
+        end = _period_exclusive_end(normalised, start)
     return normalised, start, end
+
+
+def _period_exclusive_end(period: str, start: datetime) -> datetime:
+    """Exclusive end of the calendar period that begins at ``start``."""
+    if period == "daily":
+        return start + timedelta(days=1)
+    if period == "weekly":
+        return start + timedelta(days=7)
+    if start.month == 12:
+        return start.replace(year=start.year + 1, month=1)
+    return start.replace(month=start.month + 1)
 
 
 def _in_stats_window(value: Any, start: datetime | None, end: datetime) -> bool:
@@ -843,6 +882,7 @@ def _windowed_stats(games: list[Any], history: list[Any], start: datetime, end: 
 
     history_game_ids: set[str] = set()
     history_completion_ids: set[str] = set()
+    history_ra_game_ids: set[str] = set()
     completions = len(completion_game_ids)
     for entry in history:
         if not isinstance(entry, dict):
@@ -874,6 +914,8 @@ def _windowed_stats(games: list[Any], history: list[Any], start: datetime, end: 
         for field in ("ra_count_delta", "ra_delta", "achievements_delta", "ra_achievements_delta"):
             if field in entry:
                 ra_count += _stat_number(entry.get(field))
+                if game_id:
+                    history_ra_game_ids.add(game_id)
                 break
 
     for game_id, game in game_rows.items():
@@ -881,7 +923,10 @@ def _windowed_stats(games: list[Any], history: list[Any], start: datetime, end: 
             # No session row exists for this game in the period, so this is a
             # bounded-window fallback rather than an addition to session time.
             playtime += _stat_number(game.get("playtime_seconds", 0))
-        if game_id in ra_game_ids:
+        if game_id in ra_game_ids and game_id not in history_ra_game_ids:
+            # Session rows already contributed their windowed ``ra_count_delta``;
+            # adding the game row's *lifetime* counter on top both double-counted
+            # the period and leaked all-time totals into a finite window (PP-200).
             ra_count += _stat_number(game.get("ra_count", game.get("achievements", game.get("ra_achievements", 0))))
 
     return {
@@ -1309,9 +1354,26 @@ def acknowledge_outbox(state: dict[str, Any], record_ids: Iterable[str]) -> int:
     return before - len(bucket["outbox"])
 
 
-def _household_record_can_publish(state: dict[str, Any], record: dict[str, Any]) -> bool:
-    """Apply the existing per-device stats opt-in at the transport boundary."""
-    return record.get("kind") != "share" or stats_sharing_enabled(state)
+def _household_record_can_publish(state: dict[str, Any], record: dict[str, Any],
+                                  remote_ids: set[str] | None = None) -> bool:
+    """Apply the existing per-device stats opt-in at the transport boundary.
+
+    A ``share`` tombstone is a revocation, not a payload: blocking it meant an
+    opted-out member could never remove the stats they had already published
+    from their household (PP-202).  It only travels when every ancestor is
+    already on the peer, so an unpublished share payload can never be dragged
+    along with it.
+    """
+    if record.get("kind") != "share":
+        return True
+    if stats_sharing_enabled(state):
+        return True
+    if record.get("tombstone"):
+        parents = [str(parent) for parent in record.get("parents") or []]
+        return bool(parents) and remote_ids is not None and all(
+            parent in remote_ids for parent in parents
+        )
+    return False
 
 
 def publish_household_outbox(state: dict[str, Any], folder: str | os.PathLike[str]) -> dict[str, Any]:
@@ -1323,18 +1385,24 @@ def publish_household_outbox(state: dict[str, Any], folder: str | os.PathLike[st
     """
     bucket, records = _state_bucket(state)
     pending = [validate_record(item) for item in bucket.get("outbox", [])]
-    publishable = [item for item in pending if _household_record_can_publish(state, item)]
-    skipped = len(pending) - len(publishable)
     history = dict(records)
-    needed: set[str] = set()
-    for item in publishable:
-        needed.add(item["event_id"])
-        needed.update(_ancestors(item["event_id"], history))
-    candidates = [history[ident] for ident in needed]
-    published_ids = sorted(item["event_id"] for item in publishable)
 
     with _household_transport_lock(folder, create=True) as target:
         remote = _read_household_records_at_root(target)
+        # The share gate needs the remote set: a revocation may only travel when
+        # the records it retracts are already on the peer.
+        remote_ids = {str(item.get("event_id") or "") for item in remote}
+        publishable = [
+            item for item in pending
+            if _household_record_can_publish(state, item, remote_ids)
+        ]
+        skipped = len(pending) - len(publishable)
+        needed: set[str] = set()
+        for item in publishable:
+            needed.add(item["event_id"])
+            needed.update(_ancestors(item["event_id"], history))
+        candidates = [history[ident] for ident in needed]
+        published_ids = sorted(item["event_id"] for item in publishable)
         # Validate the local closure against the remote set before making any
         # writes.  Each record file is immutable, so existing remote records
         # are naturally preserved when another device has already published.
@@ -1782,9 +1850,11 @@ def challenge_progress(challenge: Any, results: Any = None, *, member_id: str | 
     challenge_payload, challenge_record_value = _payload(challenge, "challenge")
     challenge_id = challenge_payload["challenge_id"] if challenge_payload else ""
     target = int(challenge_payload.get("target", 0)) if challenge_payload else 0
+    title = str(challenge_payload.get("title") or "") if challenge_payload else ""
     if challenge_record_value and "tombstone" in challenge_record_value:
         return {
             "challenge_id": challenge_id or challenge_record_value["sync_key"].split(":", 1)[1],
+            "title": title,
             "status": "deleted",
             "deleted": True,
             "current": 0,
@@ -1844,6 +1914,9 @@ def challenge_progress(challenge: Any, results: Any = None, *, member_id: str | 
     ratio = min(1.0, current / target) if target else 0.0
     return {
         "challenge_id": challenge_id,
+        # FE-114: the UI renders one card per challenge and had nothing to put in
+        # the heading but the 32-character sync id.
+        "title": title,
         "member_id": member_id,
         "current": current,
         "target": target,

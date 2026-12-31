@@ -60,7 +60,12 @@ function ensurePalette() {
   paletteResults = paletteDialog.querySelector('#commandPaletteResults');
   paletteDialog.querySelector('[data-palette-close]').onclick = closePalette;
   paletteDialog.addEventListener('cancel', event => { event.preventDefault(); closePalette(); });
-  paletteInput.addEventListener('input', renderResults);
+  // FE-104: typing reset nothing, so a query typed after arrowing down to row
+  // 5 opened on row 5 of the new result set instead of the first match.
+  paletteInput.addEventListener('input', () => {
+    selectedIndex = 0;
+    renderResults();
+  });
   paletteInput.addEventListener('keydown', handleKeydown);
   return paletteDialog;
 }
@@ -111,6 +116,23 @@ function filteredResults(query) {
   );
 }
 
+// FE-104: painting the rows is separate from fetching them. The arrow-key path
+// used to call renderResults(), which re-ran the (possibly Worker-backed) search
+// for the query that had already been resolved and then scrolled the *old* DOM,
+// because the new rows had not been inserted yet.
+function paintResults() {
+  if (!paletteResults) return;
+  selectedIndex = Math.max(0, Math.min(selectedIndex, resultRows.length - 1));
+  paletteResults.innerHTML = resultRows.length ? resultRows.map((row, index) => `<button type="button" class="detail-card palette-row${index === selectedIndex ? ' active' : ''}" role="option" aria-selected="${index === selectedIndex}" data-palette-index="${index}">${escapeHtml(row.type === 'action' || row.type === 'plugin-command' ? `> ${row.label}` : row.label)}</button>`).join('') : `<p class="description">${escapeHtml(t('common.no_results'))}</p>`;
+  paletteResults.querySelectorAll('[data-palette-index]').forEach(button => {
+    button.onclick = () => choose(Number(button.dataset.paletteIndex));
+  });
+}
+
+function scrollActiveRow() {
+  paletteResults?.querySelector(`[data-palette-index="${selectedIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+
 async function renderResults() {
   if (!paletteResults) return;
   const request = ++resultsRequest;
@@ -124,11 +146,7 @@ async function renderResults() {
   // everything after it may only touch shared state.
   if (request !== resultsRequest || !paletteResults) return;
   resultRows = rankRecent(resolved);
-  selectedIndex = Math.max(0, Math.min(selectedIndex, resultRows.length - 1));
-  paletteResults.innerHTML = resultRows.length ? resultRows.map((row, index) => `<button type="button" class="detail-card palette-row${index === selectedIndex ? ' active' : ''}" role="option" aria-selected="${index === selectedIndex}" data-palette-index="${index}">${escapeHtml(row.type === 'action' || row.type === 'plugin-command' ? `> ${row.label}` : row.label)}</button>`).join('') : `<p class="description">${escapeHtml(t('common.no_results'))}</p>`;
-  paletteResults.querySelectorAll('[data-palette-index]').forEach(button => {
-    button.onclick = () => choose(Number(button.dataset.paletteIndex));
-  });
+  paintResults();
 }
 
 function handleKeydown(event) {
@@ -136,8 +154,8 @@ function handleKeydown(event) {
     event.preventDefault();
     const delta = event.key === 'ArrowDown' ? 1 : -1;
     selectedIndex = resultRows.length ? (selectedIndex + delta + resultRows.length) % resultRows.length : 0;
-    renderResults();
-    paletteResults?.querySelector(`[data-palette-index="${selectedIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+    paintResults();
+    scrollActiveRow();
   } else if (event.key === 'Enter') {
     event.preventDefault();
     choose(selectedIndex);
@@ -201,11 +219,22 @@ export function initPalette() {
     }
   });
   document.addEventListener('localechange', () => {
-    if (paletteDialog) {
-      paletteDialog.remove();
-      paletteDialog = null;
-      if (document.activeElement?.id === 'commandPaletteInput') openPalette();
-    }
+    if (!paletteDialog) return;
+    // FE-104: the focus test ran *after* the dialog was removed, so
+    // document.activeElement was already <body> and the open palette was simply
+    // discarded. Decide first, then rebuild, and keep the original focus target.
+    const wasOpen = paletteDialog.open;
+    const hadFocus = paletteDialog.contains(document.activeElement);
+    const restoreTo = previousFocus;
+    paletteDialog.remove();
+    paletteDialog = null;
+    paletteInput = null;
+    paletteResults = null;
+    resultRows = [];
+    resultsRequest += 1;
+    if (!wasOpen && !hadFocus) return;
+    openPalette();
+    previousFocus = restoreTo;
   });
 }
 

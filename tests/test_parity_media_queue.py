@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pkg" / "parity"))
 
 
+from pkg.parity import parity_media
 from pkg.parity.parity_media import (
     MEDIA_QUEUE_BACKOFF,
     enqueue_media_job,
@@ -325,6 +326,99 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(snapshot["counts"], {
             "total": 1, "queued": 1, "failed": 0, "completed": 0,
         })
+
+
+class MediaSlugTests(unittest.TestCase):
+    """PP-195: media directories are identity-unique and length-capped."""
+
+    def test_same_title_on_two_platforms_gets_distinct_directories(self):
+        snes = parity_media._media_slug({"game_id": "snes-aladdin", "name": "Aladdin"})
+        genesis = parity_media._media_slug({"game_id": "genesis-aladdin", "name": "Aladdin"})
+        self.assertNotEqual(snes, genesis)
+        self.assertEqual(snes, "Aladdin-9baa1b9706f0")
+
+    def test_slug_is_deterministic_and_bounded(self):
+        long_name = parity_media._media_slug({"game_id": "x", "name": "A" * 400})
+        self.assertLessEqual(len(long_name), 60 + 13)
+        self.assertEqual(long_name, parity_media._media_slug({"game_id": "x", "name": "A" * 400}))
+        self.assertTrue(parity_media._media_slug({"game_id": "abc"}).startswith("abc-"))
+
+    def test_url_suffix_ignores_query_and_fragment(self):
+        self.assertEqual(parity_media._url_suffix("https://x/y/cover.png?a=1"), ".png")
+        self.assertEqual(parity_media._url_suffix("https://x/y/cover.png#frag"), ".png")
+        self.assertEqual(parity_media._url_suffix("https://x/y/noext?a=1#f"), ".jpg")
+
+
+class MediaDownloadLimitWorkerTests(unittest.TestCase):
+    """PP-195: a per-run cap that the daemon restarts every idle window is no cap."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.queue = Path(self.tempdir.name) / "media-queue.json"
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _queue_five(self):
+        for index in range(5):
+            enqueue_media_job(self.queue, {"game_id": f"g{index}", "kind": "cover"})
+
+    def test_worker_parks_on_the_pause_event_instead_of_draining_the_queue(self):
+        import threading
+
+        self._queue_five()
+        state = _state([_game(f"g{index}", cover="") for index in range(5)],
+                       media_download_limit=2)
+        downloads = []
+
+        def downloader(game, kind, item, current, data_dir):
+            downloads.append(game["game_id"])
+            return f"/media/{game['game_id']}.jpg"
+
+        cancel = threading.Event()
+        pause = threading.Event()
+        passes = []
+
+        def fake_sleep(seconds):
+            passes.append(seconds)
+            # One idle window is enough: the worker must not start a new pass.
+            cancel.set()
+
+        result = media_queue_worker(
+            cancel_event=cancel,
+            queue_path=self.queue,
+            pause_event=pause,
+            state=state,
+            download=downloader,
+            sleep=fake_sleep,
+            idle_seconds=5.0,
+        )
+        self.assertEqual(sorted(downloads), ["g0", "g1"])
+        self.assertTrue(pause.is_set(), "a limit hit must park the worker")
+        self.assertEqual(len(passes), 1)
+        self.assertTrue(result.get("cancelled"))
+
+    def test_worker_stops_when_it_has_no_pause_channel(self):
+        self._queue_five()
+        state = _state([_game(f"g{index}", cover="") for index in range(5)],
+                       media_download_limit=1)
+        downloads = []
+
+        def downloader(game, kind, item, current, data_dir):
+            downloads.append(game["game_id"])
+            return f"/media/{game['game_id']}.jpg"
+
+        result = media_queue_worker(
+            cancel_event=None,
+            queue_path=self.queue,
+            pause_event=None,
+            state=state,
+            download=downloader,
+            sleep=lambda seconds: None,
+            idle_seconds=0.0,
+        )
+        self.assertEqual(downloads, ["g0"])
+        self.assertTrue(result.get("limit_reached"))
 
 
 if __name__ == "__main__":

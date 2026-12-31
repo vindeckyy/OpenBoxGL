@@ -680,6 +680,7 @@
     "fix_confirm": "Apply fix",
     "fix_done": "Fixed {count}",
     "undone": "Fix undone.",
+    "undo_unavailable": "This fix has no undo step.",
     "manual_fix": "This dimension has no automatic fix. Follow the guidance to fix it by hand.",
     "need_folder": "Pick the folder the files moved to first.",
     "preview_merges": "{count} duplicate groups will be merged; absorbed entries move to the Trash.",
@@ -747,7 +748,8 @@
   },
   "sessions": {
     "title": "Running Games",
-    "close": "Close Running Games dialog"
+    "close": "Close Running Games dialog",
+    "save_management_disabled": "Save management is disabled in Settings."
   },
   "history": {
     "title": "Play Session History",
@@ -763,6 +765,7 @@
     "unavailable": "Household records unavailable.",
     "sync_available": "Shared-folder exchange is available. Publishing and pulling are always manual.",
     "sync_configure": "Configure the existing cloud sync folder in Settings to exchange records.",
+    "sync_failed": "Sync failed: {message}",
     "shared_folder": "Shared folder",
     "publish_pending": "Publish pending records",
     "pull_shared": "Pull shared records",
@@ -1829,6 +1832,12 @@
       "retry_queued": "Retry queued",
       "resume_queued": "Resume queued"
     },
+    "job": {
+      "missing": "The job's status could not be confirmed.",
+      "cancelled": "The job was cancelled.",
+      "interrupted": "The job was interrupted.",
+      "failed": "The job did not finish."
+    },
     "clips": {
       "reel_queued": "Reel queued in Activity",
       "id_required": "A clip id is required.",
@@ -2100,7 +2109,7 @@
     "col_key": "Key",
     "col_action": "Action",
     "shortcut_search": "Search",
-    "shortcut_play": "Play selected game",
+    "shortcut_play": "Open details for the selected game",
     "shortcut_navigate": "Move between games",
     "shortcut_help": "Open help",
     "start_launchbox": "Import from LaunchBox",

@@ -303,6 +303,16 @@ pub fn reel_path(output_root: &Path, subject: &str, ext: &str) -> PathBuf {
         .join(format!("{}{}", slug(subject), suffix))
 }
 
+/// True when the input is a `.gif` file. The demuxer is chosen by the file
+/// extension even when the entry's `kind` says `cover`/`moment`/`image`.
+fn is_gif_entry(entry: &Map<String, Value>) -> bool {
+    entry
+        .get("path")
+        .and_then(Value::as_str)
+        .map(|p| p.to_lowercase().ends_with(".gif"))
+        .unwrap_or(false)
+}
+
 fn is_image_entry(entry: &Map<String, Value>) -> bool {
     let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
     if matches!(kind, "cover" | "moment" | "image") {
@@ -468,7 +478,23 @@ fn build_ffmpeg_args(manifest: &Value, output: &Path) -> Option<Vec<String>> {
     let mut labels = Vec::new();
     for (idx, entry) in valid.iter().enumerate() {
         let p = entry["path"].as_str().unwrap_or("");
-        if is_image_entry(entry) {
+        if is_image_entry(entry) && is_gif_entry(entry) {
+            // ffmpeg's gif demuxer has no `-loop` option ("Option loop not
+            // found", exit 8); its image2 option is `-ignore_loop 0`.
+            let dur = entry
+                .get("duration")
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .unwrap_or(DEFAULT_IMAGE_SECONDS);
+            args.extend([
+                "-ignore_loop".into(),
+                "0".into(),
+                "-t".into(),
+                dur.to_string(),
+                "-i".into(),
+                p.to_owned(),
+            ]);
+        } else if is_image_entry(entry) {
             let dur = entry
                 .get("duration")
                 .and_then(Value::as_f64)
@@ -696,5 +722,34 @@ mod tests {
             !html.contains(&dir.path().to_string_lossy().to_string()),
             "{html}"
         );
+    }
+    /// PP-225: ffmpeg's gif demuxer rejects `-loop` (exit 8, "Option loop not
+    /// found"), so a reel with one animated gif fell back to HTML entirely.
+    #[test]
+    fn gif_inputs_use_ignore_loop_instead_of_loop() {
+        let manifest = json!({
+            "inputs": [
+                {"path": "/x/anim.gif", "kind": "image"},
+                {"path": "/x/cover.png", "kind": "cover"},
+                {"path": "/x/clip.mp4", "kind": "clip"},
+            ],
+        });
+        let args = build_ffmpeg_args(&manifest, Path::new("/x/reel.mp4")).expect("args");
+        let joined = args.join(" ");
+        assert!(joined.contains("-ignore_loop 0 -t"), "{joined}");
+        // The gif input is the *first* `-i`; the png keeps `-loop 1`.
+        assert_eq!(
+            args.iter().filter(|a| a.as_str() == "-ignore_loop").count(),
+            1,
+            "{joined}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| a.as_str() == "-loop").count(),
+            1,
+            "{joined}"
+        );
+        let gif_idx = args.iter().position(|a| a == "/x/anim.gif").expect("-i");
+        // `-ignore_loop 0 -t 3 -i <path>`: five slots back from the input.
+        assert_eq!(args[gif_idx - 5], "-ignore_loop", "{joined}");
     }
 }

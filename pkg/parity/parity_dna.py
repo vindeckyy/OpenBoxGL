@@ -693,12 +693,17 @@ def note_game_upserted(index: dict[str, Any], game: dict[str, Any], locale: str 
             df[term] = df.get(term, 0) + 1
     old_len = float((old.get("l") or 0.0))
     new_len = sum(new_vector.values())
-    total = float(index.get("avg_len") or 0.0) * max(1, int(index.get("doc_count") or 0))
+    # Clamp at zero: an index without ``avg_len`` (empty_index(), an older
+    # format snapshot) reconstructs ``total`` as 0.0, so subtracting the old
+    # document length drove the running average negative and poisoned every
+    # BM25 length normalisation.
+    total = max(0.0, float(index.get("avg_len") or 0.0) * max(1, int(index.get("doc_count") or 0)))
     games_map = index.setdefault("games", {})
     if doc_id not in games_map:
         total += new_len
     else:
         total += new_len - old_len
+    total = max(0.0, total)
     games_map[doc_id] = {"v": new_vector, "h": corpus_hash(game), "l": new_len}
     index["doc_count"] = len(games_map)
     index["avg_len"] = total / max(1, len(games_map))
@@ -734,8 +739,13 @@ _BM25_B = 0.75
 
 def _avg_doc_len(index: dict[str, Any]) -> float:
     cached = index.get("avg_len")
-    if cached:
-        return float(cached)
+    # ``if cached`` is truthy for a negative number too, so a corrupted (or
+    # legacy) snapshot returned a negative average length verbatim and BM25's
+    # ``denom`` could collapse to zero. Only a positive, finite cache counts.
+    if isinstance(cached, (int, float)) and not isinstance(cached, bool):
+        value = float(cached)
+        if math.isfinite(value) and value > 0:
+            return value
     games = index.get("games") or {}
     if not games:
         return 1.0

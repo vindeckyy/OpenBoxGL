@@ -4,13 +4,18 @@ import { t } from './i18n.js';
 import { AppState, api } from './state.js';
 
 let dialog;
+// FE-120: switching year re-issues the request; a slow earlier response could
+// paint the previous year's numbers under the new selection.
+let loadSeq = 0;
 
 const YEAR_CHOICES = 10;
 
 function openWrapped(year = new Date().getFullYear()) {
   if (!dialog) initDom();
   syncYearSelect(year);
-  dialog.showModal();
+  // FE-120: showModal() on an already-open dialog throws InvalidStateError, and
+  // the palette/tools entry can re-open this while it is up.
+  if (!dialog.open) dialog.showModal();
   loadWrapped(year);
 }
 
@@ -39,11 +44,14 @@ function initDom() {
 
 async function loadWrapped(year) {
   const body = $('wrappedBody');
+  const request = ++loadSeq;
   body.innerHTML = `<p data-i18n="common.loading">${t('common.loading')}</p>`;
   try {
     const data = await api(`/api/v2/insights/wrapped?year=${year}`);
+    if (request !== loadSeq) return;
     render(data);
   } catch (e) {
+    if (request !== loadSeq) return;
     body.innerHTML = `<p class="description">${escapeHtml(e.message)}</p>`;
   }
 }

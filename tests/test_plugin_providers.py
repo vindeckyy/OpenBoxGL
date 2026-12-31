@@ -362,6 +362,81 @@ def test_download_plugin_media_uses_download_file():
         assert seen["timeout"] == 7
 
 
+def test_multiple_screenshot_urls_all_reach_the_queue():
+    """PP-182: the (game_id, source, kind) key replaced each screenshot with the last."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        set_plugin_permissions(root, "vendor.meta", ["network"])
+        queue = Path(directory) / "media-queue.json"
+        response = {
+            "media": {
+                "screenshots": [
+                    "https://img.example/1.png",
+                    "https://img.example/2.png",
+                    "https://img.example/3.png",
+                ],
+                "cover": ["https://img.example/best.jpg", "https://img.example/alt.jpg"],
+            },
+        }
+        game = {"game_id": "g1", "name": "Game"}
+        with mock.patch.object(providers, "run_plugin_hook", _hook(response)):
+            queued = providers.plugin_metadata_apply(
+                "vendor.meta", game, "m1", plugins_dir=root, queue_path=queue
+            )
+        items = load_media_queue(queue)
+        by_kind = {}
+        for item in items:
+            by_kind.setdefault(item["kind"], []).append(item["url"])
+        assert by_kind["screenshots"] == [
+            "https://img.example/1.png",
+            "https://img.example/2.png",
+            "https://img.example/3.png",
+        ]
+        # A single-value kind keeps the primary URL, not the last fallback.
+        assert by_kind["cover"] == ["https://img.example/best.jpg"]
+        assert len({item["id"] for item in items}) == len(items)
+        assert isinstance(queued, dict) and queued["game_id"] == "g1"
+
+
+def test_images_keep_a_real_extension():
+    """PP-182: every image kind used to be saved as `.bin`."""
+    assert providers._media_extension("cover", "https://img.example/art.png") == ".png"
+    assert providers._media_extension("cover", "https://img.example/art.PNG?v=2") == ".png"
+    assert providers._media_extension("cover", "https://img.example/art.svg") == ".jpg"
+    assert providers._media_extension("music", "https://img.example/song") == ".mp3"
+
+
+def test_queued_media_uses_the_canonical_plugin_id():
+    """PP-182: the queue source must be the manifest id, not the caller's argument."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        set_plugin_permissions(root, "vendor.meta", ["network"])
+        queue = Path(directory) / "media-queue.json"
+        response = {"media": {"cover": ["https://img.example/cover.jpg"]}}
+        game = {"game_id": "g1", "name": "Game"}
+        seen = {}
+
+        def hook(directory_, plugin_id, hook_name, payload, *, timeout=None):
+            seen["id"] = plugin_id
+            return response, ""
+
+        trimmed = mock.patch.object(providers, "default_plugins_dir", return_value=root)
+        with mock.patch.object(providers, "run_plugin_hook", hook), trimmed, \
+             mock.patch.object(
+                 providers,
+                 "plugin_manifest",
+                 lambda plugins_dir, plugin_id: {
+                     "id": "vendor.meta",
+                     "capabilities": {"metadata": {"id": "vendor.meta"}},
+                     "permissions": ["network"],
+                 },
+             ):
+            providers.plugin_metadata_apply(" padded-id ", game, "m1", plugins_dir=root, queue_path=queue)
+        items = load_media_queue(queue)
+        assert seen["id"] == "vendor.meta"
+        assert [item["source"] for item in items] == ["plugin:vendor.meta"]
+
+
 if __name__ == "__main__":
     for name, value in sorted(globals().items()):
         if name.startswith("test_") and callable(value):

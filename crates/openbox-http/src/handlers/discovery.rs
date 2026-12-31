@@ -441,13 +441,29 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             };
-            let mut outcome = parse_dna_query(query, &games, &index, &locale, limit);
+            // `filters` narrow the *ranked* set, so the DNA pipeline must not
+            // truncate to `limit` first: the top `limit` global matches can all
+            // fail the filter while qualifying games sit just below the cut,
+            // which returned an empty list.
+            let filters = payload.get("filters");
+            let has_filters = filters
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+            let ranked_limit = if has_filters {
+                games.len().max(1)
+            } else {
+                limit
+            };
+            let mut outcome = parse_dna_query(query, &games, &index, &locale, ranked_limit);
             if let Some(m) = outcome.as_object_mut() {
                 let raw_results = m
                     .remove("results")
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default();
-                let filtered = apply_filters(raw_results, &games, payload.get("filters"));
+                let mut filtered = apply_filters(raw_results, &games, filters);
+                if has_filters {
+                    filtered.truncate(limit);
+                }
                 m.insert("results".into(), Value::Array(filtered));
                 m.insert("degraded".into(), Value::Bool(degraded));
             }

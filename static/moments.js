@@ -276,6 +276,12 @@ async function captureMoment(gameOrOptions, options = {}) {
     if (!settings.silent) notify(item.screenshot ? t('moments.captured') : t('moments.saved_note'));
     return item;
   } catch (error) {
+    // FE-109: captureMomentInteractive() asks for `silent` so the success toast
+    // is not doubled, and that flag used to swallow the failure as well -- a
+    // Moment the server rejected (locked save state, capture job error) looked
+    // exactly like a cancelled prompt. `rethrow` keeps the choice with the
+    // caller that owns the messaging.
+    if (settings.rethrow) throw error;
     if (!settings.silent) notify(error.message || t('moments.capture_failed'));
     return null;
   }
@@ -290,14 +296,29 @@ async function captureMomentInteractive(gameOrOptions, options = {}) {
   }
   const note = await promptMomentNote(settings.note || '');
   if (note === null) return null;
-  return captureMoment(game, { ...settings, note, silent: true }).then(item => {
+  const { silent, rethrow, ...rest } = settings;
+  return captureMoment(game, { ...rest, note, silent: true, rethrow: true }).then(item => {
     if (item) notify(item.screenshot ? t('moments.captured') : t('moments.saved_note'));
     return item;
+  }).catch(error => {
+    notify(error?.message || t('moments.capture_failed'));
+    return null;
   });
 }
 
 function canResumeItem(item, status) {
-  return Boolean(item?.resume_state?.immutable && item.resume_state.sha256 && item.resume_state.file && status?.enabled && status?.capable && !status?.stale);
+  // A Moment's snapshot is immutable and independent of the rolling
+  // `state.json` checkpoint, so `status.stale` (which describes the rolling
+  // state) must not hide the Resume button. What the server does enforce:
+  // quick resume enabled + capable, no RA hardcore restriction (a 409
+  // RESUME_HARDCORE_RESTRICTED), and a matching adapter when both sides
+  // report one.
+  const link = item?.resume_state;
+  if (!link?.immutable || !link.sha256 || !link.file) return false;
+  if (!status?.enabled || !status?.capable) return false;
+  if (status?.hardcore_restricted) return false;
+  if (link.adapter_id && status?.adapter_id && link.adapter_id !== status.adapter_id) return false;
+  return true;
 }
 
 function renderGalleryState(titleKey, hintKey = '') {
@@ -438,26 +459,46 @@ async function mountMomentsPanel(gameOrId, host) {
   }));
 }
 
+// FE-109: one probe at a time. Switching games quickly left two probes in
+// flight, and whichever resolved last wrote its button into the host -- so the
+// Resume affordance could belong to the game the user had already left.
+let resumeAffordanceSeq = 0;
+
 async function mountResumeAffordance(gameOrId, host) {
   const game = resolveGame(gameOrId);
   if (!game || !host) return;
+  const request = ++resumeAffordanceSeq;
   host.innerHTML = '';
   // Games without a server-issued stable id (synthetic client-side entries)
   // cannot resolve server-side; the status probe would always 400.
   if (!game.game_id && !game.stable_game_id) return;
   try {
     const status = await api(`/api/v2/resume/status?game_id=${encodeURIComponent(stableGameId(game))}`);
+    if (request !== resumeAffordanceSeq || !host.isConnected) return;
     if (!status.enabled || !status.capable || !status.available || status.stale) return;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'icon-button resume-action';
     button.textContent = t('moments.resume_latest');
     button.title = t('moments.resume_latest');
+    const captureId = String(status.state?.capture_id || '');
     button.onclick = async () => {
       try {
-        await api('/api/v2/resume', { method: 'POST', body: JSON.stringify({ game_id: stableGameId(game) }) });
+        // FE-109: the owning surface (library.js) sends `expected_capture_id` so
+        // the launch is refused when the stored checkpoint changed between the
+        // probe and the click. Sending only the game id resumed a capture the
+        // user never saw advertised.
+        const body = { game_id: stableGameId(game) };
+        if (captureId) body.expected_capture_id = captureId;
+        await api('/api/v2/resume', { method: 'POST', body: JSON.stringify(body) });
         notify(t('moments.resume_started'));
-      } catch (error) { notify(error.message || t('moments.resume_unavailable')); }
+      } catch (error) {
+        if (error?.code === 'RESUME_CAPTURE_CHANGED' || error?.code === 'CONFLICT') {
+          notify(t('continue.checkpoint_changed'));
+        } else {
+          notify(error.message || t('moments.resume_unavailable'));
+        }
+      }
     };
     host.appendChild(button);
   } catch { /* unsupported adapters have no affordance */ }

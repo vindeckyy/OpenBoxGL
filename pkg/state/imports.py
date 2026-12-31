@@ -10,7 +10,9 @@ import logging
 import multiprocessing
 import queue
 import shutil
+import subprocess
 import threading
+import time
 from pathlib import Path
 
 from cloud_sync import apply_synced_stats, sync_statistics
@@ -136,7 +138,26 @@ def _merge_source_fields(target, source):
         target["alternate_names"] = alternate_names[:20]
 
 
+# Every key `_merge_imported_game` can write. Compared before/after so callers
+# can tell an idempotent re-match (the normal case on every auto-import tick)
+# from a merge that actually changed the stored game.
+_MERGE_TRACKED_KEYS = (
+    "applications", "source_identities", "heroic_source",
+    "steam_app_id", "heroic_app_id", "lutris_id", "gameyfin_id", "gameyfin_provider",
+    "faugus_id", "gog_id", "ea_id", "ubisoft_id", "install_dir",
+    "owned", "store_catalog", "store_installed", "alternate_names",
+    "cover", "background", "clear_logo", "fanart", "banner", "icon",
+    "path", "launch", "platform",
+)
+
+
+def _merge_tracked_snapshot(game):
+    return {key: copy.deepcopy(game[key]) for key in _MERGE_TRACKED_KEYS if key in game}
+
+
 def _merge_imported_game(target, source, *, add_launcher):
+    """Merge *source* into *target*; True when the merged game changed."""
+    before = _merge_tracked_snapshot(target)
     if add_launcher:
         _append_unique_application(target, _application_for_game(source))
     _merge_source_fields(target, source)
@@ -148,6 +169,7 @@ def _merge_imported_game(target, source, *, add_launcher):
             if source.get(field):
                 target[field] = source[field]
         target["store_installed"] = True
+    return before != _merge_tracked_snapshot(target)
 
 
 def _index_existing_games(games):
@@ -274,11 +296,14 @@ def merge_imported_games(imported, identity_fn):
             game = copy.deepcopy(game)
             source_keys = source_identities(game)
             target = next((exact[key] for key in source_keys if key in exact), None)
-            tracked_identities.add(identity_fn(game))
             if target is not None or identity_fn(game) in legacy_existing:
                 if target is not None:
-                    _merge_imported_game(target, game, add_launcher=False)
-                    track(target)
+                    if _merge_imported_game(target, game, add_launcher=False):
+                        # Queue media only for a merge that changed something.
+                        # Tracking every matched game re-enqueued the whole
+                        # storefront library into media-queue.json on every
+                        # auto-import tick (PC-105).
+                        track(target)
                     for key in source_identities(target):
                         exact.setdefault(key, target)
                 continue
@@ -289,8 +314,8 @@ def merge_imported_games(imported, identity_fn):
                 and source_family(cross[title_identity]) != source_family(game)
             ):
                 target = cross[title_identity]
-                _merge_imported_game(target, game, add_launcher=True)
-                track(target)
+                if _merge_imported_game(target, game, add_launcher=True):
+                    track(target)
                 for key in source_identities(target):
                     exact.setdefault(key, target)
                 continue
@@ -300,6 +325,10 @@ def merge_imported_games(imported, identity_fn):
             normalize_video_fields(game)
             new_games.append(game)
             legacy_existing.add(identity_fn(game))
+            # A brand-new game needs provider media; an unchanged re-match does
+            # not, or every auto-import tick re-enqueued the whole storefront
+            # library (PC-105).
+            track(game)
             for key in source_identities(game):
                 exact.setdefault(key, game)
             if title_identity:
@@ -372,14 +401,25 @@ _MEDIA_WORKER = {
     "completed": 0,
     "failed": 0,
 }
+# The media worker handle is shared between the routes that start, pause,
+# resume, and cancel it, so every read/write goes through one lock: two
+# concurrent starts used to spawn two workers consuming the same queue, and a
+# resume could clear the events of the worker it was racing.
+_MEDIA_QUEUE_LOCK = threading.Lock()
+
+
+def _media_worker_snapshot():
+    with _MEDIA_QUEUE_LOCK:
+        return dict(_MEDIA_WORKER)
 
 
 def _media_worker_progress(event):
     if isinstance(event, dict):
-        if event.get("status") == "completed":
-            _MEDIA_WORKER["completed"] += 1
-        elif event.get("status") == "failed":
-            _MEDIA_WORKER["failed"] += 1
+        with _MEDIA_QUEUE_LOCK:
+            if event.get("status") == "completed":
+                _MEDIA_WORKER["completed"] += 1
+            elif event.get("status") == "failed":
+                _MEDIA_WORKER["failed"] += 1
     try:
         from pkg.state.sse import broadcast_event
 
@@ -390,78 +430,124 @@ def _media_worker_progress(event):
 
 def start_media_queue_worker(cancel_event=None):
     """Start the durable media queue worker after the auto-import worker."""
-    thread = _MEDIA_WORKER.get("thread")
-    if thread is not None and thread.is_alive():
+    with _MEDIA_QUEUE_LOCK:
+        thread = _MEDIA_WORKER.get("thread")
+        if thread is not None and thread.is_alive():
+            return thread
+        cancel = cancel_event or threading.Event()
+        if cancel.is_set():
+            # Resuming after a cancel used to hand the new worker the cancelled
+            # event, so it exited before its first tick.
+            cancel = threading.Event()
+        pause = threading.Event()
+        _MEDIA_WORKER.update({"cancel": cancel, "pause": pause, "completed": 0, "failed": 0})
+        thread = threading.Thread(
+            target=media_queue_worker,
+            kwargs={
+                "cancel_event": cancel,
+                "pause_event": pause,
+                "progress": _media_worker_progress,
+                "queue_path": DATA.parent / "media-queue.json",
+            },
+            name="media-queue",
+            daemon=True,
+        )
+        _MEDIA_WORKER["thread"] = thread
+        # Start under the lock: `is_alive()` is False until start() runs, so a
+        # second caller would otherwise see no worker and create a duplicate.
+        thread.start()
         return thread
-    cancel = cancel_event or threading.Event()
-    pause = threading.Event()
-    _MEDIA_WORKER.update({"cancel": cancel, "pause": pause, "completed": 0, "failed": 0})
-    thread = threading.Thread(
-        target=media_queue_worker,
-        kwargs={
-            "cancel_event": cancel,
-            "pause_event": pause,
-            "progress": _media_worker_progress,
-            "queue_path": DATA.parent / "media-queue.json",
-        },
-        name="media-queue",
-        daemon=True,
-    )
-    _MEDIA_WORKER["thread"] = thread
-    thread.start()
-    return thread
 
 
 def media_queue_worker_state():
     """Runtime status for the media queue routes (no thread joins)."""
-    thread = _MEDIA_WORKER.get("thread")
-    pause = _MEDIA_WORKER.get("pause")
-    cancel = _MEDIA_WORKER.get("cancel")
-    if cancel is not None and cancel.is_set():
+    worker = _media_worker_snapshot()
+    thread = worker.get("thread")
+    pause = worker.get("pause")
+    cancel = worker.get("cancel")
+    running = thread is not None and thread.is_alive()
+    paused = bool(pause is not None and pause.is_set())
+    cancelled = bool(cancel is not None and cancel.is_set())
+    # An exited worker is stopped, not "paused": the pause flag outlives the
+    # thread, so the old order reported a dead worker as pausable forever.
+    if running and cancelled:
         state = "cancelled"
-    elif pause is not None and pause.is_set():
+    elif running and paused:
         state = "paused"
-    elif thread is not None and thread.is_alive():
+    elif running:
         state = "running"
+    elif cancelled:
+        state = "cancelled"
     else:
         state = "stopped"
     return {
         "state": state,
-        "running": bool(thread is not None and thread.is_alive()),
-        "paused": bool(pause is not None and pause.is_set()),
-        "cancelled": bool(cancel is not None and cancel.is_set()),
-        "completed": int(_MEDIA_WORKER.get("completed") or 0),
-        "failed": int(_MEDIA_WORKER.get("failed") or 0),
+        "running": running,
+        "paused": paused,
+        "cancelled": cancelled,
+        "completed": int(worker.get("completed") or 0),
+        "failed": int(worker.get("failed") or 0),
     }
 
 
 def pause_media_queue_worker():
-    pause = _MEDIA_WORKER.get("pause")
-    if pause is not None:
-        pause.set()
+    with _MEDIA_QUEUE_LOCK:
+        pause = _MEDIA_WORKER.get("pause")
+        if pause is not None:
+            pause.set()
     return media_queue_worker_state()
 
 
 def resume_media_queue_worker():
-    pause = _MEDIA_WORKER.get("pause")
-    cancel = _MEDIA_WORKER.get("cancel")
-    if pause is not None:
-        pause.clear()
-    if cancel is not None:
-        cancel.clear()
-    if _MEDIA_WORKER.get("thread") is None or not _MEDIA_WORKER["thread"].is_alive():
+    with _MEDIA_QUEUE_LOCK:
+        pause = _MEDIA_WORKER.get("pause")
+        cancel = _MEDIA_WORKER.get("cancel")
+        if pause is not None:
+            pause.clear()
+        if cancel is not None:
+            cancel.clear()
+        thread = _MEDIA_WORKER.get("thread")
+        needs_start = thread is None or not thread.is_alive()
+    if needs_start:
         start_media_queue_worker()
     return media_queue_worker_state()
 
 
 def cancel_media_queue_worker():
-    cancel = _MEDIA_WORKER.get("cancel")
-    pause = _MEDIA_WORKER.get("pause")
-    if cancel is not None:
-        cancel.set()
-    if pause is not None:
-        pause.clear()
+    with _MEDIA_QUEUE_LOCK:
+        cancel = _MEDIA_WORKER.get("cancel")
+        pause = _MEDIA_WORKER.get("pause")
+        if cancel is not None:
+            cancel.set()
+        if pause is not None:
+            pause.clear()
     return media_queue_worker_state()
+
+
+# How long one slice of the inter-tick sleep may last. The loop re-checks the
+# cancel event and WATCH_STOP between slices, so a stopped worker no longer
+# sleeps out the full 300 s backoff.
+IMPORT_WAIT_SLICE = 0.5
+
+
+def _wait_for_next_tick(delay, cancel_event=None):
+    """Sleep up to *delay* seconds; True when the worker should stop.
+
+    Without a cancel event this is exactly the old single ``WATCH_STOP`` wait.
+    With one, the sleep is sliced so a stop request during a 300 s backoff is
+    honoured in about ``IMPORT_WAIT_SLICE`` seconds instead of minutes.
+    """
+    if cancel_event is None:
+        return WATCH_STOP.wait(delay)
+    deadline = time.monotonic() + max(0.0, float(delay))
+    while True:
+        if cancel_event.is_set():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if WATCH_STOP.wait(min(remaining, IMPORT_WAIT_SLICE)):
+            return True
 
 
 def auto_import_worker(cancel_event=None):
@@ -475,135 +561,151 @@ def auto_import_worker(cancel_event=None):
     # a mutation changes nothing, so an idle tick is cheap; this is about not
     # doing the scan in the first place.
     idle_delay = 10
-    while not WATCH_STOP.wait(delay):
+    while not _wait_for_next_tick(delay, cancel_event):
         if cancel_event and cancel_event.is_set():
             return
         try:
-            state = load_state()
-        except Exception as error:
-            LOGGER.exception("Automatic import paused because library state could not be read: %s", error)
-            delay = min(delay * 2, 300)
-            continue
-        settings = state.get("settings", {})
-        folders = settings.get("watch_folders", [])
-        found = 0
-        for folder in folders:
-            try:
-                added, _scanned, _recommendations = import_folder_path(folder)
-                found += int(added or 0)
-            except (OSError, ValueError) as error:
-                LOGGER.warning("Watched-folder import failed for %s: %s", folder, error)
-        storefront = settings.get("storefront_auto_import", {})
-        excluded_platforms = auto_import_excluded_platforms(settings)
-
-        def source_config(key, storefront=storefront):
-            value = storefront.get(key, {})
-            if isinstance(value, bool):
-                return {"enabled": value, "platform": "", "include_uninstalled": False}
-            return value if isinstance(value, dict) else {}
-
-        def configured_import(key, importer, identity, excluded_platforms=excluded_platforms):
-            nonlocal found
-            config = source_config(key)
-            if not config.get("enabled"):
-                return
-            try:
-                imported = importer()
-                platform = str(config.get("platform") or "").strip()[:80]
-                if platform:
-                    for game in imported:
-                        game["platform"] = platform
-                if not config.get("include_uninstalled"):
-                    imported = [game for game in imported if game.get("store_installed") is not False]
-                imported = [
-                    game for game in imported
-                    if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
-                ]
-                found += merge_imported_games(imported, identity)[0]
-            except (OSError, ValueError, GameyfinError) as error:
-                LOGGER.warning("%s auto-import failed: %s", key, error)
-
-        configured_import("steam", import_steam, lambda game: ("steam", str(game.get("steam_app_id", ""))))
-        configured_import(
-            "heroic", import_heroic,
-            lambda game: ("heroic", str(game.get("source", "")), str(game.get("heroic_app_id", ""))),
-        )
-        configured_import("lutris", import_lutris, lambda game: ("lutris", str(game.get("lutris_id", ""))))
-        if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
-            from pkg.parity.parity_storefront_windows import import_ea, import_gog, import_ubisoft
-
-            configured_import("gog", import_gog, lambda game: ("gog", str(game.get("gog_id", ""))))
-            configured_import("ea", import_ea, lambda game: ("ea", str(game.get("ea_id", ""))))
-            configured_import("ubisoft", import_ubisoft, lambda game: ("ubisoft", str(game.get("ubisoft_id", ""))))
-        if source_config("gameyfin").get("enabled"):
-            try:
-                config = source_config("gameyfin")
-                catalog, _providers = catalog_gameyfin(settings)
-                imported = catalog_entries_to_games(
-                    catalog, installed_only=not config.get("include_uninstalled")
-                )
-                platform = str(config.get("platform") or "").strip()[:80]
-                if platform:
-                    for game in imported:
-                        game["platform"] = platform
-                imported = [
-                    game for game in imported
-                    if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
-                ]
-                found += merge_imported_games(
-                    imported, lambda game: ("gameyfin", str(game.get("gameyfin_id", "")))
-                )[0]
-            except (OSError, ValueError, GameyfinError) as error:
-                LOGGER.warning("Gameyfin auto-import failed: %s", error)
-        for key in storefront:
-            plugin_id = plugin_storefront_id(key)
-            if not plugin_id:
-                continue
-            config = source_config(key)
-            if not config.get("enabled"):
-                continue
-            try:
-                from pkg.parity.parity_plugin_storefront import plugin_storefront_import
-
-                imported = plugin_storefront_import(plugin_id)
-                platform = str(config.get("platform") or "").strip()[:80]
-                if platform:
-                    for game in imported:
-                        game["platform"] = platform
-                if not config.get("include_uninstalled"):
-                    imported = [game for game in imported if game.get("store_installed") is not False]
-                imported = [
-                    game for game in imported
-                    if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
-                ]
-                found += merge_imported_games(
-                    imported, lambda game, plugin_id=plugin_id: (
-                        "plugin", plugin_id, str(game.get("game_id") or "")
-                    )
-                )[0]
-            except (OSError, ValueError) as error:
-                LOGGER.warning("%s auto-import failed: %s", key, error)
-        for config in list_scan_configs(state):
-            if not config.get("auto_update"):
-                continue
-            folder = str(config.get("folder", "")).strip()
-            if not folder:
-                continue
-            try:
-                imported = scan_emulator_folder(
-                    folder,
-                    emulator_id=str(config.get("emulator_id", "")).strip() or None,
-                )
-                found += merge_imported_games(
-                    imported, lambda game: ("path", str(game.get("path", "")))
-                )[0]
-            except (OSError, ValueError) as error:
-                LOGGER.warning("Emulator scan auto-update failed for %s: %s", folder, error)
+            found = _auto_import_tick(cancel_event)
+        except Exception:  # noqa: BLE001 - one bad importer must never end the worker
+            LOGGER.exception("Automatic import tick failed; retrying")
+            found = 0
 
         # Back off only when the whole tick found nothing, and return to the
         # floor as soon as it does, so a new ROM is still picked up promptly.
         delay = 10 if found else min(idle_delay * 2, 300)
         idle_delay = delay
+
+
+def _auto_import_tick(cancel_event=None):
+    """Run one import pass and return how many games it added."""
+    try:
+        state = load_state()
+    except Exception as error:
+        LOGGER.exception("Automatic import paused because library state could not be read: %s", error)
+        return 0
+    if cancel_event is not None and cancel_event.is_set():
+        return 0
+    settings = state.get("settings", {})
+    folders = settings.get("watch_folders", [])
+    found = 0
+    for folder in folders:
+        try:
+            added, _scanned, _recommendations = import_folder_path(folder)
+            found += int(added or 0)
+        except (OSError, ValueError) as error:
+            LOGGER.warning("Watched-folder import failed for %s: %s", folder, error)
+    storefront = settings.get("storefront_auto_import", {})
+    if not isinstance(storefront, dict):
+        # A hand-edited state (or an older shape) can hold a bool or a
+        # string here; iterating it crashed the worker thread for good.
+        LOGGER.warning("storefront_auto_import is not an object; skipping storefront imports")
+        storefront = {}
+    excluded_platforms = auto_import_excluded_platforms(settings)
+
+    def source_config(key, storefront=storefront):
+        value = storefront.get(key, {})
+        if isinstance(value, bool):
+            return {"enabled": value, "platform": "", "include_uninstalled": False}
+        return value if isinstance(value, dict) else {}
+
+    def configured_import(key, importer, identity, excluded_platforms=excluded_platforms):
+        nonlocal found
+        config = source_config(key)
+        if not config.get("enabled"):
+            return
+        try:
+            imported = importer()
+            platform = str(config.get("platform") or "").strip()[:80]
+            if platform:
+                for game in imported:
+                    game["platform"] = platform
+            if not config.get("include_uninstalled"):
+                imported = [game for game in imported if game.get("store_installed") is not False]
+            imported = [
+                game for game in imported
+                if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
+            ]
+            found += merge_imported_games(imported, identity)[0]
+        except (OSError, ValueError, GameyfinError, subprocess.SubprocessError) as error:
+            LOGGER.warning("%s auto-import failed: %s", key, error)
+
+    configured_import("steam", import_steam, lambda game: ("steam", str(game.get("steam_app_id", ""))))
+    configured_import(
+        "heroic", import_heroic,
+        lambda game: ("heroic", str(game.get("source", "")), str(game.get("heroic_app_id", ""))),
+    )
+    configured_import("lutris", import_lutris, lambda game: ("lutris", str(game.get("lutris_id", ""))))
+    if IS_WINDOWS:  # pragma: no cover - Windows branch exercised on windows CI
+        from pkg.parity.parity_storefront_windows import import_ea, import_gog, import_ubisoft
+
+        configured_import("gog", import_gog, lambda game: ("gog", str(game.get("gog_id", ""))))
+        configured_import("ea", import_ea, lambda game: ("ea", str(game.get("ea_id", ""))))
+        configured_import("ubisoft", import_ubisoft, lambda game: ("ubisoft", str(game.get("ubisoft_id", ""))))
+    if source_config("gameyfin").get("enabled"):
+        try:
+            config = source_config("gameyfin")
+            catalog, _providers = catalog_gameyfin(settings)
+            imported = catalog_entries_to_games(
+                catalog, installed_only=not config.get("include_uninstalled")
+            )
+            platform = str(config.get("platform") or "").strip()[:80]
+            if platform:
+                for game in imported:
+                    game["platform"] = platform
+            imported = [
+                game for game in imported
+                if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
+            ]
+            found += merge_imported_games(
+                imported, lambda game: ("gameyfin", str(game.get("gameyfin_id", "")))
+            )[0]
+        except (OSError, ValueError, GameyfinError, subprocess.SubprocessError) as error:
+            LOGGER.warning("Gameyfin auto-import failed: %s", error)
+    for key in storefront:
+        plugin_id = plugin_storefront_id(key)
+        if not plugin_id:
+            continue
+        config = source_config(key)
+        if not config.get("enabled"):
+            continue
+        try:
+            from pkg.parity.parity_plugin_storefront import plugin_storefront_import
+
+            imported = plugin_storefront_import(plugin_id)
+            platform = str(config.get("platform") or "").strip()[:80]
+            if platform:
+                for game in imported:
+                    game["platform"] = platform
+            if not config.get("include_uninstalled"):
+                imported = [game for game in imported if game.get("store_installed") is not False]
+            imported = [
+                game for game in imported
+                if str(game.get("platform") or "").strip().casefold() not in excluded_platforms
+            ]
+            found += merge_imported_games(
+                imported, lambda game, plugin_id=plugin_id: (
+                    "plugin", plugin_id, str(game.get("game_id") or "")
+                )
+            )[0]
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            LOGGER.warning("%s auto-import failed: %s", key, error)
+    for config in list_scan_configs(state):
+        if not config.get("auto_update"):
+            continue
+        folder = str(config.get("folder", "")).strip()
+        if not folder:
+            continue
+        try:
+            imported = scan_emulator_folder(
+                folder,
+                emulator_id=str(config.get("emulator_id", "")).strip() or None,
+            )
+            found += merge_imported_games(
+                imported, lambda game: ("path", str(game.get("path", "")))
+            )[0]
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            LOGGER.warning("Emulator scan auto-update failed for %s: %s", folder, error)
+    return found
 
 
 STOREFRONT_SCAN_TIMEOUT = 30

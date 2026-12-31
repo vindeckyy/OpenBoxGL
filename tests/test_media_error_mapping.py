@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "app"))
 
-from api_errors import MediaNotFound, RangeParseError  # noqa: E402
+from api_errors import GameNotFound, MediaNotFound, RangeParseError  # noqa: E402
 from handlers.media import MediaHandlers  # noqa: E402
 
 
@@ -138,6 +138,16 @@ class MediaRouteMappingTests(unittest.TestCase):
             with self.assertRaises(MediaNotFound):
                 handler._api_get_api_v2_memories_media(urlparse("/api/v2/memories/media?index=0"))
         handler._send_range_unsatisfiable.assert_not_called()
+
+
+    def test_memories_list_unknown_game_is_404_not_500(self):
+        # PP-221: an unknown/stale `game_id` used to escape as IndexError,
+        # i.e. HTTP 500 from a read-only listing route.
+        handler = self._handler({})
+        with mock.patch("handlers.media.load_state_view", return_value={"games": []}), \
+             mock.patch("handlers.media.game_from_query", side_effect=IndexError("Game not found")):
+            with self.assertRaises(GameNotFound):
+                handler._api_get_api_v2_memories(urlparse("/api/v2/memories?game_id=ghost"))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ use crate::http::{HttpRequestOpts, download_file_sync, http_probe_raw, urlencode
 pub const EMUMOVIES_ENDPOINT: &str = "https://api.emumovies.com/v1/media";
 const MAX_RETRIES: usize = 2;
 const RETRY_DELAYS_SECS: &[u64] = &[2, 8];
+/// Longest `Retry-After` a 429 may ask us to wait before the built-in backoff.
+const MAX_RETRY_AFTER_SECS: f64 = 60.0;
 const RATE_LIMIT: Duration = Duration::from_secs(1);
 /// Bytes of a 4xx body kept for the diagnostic excerpt. The media endpoint
 /// answers a search with the asset itself, so the probe never buffers more.
@@ -78,27 +80,36 @@ pub fn emumovies_type_field(media_type: &str) -> Option<&'static str> {
     compat_canonical_kind(media_type)
 }
 
+/// The credentials saved in `emumovies.json`, or `None`.
+///
+/// A file holding a username with no password is not a usable pair: EmuMovies
+/// authenticates with HTTP Basic and needs both halves, so a half-written file
+/// must fall through to the environment instead of reporting a configured
+/// account that cannot authenticate.
+fn stored_credentials(path: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let user = val
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let pass = val
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    Some((user, pass))
+}
+
 pub fn load_emumovies_credentials(data_dir: &Path) -> (String, String) {
-    let path = data_dir.join("emumovies.json");
-    if path.is_file()
-        && let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-    {
-        let user = val
-            .get("username")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let pass = val
-            .get("password")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if !user.is_empty() {
-            return (user, pass);
-        }
+    if let Some(pair) = stored_credentials(&data_dir.join("emumovies.json")) {
+        return pair;
     }
     if let Some((u, p)) = emumovies_from_env() {
         return (u, p);
@@ -112,9 +123,18 @@ pub fn save_emumovies_credentials(
     password: &str,
 ) -> Result<Value, String> {
     let path = data_dir.join("emumovies.json");
+    let mut pass = password.trim().to_owned();
+    if pass.is_empty() {
+        // A blank password means "keep the saved one": Settings only sends the
+        // password when the user retypes it, and writing "" used to silently
+        // wipe a working EmuMovies account.
+        pass = stored_credentials(&path)
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+    }
     let body = serde_json::to_string_pretty(&json!({
-        "username": username,
-        "password": password,
+        "username": username.trim(),
+        "password": pass,
     }))
     .map_err(|e| e.to_string())?;
     atomic_write_text(&path, &body, 0o600).map_err(|e| e.to_string())?;
@@ -171,6 +191,16 @@ pub fn extension_for(content_type: &str, url: &str, kind: &str) -> String {
     }
 }
 
+/// Backoff before the next attempt, honoring a short numeric `Retry-After`.
+fn retry_delay(retry_after: &str, attempt: usize) -> Duration {
+    if let Ok(secs) = retry_after.trim().parse::<f64>()
+        && secs > 0.0
+    {
+        return Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    Duration::from_secs(RETRY_DELAYS_SECS[attempt.min(RETRY_DELAYS_SECS.len() - 1)])
+}
+
 fn slug(val: &str, fallback: &str) -> String {
     let lower = val.to_lowercase();
     let cleaned = SLUG_RE.replace_all(&lower, "-");
@@ -188,7 +218,8 @@ fn slug(val: &str, fallback: &str) -> String {
 /// The endpoint answers with the asset itself, so this only inspects the
 /// status line and headers: the body is dropped unread on success and the
 /// asset itself is streamed to disk by [`download`] under its media-size
-/// limit. A 4xx is permanent, a 5xx/transport failure is retried twice.
+/// limit. A 4xx other than 429 is permanent; 429, 5xx, and transport failures
+/// are retried twice, honoring a short `Retry-After`.
 pub fn search(game: &Value, kind: &str, username: &str, password: &str) -> Result<Value, String> {
     let Some(ep_kind) = endpoint_kind(kind) else {
         return Err(format!("Unsupported EmuMovies media kind: {kind}"));
@@ -220,6 +251,17 @@ pub fn search(game: &Value, kind: &str, username: &str, password: &str) -> Resul
             HttpRequestOpts::new(30, MAX_ERROR_EXCERPT),
         ) {
             Ok(resp) => {
+                if resp.status == 429 || resp.status >= 500 {
+                    // 429 means "come back later": treating it as a permanent
+                    // client error failed every download while EmuMovies was
+                    // rate limiting, unlike every other provider (PP-180).
+                    last_error = format!("HTTP {}", resp.status);
+                    if attempt < MAX_RETRIES {
+                        std::thread::sleep(retry_delay(&resp.retry_after, attempt));
+                        continue;
+                    }
+                    return Err(format!("EmuMovies request failed: {last_error}"));
+                }
                 if (400..500).contains(&resp.status) {
                     let excerpt = String::from_utf8_lossy(
                         &resp.body[..resp.body.len().min(MAX_ERROR_EXCERPT)],
@@ -236,16 +278,6 @@ pub fn search(game: &Value, kind: &str, username: &str, password: &str) -> Resul
                         }
                     ));
                 }
-                if resp.status >= 500 {
-                    last_error = format!("HTTP {}", resp.status);
-                    if attempt < MAX_RETRIES {
-                        std::thread::sleep(Duration::from_secs(
-                            RETRY_DELAYS_SECS[attempt.min(RETRY_DELAYS_SECS.len() - 1)],
-                        ));
-                        continue;
-                    }
-                    return Err(format!("EmuMovies request failed: {last_error}"));
-                }
                 return Ok(json!({
                     "kind": kind,
                     "endpoint_kind": ep_kind,
@@ -259,9 +291,7 @@ pub fn search(game: &Value, kind: &str, username: &str, password: &str) -> Resul
             Err(err) => {
                 last_error = err;
                 if attempt < MAX_RETRIES {
-                    std::thread::sleep(Duration::from_secs(
-                        RETRY_DELAYS_SECS[attempt.min(RETRY_DELAYS_SECS.len() - 1)],
-                    ));
+                    std::thread::sleep(retry_delay("", attempt));
                     continue;
                 }
                 return Err(format!("EmuMovies request failed: {last_error}"));
@@ -508,6 +538,67 @@ mod tests {
         for kind in CANONICAL_KINDS {
             assert!(MAX_ERROR_EXCERPT < kind_limits(kind).0, "{kind}");
         }
+    }
+
+    /// PP-171: a half-written or corrupt file must not crash the state projection,
+    /// and a blank password must keep the saved one.
+    #[test]
+    fn credentials_tolerate_corrupt_files_and_preserve_a_blank_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("emumovies.json");
+        fs::write(&path, b"\xff\xfe not utf-8").unwrap();
+        assert_eq!(
+            load_emumovies_credentials(dir.path()),
+            (String::new(), String::new())
+        );
+        fs::write(&path, br#"{"username": "u"}"#).unwrap();
+        assert_eq!(
+            load_emumovies_credentials(dir.path()),
+            (String::new(), String::new())
+        );
+
+        save_emumovies_credentials(dir.path(), "user", "secret").unwrap();
+        save_emumovies_credentials(dir.path(), "user", "   ").unwrap();
+        assert_eq!(
+            load_emumovies_credentials(dir.path()),
+            ("user".to_owned(), "secret".to_owned())
+        );
+        save_emumovies_credentials(dir.path(), "user", "next").unwrap();
+        assert_eq!(
+            load_emumovies_credentials(dir.path()),
+            ("user".to_owned(), "next".to_owned())
+        );
+    }
+
+    /// PP-180: the search query string is not a file extension, and a 429 is a
+    /// retryable status with a bounded `Retry-After`.
+    #[test]
+    fn extension_ignores_the_query_string_and_rate_limits_are_retryable() {
+        let url = "https://api.emumovies.com/v1/media/box?system=PC&search=F.E.A.R";
+        assert_eq!(
+            extension_for("application/octet-stream", url, "cover"),
+            ".jpg"
+        );
+        assert_eq!(extension_for("", url, "video_snap"), ".mp4");
+        assert_eq!(
+            extension_for(
+                "",
+                "https://api.emumovies.com/v1/media/box.png?x=1",
+                "cover"
+            ),
+            ".png"
+        );
+        assert_eq!(
+            retry_delay("3", 0),
+            Duration::from_secs(3),
+            "Retry-After is honored"
+        );
+        assert_eq!(
+            retry_delay("9999", 0),
+            Duration::from_secs_f64(MAX_RETRY_AFTER_SECS),
+            "Retry-After is capped"
+        );
+        assert_eq!(retry_delay("", 1), Duration::from_secs(8));
     }
 
     #[test]

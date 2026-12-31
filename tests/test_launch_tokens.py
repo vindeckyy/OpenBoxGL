@@ -278,8 +278,11 @@ class TestLaunchExtra(unittest.TestCase):
                     "documents": [{"path": str(doc)}],
                 }],
             }
+            # Documents are approved media paths: opt the temp directory in as
+            # the media root so this stays a launch test, not a rejection test.
             with mock.patch("handlers.sessions.load_state", return_value=state), \
-                 mock.patch("handlers.sessions.open_path") as open_path:
+                 mock.patch("handlers.sessions.open_path") as open_path, \
+                 mock.patch.dict(os.environ, {"OPENBOX_MEDIA_ROOTS": tmp}):
                 handler.launch_extra({
                     "id": 0,
                     "kind": "documents",

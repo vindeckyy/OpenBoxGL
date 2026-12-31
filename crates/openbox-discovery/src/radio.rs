@@ -118,6 +118,11 @@ fn primary_genre(game: &Value) -> String {
     genres_of(game).into_iter().next().unwrap_or_default()
 }
 
+/// Lowercase key for a genre / platform habit bucket.
+pub fn norm_genre(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
 pub fn norm(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
@@ -206,8 +211,13 @@ pub struct HabitModel {
     pub now: Timestamp,
     pub sessions: usize,
     pub enough: bool,
+    /// Keyed by the lowercase genre (`norm_genre`), never the raw spelling:
+    /// "RPG" and "rpg" are the same genre from two metadata providers, and
+    /// raw-case keys split the affinity in half.
     pub genre_seconds: HashMap<String, f64>,
     pub platform_seconds: HashMap<String, f64>,
+    /// Lowercase genre key -> first raw spelling seen, for user-facing chips.
+    pub genre_labels: HashMap<String, String>,
     pub genre_dayparts: HashMap<String, HashMap<&'static str, f64>>,
     pub median_session_min: f64,
     pub days_for: HashMap<String, HashSet<i64>>,
@@ -291,6 +301,7 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
 
     let mut genre_seconds: HashMap<String, f64> = HashMap::new();
     let mut platform_seconds: HashMap<String, f64> = HashMap::new();
+    let mut genre_labels: HashMap<String, String> = HashMap::new();
     let mut genre_dayparts: HashMap<String, HashMap<&'static str, f64>> = HashMap::new();
     let mut lengths: Vec<f64> = Vec::new();
     let mut observed: HashMap<String, f64> = HashMap::new();
@@ -315,7 +326,11 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
         }
         let age_days = ((now_ts.as_second() - s_sec) as f64 / 86_400.0).max(0.0);
         let weight = 0.5f64.powf(age_days / RADIO_HALF_LIFE_DAYS);
-        let dt = jiff::tz::TimeZone::UTC.to_datetime(started);
+        // Dayparts are a local-time concept: bucketing UTC hours filed a 20:00
+        // EST session under "night" and then compared it with a UTC "current"
+        // hour, so the fit was 0.0 exactly when the user was in their habit
+        // (PP-210).
+        let dt = jiff::tz::TimeZone::system().to_datetime(started);
         let part = daypart(dt.hour());
         let key = match entry.get("game_id") {
             Some(Value::String(s)) => s.clone(),
@@ -333,9 +348,14 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
         };
         *observed.entry(key).or_insert(0.0) += seconds;
         for g in genres_of(game) {
-            *genre_seconds.entry(g.clone()).or_insert(0.0) += seconds * weight;
+            let gkey = norm_genre(&g);
+            if gkey.is_empty() {
+                continue;
+            }
+            genre_labels.entry(gkey.clone()).or_insert(g);
+            *genre_seconds.entry(gkey.clone()).or_insert(0.0) += seconds * weight;
             *genre_dayparts
-                .entry(g)
+                .entry(gkey)
                 .or_default()
                 .entry(part)
                 .or_insert(0.0) += weight;
@@ -346,7 +366,7 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
             .map(str::trim)
             .unwrap_or("");
         if !plat.is_empty() {
-            *platform_seconds.entry(plat.to_owned()).or_insert(0.0) += seconds * weight;
+            *platform_seconds.entry(norm_genre(plat)).or_insert(0.0) += seconds * weight;
         }
     }
 
@@ -364,11 +384,17 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
         let days = days_since_last_play(game, &days_for, now_ts);
         if is_completed(game) || (est_secs > 0.0 && pt >= 0.8 * est_secs) {
             for g in genres_of(game) {
-                *finished.entry(g).or_insert(0) += 1;
+                let gkey = norm_genre(&g);
+                if !gkey.is_empty() {
+                    *finished.entry(gkey).or_insert(0) += 1;
+                }
             }
         } else if days.is_some_and(|d| d >= 30) {
             for g in genres_of(game) {
-                *abandoned.entry(g).or_insert(0) += 1;
+                let gkey = norm_genre(&g);
+                if !gkey.is_empty() {
+                    *abandoned.entry(gkey).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -389,6 +415,7 @@ pub fn build_habit_model(games: &[Value], history: &[Value], now: Option<Timesta
         enough: sessions >= MIN_SESSIONS_FOR_HABIT,
         genre_seconds,
         platform_seconds,
+        genre_labels,
         genre_dayparts,
         median_session_min: median(&lengths) / 60.0,
         days_for,
@@ -454,11 +481,15 @@ fn freshness(game: &Value, days_for: &HashMap<String, HashSet<i64>>, now: Timest
 }
 
 fn genre_daypart_fit(model: &HabitModel, game: &Value, now: Timestamp) -> f64 {
-    let dt = jiff::tz::TimeZone::UTC.to_datetime(now);
+    let dt = jiff::tz::TimeZone::system().to_datetime(now);
     let part = daypart(dt.hour());
     let mut best: Option<f64> = None;
     for g in genres_of(game) {
-        if let Some(counts) = model.genre_dayparts.get(&g) {
+        let gkey = norm_genre(&g);
+        if gkey.is_empty() {
+            continue;
+        }
+        if let Some(counts) = model.genre_dayparts.get(&gkey) {
             let total: f64 = counts.values().sum();
             if total > 0.0 {
                 let share = counts.get(part).copied().unwrap_or(0.0) / total;
@@ -476,6 +507,10 @@ struct Candidate<'a> {
     similarity: f64,
     similar_to: Option<&'a Value>,
     genre_aff: f64,
+    /// Lowercase key of the genre that actually produced `genre_aff` (and
+    /// therefore `completion`), plus its raw spelling for reason chips.
+    matched_genre: Option<String>,
+    matched_genre_label: Option<String>,
     platform_aff: f64,
     completion: f64,
     session_fit: f64,
@@ -530,24 +565,49 @@ fn score_candidates<'a>(
                 source = Some(loved);
             }
         }
-        let genres = genres_of(game);
-        let genre_aff = genres
-            .iter()
-            .map(|g| model.genre_seconds.get(g).copied().unwrap_or(0.0) / top_genre)
-            .fold(0.0f64, f64::max);
+        let mut genre_aff = 0.0f64;
+        let mut matched_genre: Option<String> = None;
+        let mut matched_genre_label: Option<String> = None;
+        for g in genres_of(game) {
+            let gkey = norm_genre(&g);
+            if gkey.is_empty() {
+                continue;
+            }
+            let aff = model.genre_seconds.get(&gkey).copied().unwrap_or(0.0) / top_genre;
+            if aff > genre_aff {
+                genre_aff = aff;
+                matched_genre = Some(gkey);
+                matched_genre_label = Some(
+                    model
+                        .genre_labels
+                        .get(matched_genre.as_deref().unwrap_or(""))
+                        .cloned()
+                        .unwrap_or(g),
+                );
+            }
+        }
         let plat = game
             .get("platform")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let plat_aff = if plat.is_empty() {
+        let plat_key = norm_genre(plat);
+        let plat_aff = if plat_key.is_empty() {
             0.0
         } else {
-            model.platform_seconds.get(plat).copied().unwrap_or(0.0) / top_plat
+            model
+                .platform_seconds
+                .get(&plat_key)
+                .copied()
+                .unwrap_or(0.0)
+                / top_plat
         };
+        // Completion is a per-genre stat: use the genre that matched, never
+        // the game's first genre (a "Puzzle, RPG" game is not a Puzzle habit
+        // match just because Puzzle is listed first).
         let comp = model
             .completion
-            .get(&primary_genre(game))
+            .get(matched_genre.as_deref().unwrap_or(""))
             .copied()
             .unwrap_or(0.5);
         let minutes = effective_minutes(game);
@@ -568,6 +628,8 @@ fn score_candidates<'a>(
             similarity: best_sim,
             similar_to: source,
             genre_aff,
+            matched_genre,
+            matched_genre_label,
             platform_aff: plat_aff,
             completion: comp,
             session_fit,
@@ -596,9 +658,18 @@ fn build_reasons(cand: &Candidate<'_>, model: &HabitModel, now: Timestamp) -> Ve
             "params": {"minutes": cand.effective_minutes.round() as i64},
         }));
     }
-    let genre = primary_genre(game);
+    // The chip must name the genre that actually carries the affinity, not
+    // whatever genre the metadata happens to list first.
+    let genre = cand
+        .matched_genre_label
+        .clone()
+        .unwrap_or_else(|| primary_genre(game));
     if !genre.is_empty() && cand.genre_aff >= 0.3 {
-        if cand.completion >= 0.5 && model.completion.contains_key(&genre) {
+        let genre_key = cand
+            .matched_genre
+            .clone()
+            .unwrap_or_else(|| norm_genre(&genre));
+        if cand.completion >= 0.5 && model.completion.contains_key(&genre_key) {
             reasons.push(json!({"key": "radio.reason.genre_finish", "params": {"genre": genre}}));
         } else {
             reasons.push(json!({"key": "radio.reason.genre_habit", "params": {"genre": genre}}));
@@ -630,14 +701,10 @@ fn build_reasons(cand: &Candidate<'_>, model: &HabitModel, now: Timestamp) -> Ve
         reasons.push(json!({"key": "radio.reason.fresh", "params": {"days": days}}));
     }
     if reasons.is_empty() {
-        if !genre.is_empty() {
-            reasons.push(json!({"key": "radio.reason.genre_habit", "params": {"genre": genre}}));
-        } else {
-            reasons.push(json!({
-                "key": "radio.reason.fresh",
-                "params": {"days": days_since_added(game, now).unwrap_or(0)},
-            }));
-        }
+        // No habit, similarity or freshness signal fired. Never invent one:
+        // "you play a lot of <genre>" at 0.0 affinity and "unplayed for 0
+        // days" on a played game are both false of the data.
+        reasons.push(json!({"key": "radio.reason.fallback_fresh", "params": {}}));
     }
     reasons.truncate(3);
     reasons
@@ -653,7 +720,7 @@ fn diverse<'a>(cands: Vec<Candidate<'a>>, limit: usize) -> Vec<Candidate<'a>> {
     let mut rest = Vec::new();
     for cand in cands {
         let sig = (
-            primary_genre(cand.game),
+            norm_genre(&primary_genre(cand.game)),
             cand.game
                 .get("platform")
                 .and_then(Value::as_str)
@@ -968,7 +1035,11 @@ pub fn entry_payload(entry: &Value, state: &Value) -> Value {
     if let Some(arr) = entry.get("picks").and_then(Value::as_array) {
         for stored in arr {
             let gid = stored.get("game_id").and_then(Value::as_str).unwrap_or("");
-            let Some(&game) = by_key.get(gid) else {
+            // Re-check eligibility against the live record: a game that was
+            // hidden, completed, or uninstalled after the pick was stored must
+            // not be served from the cached playlist for the whole
+            // RADIO_STALE_DAYS window (PP-209).
+            let Some(&game) = by_key.get(gid).filter(|g| eligible(g)) else {
                 continue;
             };
             picks.push(json!({
@@ -1114,4 +1185,114 @@ pub fn park_game(state: &mut Value, target_id: &str) -> Option<Value> {
         "name": found_name,
         "progress": "Paused",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, name: &str, genre: &str, platform: &str) -> Value {
+        json!({
+            "game_id": id,
+            "id": id,
+            "name": name,
+            "genre": genre,
+            "platform": platform,
+            "playtime_seconds": 0,
+            "play_count": 0,
+            "path_exists": true,
+        })
+    }
+
+    fn history_entry(id: &str, day_offset: i64, seconds: f64) -> Value {
+        let now = jiff::Timestamp::now();
+        let started = jiff::tz::TimeZone::UTC.to_datetime(now)
+            - jiff::SignedDuration::from_hours(day_offset * 24);
+        json!({
+            "game_id": id,
+            "started": started.to_string(),
+            "seconds": seconds,
+        })
+    }
+
+    /// PP-211: "RPG" and "rpg" are the same genre, "SNES" and "snes" the same
+    /// platform. Raw-case buckets split the affinity in half and dropped the
+    /// habit match to 0.0.
+    #[test]
+    fn habit_buckets_ignore_metadata_casing() {
+        let games = vec![game("1", "Played RPG", "RPG", "SNES")];
+        let history: Vec<Value> = (1..=9).map(|d| history_entry("1", d, 1800.0)).collect();
+        let model = build_habit_model(&games, &history, None);
+        assert!(
+            model.genre_seconds.contains_key("rpg"),
+            "{:?}",
+            model.genre_seconds
+        );
+        assert!(
+            model.platform_seconds.contains_key("snes"),
+            "{:?}",
+            model.platform_seconds
+        );
+
+        let candidates = vec![game("2", "Backlog Lower", "rpg", "snes")];
+        let scored = score_candidates(&candidates, &model, model.now, &HashSet::new());
+        assert_eq!(scored.len(), 1);
+        assert!(
+            (scored[0].genre_aff - 1.0).abs() < 1e-9,
+            "lowercase genre lost its affinity: {}",
+            scored[0].genre_aff
+        );
+        assert!(
+            (scored[0].platform_aff - 1.0).abs() < 1e-9,
+            "lowercase platform lost its affinity: {}",
+            scored[0].platform_aff
+        );
+    }
+
+    /// PP-211: the chip must name the genre carrying the affinity, not the
+    /// first genre in the metadata ("Puzzle, RPG" -> "RPG", never "Puzzle").
+    #[test]
+    fn reason_chip_names_the_matched_genre() {
+        let games = vec![game("1", "Played RPG", "RPG", "SNES")];
+        let history: Vec<Value> = (1..=9).map(|d| history_entry("1", d, 1800.0)).collect();
+        let model = build_habit_model(&games, &history, None);
+        let candidates = vec![game("2", "Backlog Multi", "Puzzle, RPG", "SNES")];
+        let scored = score_candidates(&candidates, &model, model.now, &HashSet::new());
+        let reasons = build_reasons(&scored[0], &model, model.now);
+        let genre_reason = reasons
+            .iter()
+            .find(|r| {
+                r["key"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("radio.reason.genre_"))
+            })
+            .expect("a genre reason");
+        assert_eq!(genre_reason["params"]["genre"], json!("RPG"));
+    }
+
+    /// PP-211: when no habit/similarity/freshness signal fires, the fallback
+    /// chip must not claim a genre habit that is 0.0 or "unplayed for 0 days".
+    #[test]
+    fn fallback_reason_is_honest() {
+        let games = vec![game("1", "Played RPG", "RPG", "SNES")];
+        // Short median session (5 min) so `radio.reason.short` cannot fire for
+        // a candidate whose remaining length floors at 15 minutes.
+        let history: Vec<Value> = (1..=9).map(|d| history_entry("1", d, 300.0)).collect();
+        let model = build_habit_model(&games, &history, None);
+        let candidates = vec![json!({
+            "game_id": "9",
+            "id": "9",
+            "name": "Unrelated",
+            "genre": "Simulation",
+            "platform": "PC",
+            "playtime_seconds": 3600,
+            "play_count": 3,
+            "path_exists": true,
+        })];
+        let scored = score_candidates(&candidates, &model, model.now, &HashSet::new());
+        let reasons = build_reasons(&scored[0], &model, model.now);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(reasons[0]["key"], json!("radio.reason.fallback_fresh"));
+        assert_eq!(reasons[0]["params"], json!({}));
+    }
 }

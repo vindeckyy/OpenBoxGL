@@ -9,7 +9,7 @@ PROGRESS = {"", "Unplayed", "Playing", "Paused", "Beaten", "Completed", "Mastere
 # Coordinator decision (ADR-0051): do NOT create a parallel completion_status
 # field. "" stays the stored "unset" value; UI and queries display it as
 # "Unplayed". "Abandoned" covers the plan's "Dropped" wording.
-MEDIA_FIELDS = ("cover", "background", "clear_logo", "fanart", "banner", "icon", "poster", "square", "box_back", "box_spine", "box_3d", "title_screen", "cart_front", "cart_back", "disc", "advertisement", "manual", "video", "music")
+MEDIA_FIELDS = ("cover", "background", "clear_logo", "fanart", "banner", "icon", "poster", "square", "box_back", "box_spine", "box_3d", "title_screen", "cart_front", "cart_back", "disc", "advertisement", "manual", "video", "music", "video_snap", "video_theme", "video_trailer", "video_recording")
 MAX_TAGS = 50
 MAX_TAG_LENGTH = 64
 MAX_PRICE_CENTS = 1_000_000_000

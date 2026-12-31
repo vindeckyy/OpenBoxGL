@@ -12,6 +12,7 @@ import { openWrapped } from './wrapped.js';
 import { mountPlayerLog } from './playerlog.js';
 import { mountTrailShelf } from './trail.js';
 import { mountItineraryWidget, openItineraryDialog } from './itinerary.js';
+import { refresh } from './library.js';
 
 const LEVEL_CLASS = ['level-0', 'level-1', 'level-2', 'level-3', 'level-4'];
 const RANGE_KEY = 'openbox-insights-range';
@@ -20,6 +21,9 @@ const REFRESH_DEBOUNCE_MS = 2000;
 
 let rangeDays = 365;
 let refreshTimer = 0;
+// FE-111: a range switch re-issued every request; the slowest response painted
+// last, so 30 days occasionally rendered 365 days' numbers.
+let loadSeq = 0;
 let observer = null;
 let loaded = false;
 let collapsed = false;
@@ -162,7 +166,11 @@ function bindRadioControls(body) {
     refresh.onclick = async () => {
       try {
         await api('/api/v2/insights/radio/refresh', { method: 'POST', body: '{}' });
-        loadInsights();
+        // FE-111: both mutations write into state (the radio playlist is
+        // persisted, a parked game's progress changes), so the rest of the UI
+        // has to see it. loadInsights() alone left the grid on the old data.
+        await refresh();
+        await loadInsights();
       } catch (error) {
         notify(error.message);
       }
@@ -173,7 +181,8 @@ function bindRadioControls(body) {
       try {
         const res = await api('/api/v2/insights/radar/park', { method: 'POST', body: JSON.stringify({ game_id: btn.dataset.radioPark }) });
         if (res && res.parked) notify(t('radio.radar.parked', { name: res.name || '' }));
-        loadInsights();
+        await refresh();
+        await loadInsights();
       } catch (error) {
         notify(error.message);
       }
@@ -212,13 +221,16 @@ async function loadInsights() {
   ensurePanelHeader();
   const body = $('insightsBody');
   if (!body) return;
+  const request = ++loadSeq;
+  const days = rangeDays;
   body.innerHTML = `<div class="muted">${escapeHtml(t('insights.loading'))}</div>`;
   try {
     const [data, radioRes, radarRes] = await Promise.all([
-      api(`/api/v2/insights/summary?days=${rangeDays}`),
+      api(`/api/v2/insights/summary?days=${days}`),
       api('/api/v2/insights/radio').catch(() => null),
       api('/api/v2/insights/radar').catch(() => null),
     ]);
+    if (request !== loadSeq) return;
     const { heatmap, totals, top_platforms, top_genres, top_games, streak, momentum, spend } = data;
     body.innerHTML = `
       <div class="insights">
@@ -249,6 +261,7 @@ async function loadInsights() {
     mountPlayerLog($('playerLogMount'));
     loaded = true;
   } catch (error) {
+    if (request !== loadSeq) return;
     body.innerHTML = `<div class="muted">${escapeHtml(t('insights.unavailable'))}: ${escapeHtml(error.message || String(error))}</div>`;
   }
 }
@@ -320,7 +333,22 @@ function bindInsights() {
     refreshTimer = setTimeout(() => {
       refreshTimer = 0;
       const target = $('insightsPanel');
-      if (target && target.offsetParent !== null && loaded) loadInsights();
+      if (!target || !loaded) return;
+      // FE-111: turning `show_insights` back on left the panel on
+      // `display: none`, and `offsetParent` is null for such an element -- so
+      // the guard below never fired again and the panel stayed hidden until a
+      // reload. Reveal it first, then decide whether a repaint is needed.
+      const show = AppState.appSettings ? (AppState.appSettings.show_insights !== false) : true;
+      if (!show) {
+        target.style.display = 'none';
+        return;
+      }
+      if (target.style.display === 'none') {
+        target.style.display = '';
+        loadInsights();
+        return;
+      }
+      if (target.offsetParent !== null) loadInsights();
     }, REFRESH_DEBOUNCE_MS);
   });
   // The locale dictionary arrives after boot; re-render strings that were

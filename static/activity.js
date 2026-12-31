@@ -392,7 +392,16 @@ function connectActivitySse() {
 }
 
 async function refreshJobsSnapshot() {
-  const jobs = await fetchAllJobs();
+  // FE-118: the drawer opener and the SSE connect path both await this outside a
+  // try/catch, so a failed page of jobs rejected into nothing. Report it and keep
+  // whatever list is already on screen.
+  let jobs;
+  try {
+    jobs = await fetchAllJobs();
+  } catch (error) {
+    notify(error.message || 'Could not load jobs');
+    return;
+  }
   replaceJobs(jobs);
   if ($('activityDrawer')?.open) renderActivity();
 }
@@ -434,7 +443,15 @@ async function loadJobItems(jobId, {append = false} = {}) {
   // Bounded error pagination: limit clamped at 50 per spec
   const query = new URLSearchParams({job_id: jobId, limit: '50'});
   if (cursor) query.set('cursor', cursor);
-  const page = await api(`/api/v2/jobs/items?${query.toString()}`);
+  // FE-118: this ran from a bare click handler, so a failed page fetch was an
+  // unhandled rejection and the "more" button silently did nothing.
+  let page;
+  try {
+    page = await api(`/api/v2/jobs/items?${query.toString()}`);
+  } catch (error) {
+    notify(error.message || 'Could not load job items');
+    return;
+  }
   const items = append ? [...existing.items, ...(page.items || [])] : (page.items || []);
   // Enforce bounded storage to avoid unbounded memory growth
   const capped = items.slice(-200);

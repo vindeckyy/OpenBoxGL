@@ -2632,8 +2632,17 @@ fn build_hook_payload(
         Value::Object(plugin_data_values(root, id)),
     );
     let capability = PRIVILEGED_HOOK_NAMES.contains(&hook);
-    if manifest.get("settings").is_some_and(Value::is_object) {
-        let values = plugin_settings_values_public(root, manifest);
+    let explicit = body.get("settings").and_then(Value::as_object).cloned();
+    if manifest.get("settings").is_some_and(Value::is_object) || explicit.is_some() {
+        let mut values = plugin_settings_values_public(root, manifest);
+        if let Some(override_values) = explicit {
+            // A caller-supplied override (the storefront `settings` argument) used
+            // to be replaced by the stored defaults, so the hook never saw it.
+            // Password-format keys keep coming from the redacted stored set only.
+            for (key, value) in override_values {
+                values.insert(key, value);
+            }
+        }
         body.insert("settings".to_owned(), Value::Object(values));
     }
     if capability {

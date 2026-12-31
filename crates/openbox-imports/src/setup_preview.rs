@@ -1545,13 +1545,21 @@ fn backup_rows(backups_dir: &Path) -> Vec<Value> {
             match manifest.and_then(|m| m.as_object().cloned()) {
                 None => json!({"name": name, "format": Value::Null, "disposition": "unreadable"}),
                 Some(m) => {
-                    let declared = m.get("format").and_then(Value::as_i64).unwrap_or(1);
+                    let format_value = m.get("format").cloned().unwrap_or(json!(1));
+                    // `Value::as_i64` is `None` for `"format": true`, so a boolean
+                    // used to fall through to the default of 1 and was reported as
+                    // a restorable format-1 archive (PP-186).
+                    let declared = if format_value.is_boolean() {
+                        None
+                    } else {
+                        format_value.as_i64()
+                    };
                     let disp = match declared {
-                        1 => "both",
-                        2 => "2.0-only",
+                        Some(1) => "both",
+                        Some(2) => "2.0-only",
                         _ => "refused",
                     };
-                    json!({"name": name, "format": declared, "disposition": disp})
+                    json!({"name": name, "format": format_value, "disposition": disp})
                 }
             }
         })
@@ -1901,13 +1909,25 @@ pub fn readiness_checks(data_dir: &Path, root_dir: &Path) -> Vec<Value> {
         .into_iter()
         .flatten()
     {
-        if archive.get("format").is_none_or(Value::is_null) {
+        // Only a *restorable* disposition is skipped: `format: 99` is declared but
+        // refused, and testing the format for nullness silenced it (PP-186).
+        let restorable = matches!(
+            archive.get("disposition").and_then(Value::as_str),
+            Some("both") | Some("2.0-only")
+        );
+        if !restorable {
             let name = archive.get("name").and_then(Value::as_str).unwrap_or("");
+            let detail = match archive.get("format") {
+                Some(format) if !format.is_null() => {
+                    format!("the archive declares format {format} and cannot be restored")
+                }
+                _ => "the archive carries no format and cannot be restored".to_owned(),
+            };
             items.push(json!({
                 "id": format!("backup:{name}"),
                 "kind": "backup",
                 "label": name,
-                "detail": "the archive carries no format and cannot be restored",
+                "detail": detail,
                 "action": "recreate",
             }));
         }
@@ -1937,11 +1957,65 @@ pub fn readiness_checks(data_dir: &Path, root_dir: &Path) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use openbox_core::default_state;
     use openbox_runtime::AppState;
     use serde_json::json;
 
-    use super::{attach_preview_job_id, create_preview_record, load_preview, save_preview};
+    use super::{
+        attach_preview_job_id, backup_rows, compat_build_report, create_preview_record,
+        load_preview, readiness_checks, save_preview,
+    };
+
+    fn write_backup(dir: &Path, name: &str, manifest: &str) {
+        use std::io::Write;
+        let path = dir.join(name);
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options: zip::write::SimpleFileOptions = Default::default();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(manifest.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    /// PP-186: `"format": true` used to fall through to the default of 1 and be
+    /// reported as a restorable archive.
+    #[test]
+    fn a_boolean_format_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_backup(dir.path(), "bool.zip", r#"{"format": true}"#);
+        let rows = backup_rows(dir.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["disposition"], "refused", "{:?}", rows[0]);
+    }
+
+    /// PP-186: readiness only skips *restorable* archives, not every declared format.
+    #[test]
+    fn readiness_flags_a_refused_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("backups")).unwrap();
+        write_backup(&data.join("backups"), "future.zip", r#"{"format": 99}"#);
+        write_backup(&data.join("backups"), "v1.zip", r#"{"format": 1}"#);
+        let items = readiness_checks(&data, dir.path());
+        let ids: Vec<&str> = items
+            .iter()
+            .filter(|item| item["kind"] == "backup")
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["backup:future.zip"]);
+    }
+
+    /// PP-186: a missing stylesheet must not break the whole report.
+    #[test]
+    fn a_missing_stylesheet_yields_an_empty_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let report = compat_build_report(&data, dir.path());
+        assert_eq!(report["format"], "openbox-compat-report");
+    }
 
     fn preview_app(dir: &tempfile::TempDir) -> std::sync::Arc<AppState> {
         let app = AppState::new(

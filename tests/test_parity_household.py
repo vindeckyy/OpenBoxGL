@@ -6,6 +6,7 @@ import copy
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "app"))
 
+from pkg.parity import parity_household as household  # noqa: E402
 from pkg.parity.parity_household import (  # noqa: E402
     MAX_RECORDS,
     MAX_RECORD_BYTES,
@@ -584,6 +586,28 @@ class HouseholdRecordTests(unittest.TestCase):
         self.assertEqual(stats["playtime_seconds"], 120)
         self.assertEqual(stats["sessions"], 1)
 
+    def test_challenge_progress_exposes_the_challenge_title(self):
+        """FE-114: the Household card heading had nothing but the sync id.
+
+        ``challenge_progress`` is the only per-challenge projection the UI gets,
+        so the title has to travel with it -- including for the tombstone row a
+        peer's delete leaves behind.
+        """
+        challenge = make_challenge_record("c1", "Beat Celeste", device_id="a", created_by="m1", target=3)
+        progress = challenge_progress(challenge, [])
+        self.assertEqual(progress["title"], "Beat Celeste")
+        self.assertEqual(progress["challenge_id"], "c1")
+
+        # A tombstone head carries no payload, so the title is unknowable there;
+        # the card falls back to the id instead of inventing one.
+        deleted = make_tombstone_record(
+            "challenge", "challenge:c1", device_id="a", sequence=2,
+            created_at="2026-01-06T00:00:00+00:00",
+        )
+        progress = challenge_progress(deleted, [])
+        self.assertTrue(progress.get("deleted"))
+        self.assertEqual(progress["title"], "")
+
     def test_open_challenge_participants_accept_every_member(self):
         # An explicit empty participant list means "open to every member", the
         # same way a missing key does.  Peers and older imports sync it.
@@ -607,6 +631,115 @@ class HouseholdRecordTests(unittest.TestCase):
         progress = challenge_progress(restricted, [result])
         self.assertEqual(progress["current"], 0)
         self.assertFalse(progress["completed"])
+
+    def test_cloud_mounts_without_posix_modes_still_publish(self):
+        """PP-201: FAT32/exFAT/SMB/FUSE reject chmod; sync must still work."""
+        import errno as errno_module
+        from unittest import mock
+
+        folder = Path(tempfile.mkdtemp())
+
+        def unsupported(*_args, **_kwargs):
+            raise OSError(errno_module.EOPNOTSUPP, "Operation not supported")
+
+        record = make_member_record("m1", "Me", device_id="d1", sequence=1)
+        with mock.patch("os.chmod", unsupported):
+            target = household_sync_folder(folder, create=True)
+            self.assertTrue(target.is_dir())
+            written = household.write_household_record(folder, record)
+            self.assertTrue(written.is_file())
+            self.assertEqual(
+                [r["event_id"] for r in read_household_records(folder)],
+                [record["event_id"]],
+            )
+
+        # PermissionError is equally survivable.
+        def not_permitted(*_args, **_kwargs):
+            raise PermissionError(errno_module.EPERM, "Operation not permitted")
+
+        with mock.patch("os.chmod", not_permitted):
+            self.assertTrue(household_sync_folder(folder, create=True).is_dir())
+
+        # A real I/O problem is still surfaced instead of hidden.
+        def out_of_space(*_args, **_kwargs):
+            raise OSError(errno_module.ENOSPC, "No space left on device")
+
+        with mock.patch("os.chmod", out_of_space):
+            with self.assertRaises(OSError):
+                household_sync_folder(folder, create=True)
+
+    def test_naive_local_timestamps_are_not_read_as_utc(self):
+        """PP-200: launch.py writes naive local time; UTC+ users kept losing sessions."""
+        if not hasattr(time, "tzset"):
+            self.skipTest("requires POSIX time.tzset")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Asia/Tokyo"
+        time.tzset()
+        try:
+            games = [{"game_id": "g1", "name": "X", "last_played": "2026-01-06T14:00:00",
+                      "playtime_seconds": 600}]
+            history = [{"game_id": "g1", "started": "2026-01-06T14:00:00", "seconds": 600}]
+            # 14:00 JST is 05:00Z; a 06:00Z 'now' must see it in the daily window.
+            stats = collect_stats(games, history, period="daily",
+                                  now="2026-01-06T06:00:00+00:00")
+            self.assertEqual(stats["playtime_seconds"], 600)
+            self.assertEqual(stats["sessions"], 1)
+            self.assertEqual(stats["games_played"], 1)
+            # The same session sat 9 hours in the "future" before the fix.
+            self.assertEqual(
+                household._activity_datetime("2026-01-06T14:00:00").isoformat(),
+                "2026-01-06T05:00:00+00:00",
+            )
+            # A bare calendar date has no timezone and stays UTC midnight.
+            self.assertEqual(
+                household._activity_datetime("2026-01-06").isoformat(),
+                "2026-01-06T00:00:00+00:00",
+            )
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+    def test_ra_count_is_not_double_counted_with_history_deltas(self):
+        """PP-200: a game row's lifetime ra_count must not add to a session delta."""
+        games = [{"game_id": "g1", "name": "X", "ra_count": 10,
+                  "last_played": "2026-01-06T20:00:00+00:00"}]
+        history = [{"game_id": "g1", "started": "2026-01-06T20:00:00+00:00",
+                    "seconds": 60, "ra_count_delta": 2}]
+        stats = collect_stats(games, history, period="daily",
+                              now="2026-01-06T22:00:00+00:00")
+        self.assertEqual(stats["ra_count"], 2)
+
+    def test_a_game_row_without_history_still_reports_its_windowed_ra_count(self):
+        games = [{"game_id": "g1", "name": "X", "ra_count": 7,
+                  "last_played": "2026-01-06T20:00:00+00:00"}]
+        stats = collect_stats(games, [], period="daily",
+                              now="2026-01-06T22:00:00+00:00")
+        self.assertEqual(stats["ra_count"], 7)
+
+    def test_stats_share_at_an_exact_period_boundary_is_valid(self):
+        """PP-199: a share created at UTC midnight must not be rejected."""
+        expected = {
+            "daily": "2026-06-02T00:00:00+00:00",
+            "weekly": "2026-06-08T00:00:00+00:00",
+            "monthly": "2026-07-01T00:00:00+00:00",
+        }
+        for period, window_end in expected.items():
+            state = {"settings": {"household_stats_sharing": True}}
+            record = record_stats_share(
+                state, "alice", period, now="2026-06-01T00:00:00+00:00"
+            )
+            self.assertIsNotNone(record, period)
+            payload = record["payload"]
+            self.assertEqual(payload["window_start"], "2026-06-01T00:00:00+00:00", period)
+            self.assertEqual(payload["window_end"], window_end, period)
+
+        # December must roll over to the next year, not month 13.
+        state = {"settings": {"household_stats_sharing": True}}
+        record = record_stats_share(state, "alice", "monthly", now="2026-12-01T00:00:00+00:00")
+        self.assertEqual(record["payload"]["window_end"], "2027-01-01T00:00:00+00:00")
 
     def test_stats_share_windows_use_activity_timestamps(self):
         games = [
@@ -808,6 +941,55 @@ class HouseholdRecordTests(unittest.TestCase):
             self.assertEqual(result["stats_skipped"], 1)
             self.assertEqual(len(state["household"]["outbox"]), 1)
             self.assertEqual(read_household_records(directory), [])
+
+    def test_opting_out_still_publishes_the_share_revocation(self):
+        """PP-202: a tombstone retracts published stats, so it must travel."""
+        state = {"settings": {"household_stats_sharing": True}}
+        record_member(state, "m1", "Alice")
+        record_share(state, "m1", "daily", {"playtime_seconds": 100}, share_id="daily")
+        with tempfile.TemporaryDirectory() as directory:
+            result = publish_household_outbox(state, directory)
+            self.assertEqual(result["published"], 2)
+            published = {r["event_id"] for r in read_household_records(directory)}
+            self.assertEqual(len(published), 2)
+
+            # Opt out, then retract the share that is already on the peer.
+            state["settings"]["household_stats_sharing"] = False
+            record_local(state, "share", None, sync_key="share:daily", tombstone=True)
+            result = publish_household_outbox(state, directory)
+            self.assertEqual(result["published"], 1)
+            self.assertEqual(result["stats_skipped"], 0)
+            tombstoned = [
+                r for r in read_household_records(directory)
+                if r.get("tombstone") and r["sync_key"] == "share:daily"
+            ]
+            self.assertEqual(len(tombstoned), 1)
+
+            # A brand new share payload is still withheld while opted out.
+            record_local(
+                state, "share",
+                {"share_id": "daily2", "member_id": "m1", "period": "daily",
+                 "stats": {"playtime_seconds": 1}},
+                sync_key="share:daily2",
+            )
+            result = publish_household_outbox(state, directory)
+            self.assertEqual(result["published"], 0)
+            self.assertEqual(result["stats_skipped"], 1)
+
+    def test_a_revocation_never_drags_an_unpublished_share_payload(self):
+        """PP-202: the gate also covers ancestors that are not on the peer yet."""
+        state = {"settings": {"household_stats_sharing": True}}
+        record_member(state, "m1", "Alice")
+        record_share(state, "m1", "daily", {"playtime_seconds": 100}, share_id="daily")
+        # Opt out before anything was published, then retract.
+        state["settings"]["household_stats_sharing"] = False
+        record_local(state, "share", None, sync_key="share:daily", tombstone=True)
+        with tempfile.TemporaryDirectory() as directory:
+            result = publish_household_outbox(state, directory)
+            self.assertEqual(result["published"], 1)  # the member record only
+            self.assertEqual(result["stats_skipped"], 2)
+            published = read_household_records(directory)
+            self.assertTrue(all(r["kind"] == "member" for r in published))
 
 
 

@@ -1455,5 +1455,83 @@ class RouteTableTests(unittest.TestCase):
         self.assertIn("/api/v2/memories/import", post_routes)
 
 
+class TitleStampTests(unittest.TestCase):
+    """PP-219: `-<digits>` is a capture stamp on a stem, never part of a title."""
+
+    def test_distinct_numeric_titles_do_not_collapse(self):
+        games = [
+            {"game_id": "g-x", "name": "Final Fantasy X", "path": "/roms/ffx.iso"},
+            {"game_id": "g-x2", "name": "Final Fantasy X-2", "path": "/roms/ffx-2.iso"},
+        ]
+        candidate = MemoryCandidate(
+            path=Path("/x/Final Fantasy X-2.png"), source="custom",
+            names=("Final Fantasy X-2",),
+        )
+        game_id, count = match_memory_game(games, candidate)
+        self.assertEqual(count, 1)
+        self.assertEqual(game_id, "g-x2")
+
+        fighters = [
+            {"game_id": "f15", "name": "F-15"},
+            {"game_id": "f16", "name": "F-16"},
+            {"game_id": "f22", "name": "F-22"},
+        ]
+        candidate = MemoryCandidate(path=Path("/x/F-15.png"), source="custom", names=("F-15",))
+        self.assertEqual(match_memory_game(fighters, candidate), ("f15", 1))
+
+    def test_capture_stamps_still_peel_off_stems(self):
+        games = [
+            {"game_id": "g-x", "name": "Final Fantasy X", "path": "/roms/ffx.iso"},
+            {"game_id": "g-x2", "name": "Final Fantasy X-2", "path": "/roms/ffx-2.iso"},
+        ]
+        # RetroArch names the file "<title>-YYYYMMDD-HHMMSS".
+        candidate = MemoryCandidate(
+            path=Path("/ra/Final Fantasy X-2-240101-120000.png"),
+            source="retroarch",
+            names=("Final Fantasy X-2-240101-120000",),
+        )
+        self.assertEqual(match_memory_game(games, candidate), ("g-x2", 1))
+        # Dolphin appends "-<n>".
+        candidate = MemoryCandidate(
+            path=Path("/d/Final Fantasy X-2-3.png"), source="dolphin",
+            names=("Final Fantasy X-2-3",),
+        )
+        self.assertEqual(match_memory_game(games, candidate), ("g-x2", 1))
+
+
+class RetroarchConfigTests(unittest.TestCase):
+    """PP-220: RetroArch's `:/` prefix and non-exact keys."""
+
+    def test_config_relative_prefix_resolves_under_config_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            retro = home / ".config" / "retroarch"
+            (retro / "shots").mkdir(parents=True)
+            (retro / "retroarch.cfg").write_text(
+                'screenshot_directory_append_timestamp = "true"\n'
+                'screenshot_directory = ":/shots"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                memories._retroarch_cfg_screenshot_dir(home), retro / "shots"
+            )
+
+    def test_missing_configured_dir_does_not_shadow_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            retro = home / ".config" / "retroarch"
+            retro.mkdir(parents=True)
+            (retro / "retroarch.cfg").write_text(
+                'screenshot_directory = ":/nope"\n', encoding="utf-8"
+            )
+            self.assertIsNone(memories._retroarch_cfg_screenshot_dir(home))
+            # The default roots stay candidates.
+            kinds = [
+                (kind, path) for kind, path in memories._discover_candidates(home)
+                if kind == "retroarch"
+            ]
+            self.assertTrue(any(str(path).endswith("retroarch/screenshots") for _k, path in kinds))
+
+
 if __name__ == "__main__":
     unittest.main()

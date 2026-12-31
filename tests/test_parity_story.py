@@ -132,6 +132,75 @@ def test_imported_playtime_milestone():
     assert any(e["kind"] == "milestone" and e["title"] == "1h played" for e in story["events"])
 
 
+def _milestones(story):
+    return [(e["at"], e["title"]) for e in story["events"] if e["kind"] == "milestone"]
+
+
+def _progress_events(story):
+    return [(e["at"], e["title"]) for e in story["events"] if e["kind"] == "progress"]
+
+
+def test_manual_playtime_counts_as_playtime_sessions_and_milestones():
+    """PP-232: hand-entered playtime used to read as 0s / 0 sessions / no marks."""
+    game = {
+        "game_id": "m-1", "name": "Manual", "playtime_seconds": 0,
+        "manual_playtime_seconds": 180000,
+        "manual_sessions": [{"date": "2026-03-01", "seconds": 180000, "note": ""}],
+        "last_played": "2026-04-01T10:00:00",
+    }
+    story = game_story({"history": []}, game)
+    assert story["totals"]["playtime_seconds"] == 180000
+    assert story["totals"]["sessions"] == 1
+    marks = _milestones(story)
+    # The manual row alone crosses every mark, dated at the row's own date.
+    for label in ("1h played", "5h played", "10h played", "25h played", "50h played"):
+        assert ("2026-03-01", label) in marks, (label, marks)
+    assert not any(title == "100h played" for _, title in marks)
+
+
+def test_manual_sessions_alone_supply_the_playtime_total():
+    """A raw state record carries only ``manual_sessions``, not the derived total."""
+    game = {
+        "game_id": "m-1", "name": "Manual", "playtime_seconds": 0,
+        "manual_sessions": [{"date": "2026-03-01", "seconds": 3600, "note": "imported"}],
+    }
+    story = game_story({"history": []}, game)
+    assert story["totals"]["playtime_seconds"] == 3600
+    assert story["totals"]["sessions"] == 1
+    assert _milestones(story) == [("2026-03-01", "1h played")]
+
+
+def test_journal_milestones_do_not_need_playtime_seconds():
+    """``playtime_seconds`` == 0 must not suppress journal milestone crossings."""
+    state = {"history": [
+        {"game_id": "j-1", "started": "2026-01-01T10:00:00", "seconds": 4000},
+    ]}
+    story = game_story(state, {"game_id": "j-1", "name": "Journal", "playtime_seconds": 0})
+    assert _milestones(story) == [("2026-01-01T10:00:00", "1h played")]
+
+
+def test_progress_matching_is_case_insensitive_and_uses_completed_at():
+    for progress in ("Beaten", "beaten", " Completed ", "Completed (100%)", "Mastered - NG+"):
+        game = {
+            "game_id": "p-1", "name": "Progress", "progress": progress,
+            "completed_at": "2026-02-02T10:00:00",
+            "last_played": "2026-03-03T10:00:00",
+        }
+        story = game_story({"history": []}, game)
+        assert _progress_events(story) == [("2026-02-02T10:00:00", progress.strip())], progress
+
+    # Unfinished states stay silent, and last_played stands in when the record
+    # never stored a completion date.
+    for progress in ("Playing", "Abandoned", "", "Unplayed"):
+        game = {"game_id": "p-2", "name": "P", "progress": progress,
+                "last_played": "2026-03-03T10:00:00"}
+        assert _progress_events(game_story({"history": []}, game)) == [], progress
+    undated = {"game_id": "p-3", "name": "Undated", "progress": "Beaten",
+               "last_played": "2026-03-03T10:00:00"}
+    assert _progress_events(game_story({"history": []}, undated)) == [
+        ("2026-03-03T10:00:00", "Beaten")]
+
+
 def _tz_state():
     """Mixed aware + naive timestamps sharing one local day.
 

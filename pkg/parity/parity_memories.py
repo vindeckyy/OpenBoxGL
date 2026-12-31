@@ -75,13 +75,56 @@ def configured_roots(settings):
     return roots[:MAX_IMPORT_ROOTS]
 
 
-def normalize_memory_key(value):
-    """Normalize a title-ish string for comparison: tags and noise removed."""
+def _normalize_key(value, *, strip_stamps):
     text = str(value or "").casefold()
     text = _TAG_NOISE.sub(" ", text)
-    text = _RETROARCH_STAMP.sub("", text)
-    text = _DOLPHIN_STAMP.sub("", text)
+    if strip_stamps:
+        text = _RETROARCH_STAMP.sub("", text)
+        text = _DOLPHIN_STAMP.sub("", text)
     return _NON_ALNUM.sub("", text)
+
+
+def normalize_memory_key(value):
+    """Normalize a screenshot/rom *stem*: tags and capture stamps removed."""
+    return _normalize_key(value, strip_stamps=True)
+
+
+def _stem_keys(value):
+    """Ordered match keys for a screenshot/rom *stem*, most precise first.
+
+    Capture stamps are peeled one at a time ("<title>-240101-120000" and
+    "<title>-3"), so a title that legitimately ends in digits — "Final
+    Fantasy X-2" — keeps its own key and is tried *before* the peeled one.
+    """
+    text = str(value or "")
+    variants = [text]
+    peeled = text.casefold()
+    for _ in range(2):
+        stripped = _RETROARCH_STAMP.sub("", peeled)
+        if stripped == peeled:
+            stripped = _DOLPHIN_STAMP.sub("", peeled)
+        if stripped == peeled:
+            break
+        peeled = stripped
+        variants.append(peeled)
+    keys = []
+    for variant in variants:
+        key = _normalize_key(variant, strip_stamps=False)
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def normalize_title_key(value):
+    """Normalize a library *title*: capture stamps are never stripped.
+
+    ``-\\d+$`` is a Dolphin/RetroArch capture stamp on a screenshot filename,
+    not part of a game title. Stripping it from titles collapsed distinct
+    games onto one key — "Final Fantasy X-2" became "Final Fantasy X", and
+    "F-15"/"F-16"/"F-22" all became "f" — so a screenshot of either game
+    matched both and was parked as ambiguous.
+    """
+    return _normalize_key(value, strip_stamps=False)
 
 
 def _safe_component(value):
@@ -99,12 +142,26 @@ def _retroarch_cfg_screenshot_dir(home):
     cfg = home / ".config" / "retroarch" / "retroarch.cfg"
     try:
         for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("screenshot_directory") and "=" in stripped:
-                value = stripped.split("=", 1)[1].strip().strip('"')
-                if value and value != "default":
-                    return Path(os.path.expanduser(value))
+            # Exact key only: `startswith("screenshot_directory")` also matched
+            # options such as `screenshot_directory_append_timestamp`.
+            key, sep, rhs = line.strip().partition("=")
+            if not sep or key.strip() != "screenshot_directory":
+                continue
+            value = rhs.strip().strip('"').strip()
+            if not value or value == "default":
                 return None
+            if value.startswith((":/", ":\\")):
+                # RetroArch's `:/` prefix means "relative to the config dir",
+                # not an absolute path. `Path(":/screenshots")` is relative,
+                # resolved against the process CWD, and always truthy - it
+                # silently suppressed the default RetroArch directories.
+                candidate = cfg.parent / value[2:]
+            else:
+                expanded = Path(os.path.expanduser(value))
+                candidate = expanded if expanded.is_absolute() else cfg.parent / expanded
+            # A configured directory that is not there must not hide the
+            # default roots.
+            return candidate if candidate.is_dir() else None
     except OSError:
         return None
     return None
@@ -266,17 +323,20 @@ def scan_candidates(roots, cancel=None, errors=None):
 def _game_name_keys(game):
     """All normalized name keys a game answers to."""
     keys = set()
-    for field in ("name", "sort_title", "rom_name"):
-        key = normalize_memory_key(game.get(field))
+    for field in ("name", "sort_title"):
+        key = normalize_title_key(game.get(field))
         if key:
             keys.add(key)
+    # A rom name and a rom path are file stems, so they may carry capture
+    # stamps. Peel them precisely first: blindly stripping "-<digits>" turned
+    # the rom "Final Fantasy X-2" into "Final Fantasy X" and re-created the
+    # collision on the library side.
+    keys.update(_stem_keys(game.get("rom_name")))
     for alias in game.get("alternate_names") or []:
-        key = normalize_memory_key(alias)
+        key = normalize_title_key(alias)
         if key:
             keys.add(key)
-    stem_key = normalize_memory_key(Path(str(game.get("path") or "")).stem)
-    if stem_key:
-        keys.add(stem_key)
+    keys.update(_stem_keys(Path(str(game.get("path") or "")).stem))
     return keys
 
 
@@ -299,12 +359,26 @@ def match_memory_game(games, candidate):
                 matched[str(game.get("game_id") or "")] = game
             elif normalize_memory_key(Path(str(game.get("path") or "")).stem) == title_id:
                 matched[str(game.get("game_id") or "")] = game
-    name_keys = {normalize_memory_key(name) for name in candidate.names}
-    name_keys.discard("")
+    name_keys = []
+    for name in candidate.names:
+        for key in _stem_keys(name):
+            if key not in name_keys:
+                name_keys.append(key)
     if name_keys:
-        for game in games:
-            if _game_name_keys(game) & name_keys:
-                matched[str(game.get("game_id") or "")] = game
+        indexed = [
+            (str(game.get("game_id") or ""), _game_name_keys(game))
+            for game in games
+            if isinstance(game, dict)
+        ]
+        # Most precise key first: the un-stamped stem must win over a peeled
+        # one, or a screenshot of "Final Fantasy X-2" lands on "Final
+        # Fantasy X".
+        for key in name_keys:
+            hits = [gid for gid, keys in indexed if key in keys]
+            if hits:
+                for gid in hits:
+                    matched[gid] = gid
+                break
     matched.pop("", None)
     if len(matched) == 1:
         return next(iter(matched)), 1

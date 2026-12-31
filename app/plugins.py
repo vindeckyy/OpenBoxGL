@@ -1072,12 +1072,19 @@ def _hook_payload(root, manifest, hook, payload):
     body = dict(payload)
     body["plugin_data"] = plugin_data_values(root, manifest["id"])
     capability = hook in PRIVILEGED_HOOK_NAMES
-    if manifest.get("settings"):
+    explicit = body.get("settings")
+    if manifest.get("settings") or isinstance(explicit, dict):
         values = plugin_settings_values_public(root, manifest) if capability else plugin_settings_values(root, manifest)
-        if not capability:
-            # Password-format settings are credentials; legacy hooks never see them.
-            secrets = _secret_setting_names(manifest)
-            values = {key: value for key, value in values.items() if key not in secrets}
+        # Password-format settings are credentials; legacy hooks never see them.
+        secrets = set() if capability else _secret_setting_names(manifest)
+        values = {key: value for key, value in values.items() if key not in secrets}
+        if isinstance(explicit, dict):
+            # A caller-supplied override (the storefront `settings` argument) used
+            # to be replaced by the stored defaults, so the hook never saw it.
+            for key, value in explicit.items():
+                if key in secrets:
+                    continue
+                values[key] = value
         body["settings"] = values
     if capability:
         body["credentials"] = plugin_credentials_values(root, manifest["id"])

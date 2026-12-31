@@ -34,6 +34,21 @@ from webapp_state import DATA, JOB_MANAGER, LOGGER, MEDIA_TYPES_ALL, STATE_LOCK,
 # `POST /api/v2/arcade/kiosk/pin`; accepting a raw value here let any client blank or
 # replace the museum kiosk PIN without knowing the current one (RH-17).
 ROUTE_OWNED_SETTINGS = ("museum_kiosk_pin_hash",)
+# Stored secrets a save may only replace with a real value: a blank string or a
+# `null` means "keep the stored one".
+SECRET_SETTINGS = ("gameyfin_password", "obs_websocket_password")
+# Settings whose stored values only make sense together; a partial save that
+# names one of them rewrites the whole group.
+COUPLED_SETTINGS = ("mood_match_enabled", "mood_match_bigbox")
+
+
+def _is_blank_secret(value):
+    """True when a secret field carries no new value.
+
+    ``str(None)`` is the literal ``"None"``, so a `{"gameyfin_password": null}`
+    save used to overwrite the stored password with those four characters.
+    """
+    return value is None or not str(value).strip()
 
 
 def publish_native_host_flags(settings):
@@ -799,7 +814,43 @@ def _clean_apply_perf(merged):
 
 
 def _clean_password(merged):
-    return str(merged.get("gameyfin_password", "")).strip()
+    value = merged.get("gameyfin_password", "")
+    # A stored null is "no password", not the four characters `None`.
+    return "" if value is None else str(value).strip()
+
+
+def _clean_obs_password(merged):
+    value = merged.get("obs_websocket_password")
+    return "" if value is None else str(value)[:256]
+
+
+def _clean_attract_seconds(merged, default):
+    """Clamp the attract-mode delay to the range the error message documents."""
+    return max(0, min(3600, _safe_int(
+        merged.get("attract_mode_seconds", default), default,
+        "Attract mode delay must be between 0 and 3600 seconds.")))
+
+
+def _clean_list_columns(merged):
+    """Validate settings.list_columns as a bounded list of column names.
+
+    A string used to be iterated character by character (`"name"` became
+    ``["n", "a", "m", "e"]``) and a number or object raised a TypeError that
+    escaped as a 500. A CSV string is the form a hand-edited settings file is
+    most likely to carry, so it is split instead of rejected; anything else
+    that is not a list falls back to the default columns.
+    """
+    value = merged.get("list_columns")
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)):
+        return list(LIST_COLUMNS_DEFAULT)
+    clean = []
+    for item in value:
+        column = str(item or "").strip()
+        if column and column not in clean:
+            clean.append(column)
+    return clean[:12] or list(LIST_COLUMNS_DEFAULT)
 
 
 def _preset_opt_int(preset, name, field, maximum):
@@ -895,6 +946,8 @@ def clean_settings(merged):
     backlog_progress_suggest = _clean_progress_suggest(merged)
     apply_perf = _clean_apply_perf(merged)
     gameyfin_password = _clean_password(merged)
+    obs_websocket_password = _clean_obs_password(merged)
+    attract_mode_seconds = _clean_attract_seconds(merged, seconds or 90)
     controller_prompt_hint = _clean_controller_prompt_hint(merged)
     mood_match_enabled, mood_match_bigbox = _clean_mood(merged)
     party_queue, party_players, party_index = _clean_party(merged)
@@ -993,20 +1046,19 @@ def clean_settings(merged):
             "obs_recording_path": obs_recording_path,
             "obs_replay_enabled": bool(merged.get("obs_replay_enabled", False)),
             "obs_websocket_url": str(merged.get("obs_websocket_url", "")).strip()[:256],
-            "obs_websocket_password": str(merged.get("obs_websocket_password", ""))[:256],
+            "obs_websocket_password": obs_websocket_password,
             "obs_websocket_timeout": max(0.1, min(30.0, _safe_float(merged.get("obs_websocket_timeout", 5.0), 5.0,
                                                                              "OBS WebSocket timeout must be between 0.1 and 30 seconds."))),
             "dynamic_play_button": bool(merged.get("dynamic_play_button", True)),
             "custom_field_defs": custom_field_defs({"custom_field_defs": merged.get("custom_field_defs", [])}),
             "platform_categories": platform_categories({"platform_categories": merged.get("platform_categories", {})}),
-            "list_columns": [str(item) for item in merged.get("list_columns", list(LIST_COLUMNS_DEFAULT))][:12],
+            "list_columns": _clean_list_columns(merged),
             "list_sort": str(merged.get("list_sort", "title")).strip()[:20],
             "list_sort_dir": str(merged.get("list_sort_dir", "")).strip()[:10],
             "library_view": str(merged.get("library_view", "grid")),
             "cover_grouping": str(merged.get("cover_grouping", "shape")),
             "locale": str(merged.get("locale", "en"))[:5],
-            "attract_mode_seconds": _safe_int(merged.get("attract_mode_seconds", seconds or 90), seconds or 90,
-                                               "Attract mode delay must be between 0 and 3600 seconds."),
+            "attract_mode_seconds": attract_mode_seconds,
             "bigbox_startup_video": _clean_media_video(merged.get("bigbox_startup_video")),
             "bigbox_shutdown_commands": clean_commands(merged.get("bigbox_shutdown_commands", [])),
             "tray_enabled": bool(merged.get("tray_enabled", False)),
@@ -1234,7 +1286,7 @@ class SettingsHandlers:
         existing_settings = dict(load_state().get("settings", {}))
         merged = dict(existing_settings)
         for key, value in payload.items():
-            if key in {"gameyfin_password", "obs_websocket_password"} and not str(value).strip():
+            if key in SECRET_SETTINGS and _is_blank_secret(value):
                 continue
             # Route-owned keys keep the stored value: writing them here would let a
             # settings save replace the museum kiosk PIN hash (RH-17).
@@ -1254,7 +1306,7 @@ class SettingsHandlers:
             settings = state.setdefault("settings", {})
             incoming_keys = {
                 key for key, value in payload.items()
-                if (key not in {"gameyfin_password", "obs_websocket_password"} or str(value).strip())
+                if (key not in SECRET_SETTINGS or not _is_blank_secret(value))
                 and key not in ROUTE_OWNED_SETTINGS
             }
             # Drop keys nobody knows about before they reach the store.
@@ -1262,6 +1314,13 @@ class SettingsHandlers:
             if dropped:
                 LOGGER.warning("Dropping unknown settings keys: %s", ", ".join(sorted(map(str, dropped))))
             incoming_keys = {key for key in incoming_keys if key in KNOWN_SETTINGS}
+            # The two mood toggles are one setting: `_clean_mood` forces Big Box
+            # mood off when desktop mood is off. A partial save that flips only
+            # one of them must write both, or the stored pair stays
+            # contradictory (`mood_match_enabled: false` next to
+            # `mood_match_bigbox: true`).
+            if incoming_keys & set(COUPLED_SETTINGS):
+                incoming_keys.update(COUPLED_SETTINGS)
             for key, value in normalized_settings.items():
                 # Storefront configs gained per-source options; rewrite legacy
                 # booleans even on a partial save so every reader sees one shape.

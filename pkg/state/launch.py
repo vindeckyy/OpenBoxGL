@@ -38,6 +38,7 @@ from pkg.parity.parity_resume import (
     cleanup_aborted_staging,
     collect_resume_state,
     inject_resume_args,
+    peek_armed_launch,
 )
 from pkg.parity.parity_saves import enforce_backup_limit
 from pkg.parity.parity_tracking import close_store_client, wait_for_exit
@@ -854,6 +855,15 @@ def start_game(index=None, stable_game_id="", resume=False, allow_stale=False, e
             state_root=state,
             data_parent=_ns("DATA", DATA).parent,
         )
+        # The revalidation happened here, under the launch reservation, so the
+        # armed record holds the checkpoint that was actually loaded -- not a
+        # caller's pre-lock read (PP-203).
+        peek_armed = _ns("peek_armed_launch", peek_armed_launch)
+        armed_launch = peek_armed(launch_id) if launch_id else None
+        resume_applied = {
+            "resume_state_file": str((armed_launch or {}).get("resumed_file") or ""),
+            "resume_capture_id": str((armed_launch or {}).get("resumed_capture_id") or ""),
+        }
         effective_profile = eff_prof_fn(game, state.get("profiles") or {})
         lease = app_perf(effective_profile, state)
         # Start the process (plugins + validation must succeed first).
@@ -891,6 +901,7 @@ def start_game(index=None, stable_game_id="", resume=False, allow_stale=False, e
             args=(launch_id, index, started, process, lease),
             daemon=True,
         ).start()
+        entry.update(resume_applied)
         return dict(entry)
     except Exception:
         # Roll back post-spawn state, release any pending reservation, and
@@ -1007,11 +1018,34 @@ def finish_session(launch_id, game_index, started, process, lease):
 
     running = {}
     running_snapshot = {}
+    identity = {}
+    game_snapshot = {}
     game_name = "Untitled"
     exit_code = 0
     seconds = 1
     session = {}
     session_committed = False
+    replay_released = {"done": False}
+    failure = None
+    settings = {}
+
+    def _release_replay(running_row):
+        """Release this session's OBS replay reference exactly once.
+
+        The reference is taken at launch, so a failure before the normal
+        release (a wait_for_exit error, a state read error) must not leak it:
+        the refcount stays above zero and OBS never stops the buffer again.
+        """
+        if replay_released["done"] or not isinstance(running_row, dict):
+            return
+        if not running_row.get("replay_buffer_armed"):
+            return
+        replay_released["done"] = True
+        try:
+            _release_obs_replay(settings, owned=bool(running_row.get("replay_buffer_owned")))
+        except Exception:  # noqa: BLE001 - bookkeeping must never break cleanup
+            LOGGER.exception("Could not release the OBS replay buffer")
+
     try:
         with PROCESS_LOCK:
             running_snapshot = dict(RUNNING.get(launch_id, {}))
@@ -1032,8 +1066,18 @@ def finish_session(launch_id, game_index, started, process, lease):
             original_game_name = str(game_snapshot.get("name", "") or identity.get("game_name") or "Untitled")
         exit_code = wait_exit(process, game_snapshot, settings)
         seconds = max(1, int((datetime.now() - started).total_seconds()))
-        if running_snapshot.get("replay_buffer_armed"):
-            _release_obs_replay(settings, owned=bool(running_snapshot.get("replay_buffer_owned")))
+        _release_replay(running_snapshot)
+        # The game can run for hours, and the user may have turned Save Vault,
+        # on-close backups, or the recap off while it did. Re-read the settings
+        # for the end-of-session decisions instead of reusing the launch-time
+        # snapshot (the launch copy stays authoritative only for wait_exit).
+        try:
+            current_settings = load_fn().get("settings")
+        except Exception:  # noqa: BLE001 - keep the launch snapshot on a bad read
+            LOGGER.exception("Could not re-read settings at session end")
+            current_settings = None
+        if isinstance(current_settings, dict):
+            settings = copy.deepcopy(current_settings)
         settled_timed_out_early = bool(exit_code[1]) if isinstance(exit_code, (list, tuple)) and len(exit_code) > 1 else False
         vault_outcome = {"status": "off", "job_id": None, "snapshot_id": None, "reason": "", "captured_at": None, "from_this_launch": False}
         zip_outcome = {"status": "off", "job_id": None, "snapshot_id": None, "backup": None, "reason": "", "captured_at": None, "from_this_launch": False}
@@ -1393,6 +1437,11 @@ def finish_session(launch_id, game_index, started, process, lease):
                 "hours": hours_after,
                 "playtime_seconds": playtime_before["total"] + seconds,
             })
+    except BaseException as error:  # noqa: BLE001 - publish the stop, then re-raise
+        # The terminal events below must still go out when the watcher fails
+        # early: clients otherwise show a session that never ends. Remember the
+        # error and re-raise it after they are published.
+        failure = error
     finally:
         if not session_committed:
             try:
@@ -1407,6 +1456,10 @@ def finish_session(launch_id, game_index, started, process, lease):
         with PROCESS_LOCK:
             running = RUNNING.pop(launch_id, {})
             PROCESSES.pop(launch_id, None)
+        # Safety net for a failure before the normal release: the replay
+        # refcount is process-wide, so leaking it stops OBS from ever stopping
+        # the buffer for the rest of the run.
+        _release_replay(running)
         try:
             lease.restore()
         except Exception:  # never let performance tuning break session bookkeeping
@@ -1489,3 +1542,6 @@ def finish_session(launch_id, game_index, started, process, lease):
                     launch_id,
                     error,
                 )
+    if failure is not None:
+        # The watcher failed; the stopped events and cleanup above already ran.
+        raise failure

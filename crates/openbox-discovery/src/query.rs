@@ -20,7 +20,9 @@ pub const TOP_RATING_MIN: f64 = 4.5;
 pub const RETRO_YEAR_MAX: i64 = 2000;
 pub const RECENT_DAYS: i64 = 31;
 pub const FINISHED_PROGRESS: &[&str] = &["Beaten", "Completed", "Mastered"];
-pub const BACKLOG_PROGRESS: &[&str] = &["", "Playing", "Paused"];
+/// "Unplayed" is a real stored value (the UI's label for an untouched game), so it
+/// is a backlog state, not a finished one (PP-190).
+pub const BACKLOG_PROGRESS: &[&str] = &["", "Unplayed", "Playing", "Paused"];
 pub const PLAYING_PROGRESS: &[&str] = &["Playing", "Paused"];
 pub const KIDS_ESRB: &[&str] = &["E", "E10+", "EC"];
 pub const MATURE_ESRB: &[&str] = &["M", "AO"];
@@ -49,7 +51,9 @@ static RE_PLAYERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:players?|people|peeps|ppl|friends?)$").unwrap());
 static RE_ESRB_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:e10\+?|e|t|m|ao|rp|ec)$").unwrap());
-static RE_TYPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-z_]+):(.+)$").unwrap());
+// Hyphens are part of a typed key: `h_typed` handles "my-rating", but the pattern
+// only allowed `[a-z_]`, so that branch was unreachable dead code (PP-188).
+static RE_TYPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-z_-]+):(.+)$").unwrap());
 static RE_NEGATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-\w+$").unwrap());
 static RE_HASHTAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#\w+$").unwrap());
 static RE_AN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^an?$").unwrap());
@@ -650,9 +654,23 @@ fn h_rating_rated_last(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
     let val = w.last()?.trim_end_matches('+').parse::<f64>().ok()?;
     clause_node(json!({"kind": "rating_min", "value": val}))
 }
+/// Numeric value of a digit word, decimals included ("4.5"); else `None`.
+///
+/// `numword` only accepts all-ASCII-digit tokens and the small number words, so
+/// the grammar's `RE_RATING` matched "4.5 stars" and the converter then rejected
+/// it, silently demoting the query to plain text (PP-187).
+fn decimal_word(word: &str) -> Option<f64> {
+    let text = word.trim().trim_end_matches('+');
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => Some(value),
+        Ok(_) => None,
+        Err(_) => numword(text).map(|n| n as f64),
+    }
+}
+
 fn h_rating_stars(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
-    let v = numword(w[0].trim_end_matches('+'))?;
-    clause_node(json!({"kind": "rating_min", "value": v as f64}))
+    let v = decimal_word(&w[0])?;
+    clause_node(json!({"kind": "rating_min", "value": v}))
 }
 fn h_highly_rated(_: &[String], _: DateTime) -> Option<Vec<AstNode>> {
     clause_node(json!({"kind": "rating_min", "value": HIGH_RATING_MIN}))
@@ -671,8 +689,8 @@ fn h_user_rating_at_least(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
     clause_node(json!({"kind": "user_rating_min", "value": v}))
 }
 fn h_user_rating_stars(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
-    let v = numword(w[1].trim_end_matches('+'))?;
-    clause_node(json!({"kind": "user_rating_min", "value": v}))
+    let v = decimal_word(&w[1])?;
+    clause_node(json!({"kind": "user_rating_min", "value": v.trunc() as i64}))
 }
 fn h_esrb_rated(w: &[String], _: DateTime) -> Option<Vec<AstNode>> {
     let c = esrb_canon(&w[1])?;
@@ -1291,6 +1309,10 @@ static GRAMMAR: LazyLock<Vec<GrammarEntry>> = LazyLock::new(|| {
     push(&[E("without"), E("notes")], h_flag_notes_false);
 
     // platform / store / credit / tag
+    // "on <year>" is declared before the generic catch-all: both are length 2 and
+    // equal lengths keep declaration order, so `["on", W]` won and "games on 1998"
+    // became `Platform: 1998` (PP-189).
+    push(&[E("on"), R(&RE_YEAR4)], h_year_exact);
     push(&[E("on"), W], h_on_word);
     push(&[E("for"), W], h_platform_any);
     push(&[E("from"), W], h_from_word);
@@ -1302,7 +1324,6 @@ static GRAMMAR: LazyLock<Vec<GrammarEntry>> = LazyLock::new(|| {
     push(&[E("tagged"), W], h_tag);
     push(&[E("tag"), W], h_tag);
     push(&[R(&RE_HASHTAG)], h_hashtag);
-    push(&[E("on"), R(&RE_YEAR4)], h_year_exact);
 
     // negation catch-alls
     push(&[E("not"), W], h_not_query);
@@ -1390,10 +1411,16 @@ pub fn parse_tokens(
     (nodes, leftover)
 }
 
-fn merge_clause(clauses: &mut Vec<Value>, clause: Value) {
+/// Fold one clause into the list, merging bounds and deduping repeats.
+///
+/// Returns the index of the clause that now carries this constraint.  A
+/// deduped/merged constraint returns an index below the pre-call length, so
+/// callers can tell a freshly appended clause from one that already had a
+/// chip emitted for it.
+fn merge_clause(clauses: &mut Vec<Value>, clause: Value) -> usize {
     let kind = clause.get("kind").and_then(Value::as_str).unwrap_or("");
     if kind == "year_range" {
-        for existing in clauses.iter_mut() {
+        for (index, existing) in clauses.iter_mut().enumerate() {
             if existing.get("kind").and_then(Value::as_str) != Some("year_range") {
                 continue;
             }
@@ -1415,10 +1442,10 @@ fn merge_clause(clauses: &mut Vec<Value>, clause: Value) {
                 obj.insert("min".into(), low.map_or(Value::Null, Value::from));
                 obj.insert("max".into(), high.map_or(Value::Null, Value::from));
             }
-            return;
+            return index;
         }
         clauses.push(clause);
-        return;
+        return clauses.len() - 1;
     }
 
     let bound_spec: Option<(&str, bool, bool)> = match kind {
@@ -1434,7 +1461,7 @@ fn merge_clause(clauses: &mut Vec<Value>, clause: Value) {
         _ => None,
     };
     if let Some((field, is_float, take_min)) = bound_spec {
-        for existing in clauses.iter_mut() {
+        for (index, existing) in clauses.iter_mut().enumerate() {
             if existing.get("kind").and_then(Value::as_str) == Some(kind) {
                 if let Some(obj) = existing.as_object_mut() {
                     if is_float {
@@ -1449,16 +1476,18 @@ fn merge_clause(clauses: &mut Vec<Value>, clause: Value) {
                         obj.insert(field.to_owned(), json!(combined));
                     }
                 }
-                return;
+                return index;
             }
         }
         clauses.push(clause);
-        return;
+        return clauses.len() - 1;
     }
 
-    if !clauses.iter().any(|e| e == &clause) {
-        clauses.push(clause);
+    if let Some(index) = clauses.iter().position(|e| e == &clause) {
+        return index;
     }
+    clauses.push(clause);
+    clauses.len() - 1
 }
 
 fn dedupe_strings(values: Vec<String>) -> Vec<String> {
@@ -1651,6 +1680,20 @@ enum OrderRef {
     Clause(usize),
 }
 
+/// Emit one chip per rule key; repeats only refresh the value.
+fn push_rule(
+    rule_keys: &mut HashSet<String>,
+    seq: &mut usize,
+    order: &mut Vec<(usize, usize, OrderRef)>,
+    key: &str,
+    rule_pos: usize,
+) {
+    if rule_keys.insert(key.to_owned()) {
+        order.push((rule_pos, *seq, OrderRef::Rule(key.to_owned())));
+        *seq += 1;
+    }
+}
+
 pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map<String, Value> {
     let has_nodes = !nodes.is_empty();
     let mut rules = Map::new();
@@ -1662,13 +1705,14 @@ pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map
     let mut progress_vals: Vec<String> = Vec::new();
     let mut esrb_vals: Vec<String> = Vec::new();
     let mut group_pos: HashMap<&'static str, usize> = HashMap::new();
+    // One chip per rule key: repeats only refresh the value.
+    let mut rule_keys: HashSet<String> = HashSet::new();
 
     for node in nodes {
         match node {
             AstNode::Rule { key, value, pos } => {
                 rules.insert(key.clone(), value);
-                order.push((pos, seq, OrderRef::Rule(key)));
-                seq += 1;
+                push_rule(&mut rule_keys, &mut seq, &mut order, &key, pos);
             }
             AstNode::Genre { terms, pos } => {
                 genre_terms.extend(terms);
@@ -1684,9 +1728,8 @@ pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map
             }
             AstNode::Clause { clause, pos } => {
                 let before = clauses.len();
-                merge_clause(&mut clauses, clause);
-                if clauses.len() > before {
-                    let idx = clauses.len() - 1;
+                let idx = merge_clause(&mut clauses, clause);
+                if idx == before {
                     clause_positions.insert(idx, pos);
                     order.push((pos, seq, OrderRef::Clause(idx)));
                     seq += 1;
@@ -1700,17 +1743,16 @@ pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map
         let pos = group_pos["genre"];
         if terms.len() == 1 {
             rules.insert("genre".into(), Value::String(terms[0].clone()));
-            order.push((pos, seq, OrderRef::Rule("genre".to_owned())));
+            push_rule(&mut rule_keys, &mut seq, &mut order, "genre", pos);
         } else {
             let before = clauses.len();
-            merge_clause(&mut clauses, json!({"kind": "genre_any", "terms": terms}));
-            let idx = clauses.len() - 1;
-            if clauses.len() > before {
+            let idx = merge_clause(&mut clauses, json!({"kind": "genre_any", "terms": terms}));
+            if idx == before {
                 clause_positions.insert(idx, pos);
+                order.push((pos, seq, OrderRef::Clause(idx)));
+                seq += 1;
             }
-            order.push((pos, seq, OrderRef::Clause(idx)));
         }
-        seq += 1;
     }
 
     if !progress_vals.is_empty() {
@@ -1718,20 +1760,19 @@ pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map
         let pos = group_pos["progress"];
         if values.len() == 1 {
             rules.insert("progress".into(), Value::String(values[0].clone()));
-            order.push((pos, seq, OrderRef::Rule("progress".to_owned())));
+            push_rule(&mut rule_keys, &mut seq, &mut order, "progress", pos);
         } else {
             let before = clauses.len();
-            merge_clause(
+            let idx = merge_clause(
                 &mut clauses,
                 json!({"kind": "progress_any", "values": values}),
             );
-            let idx = clauses.len() - 1;
-            if clauses.len() > before {
+            if idx == before {
                 clause_positions.insert(idx, pos);
+                order.push((pos, seq, OrderRef::Clause(idx)));
+                seq += 1;
             }
-            order.push((pos, seq, OrderRef::Clause(idx)));
         }
-        seq += 1;
     }
 
     if !esrb_vals.is_empty() {
@@ -1739,17 +1780,16 @@ pub fn compile_nodes(nodes: Vec<AstNode>, leftover: Vec<(usize, String)>) -> Map
         let pos = group_pos["esrb"];
         if values.len() == 1 {
             rules.insert("esrb".into(), Value::String(values[0].clone()));
-            order.push((pos, seq, OrderRef::Rule("esrb".to_owned())));
+            push_rule(&mut rule_keys, &mut seq, &mut order, "esrb", pos);
         } else {
             let before = clauses.len();
-            merge_clause(&mut clauses, json!({"kind": "esrb_any", "values": values}));
-            let idx = clauses.len() - 1;
-            if clauses.len() > before {
+            let idx = merge_clause(&mut clauses, json!({"kind": "esrb_any", "values": values}));
+            if idx == before {
                 clause_positions.insert(idx, pos);
+                order.push((pos, seq, OrderRef::Clause(idx)));
+                seq += 1;
             }
-            order.push((pos, seq, OrderRef::Clause(idx)));
         }
-        seq += 1;
     }
 
     if !leftover.is_empty() {
@@ -2027,7 +2067,11 @@ fn was_played(game: &Value) -> bool {
     if !val_str(game.get("last_played")).trim().is_empty() {
         return true;
     }
-    !val_str(game.get("progress")).trim().is_empty()
+    // "Unplayed" is a valid stored value and means the opposite of played; the
+    // truthiness test classified those games as played, so they vanished from both
+    // "unplayed" and "backlog" (PP-190).
+    let progress = val_str(game.get("progress")).trim().to_lowercase();
+    !(progress.is_empty() || progress == "unplayed")
 }
 
 fn truthy(v: Option<&Value>) -> bool {
@@ -2242,4 +2286,111 @@ pub fn filter_games_by_query(games: &[Value], parsed: &Value, now: Option<DateTi
         .filter(|g| game_matches_query(g, parsed, Some(now_dt)))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime {
+        "2024-06-01T00:00:00".parse().expect("valid datetime")
+    }
+
+    fn clauses(phrase: &str) -> Vec<Value> {
+        parse_query(phrase, Some(now()))["clauses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("no clauses for {phrase:?}"))
+    }
+
+    /// PP-187: `RE_RATING` matched "4.5 stars" but the old integer-only converter
+    /// rejected it, so the phrase silently demoted to a plain-text search.
+    #[test]
+    fn a_decimal_star_rating_reaches_the_rating_filter() {
+        for (phrase, expected) in [("4.5 stars", 4.5), ("4.5+ stars", 4.5), ("4 stars", 4.0)] {
+            let parsed = clauses(phrase);
+            assert_eq!(parsed[0]["kind"], "rating_min", "{phrase}");
+            assert_eq!(
+                parsed[0]["value"].as_f64(),
+                Some(expected),
+                "{phrase}: {}",
+                parsed[0]
+            );
+        }
+        assert_eq!(decimal_word("4.5+"), Some(4.5));
+        assert_eq!(decimal_word("four"), Some(4.0));
+        assert_eq!(decimal_word("nan"), None);
+        assert_eq!(decimal_word("inf"), None);
+    }
+
+    /// PP-188: the typed-prefix pattern only allowed `[a-z_]`, so the hyphenated
+    /// "my-rating" branch of `h_typed` could never run.
+    #[test]
+    fn a_hyphenated_typed_prefix_is_reachable() {
+        for phrase in ["my-rating:4", "my_rating:4", "myrating:4"] {
+            let parsed = clauses(phrase);
+            assert_eq!(parsed.len(), 1, "{phrase}: {parsed:?}");
+            assert_eq!(parsed[0]["kind"], "user_rating_min", "{phrase}");
+            assert_eq!(parsed[0]["value"].as_i64(), Some(4), "{phrase}");
+        }
+    }
+
+    /// PP-189: the `("on", WORD)` catch-all ran before `("on", YEAR4)`, so "on 1998"
+    /// searched for a platform called "1998".
+    #[test]
+    fn a_bare_year_after_on_is_a_year_filter() {
+        assert_eq!(
+            clauses("games on 1998"),
+            vec![json!({"kind": "year_range", "min": 1998, "max": 1998})]
+        );
+        let platform = clauses("games on SNES");
+        assert!(
+            matches!(
+                platform[0]["kind"].as_str(),
+                Some("platform_any") | Some("source")
+            ),
+            "{}",
+            platform[0]
+        );
+    }
+
+    /// PP-190: `progress="Unplayed"` is a real stored value meaning untouched; the
+    /// truthiness test treated it as played, hiding those games from both filters.
+    #[test]
+    fn unplayed_progress_is_neither_played_nor_finished() {
+        let game = json!({
+            "name": "Foo",
+            "progress": "Unplayed",
+            "play_count": 0,
+            "last_played": "",
+        });
+        for phrase in ["unplayed", "backlog"] {
+            assert!(
+                game_matches_query(&game, &parse_query(phrase, Some(now())), Some(now())),
+                "{phrase} should match an Unplayed game"
+            );
+        }
+        assert!(!game_matches_query(
+            &game,
+            &parse_query("played", Some(now())),
+            Some(now())
+        ));
+
+        let beaten = json!({
+            "name": "Foo",
+            "progress": "Beaten",
+            "play_count": 0,
+            "last_played": "",
+        });
+        assert!(game_matches_query(
+            &beaten,
+            &parse_query("played", Some(now())),
+            Some(now())
+        ));
+        assert!(!game_matches_query(
+            &beaten,
+            &parse_query("backlog", Some(now())),
+            Some(now())
+        ));
+    }
 }

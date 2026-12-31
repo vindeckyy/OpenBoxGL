@@ -14,7 +14,13 @@ use sha2::{Digest, Sha256};
 pub const TYPE_RECORD: u8 = 0x00;
 pub const TYPE_STRING: u8 = 0x01;
 pub const TYPE_INT32: u8 = 0x02;
+pub const TYPE_FLOAT32: u8 = 0x03;
+pub const TYPE_POINTER: u8 = 0x04;
+pub const TYPE_WSTRING: u8 = 0x05;
+pub const TYPE_COLOR: u8 = 0x06;
+pub const TYPE_UINT64: u8 = 0x07;
 pub const TYPE_END: u8 = 0x08;
+pub const TYPE_INT64: u8 = 0x0A;
 
 pub const ROOT_KEY: &str = "shortcuts";
 pub const OPENBOX_APPID_MASK: u32 = 0x8000_0000;
@@ -44,11 +50,23 @@ impl SteamBridgeError {
     }
 }
 
+/// One binary KeyValues value.
+///
+/// The tags past `0x02` are the rest of Valve's fixed-width set plus the wide
+/// string. Rejecting them as corrupt broke a lossless round trip of any file a
+/// newer Steam client or another tool wrote (PP-178), so their payload is kept
+/// verbatim and re-emitted unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VdfValue {
     Record(Vec<VdfRecord>),
     Int32(u32),
     String { text: String, raw: Vec<u8> },
+    Float32(u32),
+    Pointer(u32),
+    WideString { text: String, raw: Vec<u8> },
+    Color(u32),
+    UInt64(u64),
+    Int64(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +122,12 @@ impl VdfRecord {
             VdfValue::Record(_) => TYPE_RECORD,
             VdfValue::Int32(_) => TYPE_INT32,
             VdfValue::String { .. } => TYPE_STRING,
+            VdfValue::Float32(_) => TYPE_FLOAT32,
+            VdfValue::Pointer(_) => TYPE_POINTER,
+            VdfValue::WideString { .. } => TYPE_WSTRING,
+            VdfValue::Color(_) => TYPE_COLOR,
+            VdfValue::UInt64(_) => TYPE_UINT64,
+            VdfValue::Int64(_) => TYPE_INT64,
         }
     }
 
@@ -144,6 +168,22 @@ impl Default for ShortcutsVdf {
 
 fn decode_lossy(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
+}
+
+/// True for every binary KeyValues tag OpenBox round-trips.
+fn is_known_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TYPE_RECORD
+            | TYPE_STRING
+            | TYPE_INT32
+            | TYPE_FLOAT32
+            | TYPE_POINTER
+            | TYPE_WSTRING
+            | TYPE_COLOR
+            | TYPE_UINT64
+            | TYPE_INT64
+    )
 }
 
 struct Parser<'a> {
@@ -202,6 +242,47 @@ impl<'a> Parser<'a> {
         Ok((decode_lossy(&raw), raw))
     }
 
+    fn fixed_u32(&mut self, what: &str) -> Result<u32, SteamBridgeError> {
+        self.require(4)?;
+        let bytes: [u8; 4] = self.data[self.pos..self.pos + 4]
+            .try_into()
+            .map_err(|_| SteamBridgeError::Corrupt(format!("Truncated VDF {what}.")))?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// Read one UTF-16LE NUL-terminated payload (Valve tag `0x05`).
+    fn wstring(&mut self) -> Result<(String, Vec<u8>), SteamBridgeError> {
+        let start = self.pos;
+        let mut index = start;
+        loop {
+            if index + 1 >= self.data.len() {
+                return Err(SteamBridgeError::Corrupt(
+                    "Unterminated VDF wstring.".to_owned(),
+                ));
+            }
+            if self.data[index] == 0 && self.data[index + 1] == 0 {
+                break;
+            }
+            index += 2;
+        }
+        let raw = self.data[start..index].to_vec();
+        self.pos = index + 2;
+        if raw.len() > MAX_STRING_BYTES {
+            return Err(SteamBridgeError::TooLarge(
+                "VDF wstring is too large.".to_owned(),
+            ));
+        }
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        Ok((text, raw))
+    }
+
     fn count_record(&mut self) -> Result<(), SteamBridgeError> {
         self.record_count += 1;
         if self.record_count > MAX_RECORDS {
@@ -224,7 +305,7 @@ impl<'a> Parser<'a> {
             if tag == TYPE_END {
                 return Ok(children);
             }
-            if tag != TYPE_RECORD && tag != TYPE_INT32 && tag != TYPE_STRING {
+            if !is_known_tag(tag) {
                 return Err(SteamBridgeError::Corrupt(format!(
                     "Unknown VDF record tag 0x{tag:02x}."
                 )));
@@ -244,6 +325,29 @@ impl<'a> Parser<'a> {
                 TYPE_STRING => {
                     let (text, raw) = self.cstring("string")?;
                     VdfValue::String { text, raw }
+                }
+                TYPE_FLOAT32 => VdfValue::Float32(self.fixed_u32("float32")?),
+                TYPE_POINTER => VdfValue::Pointer(self.fixed_u32("pointer")?),
+                TYPE_COLOR => VdfValue::Color(self.fixed_u32("color")?),
+                TYPE_UINT64 => {
+                    self.require(8)?;
+                    let bytes: [u8; 8] = self.data[self.pos..self.pos + 8]
+                        .try_into()
+                        .map_err(|_| SteamBridgeError::Corrupt("Truncated VDF uint64.".into()))?;
+                    self.pos += 8;
+                    VdfValue::UInt64(u64::from_le_bytes(bytes))
+                }
+                TYPE_INT64 => {
+                    self.require(8)?;
+                    let bytes: [u8; 8] = self.data[self.pos..self.pos + 8]
+                        .try_into()
+                        .map_err(|_| SteamBridgeError::Corrupt("Truncated VDF int64.".into()))?;
+                    self.pos += 8;
+                    VdfValue::Int64(i64::from_le_bytes(bytes))
+                }
+                TYPE_WSTRING => {
+                    let (text, raw) = self.wstring()?;
+                    VdfValue::WideString { text, raw }
                 }
                 other => {
                     return Err(SteamBridgeError::Corrupt(format!(
@@ -385,6 +489,24 @@ fn encode_record(
             }
             push_checked(out, raw, max_bytes)?;
             push_checked(out, &[0], max_bytes)?;
+        }
+        VdfValue::Float32(bits) | VdfValue::Pointer(bits) | VdfValue::Color(bits) => {
+            push_checked(out, &bits.to_le_bytes(), max_bytes)?;
+        }
+        VdfValue::UInt64(n) => {
+            push_checked(out, &n.to_le_bytes(), max_bytes)?;
+        }
+        VdfValue::Int64(n) => {
+            push_checked(out, &n.to_le_bytes(), max_bytes)?;
+        }
+        VdfValue::WideString { raw, .. } => {
+            if raw.len() > MAX_STRING_BYTES {
+                return Err(SteamBridgeError::TooLarge(
+                    "VDF wstring is too large.".to_owned(),
+                ));
+            }
+            push_checked(out, raw, max_bytes)?;
+            push_checked(out, &[0, 0], max_bytes)?;
         }
     }
     Ok(())
@@ -654,13 +776,13 @@ pub fn record_appid(record: &VdfRecord) -> Option<u32> {
 }
 
 fn record_text(record: &VdfRecord, keys: &[&str]) -> String {
-    for key in keys {
-        for child in record.children() {
-            if child.key == *key
-                && let VdfValue::String { text, .. } = &child.value
-            {
-                return text.clone();
-            }
+    // Case-insensitive: Steam Deck / SteamOS writes `appname`, which used to miss
+    // every `["AppName", "name"]` lookup and drop the shortcut's name (PP-178).
+    for child in record.children() {
+        if keys.iter().any(|key| child.key.eq_ignore_ascii_case(key))
+            && let VdfValue::String { text, .. } = &child.value
+        {
+            return text.clone();
         }
     }
     String::new()
@@ -768,15 +890,22 @@ fn merge_record(current: &VdfRecord, proposed: &VdfRecord) -> VdfRecord {
         return proposed.with_key(current.key.clone());
     };
     let mut children = cur_children.clone();
+    // Keyed case-insensitively so a foreign `appname` is updated in place instead
+    // of duplicated next to OpenBox's `AppName` (PP-178). The existing key's
+    // spelling is what stays in the file.
     let mut positions: HashMap<String, usize> = HashMap::new();
     for (idx, child) in children.iter().enumerate() {
-        positions.entry(child.key.clone()).or_insert(idx);
+        positions.entry(child.key.to_lowercase()).or_insert(idx);
     }
     for child in prop_children {
-        if let Some(&idx) = positions.get(&child.key) {
-            children[idx] = child.clone();
+        let folded = child.key.to_lowercase();
+        if let Some(&idx) = positions.get(&folded) {
+            // Keep the file's own spelling (and raw key bytes) for a field that is
+            // already there: Steam and third-party tools write `appname` and
+            // `AppName`, and rewriting the case churns the file for no reason.
+            children[idx] = child.with_key(children[idx].key.clone());
         } else {
-            positions.insert(child.key.clone(), children.len());
+            positions.insert(folded, children.len());
             children.push(child.clone());
         }
     }
@@ -819,6 +948,11 @@ pub fn public_record(record: &VdfRecord) -> Value {
         VdfValue::Record(children) => Value::Array(children.iter().map(public_record).collect()),
         VdfValue::Int32(n) => json!(*n),
         VdfValue::String { text, .. } => Value::String(text.clone()),
+        VdfValue::Float32(bits) => json!(f32::from_bits(*bits)),
+        VdfValue::Pointer(bits) | VdfValue::Color(bits) => json!(*bits),
+        VdfValue::WideString { text, .. } => Value::String(text.clone()),
+        VdfValue::UInt64(n) => json!(*n),
+        VdfValue::Int64(n) => json!(*n),
     };
     json!({
         "key": record.key,
@@ -851,6 +985,12 @@ fn record_from_public(val: &Value) -> Result<VdfRecord, SteamBridgeError> {
             "record" | "object" => TYPE_RECORD,
             "int32" | "int" => TYPE_INT32,
             "string" => TYPE_STRING,
+            "float" | "float32" => TYPE_FLOAT32,
+            "ptr" | "pointer" => TYPE_POINTER,
+            "wstring" => TYPE_WSTRING,
+            "color" => TYPE_COLOR,
+            "uint64" => TYPE_UINT64,
+            "int64" => TYPE_INT64,
             other => other
                 .parse::<u8>()
                 .map_err(|_| SteamBridgeError::Invalid("Invalid VDF record tag.".to_owned()))?,
@@ -877,6 +1017,54 @@ fn record_from_public(val: &Value) -> Result<VdfRecord, SteamBridgeError> {
             Ok(VdfRecord::int32(key, n))
         }
         TYPE_STRING => Ok(VdfRecord::string(key, str_or_empty(raw_val))),
+        TYPE_FLOAT32 => {
+            let bits = str_or_empty(raw_val)
+                .parse::<f32>()
+                .map_err(|_| SteamBridgeError::Invalid("VDF float32 needs a number.".to_owned()))?;
+            Ok(VdfRecord {
+                key: key.clone(),
+                raw_key: key.into_bytes(),
+                value: VdfValue::Float32(bits.to_bits()),
+            })
+        }
+        TYPE_POINTER | TYPE_COLOR => {
+            let n = coerce_u32(raw_val.unwrap_or(&json!(0)))?;
+            let value = if tag == TYPE_COLOR {
+                VdfValue::Color(n)
+            } else {
+                VdfValue::Pointer(n)
+            };
+            Ok(VdfRecord {
+                key: key.clone(),
+                raw_key: key.into_bytes(),
+                value,
+            })
+        }
+        TYPE_UINT64 => {
+            let n = str_or_empty(raw_val).parse::<u64>().unwrap_or(0);
+            Ok(VdfRecord {
+                key: key.clone(),
+                raw_key: key.into_bytes(),
+                value: VdfValue::UInt64(n),
+            })
+        }
+        TYPE_INT64 => {
+            let n = str_or_empty(raw_val).parse::<i64>().unwrap_or(0);
+            Ok(VdfRecord {
+                key: key.clone(),
+                raw_key: key.into_bytes(),
+                value: VdfValue::Int64(n),
+            })
+        }
+        TYPE_WSTRING => {
+            let text = str_or_empty(raw_val);
+            let raw: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            Ok(VdfRecord {
+                key: key.clone(),
+                raw_key: key.into_bytes(),
+                value: VdfValue::WideString { text, raw },
+            })
+        }
         _ => Err(SteamBridgeError::Invalid(format!(
             "Unsupported VDF record tag 0x{tag:02x}."
         ))),
@@ -1482,6 +1670,83 @@ mod tests {
         assert!(parsed.records.is_empty());
         let encoded = encode_shortcuts(&parsed, MAX_SHORTCUTS_BYTES, true).unwrap();
         assert_eq!(encoded, EMPTY_FILE);
+    }
+
+    /// PP-178: the rest of Valve's binary KeyValues tags used to be rejected as
+    /// corrupt, so a file another tool wrote could not be round-tripped.
+    #[test]
+    fn extended_valve_tags_round_trip_byte_for_byte() {
+        fn raw(tag: u8, key: &str, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(key.as_bytes());
+            out.push(0);
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&raw(TYPE_INT32, "appid", &42u32.to_le_bytes()));
+        body.extend_from_slice(&raw(TYPE_FLOAT32, "Float", &1.5f32.to_bits().to_le_bytes()));
+        body.extend_from_slice(&raw(TYPE_POINTER, "Pointer", &7u32.to_le_bytes()));
+        body.extend_from_slice(&raw(TYPE_COLOR, "Colour", &0x00FF_00FFu32.to_le_bytes()));
+        body.extend_from_slice(&raw(TYPE_UINT64, "Big", &(2u64 << 40).to_le_bytes()));
+        body.extend_from_slice(&raw(TYPE_INT64, "Signed", &(-5i64).to_le_bytes()));
+        body.extend_from_slice(&raw(
+            TYPE_WSTRING,
+            "Wide",
+            &[b'w', 0, b'i', 0, b'd', 0, b'e', 0],
+        ));
+        let wide_terminator = [0u8, 0];
+        body.extend_from_slice(&wide_terminator);
+        body.push(TYPE_END);
+
+        let mut data = raw(TYPE_RECORD, "shortcuts", &raw(TYPE_RECORD, "0", &body));
+        // Close the `shortcuts` record and the implicit root document object.
+        data.push(TYPE_END);
+        data.push(TYPE_END);
+
+        let document = parse_shortcuts_bytes(&data, MAX_SHORTCUTS_BYTES).unwrap();
+        let encoded = encode_shortcuts(&document, MAX_SHORTCUTS_BYTES, true).unwrap();
+        assert_eq!(encoded, data, "extended tags must survive a round trip");
+
+        let children = document.records[0].children();
+        let by_key = |key: &str| children.iter().find(|child| child.key == key).unwrap();
+        assert_eq!(by_key("Big").tag(), TYPE_UINT64);
+        assert_eq!(by_key("Signed").tag(), TYPE_INT64);
+        assert_eq!(by_key("Wide").tag(), TYPE_WSTRING);
+        assert_eq!(
+            by_key("Wide").value,
+            VdfValue::WideString {
+                text: "wide".to_owned(),
+                raw: b"w\0i\0d\0e\0".to_vec()
+            }
+        );
+    }
+
+    /// PP-178: Steam Deck writes `appname`, and a merge must not duplicate it.
+    #[test]
+    fn record_lookups_and_merges_ignore_key_case() {
+        let current = VdfRecord::record(
+            "0",
+            vec![
+                VdfRecord::int32("appid", 7),
+                VdfRecord::string("appname", "old"),
+            ],
+        );
+        let proposed = VdfRecord::record("0", vec![VdfRecord::string("AppName", "new")]);
+        let merged = merge_record(&current, &proposed);
+        assert_eq!(
+            merged
+                .children()
+                .iter()
+                .map(|c| c.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["appid", "appname"],
+            "the file's own spelling wins and no duplicate key appears"
+        );
+        assert_eq!(record_text(&merged, &["AppName", "name"]), "new");
+
+        let deck = VdfRecord::record("0", vec![VdfRecord::int32("AppID", 9)]);
+        assert_eq!(record_appid(&deck), Some(9));
     }
 
     #[test]

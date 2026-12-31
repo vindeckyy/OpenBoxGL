@@ -22,7 +22,9 @@ from pkg.parity.parity_integrations import (
     find_latest_recording,
     import_highscores,
     inject_retroachievements,
+    load_emumovies_credentials,
     obs_recording_status,
+    save_emumovies_credentials,
 )
 
 
@@ -283,6 +285,112 @@ class RetroAchievementsInjectionTests(unittest.TestCase):
             self.assertFalse(
                 (home / ".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg").exists()
             )
+
+
+class EmuMoviesCredentialTests(unittest.TestCase):
+    """PP-171: a corrupt file must not crash `/api/state`, and a blank password keeps the saved one."""
+
+    def test_corrupt_or_partial_file_is_ignored(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            empty_environment = {"EMUMOVIES_USERNAME": "", "EMUMOVIES_PASSWORD": ""}
+            with mock.patch.dict(os.environ, empty_environment):
+                # `UnicodeDecodeError` is a ValueError, but only JSONDecodeError
+                # was caught, so this raised out of `/api/state`.
+                (root / "emumovies.json").write_bytes(b"\xff\xfe not utf-8")
+                self.assertEqual(load_emumovies_credentials(root), {})
+                # A username without a password is not a usable pair.
+                (root / "emumovies.json").write_text('{"username": "u"}', encoding="utf-8")
+                self.assertEqual(load_emumovies_credentials(root), {})
+                (root / "emumovies.json").write_text('"just a string"', encoding="utf-8")
+                self.assertEqual(load_emumovies_credentials(root), {})
+
+    def test_blank_password_keeps_the_saved_one(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_emumovies_credentials(root, "user", "secret")
+            save_emumovies_credentials(root, "user", "")
+            self.assertEqual(
+                load_emumovies_credentials(root),
+                {"username": "user", "password": "secret"},
+            )
+            save_emumovies_credentials(root, "user", "new-secret")
+            self.assertEqual(
+                load_emumovies_credentials(root),
+                {"username": "user", "password": "new-secret"},
+            )
+
+
+class ScreenshotCommandTests(unittest.TestCase):
+    """PP-172: Spectacle needs `-b` in every capture mode or it opens its GUI."""
+
+    def test_spectacle_always_runs_in_the_background(self):
+        with TemporaryDirectory() as directory:
+            dest = Path(directory) / "shot.png"
+            commands = []
+            def fake_run(command, **kwargs):
+                commands.append(command)
+                dest.write_bytes(b"png")
+                return mock.Mock(returncode=0)
+            def only_spectacle(name):
+                return "/usr/bin/spectacle" if name == "spectacle" else None
+            with mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
+                 mock.patch("pkg.parity.parity_integrations.subprocess.run", side_effect=fake_run):
+                capture_screenshot(str(dest), window_hint="RetroArch")
+            self.assertEqual(
+                commands[0],
+                ["spectacle", "-b", "-a", "-n", "-o", str(dest)],
+            )
+            commands.clear()
+            dest.unlink()
+            with mock.patch("pkg.parity.parity_integrations.shutil.which", side_effect=only_spectacle), \
+                 mock.patch("pkg.parity.parity_integrations.subprocess.run", side_effect=fake_run):
+                capture_screenshot(str(dest))
+            self.assertEqual(
+                commands[0],
+                ["spectacle", "-b", "-f", "-n", "-o", str(dest)],
+            )
+
+
+class BezelStagingTests(unittest.TestCase):
+    """PP-173: a unique staging directory and no destructive pre-move delete."""
+
+    def _zip(self, root, name="bezel.zip"):
+        import io
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("bezels/bezel.png", b"good")
+        buffer.seek(0)
+        return buffer
+
+    def test_staging_directories_are_unique_and_removed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            seen = []
+            real = __import__("archives").safe_zip_extract
+            def spy(archive, target):
+                seen.append(Path(target))
+                return real(archive, target)
+            with mock.patch("pkg.parity.parity_integrations.safe_zip_extract", side_effect=spy):
+                first = download_bezel("NES", root, opener=lambda request, timeout=0: self._zip(root))
+                second = download_bezel("SNES", root, opener=lambda request, timeout=0: self._zip(root))
+            self.assertNotEqual(seen[0], seen[1])
+            for target in seen:
+                self.assertFalse(target.exists(), "staging dirs must be cleaned up")
+            self.assertTrue(Path(first, "bezels", "bezel.png").is_file())
+            self.assertTrue(Path(second, "bezels", "bezel.png").is_file())
+            self.assertEqual(
+                sorted(item.name for item in root.iterdir() if item.name.startswith(".")),
+                [],
+            )
+
+    def test_extraction_destination_must_be_a_directory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "NES").write_text("not a directory", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                download_bezel("NES", root, opener=lambda request, timeout=0: self._zip(root))
+            self.assertEqual((root / "NES").read_text(encoding="utf-8"), "not a directory")
 
 
 if __name__ == "__main__":

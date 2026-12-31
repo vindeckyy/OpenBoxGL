@@ -140,7 +140,13 @@ pub fn search_games(name: &str, platform: &str, limit: usize) -> Result<Vec<Valu
         return Ok(Vec::new());
     }
     let cap = limit.clamp(1, 50);
-    let safe_name = trimmed.replace('"', "");
+    // Apicalypse strings are double-quoted: an embedded `\` escapes the closing
+    // quote and turns the whole query into a syntax error (HTTP 400), so every
+    // quote/backslash/line break must be stripped, not just the quote.
+    let safe_name: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n' | '\t'))
+        .collect();
     let query = format!(
         "search \"{safe_name}\"; fields id,name,summary,first_release_date,genres.name,platforms.name,rating,aggregated_rating; limit {cap};"
     );

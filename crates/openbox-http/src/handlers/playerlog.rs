@@ -50,13 +50,30 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(100)
                 .clamp(1, 500) as usize;
-            let state = match ctx.app.load_state_view() {
+            let mut state = match ctx.app.load_state_view() {
                 Ok(s) => s,
                 Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let report = compute_milestones(&state, Some(&ctx.app.data_dir), None, Some(limit));
+            // Collect every unlocked id (no `limit`): persisting only the
+            // truncated page left milestones past `limit` permanently unseen.
+            // The report is then rebuilt from the post-write state, so the
+            // response cannot keep `is_new: true` badges on screen after
+            // "Mark all seen" (which looked like a no-op until a reload).
+            let everything = if mark_seen {
+                Some(compute_milestones(
+                    &state,
+                    Some(&ctx.app.data_dir),
+                    None,
+                    None,
+                ))
+            } else {
+                None
+            };
             if mark_seen
-                && let Some(unlocked) = report.get("unlocked").and_then(Value::as_array)
+                && let Some(unlocked) = everything
+                    .as_ref()
+                    .and_then(|r| r.get("unlocked"))
+                    .and_then(Value::as_array)
                 && !unlocked.is_empty()
             {
                 let seen_ids: Vec<String> = unlocked
@@ -65,7 +82,7 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     .collect();
                 // `mark_seen` is a write: a frozen or unwritable library must not
                 // answer 200 as though the milestones were recorded (RH-122).
-                if let Err(e) = ctx.app.transact_state(|cur| {
+                let write = ctx.app.transact_state(|cur| {
                     if let Some(root) = cur.as_object_mut() {
                         let ui = root
                             .entry("ui_state".to_owned())
@@ -94,10 +111,15 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                         }
                     }
                     Ok(())
-                }) {
-                    return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                });
+                match write {
+                    Ok((written, ())) => state = written,
+                    Err(e) => {
+                        return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                    }
                 }
             }
+            let report = compute_milestones(&state, Some(&ctx.app.data_dir), None, Some(limit));
             Some(json_response(StatusCode::OK, &report, ctx.instance))
         }
         _ => None,

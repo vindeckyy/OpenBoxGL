@@ -7,7 +7,7 @@
    Dialogs, open context menus, text fields, and Big Box suspend navigation.
 */
 import { $, defaultControllerMap } from './util.js';
-import { AppState } from './state.js';
+import { AppState, gameForSession } from './state.js';
 import { visibleGameIds, focusGameIndex, gridMetrics, favorite, selectGame } from './library.js';
 import { openContextMenu } from './dialogs.js';
 import { captureMomentInteractive } from './moments.js';
@@ -88,7 +88,12 @@ function handleKey(event) {
     const active = document.activeElement;
     if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.tagName === 'SELECT' || active?.isContentEditable || document.querySelector('dialog[open]')) return;
     const session = AppState.runningGames[0];
-    const game = AppState.games.find(item => item.id === session?.game_id || String(item.game_id) === String(session?.game_id)) || AppState.games.find(item => item.id === AppState.selectedId);
+    // FE-106: this matched `session.game_id` against `item.id` first, but the
+    // Python backend stores the row index in `game_id` (pkg/state/launch.py) and
+    // the stable id in `stable_game_id`. After a re-sort or a re-import the two
+    // disagree, and the Moment was attached to whichever game now holds that
+    // row. gameForSession() reads the stable id first, for both backends.
+    const game = gameForSession(session) || AppState.games.find(item => item.id === AppState.selectedId);
     if (!game) return;
     event.preventDefault();
     captureMomentInteractive(game, { trigger: 'hotkey', launchId: session?.launch_id }).catch(() => {});
@@ -180,7 +185,14 @@ function pollNavigationGamepads() {
     else if (edge('up')) move(-Math.max(cols, 1));
     else if (edge('down')) move(Math.max(cols, 1));
   } else if (action === 'play') {
-    if (ids.length) move(currentGameIndex() < 0 ? 0 : currentGameIndex(), { absolute: true });
+    // FE-106: A only re-focused the current card, so the button that means
+    // "activate" did nothing once a card already had focus. Press it exactly as
+    // the keyboard path does -- open the focused game's details -- and fall back
+    // to selecting the first card when nothing is focused yet.
+    const id = focusedGameId();
+    const card = id !== null && id !== undefined ? document.querySelector(`[data-game="${id}"]`) : null;
+    if (card) card.click();
+    else if (ids.length) move(0, { absolute: true });
   } else if (action === 'back') {
     selectGame(null);
   } else if (action === 'favorite') {

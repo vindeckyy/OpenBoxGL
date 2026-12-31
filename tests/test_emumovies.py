@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pkg" / "parity"))
 
 
+from urllib.error import HTTPError
+
 from pkg.parity.parity_emumovies import (
     KIND_MAP,
     _COMPAT_ALIASES,
@@ -343,6 +345,49 @@ class EmuMoviesTests(unittest.TestCase):
             with self.subTest(media_type=media_type):
                 canonical = _COMPAT_ALIASES[media_type]
                 self.assertEqual(field, "cover" if canonical == "box_front" else canonical)
+
+
+class ExtensionAndRetryTests(unittest.TestCase):
+    """PP-180: the query string is not a file extension, and 429 is retryable."""
+
+    def test_extension_ignores_the_query_string(self):
+        from pkg.parity.parity_emumovies import extension_for
+
+        url = "https://api.emumovies.com/v1/media/box?system=PC&search=F.E.A.R"
+        self.assertEqual(extension_for("application/octet-stream", url, "cover"), ".jpg")
+        self.assertEqual(extension_for("", url, "video_snap"), ".mp4")
+        self.assertEqual(
+            extension_for("", "https://api.emumovies.com/v1/media/box.png?x=1", "cover"),
+            ".png",
+        )
+
+    def test_rate_limit_is_retried(self):
+        from pkg.parity.parity_emumovies import search
+
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            if len(calls) == 1:
+                headers = email.message.Message()
+                headers["Retry-After"] = "3"
+                raise HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
+            return Response(b"", status=200)
+
+        slept = []
+        result = search(
+            {"name": "Game", "platform": "SNES",
+             "publisher": "", "developer": "", "genre": "", "players": "", "release_year": "", "region": ""},
+            "cover",
+            CREDENTIALS,
+            opener=opener,
+            sleep=slept.append,
+            clock=lambda: 0.0,
+            timeout=5,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(slept, [3.0])
+        self.assertEqual(result["kind"], "cover")
 
 
 if __name__ == "__main__":

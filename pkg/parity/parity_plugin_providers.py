@@ -55,7 +55,29 @@ MAX_QUEUE_MEDIA = 20
 VIDEO_KINDS = {"video", "video_snap", "video_theme", "video_trailer", "video_recording"}
 MUSIC_KINDS = {"music"}
 MANUAL_KINDS = {"manual"}
+# Kinds a library record stores as a list: every URL is a separate queue entry.
+_MULTI_VALUE_KINDS = {"screenshots"}
+# Image kinds defaulted to `.bin`, which `/api/media` served as
+# `application/octet-stream` with `nosniff`: broken SVG covers and MIME-strict
+# consumers (PP-182).
 _DEFAULT_EXTENSIONS = {
+    "cover": ".jpg",
+    "poster": ".jpg",
+    "square": ".jpg",
+    "background": ".jpg",
+    "fanart": ".jpg",
+    "banner": ".jpg",
+    "icon": ".png",
+    "screenshots": ".png",
+    "box_back": ".jpg",
+    "box_spine": ".jpg",
+    "box_3d": ".jpg",
+    "clear_logo": ".png",
+    "title_screen": ".png",
+    "cart_front": ".jpg",
+    "cart_back": ".jpg",
+    "disc": ".png",
+    "advertisement": ".jpg",
     "music": ".mp3",
     "manual": ".pdf",
     "video": ".mp4",
@@ -65,6 +87,12 @@ _DEFAULT_EXTENSIONS = {
     "video_recording": ".mp4",
 }
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+# Extensions accepted from the URL path for a plugin media download. Anything
+# else falls back to the kind's default rather than inventing a suffix.
+_SAFE_MEDIA_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+    ".mp4", ".webm", ".mkv", ".mp3", ".ogg", ".pdf",
+})
 
 _PUBLIC_GAME_FIELDS = (
     "game_id", "name", "platform", "genre", "year", "developer", "publisher",
@@ -197,6 +225,19 @@ def _download_limits(kind):
     return IMAGE_MAX_BYTES, ("image/",)
 
 
+def _media_extension(kind, url):
+    """File extension for one plugin media download.
+
+    The URL path is preferred so an SVG/PNG cover keeps its real type, and the
+    kind's default is used otherwise. Every image kind used to fall through to
+    `.bin`, which `/api/media` served as `application/octet-stream` (PP-182).
+    """
+    suffix = Path(urlsplit(str(url or "")).path).suffix.casefold()
+    if suffix in _SAFE_MEDIA_EXTENSIONS:
+        return suffix
+    return _DEFAULT_EXTENSIONS.get(kind, ".bin")
+
+
 def download_plugin_media(plugin_id, game, kind, candidate, destination_root, *,
                           opener=urlopen, timeout=30):
     """Download one plugin media candidate into ``destination_root``.
@@ -214,7 +255,7 @@ def download_plugin_media(plugin_id, game, kind, candidate, destination_root, *,
     root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:12]
     name = _text((game or {}).get("name") if isinstance(game, dict) else "", 60)
-    extension = _DEFAULT_EXTENSIONS.get(kind, ".bin")
+    extension = _media_extension(kind, safe)
     destination = root / f"{_slug(name or plugin_id)}-{kind}-{digest}{extension}"
     contained_path(destination, [root])
     max_bytes, expected_types = _download_limits(kind)
@@ -364,19 +405,31 @@ def _queue_media(plugin_id, game, media, *, overwrite, queue_path):
         if not kind or kind not in allowed:
             continue
         items = values if isinstance(values, (list, tuple)) else [values]
+        urls = []
         for value in items:
             try:
                 url = safe_media_url(value, resolver=False)
             except ValueError:
                 continue
+            if url and url not in urls:
+                urls.append(url)
+        if kind not in _MULTI_VALUE_KINDS:
+            # A single-value kind holds one URL. Queueing the fallbacks under the
+            # same `(game_id, source, kind)` key replaced the primary with the
+            # last URL, exactly like the screenshot list below.
+            urls = urls[:1]
+        for url in urls:
+            job = {
+                "game_id": game_id,
+                "source": f"plugin:{plugin_id}",
+                "kind": kind,
+                "url": url,
+                "overwrite": bool(overwrite),
+            }
+            if kind in _MULTI_VALUE_KINDS:
+                job["variant"] = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
             try:
-                enqueue_media_job(path, {
-                    "game_id": game_id,
-                    "source": f"plugin:{plugin_id}",
-                    "kind": kind,
-                    "url": url,
-                    "overwrite": bool(overwrite),
-                })
+                enqueue_media_job(path, job)
             except (OSError, ValueError) as error:
                 LOGGER.warning("Plugin %s media could not be queued: %s", plugin_id, error)
                 return queued
@@ -410,7 +463,9 @@ def plugin_metadata_apply(plugin_id, game, candidate_id, *, overwrite=False, plu
         raise ValueError("Plugin metadata apply must return a JSON object.")
     fields = _clean_fields(result.get("fields"))
     apply_candidate(game, {"source": f"plugin:{manifest['id']}", "fields": fields}, overwrite=bool(overwrite))
-    _queue_media(plugin_id, game, result.get("media"), overwrite=overwrite, queue_path=queue_path)
+    # `manifest["id"]` is the canonical id: queueing under the raw argument made
+    # `plugin:My-Plugin` and `plugin:my-plugin` two different queue sources.
+    _queue_media(manifest["id"], game, result.get("media"), overwrite=overwrite, queue_path=queue_path)
     return game
 
 

@@ -460,6 +460,12 @@ def merge_steam_stats(games, owned) -> list:
         steam_last = _nonnegative_int(entry.get("rtime_last_played"))
         local_text = str(game.get("last_played") or "")
         if steam_last > 0 and _timestamp(steam_last) > _timestamp(local_text):
-            game["last_played"] = datetime.fromtimestamp(steam_last).isoformat(timespec="seconds")
+            try:
+                game["last_played"] = datetime.fromtimestamp(steam_last).isoformat(timespec="seconds")
+            except (OverflowError, OSError, ValueError):
+                # A millisecond `rtime_last_played` or a corrupted value used to
+                # raise "year must be in 1..9999" out of the whole Steam refresh
+                # batch; keep the local timestamp instead.
+                pass
         updated.append(game)
     return updated

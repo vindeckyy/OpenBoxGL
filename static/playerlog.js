@@ -2,7 +2,7 @@
 import { $, escapeHtml } from './util.js';
 import { api, notify } from './state.js';
 import { t } from './i18n.js';
-import { openDialog, closeDialog, confirmAction } from './dialogs.js';
+import { openDialog, disposeDialog, confirmAction } from './dialogs.js';
 import { renderShareCard, downloadCanvasCard } from './moments.js';
 
 function localTodayIso() {
@@ -32,7 +32,10 @@ function showOpenedCapsuleDialog(cap) {
     <div class="detail-card"><p>${escapeHtml(cap.body || '')}</p></div>
     <div class="dialog-actions"><button type="button" class="primary" data-close>${escapeHtml(t('common.close'))}</button></div>
   `;
-  const cleanup = () => { closeDialog(dialog); dialog.remove(); };
+  // FE-117: close through the shared path and let the element go once it is
+  // closed, so a ::backdrop press or Escape cannot leave it (or its title id)
+  // behind for the next open to collide with.
+  const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
   dialog.addEventListener('cancel', cleanup, { once: true });
   document.body.appendChild(dialog);
@@ -76,7 +79,7 @@ function openSealCapsuleDialog({ gameId = '', gameName = '', onCreated = null } 
       </div>
     </form>
   `;
-  const cleanup = () => { closeDialog(dialog); dialog.remove(); };
+  const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
   dialog.addEventListener('cancel', cleanup, { once: true });
   dialog.querySelector('#sealCapsuleForm')?.addEventListener('submit', async event => {

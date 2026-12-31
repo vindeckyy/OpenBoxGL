@@ -1,8 +1,8 @@
 /* Deal Radar — opt-in Steam price watch & manual entries UI (ADR 0111). */
 import { escapeHtml } from './util.js';
-import { AppState, api, notify, waitForJob } from './state.js';
+import { AppState, api, notify, waitForJob, jobFailure } from './state.js';
 import { t } from './i18n.js';
-import { openDialog, closeDialog, confirmAction } from './dialogs.js';
+import { openDialog, disposeDialog, confirmAction } from './dialogs.js';
 
 function formatMoneyCents(cents, currency) {
   if (typeof cents !== 'number' || Number.isNaN(cents)) return '—';
@@ -79,7 +79,9 @@ async function openDealsDialog() {
     <div id="dealsDialogBody"><p class="description">${escapeHtml(t('common.loading'))}</p></div>
     <div class="dialog-actions"><button type="button" class="primary" data-close>${escapeHtml(t('common.close'))}</button></div>
   `;
-  const cleanup = () => { closeDialog(dialog); dialog.remove(); };
+  // FE-117: close first, remove on 'close' -- a ::backdrop press or Escape used to
+  // leave the element (and its ids) in the document behind the closed dialog.
+  const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
   dialog.addEventListener('cancel', cleanup, { once: true });
   document.body.appendChild(dialog);
@@ -98,9 +100,15 @@ async function openDealsDialog() {
             <button type="button" class="primary" id="dealsEnableBtn">${escapeHtml(t('deals.optin_confirm'))}</button>
           </div>`;
         body.querySelector('#dealsEnableBtn')?.addEventListener('click', async () => {
-          await enableDealsOptIn();
-          notify(t('deals.enabled_notice'));
-          await renderDialog();
+          // FE-118: an `await api()` inside a bare click handler is an unhandled
+          // rejection, and the success toast ran before the write was confirmed.
+          try {
+            await enableDealsOptIn();
+            notify(t('deals.enabled_notice'));
+            await renderDialog();
+          } catch (error) {
+            notify(error.message || String(error));
+          }
         });
         return;
       }
@@ -162,7 +170,14 @@ async function openDealsDialog() {
         try {
           const queued = await api('/api/v2/deals/refresh', { method: 'POST', body: JSON.stringify({}) });
           notify(t('deals.refresh_started'));
-          await waitForJob(queued.job_id);
+          // FE-118: the job result was ignored, so a failed or cancelled price
+          // refresh still ended in "Prices refreshed".
+          const job = await waitForJob(queued.job_id);
+          const failure = jobFailure(job);
+          if (failure) {
+            notify('warning', failure);
+            return;
+          }
           notify(t('deals.refresh_done'));
           await renderDialog();
         } catch (error) {
@@ -193,17 +208,23 @@ async function openDealsDialog() {
             : `<p class="description">${escapeHtml(t('deals.search_empty'))}</p>`;
           box.querySelectorAll('[data-watch-appid]').forEach(btn => {
             btn.addEventListener('click', async () => {
-              await api('/api/v2/deals/watch', {
-                method: 'POST',
-                body: JSON.stringify({
-                  appid: btn.dataset.watchAppid,
-                  name: btn.dataset.watchName,
-                  artwork_url: btn.dataset.watchArt,
-                  store: 'steam',
-                }),
-              });
-              notify(t('deals.watched_added', { name: btn.dataset.watchName }));
-              await renderDialog();
+              // FE-118: same unhandled rejection shape -- this callback is its
+              // own task, so the surrounding try/catch never saw it.
+              try {
+                await api('/api/v2/deals/watch', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    appid: btn.dataset.watchAppid,
+                    name: btn.dataset.watchName,
+                    artwork_url: btn.dataset.watchArt,
+                    store: 'steam',
+                  }),
+                });
+                notify(t('deals.watched_added', { name: btn.dataset.watchName }));
+                await renderDialog();
+              } catch (error) {
+                notify(error.message || String(error));
+              }
             });
           });
         } catch (error) {
@@ -248,21 +269,28 @@ async function openDealsDialog() {
               <label class="field"><span>${escapeHtml(t('deals.field_note'))}</span><input name="note" maxlength="280"></label>
               <div class="dialog-actions"><button type="button" class="icon-button" data-close>${escapeHtml(t('common.cancel'))}</button><button type="submit" class="primary">${escapeHtml(t('common.save'))}</button></div>
             </form>`;
-          const closeSub = () => { closeDialog(entryDialog); entryDialog.remove(); };
+          const closeSub = () => disposeDialog(entryDialog);
           entryDialog.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', closeSub));
           entryDialog.addEventListener('cancel', closeSub, { once: true });
           entryDialog.querySelector('#dealEntryForm')?.addEventListener('submit', async ev => {
             ev.preventDefault();
             const f = ev.currentTarget;
-            await api('/api/v2/deals/entry', {
-              method: 'POST',
-              body: JSON.stringify({
-                id,
-                price_cents: Math.round(Number(f.price.value) * 100),
-                currency: f.currency.value.trim().toUpperCase(),
-                note: f.note.value.trim(),
-              }),
-            });
+            // FE-118: the sheet closed and the list refreshed only on success, but
+            // a rejected write left an unhandled rejection and no message at all.
+            try {
+              await api('/api/v2/deals/entry', {
+                method: 'POST',
+                body: JSON.stringify({
+                  id,
+                  price_cents: Math.round(Number(f.price.value) * 100),
+                  currency: f.currency.value.trim().toUpperCase(),
+                  note: f.note.value.trim(),
+                }),
+              });
+            } catch (error) {
+              notify(error.message || String(error));
+              return;
+            }
             closeSub();
             await renderDialog();
           });
@@ -273,9 +301,14 @@ async function openDealsDialog() {
 
       body.querySelectorAll('[data-deal-unwatch]').forEach(btn => {
         btn.addEventListener('click', async () => {
-          await api('/api/v2/deals/unwatch', { method: 'POST', body: JSON.stringify({ id: btn.dataset.dealUnwatch }) });
-          notify(t('deals.unwatched'));
-          await renderDialog();
+          // FE-118: unwatch reported success before the write was confirmed.
+          try {
+            await api('/api/v2/deals/unwatch', { method: 'POST', body: JSON.stringify({ id: btn.dataset.dealUnwatch }) });
+            notify(t('deals.unwatched'));
+            await renderDialog();
+          } catch (error) {
+            notify(error.message || String(error));
+          }
         });
       });
     } catch (error) {

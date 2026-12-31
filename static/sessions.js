@@ -282,8 +282,17 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
     async function loadBackups(id) {
       try {
         const result = await api(`/api/saves?id=${id}`);
-        if (!$('saveBackups')) return;
-        $('saveBackups').innerHTML = result.backups.slice(0,8).map(backup => `<button class="icon-button" data-backup="${escapeHtml(backup.name)}">${escapeHtml(backup.label && backup.label !== 'manual' ? `${backup.label} · ` : '')}${escapeHtml(backup.name)}</button>`).join('');
+        const host = $('saveBackups');
+        if (!host) return;
+        // FE-107: with `save_management_enabled: false` the route answers
+        // 200 with `{enabled: false}` and no `backups`, so `.slice` threw a
+        // TypeError the user saw as an undefined-property read.
+        const backups = Array.isArray(result?.backups) ? result.backups : [];
+        if (result?.enabled === false || !Array.isArray(result?.backups)) {
+          host.innerHTML = `<p class="description">${escapeHtml(t('sessions.save_management_disabled'))}</p>`;
+          return;
+        }
+        host.innerHTML = backups.slice(0,8).map(backup => `<button class="icon-button" data-backup="${escapeHtml(backup.name)}">${escapeHtml(backup.label && backup.label !== 'manual' ? `${backup.label} · ` : '')}${escapeHtml(backup.name)}</button>`).join('');
         document.querySelectorAll('[data-backup]').forEach(button => button.onclick = () => restoreSaves(id,button.dataset.backup));
       } catch(error) { notify(error.message); }
     }
@@ -334,19 +343,28 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
     }
     async function restoreSaves(id,backup) {
       const target = resolveSaveHistoryTarget(id);
-      const { confirmAction, openDialog, closeDialog } = await import('./dialogs.js');
+      const { confirmAction, openDialog, disposeDialog } = await import('./dialogs.js');
       const query = target.gameId
         ? `game_id=${encodeURIComponent(target.gameId)}&backup=${encodeURIComponent(backup)}`
         : `id=${encodeURIComponent(target.id ?? '')}&backup=${encodeURIComponent(backup)}`;
       let manifest;
       try { manifest = await api(`/api/saves/manifest?${query}`); }
       catch(error) { notify('error', error.message); return; }
+      // FE-107: disabled save management answers `{enabled: false}` here too.
+      if (manifest?.enabled === false || !Array.isArray(manifest?.files)) {
+        notify('warning', t('sessions.save_management_disabled'));
+        return;
+      }
       const dialog = document.createElement('dialog');
       dialog.className = 'dialog';
       dialog.innerHTML = `<div class="dialog-head"><h2>Restore ${escapeHtml(backup)}</h2><button type="button" class="icon-button" data-close>×</button></div><p class="description">${manifest.files.length} file${manifest.files.length === 1 ? '' : 's'} in this backup. Uncheck files you want to keep as-is.</p><div class="extras"><button type="button" class="icon-button" data-all>Select all</button><button type="button" class="icon-button" data-none>Select none</button></div><div id="saveManifestFiles">${manifest.files.map((file,index) => `<label class="check"><input type="checkbox" data-save-file="${index}" checked> ${escapeHtml(file.path)}</label>`).join('')}</div><p class="description" id="saveManifestStatus"></p><div class="description" id="saveRestoreConflicts"></div><div class="dialog-actions"><button type="button" class="icon-button" data-dry>Dry run</button><button type="button" class="primary" data-restore>Restore selected</button></div>`;
       document.body.appendChild(dialog);
       const selected = () => [...dialog.querySelectorAll('[data-save-file]:checked')].map(input => manifest.files[Number(input.dataset.saveFile)].archive);
-      const finish = () => { closeDialog(dialog); dialog.remove(); };
+      // FE-117: a ::backdrop press or Escape closed this sheet but left it in the
+      // document with its #saveManifestFiles / #saveManifestStatus ids, so the
+      // next open bound to the previous copy. Removing synchronously also cut the
+      // exit animation and the focus restore short.
+      const finish = () => disposeDialog(dialog);
       dialog.querySelector('[data-close]').onclick = finish;
       dialog.querySelector('[data-all]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = true; });
       dialog.querySelector('[data-none]').onclick = () => dialog.querySelectorAll('[data-save-file]').forEach(input => { input.checked = false; });
@@ -420,12 +438,13 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
       let backups;
       try { backups = (await api(`/api/saves?${query}`)).backups || []; }
       catch(error) { notify('error', error.message); return; }
-      const { openDialog, closeDialog } = await import('./dialogs.js');
+      const { openDialog, disposeDialog } = await import('./dialogs.js');
       const dialog = document.createElement('dialog');
       dialog.className = 'dialog';
       dialog.innerHTML = `<div class="dialog-head"><h2>Save version history</h2><button type="button" class="icon-button" data-close>×</button></div><div class="detail-tabs" role="tablist"><button type="button" class="detail-tab active" data-save-tab="vault" role="tab" aria-selected="true">${escapeHtml(t('vault.tab_title'))}</button><button type="button" class="detail-tab" data-save-tab="backups" role="tab" aria-selected="false">${escapeHtml(t('vault.tab_backups'))}</button></div><section id="saveVaultPane" role="tabpanel"></section><section id="saveBackupsPane" role="tabpanel" hidden><p class="description">${backups.length} backup${backups.length === 1 ? '' : 's'} for this game, newest first.</p><div class="history-list" id="saveVersionList">${backups.length ? backups.map(backup => `<button type="button" class="icon-button" data-version="${escapeHtml(backup.name)}"><strong>${escapeHtml(backup.label || backup.name)}</strong> · ${escapeHtml(new Date(backup.mtime * 1000).toLocaleString())} · ${Math.max(1, Math.round(Number(backup.size || 0) / 1024))} KB</button>`).join('') : '<p class="description">No backups yet.</p>'}</div><div id="saveVersionPreview" class="description">Select a backup to preview its files.</div></section><div class="dialog-actions"><button type="button" class="icon-button" data-close>Close</button></div>`;
       document.body.appendChild(dialog);
-      const finish = () => { closeDialog(dialog); dialog.remove(); };
+      // FE-117: same leak as the restore sheet above.
+      const finish = () => disposeDialog(dialog);
       dialog.querySelectorAll('[data-close]').forEach(button => button.onclick = finish);
       const vaultPane = dialog.querySelector('#saveVaultPane');
       const backupsPane = dialog.querySelector('#saveBackupsPane');
@@ -464,7 +483,16 @@ import { renderSaveVaultPanel, resolveSaveJobOutcome } from './savevault.js';
     async function discoverSaves(id) {
       try {
         const result = await api(`/api/saves/discover?id=${id}`);
-        $('saveDiscovery').innerHTML = result.candidates.length ? result.candidates.map(item => `<button class="icon-button" data-save-path="${escapeHtml(item.path)}">${item.shared ? 'Add shared location' : 'Add'} · ${escapeHtml(item.label)}<br><small>${escapeHtml(item.path)}</small></button>`).join('') : 'No new save locations were detected.';
+        const host = $('saveDiscovery');
+        if (!host) return;
+        // FE-107: `{enabled: false}` carries no `candidates`; the old
+        // `.length` threw instead of saying why nothing is listed.
+        const candidates = Array.isArray(result?.candidates) ? result.candidates : [];
+        if (result?.enabled === false || !Array.isArray(result?.candidates)) {
+          host.innerHTML = `<p class="description">${escapeHtml(t('sessions.save_management_disabled'))}</p>`;
+          return;
+        }
+        host.innerHTML = candidates.length ? candidates.map(item => `<button class="icon-button" data-save-path="${escapeHtml(item.path)}">${item.shared ? 'Add shared location' : 'Add'} · ${escapeHtml(item.label)}<br><small>${escapeHtml(item.path)}</small></button>`).join('') : 'No new save locations were detected.';
         document.querySelectorAll('[data-save-path]').forEach(button => button.onclick = async () => {
           try { await api('/api/saves/add',{method:'POST',body:JSON.stringify({id,game_id:gameIdOf(id),path:button.dataset.savePath})}); await refresh(); notify(t('notify.sessions.save_location_added')); } catch(error) { notify(error.message); }
         });

@@ -551,6 +551,34 @@ mod tests {
         assert_eq!(cfg.frequency, 0.5);
         assert_eq!(cfg.process_name, "Celeste.bin");
 
+        // PP-194: a blank per-game field must not shadow the global setting.
+        for game in [
+            json!({"tracking_delay": null, "tracking_frequency": null}),
+            json!({"tracking_delay": "", "tracking_frequency": ""}),
+            json!({"tracking_delay": "   ", "tracking_frequency": "  "}),
+            json!({"tracking_delay": null, "tracking_frequency": ""}),
+        ] {
+            let cfg = tracking::resolve_mode(
+                &game,
+                &json!({
+                    "tracking_delay": 15, "tracking_frequency": 5
+                }),
+            );
+            assert_eq!(cfg.delay, 15, "{game}");
+            assert_eq!(cfg.frequency, 5.0, "{game}");
+        }
+        // An explicit 0 is an override, not an absence.
+        let cfg = tracking::resolve_mode(
+            &json!({"tracking_delay": 0, "tracking_frequency": 0}),
+            &json!({"tracking_delay": 15, "tracking_frequency": 5}),
+        );
+        assert_eq!(cfg.delay, 0);
+        assert_eq!(cfg.frequency, 0.5); // clamped to the floor
+        // Unset everywhere keeps the hard defaults.
+        let cfg = tracking::resolve_mode(&json!({}), &json!({}));
+        assert_eq!(cfg.delay, 0);
+        assert_eq!(cfg.frequency, 2.0);
+
         // Opener folder resolution never falls back to opener's own directory (/usr/bin)
         let folders = tracking::resolve_tracking_folders(
             &json!({"path": "/usr/bin/xdg-open", "install_dir": ""}),

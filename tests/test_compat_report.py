@@ -94,5 +94,48 @@ class PluginSectionTests(CompatReportTests):
         self.assertTrue(rows["openbox.sample-v2"]["valid"])
 
 
+class HardeningTests(CompatReportTests):
+    """PP-186: format shapes, refused archives, `~` expansion, missing stylesheet."""
+
+    def test_a_boolean_format_is_not_a_valid_backup(self):
+        with zipfile.ZipFile(self.data / "backups" / "bool.zip", "w") as package:
+            package.writestr("manifest.json", json.dumps({"format": True}))
+        report = compat.build_report(self.data, root=self.app)
+        row = {item["name"]: item for item in report["backups"]}["bool.zip"]
+        # `True == 1` in Python, so this used to be reported as restorable.
+        self.assertEqual(row["disposition"], "refused")
+
+    def test_readiness_flags_a_refused_format(self):
+        write_archive(self.data / "backups" / "future.zip", 99)
+        write_archive(self.data / "backups" / "v1.zip", 1)
+        report = compat.build_report(self.data, root=self.app)
+        items = compat.readiness_checks(self.data, root=self.app, report=report)
+        backup_ids = {item["id"] for item in items if item["kind"] == "backup"}
+        self.assertEqual(backup_ids, {"backup:future.zip"})
+
+    def test_an_oversized_manifest_is_unreadable_not_fatal(self):
+        big = json.dumps({"format": 1, "padding": "x" * (2 * 1024 * 1024)})
+        with zipfile.ZipFile(self.data / "backups" / "bomb.zip", "w") as package:
+            package.writestr("manifest.json", big)
+        report = compat.build_report(self.data, root=self.app)
+        row = {item["name"]: item for item in report["backups"]}["bomb.zip"]
+        self.assertEqual(row["disposition"], "unreadable")
+
+    def test_a_home_relative_sync_folder_is_expanded(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.data)}):
+            state = json.loads((self.data / "library.json").read_text(encoding="utf-8"))
+            state["settings"]["cloud_folder"] = "~"
+            (self.data / "library.json").write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(
+                compat.build_report(self.data, root=self.app)["sync"],
+                {"configured": True, "found": True},
+            )
+
+    def test_a_missing_stylesheet_does_not_raise(self):
+        (self.app / "static" / "app.css").unlink()
+        report = compat.build_report(self.data, root=self.app)
+        self.assertEqual(report["themes"][0]["missing"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

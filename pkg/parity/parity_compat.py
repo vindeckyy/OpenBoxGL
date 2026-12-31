@@ -85,7 +85,11 @@ def _archive_row(path: Path) -> dict[str, Any]:
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return {"name": path.name, "format": None, "disposition": "unreadable"}
     declared = manifest.get("format", 1) if isinstance(manifest, dict) else None
-    if declared == 1:
+    if isinstance(declared, bool):
+        # `True == 1` in Python, so a boolean `format` was accepted as a valid
+        # format-1 archive; only the numbers 1 and 2 are backup formats.
+        disposition = "refused"
+    elif declared == 1:
         disposition = "both"
     elif declared == 2:
         disposition = "2.0-only"
@@ -167,7 +171,12 @@ def build_report(data_dir: Path, *, root: Path) -> dict[str, Any]:
     data_dir = Path(data_dir)
     raw = _read_json(data_dir / "library.json")
     settings = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
-    contract = contract_tokens(Path(root) / "static" / "app.css")
+    try:
+        contract = contract_tokens(Path(root) / "static" / "app.css")
+    except (OSError, UnicodeDecodeError):
+        # Rust defaults to an empty contract; a missing/unreadable app.css used to
+        # raise FileNotFoundError out of GET /api/v2/compat/report.
+        contract = set()
     from pkg.parity.parity_deals import deals_compat_section
     from pkg.parity.parity_save_vault import vault_summary_readonly
 
@@ -252,13 +261,20 @@ def readiness_checks(data_dir: Path, *, root: Path, report: dict[str, Any] | Non
             "action": "check",
         })
     for archive in report.get("backups", []):
-        if archive.get("format"):
+        # `if archive.get("format"): continue` treated *any* declared format as
+        # restorable, so a `"format": 99` archive (disposition "refused") was
+        # silently skipped and readiness reported zero backup issues.
+        if str(archive.get("disposition")) in {"both", "2.0-only"}:
             continue
         items.append({
             "id": f"backup:{archive.get('name')}",
             "kind": "backup",
             "label": str(archive.get("name") or ""),
-            "detail": "the archive carries no format and cannot be restored",
+            "detail": (
+                f"the archive declares format {archive.get('format')} and cannot be restored"
+                if archive.get("format") not in (None, "")
+                else "the archive carries no format and cannot be restored"
+            ),
             "action": "recreate",
         })
     if len(games) > READINESS_LIBRARY_LIMIT:

@@ -552,6 +552,328 @@ def test_fe99_theme_contrast_tokens():
         assert "--mood-ink: var(--on-active);" in theme
 
 
+
+# ── FE-100..FE-120 (frontend P2 batches 3 and 4) ────────────────────────────
+
+def test_fe100_i18n_plural_fallback_is_locale_first():
+    src = _src("i18n.js")
+    body = _braced_body(src, src.index("function t(key, params)"))
+    # The active locale's base key must be consulted before any English variant.
+    active = body.index("pluralVariant(key, params, _strings)")
+    base = body.index("const val = deepGet(_strings, key);")
+    english_variant = body.index("pluralVariant(key, params, enStrings)")
+    assert active < base < english_variant, (
+        "an English `_one` variant must not outrank a translated base string"
+    )
+    assert "?? deepGet(_enStrings" not in src, "no silent fallback inside pluralVariant"
+
+
+def test_fe100_locales_carry_no_untranslated_prose():
+    # Only proper nouns (Steam, ESRB, IGDB, ...) may be identical to English; a
+    # sentence or a multi-word UI label that is still English is a missed string.
+    allow = {
+        "nav.big_box", "settings.bigbox", "help.g_bigbox_term", "help.g_resume_term",
+        "trophy.progress", "trophy.rules.old_school.name", "trash.in_playlists",
+        "notify.server.cloud_sync_failed_body", "duplicates.row_stats",
+        "reader.page", "moments.count", "moments.count_one",
+    }
+
+    def flat(node, prefix=""):
+        out = {}
+        for key, value in node.items():
+            path = f"{prefix}.{key}" if prefix else key
+            if isinstance(value, dict):
+                out.update(flat(value, path))
+            else:
+                out[path] = value
+        return out
+
+    english = flat(json.loads((ROOT / "locales" / "en.json").read_text(encoding="utf-8")))
+    for locale in ("de", "es", "fr", "pt"):
+        data = flat(json.loads((ROOT / "locales" / f"{locale}.json").read_text(encoding="utf-8")))
+        untranslated = [
+            key for key, value in english.items()
+            if isinstance(value, str) and " " in value.strip()
+            and data.get(key) == value and key not in allow
+        ]
+        assert not untranslated, f"locales/{locale}.json still English: {sorted(untranslated)[:6]}"
+
+
+def _function_body(source, signature):
+    """Body of the function whose declaration starts at `signature`."""
+    start = source.index(signature)
+    brace = source.index(") {", start) + 2
+    return _braced_body(source, brace)
+
+
+def test_fe101_destructive_confirm_is_not_the_default_action():
+    body = _function_body(_src("dialogs.js"), "function confirmAction(")
+    assert "okBtn.className = destructive ? 'danger-button' : 'primary'" in body, (
+        "a destructive confirm must not render as the primary call to action"
+    )
+    assert "focusTarget || (destructive ? 'cancel' : 'confirm')" in body, (
+        "a destructive prompt must default-focus Cancel"
+    )
+
+
+def test_fe102_game_dialog_keeps_cross_platform_profiles():
+    body = _function_body(_src("dialogs.js"), "async function openGameDialog(")
+    assert "filter(name => !platformName || name === platformName)" not in body, (
+        "hiding the other platforms' profiles wiped a cross-platform launch_profile"
+    )
+    assert "profileNames.filter(name => name !== platformName)" in body
+    assert "if (currentProfile && !ordered.includes(currentProfile)) ordered.push(currentProfile)" in body
+
+
+def test_fe103_context_menu_is_clamped_and_respects_selects():
+    src = _src("dialogs.js")
+    body = _braced_body(src, src.index("function openContextMenu("))
+    assert "Math.max(8, Math.min(event.clientX" in body
+    assert "Math.max(8, Math.min(event.clientY" in body
+    menu = _braced_body(src, src.index("menu.addEventListener('keydown'"))
+    assert "closest('select, input, textarea" in menu, "arrow keys must not be stolen from the playlist select"
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    assert '<select id="contextPlaylist"' in html
+
+
+def test_fe104_palette_arrows_repaint_without_refetching():
+    src = _src("palette.js")
+    assert "function paintResults()" in src
+    keys = _braced_body(src, src.index("function handleKeydown("))
+    assert "paintResults();" in keys and "renderResults();" not in keys, (
+        "arrow keys must repaint the rows they already have, not re-run the search"
+    )
+    assert "selectedIndex = 0;" in _between(src, "paletteInput.addEventListener('input'", "});"), (
+        "typing must reset the highlighted row"
+    )
+    locale = _between(src, "document.addEventListener('localechange'", "\n  });")
+    assert locale.index("paletteDialog.contains(document.activeElement)") < locale.index("paletteDialog.remove();"), (
+        "the focus test has to run before the dialog is removed"
+    )
+
+
+def test_fe105_error_banner_lives_in_the_top_layer():
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    match = re.search(r'<div class="error-banner" id="errorBanner"[^>]*>', html)
+    assert match and 'popover="manual"' in match.group(0), "a z-index cannot outrank an open modal dialog"
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    banner = next(row for row in css.splitlines() if ".error-banner {" in row)
+    assert "z-index" not in banner
+    assert "inset:auto auto 64px 50%" in banner, "the UA popover inset must be overridden"
+    state = _src("state.js")
+    reveal = _braced_body(state, state.index("function revealErrorBanner()"))
+    assert "banner.showPopover()" in reveal and "banner.hidden = false" in reveal
+    dialogs = _src("dialogs.js")
+    show_modal = _braced_body(dialogs, dialogs.index("HTMLDialogElement.prototype.showModal = function"))
+    assert "raiseErrorBanner();" in show_modal, "a dialog opened after the banner would cover it"
+
+
+def test_fe106_shift_m_uses_the_stable_session_id():
+    src = _src("navigation.js")
+    body = _braced_body(src, src.index("function handleKey("))
+    assert "gameForSession(session)" in body, "session.game_id is a row index on the Python backend"
+    assert "String(item.game_id) === String(session?.game_id)" not in body
+    gamepad = _function_body(src, "function pollNavigationGamepads(")
+    play = gamepad[gamepad.index("} else if (action === 'play') {"):]
+    assert "card.click();" in play.split("} else if (action === 'back')")[0], (
+        "gamepad A must activate the focused card, not just re-focus it"
+    )
+    locale = json.loads((ROOT / "locales" / "en.json").read_text(encoding="utf-8"))
+    assert "Open details" in locale["help"]["shortcut_play"], (
+        "Enter opens the details pane; it does not launch the game"
+    )
+
+
+def test_fe107_save_management_disabled_is_handled():
+    src = _src("sessions.js")
+    backups = _braced_body(src, src.index("async function loadBackups("))
+    assert "Array.isArray(result?.backups)" in backups
+    assert "result?.enabled === false" in backups
+    manifest = _between(src, "let manifest;", "const dialog = document.createElement('dialog');")
+    assert "Array.isArray(manifest?.files)" in manifest and "manifest?.enabled === false" in manifest
+    discover = _braced_body(src, src.index("async function discoverSaves("))
+    assert "Array.isArray(result?.candidates)" in discover and "result?.enabled === false" in discover
+
+
+def test_fe108_manual_recap_reopens_the_same_launch():
+    src = _src("recap.js")
+    assert "async function showSessionRecap(payload, { force = false } = {})" in src, (
+        "the dedupe needs an opt-out for the manual path"
+    )
+    assert "if (!force && launchId && launchId === _lastShownLaunchId) return;" in src
+    assert "showSessionRecap(payload, { force: true })" in src
+    stopped = _braced_body(src, src.index("async function showSessionRecapForStopped("))
+    assert "launchId = ''" in src[src.index("async function showSessionRecapForStopped("):].split("{")[0]
+    assert "payload.launch_id = String(launchId)" in stopped
+
+
+def test_fe109_resume_affordance_is_sequence_guarded():
+    src = _src("moments.js")
+    assert "let resumeAffordanceSeq = 0;" in src
+    body = _braced_body(src, src.index("async function mountResumeAffordance("))
+    assert "const request = ++resumeAffordanceSeq;" in body
+    assert "request !== resumeAffordanceSeq" in body, "a late probe must not paint the previous game's button"
+    assert "body.expected_capture_id = captureId;" in body, "a stale checkpoint must be refused, not resumed"
+    assert "if (settings.rethrow) throw error;" in src
+    assert "silent: true, rethrow: true" in src, "the interactive path must surface POST failures"
+
+
+def test_fe110_health_issue_rows_and_undo_outcomes():
+    src = _src("health.js")
+    rows = _braced_body(src, src.index("async function loadIssuePage("))
+    assert "raw === undefined || raw === ''" in rows, "Number('') is 0, which selects the first game"
+    assert "button.dataset.healthGid" in rows
+    bind = _braced_body(src, src.index("function bindDialog("))
+    assert "delete body.dataset.loaded;" in bind, "a hidden dimension kept the previous source's issues"
+    assert "await refresh();" in bind or "await refresh();" in src
+    undo = _braced_body(src, src.index("function showHealthUndoToast("))
+    assert "result?.undone === false" in undo, "undone:false is not a successful undo"
+    fix = _braced_body(src, src.index("async function fixDimension("))
+    assert "await refresh();" in fix and "render();" not in fix, "a fix has to reload the library state"
+
+
+def test_fe111_insights_panel_recovers_and_range_switches_do_not_race():
+    src = _src("insights.js")
+    assert "let loadSeq = 0;" in src
+    load = _braced_body(src, src.index("async function loadInsights("))
+    assert "const request = ++loadSeq;" in load and "if (request !== loadSeq) return;" in load
+    refreshed = _braced_body(src, src.index("document.addEventListener('app:state-refreshed'"))
+    assert "target.style.display === 'none'" in refreshed, "re-enabling show_insights left the panel hidden"
+    assert "import { refresh } from './library.js';" in src
+    radio = _braced_body(src, src.index("function bindRadioControls("))
+    assert radio.count("await refresh();") == 2, "both mutations write state and need a refresh"
+
+
+def test_fe112_time_machine_keeps_filter_changes():
+    src = _src("timemachine.js")
+    assert "let loadingEvents = false;" not in src, "dropping a second load lost the new filter"
+    load = _braced_body(src, src.index("async function loadEvents("))
+    assert "const request = ++eventsSeq;" in load and "if (request !== eventsSeq) return;" in load
+    preview = _braced_body(src, src.index("async function previewRevert("))
+    assert "plan.noop === true" in preview, "a no-op revert must not ask for destructive consent"
+    assert "await refresh();" in preview, "a revert changes library state"
+
+
+def test_fe113_milestones_mark_seen_reports_the_written_state():
+    # The response is what the client paints; it has to be computed after the write.
+    handler = (ROOT / "handlers" / "playerlog.py").read_text(encoding="utf-8")
+    body = handler[handler.index("    if mark_seen:"):handler.index("    handler.send_json(200, report)")]
+    assert "state, _ = transact_state(_mark)" in body
+    assert body.index("transact_state") < body.index("report = compute_milestones(state")
+    rust = (ROOT / "crates" / "openbox-http" / "src" / "handlers" / "playerlog.rs").read_text(encoding="utf-8")
+    compute_at = rust.index("let report = compute_milestones(&state")
+    transact_at = rust.index("let write = ctx.app.transact_state")
+    assert transact_at < compute_at, "Rust must rebuild the report from the state it wrote"
+
+
+def test_fe114_household_challenge_cards_use_the_title():
+    src = _src("household.js")
+    assert "challenge.title || challenge.challenge_id" in src
+    publish = _braced_body(src, src.index("async function publishHousehold("))
+    assert "statusText(error.message || t('household.sync_failed'));" in publish, (
+        "a failed publish left the status line on Publishing"
+    )
+    pull = _braced_body(src, src.index("async function pullHousehold("))
+    assert "statusText(error.message || t('household.sync_failed'));" in pull
+    py = (ROOT / "pkg" / "parity" / "parity_household.py").read_text(encoding="utf-8")
+    progress = py[py.index("def challenge_progress("):]
+    assert '"title": title,' in progress.split("def challenge_winner(")[0]
+    rs = (ROOT / "crates" / "openbox-sync" / "src" / "household.rs").read_text(encoding="utf-8")
+    assert '"title": title,' in rs
+
+
+def test_fe115_running_sessions_match_on_the_stable_id():
+    src = _src("continue_shelf.js")
+    body = _function_body(src, "export function selectContinueShelf(")
+    loop = _braced_body(body, body.index("for (const session of Array.isArray(runningGames)"))
+    assert "session?.stable_game_id" in loop, "the Python backend puts the row index in game_id"
+    assert "!/^\\d+$/.test(legacy)" in loop, "a numeric game_id is a row index, not an identity"
+
+
+def test_fe116_more_like_this_does_not_reschedule_the_old_query():
+    src = _src("dna.js")
+    body = _braced_body(src, src.index("export function dnaMoreLikeThis(name)"))
+    assert "setDnaSearchMode('smart', { search: false })" in body, (
+        "searching for the previous query overwrote the more-like-this results"
+    )
+    assert "clearTimeout(_timer);" in body
+    assert "let _bbSeq = 0;" in src
+    schedule = _braced_body(src, src.index("export function scheduleBigBoxSmartSearch("))
+    assert "if (request !== _bbSeq) return;" in schedule
+
+
+def test_fe117_dynamic_dialogs_are_disposed_through_one_path():
+    dialogs = _src("dialogs.js")
+    body = _braced_body(dialogs, dialogs.index("function disposeDialog(dialog)"))
+    assert "dialog.addEventListener('close', () => dialog.remove(), { once: true })" in body
+    assert "if (dialog.open) closeDialog(dialog);" in body
+    assert "disposeDialog," in dialogs
+    for name in ("sessions.js", "deals.js", "playerlog.js", "itinerary.js", "trail.js"):
+        src = _src(name)
+        assert "disposeDialog" in src, f"{name} still removes its dialog synchronously"
+        assert "closeDialog(dialog); dialog.remove();" not in src, f"{name} removes before the close lands"
+        assert "dialog.remove();" not in src.replace("dialog.addEventListener('close', () => dialog.remove()", ""), name
+
+
+def test_fe118_job_failures_and_api_rejections_are_reported():
+    state = _src("state.js")
+    helper = _braced_body(state, state.index("function jobFailure(job)"))
+    assert "state === 'missing'" in helper and "state === 'cancelled'" in helper
+    assert "jobFailure," in state
+    trail = _src("trail.js")
+    assert "jobFailure(await waitForJob" not in trail and "const failure = jobFailure(job);" in trail
+    deals = _src("deals.js")
+    assert "const failure = jobFailure(job);" in deals
+    itinerary = _src("itinerary.js")
+    assert "jobFailure(await waitForJob(out.job_id))" in itinerary
+    for name in ("deals.js", "itinerary.js", "activity.js"):
+        src = _src(name)
+        assert "notify(error.message ||" in src, f"{name} must report a rejected await"
+
+
+def test_fe119_trail_ignores_out_of_order_responses():
+    src = _src("trail.js")
+    assert "let rowsSeq = 0;" in src
+    assert "let loadSeq = 0;" in src
+    assert "const gameCardSeq = new WeakMap();" in src
+    assert src.count("if (request !== rowsSeq) return;") == 2
+    assert src.count("if (request !== loadSeq) return;") == 1
+    assert "if (gameCardSeq.get(container) !== request || !container.isConnected) return;" in src
+
+
+def test_fe120_mastery_and_wrapped_guard_their_dialogs():
+    for name, loader in (("mastery.js", "loadMastery"), ("wrapped.js", "loadWrapped")):
+        src = _src(name)
+        assert "if (!dialog.open) dialog.showModal();" in src, f"{name}: showModal() throws when already open"
+        assert "let loadSeq = 0;" in src
+        body = _braced_body(src, src.index(f"async function {loader}("))
+        assert "const request = ++loadSeq;" in body and "if (request !== loadSeq) return;" in body
+    mastery = _src("mastery.js")
+    assert "if (!rendered) html =" in mastery, "an empty decade rendered a blank body"
+    state = _src("state.js")
+    assert "(game.platform || 'Unspecified') === effectivePlatform" in state, (
+        "the Unspecified row in the completion ranking matched no games"
+    )
+
+def test_pp212_moment_resume_ignores_rolling_staleness_and_hardcore():
+    """A Moment snapshot is independent of the rolling `state.json` checkpoint,
+    and RA hardcore makes every resume attempt a 409."""
+    src = _src("moments.js")
+    body = _braced_body(src, src.index("function canResumeItem("))
+    assert "!status?.stale" not in body and "status.stale" not in body.replace(
+        "`status.stale`", ""
+    ), "canResumeItem must not gate on the rolling-state `stale` flag"
+    assert "hardcore_restricted" in body, "canResumeItem must respect RA hardcore"
+    assert "adapter_id" in body, "canResumeItem must compare adapter ids"
+    shelf = _src("continue_shelf.js")
+    # Start from the body brace, not the destructured parameter list.
+    shelf_start = shelf.index("export function isBookmarkSnapshotLoadable(")
+    shelf_body = _braced_body(shelf, shelf.index(") {", shelf_start) + 1)
+    assert "hardcore_restricted" in shelf_body, (
+        "isBookmarkSnapshotLoadable must not offer a button that 409s"
+    )
+
+
 if __name__ == "__main__":
     tests = sorted((name, obj) for name, obj in list(globals().items()) if name.startswith("test_") and callable(obj))
     failures = 0

@@ -560,7 +560,12 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                     ctx.instance,
                 ));
             };
-            let Some(raw_path) = source
+            // Index the same projection `GET /api/v2/memories` returns. The
+            // raw list keeps entries the projection drops (a deleted file, a
+            // non-object row), so `index` addressed a different picture and
+            // image N pointed at entry N of an array the client never saw.
+            let public = memories_public(&ctx.app, source);
+            let Some(raw_path) = public
                 .get(idx)
                 .and_then(|e| e.get("path"))
                 .and_then(Value::as_str)

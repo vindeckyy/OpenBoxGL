@@ -12,6 +12,7 @@ import threading
 from automation import MAX_WEBHOOKS, build_event, utc_now
 from notifications import add_notification
 from openbox import DATA, load_state
+from pkg.platform_compat import UnsafeIdentifier, safe_identifier
 from pkg.state.cache import GZIP_THRESHOLD  # noqa: F401  # re-exported via webapp_state shim
 from pkg.state.registry import EVENT_SEQUENCE  # noqa: F401  # re-exported via webapp_state shim
 
@@ -339,6 +340,12 @@ def ra_cache_snapshot(data_parent, game_id):
     """
     game_id = str(game_id or "").strip()
     if not game_id:
+        return {}
+    try:
+        # The cache file is named after the game id, so it has to be one path
+        # component: a `../..` id would read any JSON file on disk.
+        game_id = safe_identifier(game_id, field="game_id")
+    except UnsafeIdentifier:
         return {}
     path = Path(data_parent) / "cache" / "retroachievements" / f"{game_id}.json"
     try:

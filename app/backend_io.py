@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -351,6 +352,32 @@ def read_limited(response, max_bytes=MAX_RESPONSE_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+# Filesystems that carry a user's data but reject POSIX modes: FAT32/exFAT,
+# SMB/CIFS, NTFS mounts, and rclone/FUSE (PP-201).  `tempfile.mkstemp` already
+# creates the staging file 0600, so skipping the chmod there loses nothing.
+_MODE_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL, errno.ENOSYS,
+    errno.EROFS,
+})
+
+
+def apply_mode(path, mode) -> None:
+    """Best-effort ``chmod``, tolerating filesystems without POSIX modes.
+
+    Matches the Rust transport, which ignores ``set_permissions`` errors
+    (``crates/openbox-sync/src/saves.rs::set_mode``).  An unexpected errno still
+    raises, so a real permission bug is not hidden.
+    """
+    try:
+        os.chmod(path, mode)
+    except (PermissionError, NotImplementedError):
+        return
+    except OSError as error:
+        if error.errno in _MODE_UNSUPPORTED_ERRNOS:
+            return
+        raise
+
+
 def fsync_directory(path: Path) -> None:
     try:
         directory_fd = os.open(Path(path), os.O_RDONLY)
@@ -372,9 +399,9 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode=0o600) -> Path:
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
-        os.chmod(temporary, mode)
+        apply_mode(temporary, mode)
         os.replace(temporary, path)
-        os.chmod(path, mode)
+        apply_mode(path, mode)
         fsync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
@@ -403,9 +430,9 @@ def atomic_copy_stream(source, path: Path, *, mode=0o600, max_bytes=None) -> Pat
                 output.write(chunk)
             output.flush()
             os.fsync(output.fileno())
-        os.chmod(temporary, mode)
+        apply_mode(temporary, mode)
         os.replace(temporary, path)
-        os.chmod(path, mode)
+        apply_mode(path, mode)
         fsync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
@@ -482,7 +509,7 @@ def download_file(
                 os.fsync(output.fileno())
         if sha256 and digest.hexdigest().casefold() != str(sha256).casefold():
             raise ValueError("The downloaded file failed checksum verification.")
-        os.chmod(temporary_name, mode)
+        apply_mode(temporary_name, mode)
         os.replace(temporary_name, destination)
         fsync_directory(destination.parent)
         temporary_name = None

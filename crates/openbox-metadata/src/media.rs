@@ -363,9 +363,14 @@ pub fn active_video(
 
 // ── Durable media download queue ───────────────────────────────────────────
 
-fn media_item_id(game_id: &str, source: &str, kind: &str) -> String {
+fn media_item_id(game_id: &str, source: &str, kind: &str, variant: &str) -> String {
     let mut h = Sha1::new();
-    h.update(format!("{game_id}|{source}|{kind}").as_bytes());
+    let seed = if variant.is_empty() {
+        format!("{game_id}|{source}|{kind}")
+    } else {
+        format!("{game_id}|{source}|{kind}|{variant}")
+    };
+    h.update(seed.as_bytes());
     let hex_s = hex::encode(h.finalize());
     format!("mq-{}", &hex_s[..12])
 }
@@ -483,13 +488,27 @@ pub fn normalize_media_queue_item(raw: &Value) -> Result<Value, String> {
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .max(0.0);
+    // `variant` keeps several URLs of one kind apart (the plugin provider's
+    // screenshots): without it the `(game_id, source, kind)` dedupe key replaced
+    // the previous entry and only the last screenshot survived (PP-182).
+    let variant: String = data
+        .get("variant")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
     let id = data
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| media_item_id(&game_id, &source, &kind));
+        .unwrap_or_else(|| media_item_id(&game_id, &source, &kind, &variant));
+    if !variant.is_empty() {
+        data.insert("variant".into(), Value::String(variant.clone()));
+    }
 
     data.insert("game_id".into(), Value::String(game_id));
     data.insert("source".into(), Value::String(source));
@@ -591,6 +610,7 @@ pub fn enqueue_media_job(queue_path: &Path, job: &Value) -> Result<usize, String
                 normalized["game_id"].as_str().unwrap_or("").to_owned(),
                 normalized["source"].as_str().unwrap_or("").to_owned(),
                 normalized["kind"].as_str().unwrap_or("").to_owned(),
+                normalized["variant"].as_str().unwrap_or("").to_owned(),
             );
             let ow = normalized["overwrite"].as_bool().unwrap_or(false);
             let mut replaced = false;
@@ -599,6 +619,7 @@ pub fn enqueue_media_job(queue_path: &Path, job: &Value) -> Result<usize, String
                     existing["game_id"].as_str().unwrap_or("").to_owned(),
                     existing["source"].as_str().unwrap_or("").to_owned(),
                     existing["kind"].as_str().unwrap_or("").to_owned(),
+                    existing["variant"].as_str().unwrap_or("").to_owned(),
                 );
                 if ek == key && existing["overwrite"].as_bool().unwrap_or(false) == ow {
                     *existing = normalized.clone();
@@ -763,22 +784,10 @@ fn download_media_for_item(
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("SteamGridDB has no {kind} artwork."))?;
             let ext = ext_from_url(url, ".jpg");
-            let slug: String = game
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("game")
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_owned();
             download_candidate_media(
                 url,
                 kind,
-                &media_root
-                    .join("steamgriddb")
-                    .join(if slug.is_empty() { "game" } else { &slug }),
+                &media_root.join("steamgriddb").join(media_slug(game)),
                 Some(&format!("{kind}{ext}")),
             )
         }
@@ -793,24 +802,10 @@ fn download_media_for_item(
                     for u in urls {
                         if let Some(us) = u.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                             let ext = ext_from_url(us, ".jpg");
-                            let slug: String = game
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("game")
-                                .to_lowercase()
-                                .chars()
-                                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                                .collect::<String>()
-                                .trim_matches('-')
-                                .to_owned();
                             return download_candidate_media(
                                 us,
                                 kind,
-                                &media_root.join(source).join(if slug.is_empty() {
-                                    "game"
-                                } else {
-                                    &slug
-                                }),
+                                &media_root.join(source).join(media_slug(game)),
                                 Some(&format!("{kind}{ext}")),
                             );
                         }
@@ -822,6 +817,8 @@ fn download_media_for_item(
         other => Err(format!("Unsupported media source: {other}")),
     }
 }
+
+const MEDIA_SLUG_MAX_LEN: usize = 60;
 
 pub struct MediaQueueWorker {
     running: AtomicBool,
@@ -909,6 +906,111 @@ pub fn start_media_queue_worker(app: Arc<AppState>) {
         .ok();
 }
 
+/// Readable, filesystem-safe, length-capped directory slug.
+fn title_slug(name: &str, fallback: &str) -> String {
+    let slug: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        .collect::<String>()
+        .trim()
+        .replace(' ', "-")
+        .chars()
+        .take(MEDIA_SLUG_MAX_LEN)
+        .collect();
+    if slug.is_empty() {
+        fallback.to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Title-readable but identity-unique media directory name.
+///
+/// A bare title collided across platforms (the SNES and Genesis *Aladdin*
+/// overwrote each other's `cover.jpg`) and blew past the 255-byte filename
+/// limit for long titles.  Matches `handlers/steamgrid.py::_media_root`: a
+/// truncated slug plus a short hash of the stable game id.
+fn media_slug(game: &Value) -> String {
+    let stable_id = game
+        .get("game_id")
+        .or_else(|| game.get("id"))
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_owned(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default();
+    let fallback = if stable_id.is_empty() {
+        "game"
+    } else {
+        stable_id.as_str()
+    };
+    let name = game.get("name").and_then(Value::as_str).unwrap_or(fallback);
+    let digest = format!("{:x}", Sha256::digest(stable_id.as_bytes()));
+    format!(
+        "{}-{}",
+        title_slug(name, fallback),
+        &digest[..12.min(digest.len())]
+    )
+}
+
+/// Per-run download caps from Settings (ADR 0080).
+///
+/// `media_download_limit` caps distinct games completed per processing run and
+/// `media_download_limit_per_group` caps successes per `(platform, kind)`.
+#[derive(Default)]
+struct MediaRunLimits {
+    limit: usize,
+    per_group_limit: usize,
+    completed_games: HashSet<String>,
+    group_counts: HashMap<(String, String), usize>,
+}
+
+impl MediaRunLimits {
+    fn from_settings(state: &Value) -> Self {
+        let settings = state.get("settings").cloned().unwrap_or(Value::Null);
+        let cap = |key: &str| -> usize {
+            settings
+                .get(key)
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as usize
+        };
+        MediaRunLimits {
+            limit: cap("media_download_limit"),
+            per_group_limit: cap("media_download_limit_per_group"),
+            ..MediaRunLimits::default()
+        }
+    }
+
+    /// `true` once `media_download_limit` distinct games are done in this run.
+    fn cap_exhausted(&self) -> bool {
+        self.limit > 0 && self.completed_games.len() >= self.limit
+    }
+
+    /// `true` when a *new* game would exceed the distinct-game cap.
+    fn game_cap_reached(&self, game_id: &str) -> bool {
+        !self.completed_games.contains(game_id) && self.cap_exhausted()
+    }
+
+    /// `true` when this `(platform, kind)` group has no room left.
+    fn group_cap_reached(&self, platform: &str, kind: &str) -> bool {
+        if self.per_group_limit == 0 {
+            return false;
+        }
+        let key = (platform.to_owned(), kind.to_owned());
+        self.group_counts.get(&key).copied().unwrap_or(0) >= self.per_group_limit
+    }
+
+    /// Count one applied download.
+    fn record(&mut self, game_id: &str, platform: &str, kind: &str) {
+        self.completed_games.insert(game_id.to_owned());
+        *self
+            .group_counts
+            .entry((platform.to_owned(), kind.to_owned()))
+            .or_insert(0) += 1;
+    }
+}
+
 fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWorker) -> usize {
     let Ok(state) = app.load_state_view() else {
         return 0;
@@ -918,6 +1020,9 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
+    // `media_download_limit` / `media_download_limit_per_group` (ADR 0080) were
+    // missing here entirely, so the Rust queue ignored both Settings values.
+    let mut limits = MediaRunLimits::from_settings(&state);
     let mut processed = 0usize;
     let mut idx = 0usize;
 
@@ -941,6 +1046,9 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
         }
         let gid = item.get("game_id").and_then(Value::as_str).unwrap_or("");
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("cover");
+        if limits.game_cap_reached(gid) {
+            break;
+        }
         let overwrite = item
             .get("overwrite")
             .and_then(Value::as_bool)
@@ -969,6 +1077,13 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
             idx += 1;
             continue;
         };
+        let platform = game.get("platform").and_then(Value::as_str).unwrap_or("");
+        if limits.group_cap_reached(platform, kind) {
+            // Group exhausted: keep the item queued and move on, matching the
+            // documented per-(platform, kind) cap.
+            idx += 1;
+            continue;
+        }
         match download_media_for_item(app, &game, kind, &item, &state) {
             Ok(path) => {
                 if !path.is_empty() {
@@ -1008,6 +1123,7 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
                     });
                     app.bump_media_epoch();
                     w.completed.fetch_add(1, Ordering::Relaxed);
+                    limits.record(gid, platform, kind);
                 }
                 items.remove(idx);
                 processed += 1;
@@ -1041,6 +1157,12 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
                 idx += 1;
             }
         }
+    }
+    if limits.cap_exhausted() {
+        // A per-run cap that the daemon loop restarts every ~100 ms is no cap at
+        // all: park the worker on its pause flag until resume clears it, exactly
+        // like the Python worker.
+        w.paused.store(true, Ordering::Release);
     }
     processed
 }
@@ -1329,9 +1451,20 @@ pub fn download_bezel(platform: &str, dest_dir: &Path) -> Result<String, String>
     {
         return Err("Bezel extraction destination may not be a symlink.".to_owned());
     }
-    let staging = dest_dir.join(format!(".{safe_plat}.extracting"));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    if extract_to.exists() && !extract_to.is_dir() {
+        return Err(format!(
+            "Bezel extraction destination {} is not a directory.",
+            extract_to.display()
+        ));
+    }
+    // Unique staging dir: two concurrent downloads for one platform used to share
+    // `.{safe_plat}.extracting`, so the loser's cleanup deleted the winner's
+    // extraction (and a stale/broken-symlink leftover made `create_dir_all` fail).
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".{safe_plat}.extracting-"))
+        .tempdir_in(dest_dir)
+        .map_err(|e| e.to_string())?
+        .keep();
     let res = File::open(&archive)
         .map_err(|e| e.to_string())
         .and_then(|f| safe_zip_extract(f, &staging, ArchiveLimits::default()));
@@ -1339,12 +1472,32 @@ pub fn download_bezel(platform: &str, dest_dir: &Path) -> Result<String, String>
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
-    if extract_to.exists() {
-        let _ = fs::remove_dir_all(&extract_to);
-    }
+    // Promote atomically, keeping the working set until the rename lands: the old
+    // directory moves aside first and is restored if the promotion fails.
+    let previous = if extract_to.exists() {
+        let backup = tempfile::Builder::new()
+            .prefix(&format!(".{safe_plat}.previous-"))
+            .tempdir_in(dest_dir)
+            .map_err(|e| e.to_string())?
+            .keep();
+        fs::remove_dir(&backup).map_err(|e| e.to_string())?;
+        if let Err(err) = fs::rename(&extract_to, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err.to_string());
+        }
+        Some(backup)
+    } else {
+        None
+    };
     if let Err(err) = fs::rename(&staging, &extract_to) {
+        if let Some(backup) = previous {
+            let _ = fs::rename(&backup, &extract_to);
+        }
         let _ = fs::remove_dir_all(&staging);
         return Err(err.to_string());
+    }
+    if let Some(backup) = previous {
+        let _ = fs::remove_dir_all(&backup);
     }
     Ok(extract_to.to_string_lossy().into_owned())
 }
@@ -1375,9 +1528,12 @@ pub fn capture_screenshot(dest_path: &Path, window_hint: &str) -> Result<String,
         }
     }
     if which("spectacle").is_some() {
+        // `-b` (background) is independent of the capture mode: without it
+        // Spectacle opens its interactive GUI and blocks until the timeout.
         commands.push(vec![
             "spectacle".into(),
-            if window { "-a" } else { "-b" }.into(),
+            "-b".into(),
+            if window { "-a" } else { "-f" }.into(),
             "-n".into(),
             "-o".into(),
             dest_s.clone(),
@@ -1548,5 +1704,135 @@ mod duplicate_media_tests {
         assert!(keep_alias.exists(), "same-inode alias must survive");
         assert!(external.exists(), "outside-root file must survive");
         assert!(!duplicate.exists());
+    }
+}
+
+#[cfg(test)]
+mod media_queue_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// PP-182: several URLs of one kind need distinct identity, or the last one
+    /// replaces the others under the `(game_id, source, kind)` key.
+    #[test]
+    fn queue_variant_keeps_multi_value_kind_entries_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-queue.json");
+        for (url, variant) in [
+            ("https://img.example/1.png", "aaa"),
+            ("https://img.example/2.png", "bbb"),
+        ] {
+            enqueue_media_job(
+                &path,
+                &json!({
+                    "game_id": "g1",
+                    "source": "plugin:vendor.meta",
+                    "kind": "screenshots",
+                    "url": url,
+                    "variant": variant,
+                }),
+            )
+            .unwrap();
+        }
+        let items = load_normalized_media_queue(&path);
+        assert_eq!(items.len(), 2, "both screenshots must survive: {items:?}");
+        assert_ne!(items[0]["id"], items[1]["id"]);
+        assert_eq!(items[0]["variant"], "aaa");
+
+        // A single-value kind still replaces its previous entry.
+        for url in ["https://img.example/a.jpg", "https://img.example/b.jpg"] {
+            enqueue_media_job(
+                &path,
+                &json!({
+                    "game_id": "g1",
+                    "source": "plugin:vendor.meta",
+                    "kind": "cover",
+                    "url": url,
+                }),
+            )
+            .unwrap();
+        }
+        let items = load_normalized_media_queue(&path);
+        let covers: Vec<&Value> = items
+            .iter()
+            .filter(|item| item["kind"] == "cover")
+            .collect();
+        assert_eq!(covers.len(), 1);
+        assert_eq!(covers[0]["url"], "https://img.example/b.jpg");
+    }
+
+    // ── PP-195: media directories are identity-unique and length-capped ─────
+    #[test]
+    fn media_slug_is_stable_and_distinct_per_game_identity() {
+        let snes = media_slug(&json!({"game_id": "snes-aladdin", "name": "Aladdin"}));
+        let genesis = media_slug(&json!({"game_id": "genesis-aladdin", "name": "Aladdin"}));
+        assert_ne!(snes, genesis, "same title must not share a directory");
+        assert!(snes.starts_with("Aladdin-"), "{snes}");
+        assert_eq!(
+            snes,
+            media_slug(&json!({"game_id": "snes-aladdin", "name": "Aladdin"})),
+            "slug must be deterministic"
+        );
+        // Exact parity with `parity_media._media_slug`: sha256(stable id)[:12].
+        assert_eq!(snes, "Aladdin-9baa1b9706f0");
+        assert_eq!(
+            media_slug(&json!({"id": 0, "name": "Smash"})),
+            media_slug(&json!({"id": 0, "name": "Smash"}))
+        );
+    }
+
+    #[test]
+    fn media_slug_caps_long_titles_and_falls_back_without_a_name() {
+        let long = media_slug(&json!({"game_id": "x", "name": "A".repeat(400)}));
+        assert!(
+            long.len() <= MEDIA_SLUG_MAX_LEN + 13,
+            "{} chars",
+            long.len()
+        );
+        let unnamed = media_slug(&json!({"game_id": "abc"}));
+        assert!(unnamed.starts_with("abc-"), "{unnamed}");
+        assert!(!media_slug(&json!({"name": "Dr. Mario"})).is_empty());
+    }
+
+    // ── PP-195: media_download_limit is enforced per run ───────────────────
+    #[test]
+    fn distinct_game_cap_stops_a_run() {
+        let mut limits = MediaRunLimits::from_settings(&json!({
+            "settings": {"media_download_limit": 2}
+        }));
+        assert!(!limits.game_cap_reached("g1"));
+        limits.record("g1", "SNES", "cover");
+        assert!(!limits.game_cap_reached("g2"));
+        assert!(!limits.cap_exhausted());
+        limits.record("g2", "SNES", "background");
+        assert!(limits.cap_exhausted());
+        assert!(limits.game_cap_reached("g3"));
+        // A repeat of a game already completed this run is not a new game.
+        assert!(!limits.game_cap_reached("g1"));
+    }
+
+    #[test]
+    fn per_group_cap_is_tracked_per_platform_and_kind() {
+        let mut limits = MediaRunLimits::from_settings(&json!({
+            "settings": {"media_download_limit_per_group": 1}
+        }));
+        assert!(!limits.group_cap_reached("SNES", "cover"));
+        limits.record("g1", "SNES", "cover");
+        assert!(limits.group_cap_reached("SNES", "cover"));
+        assert!(!limits.group_cap_reached("SNES", "background"));
+        assert!(!limits.group_cap_reached("Genesis", "cover"));
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited() {
+        let limits = MediaRunLimits::from_settings(&json!({"settings": {}}));
+        assert!(!limits.cap_exhausted());
+        assert!(!limits.game_cap_reached("anything"));
+        assert!(!limits.group_cap_reached("SNES", "cover"));
+        // A missing settings block behaves the same.
+        let limits = MediaRunLimits::from_settings(&json!({}));
+        assert!(!limits.cap_exhausted());
+        assert!(!limits.group_cap_reached("SNES", "cover"));
     }
 }

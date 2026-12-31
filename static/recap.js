@@ -487,10 +487,13 @@ function _bindActions(payload, game, hooks, initialCheckpoint) {
   _wireBookmarkForm(payload, game, initialCheckpoint);
 }
 
-async function showSessionRecap(payload) {
+async function showSessionRecap(payload, { force = false } = {}) {
   if (!payload || typeof payload !== 'object' || !recapEnabled() || isRestrictedContext()) return;
   const launchId = String(payload.launch_id || '');
-  if (launchId && launchId === _lastShownLaunchId) return;
+  // FE-108: this dedupe exists for the *automatic* shows (the SSE recap and the
+  // stopped-event fallback both fire for one launch). A user who clicks "Recap"
+  // after the auto-show asked for it again, and got nothing at all.
+  if (!force && launchId && launchId === _lastShownLaunchId) return;
   if (launchId) _lastShownLaunchId = launchId;
   const card = $('recapCard');
   const dialog = $('recapDialog');
@@ -535,12 +538,17 @@ async function showSessionRecap(payload) {
   }
 }
 
-async function showSessionRecapForStopped() {
+async function showSessionRecapForStopped(launchId = '') {
   // Polling path: the stopped event fired but the recap SSE may have dropped —
   // the route always serves the newest committed recap.
   if (!recapEnabled()) return;
   try {
     const payload = await api('/api/v2/sessions/recap');
+    if (!payload || typeof payload !== 'object') return;
+    // FE-108: the caller knows which launch just ended (sessions.js passes it),
+    // and the parameter was dropped. Without it a recap stored by a previous run
+    // was shown as though it were this one, and the dedupe key stayed empty.
+    if (launchId && !payload.launch_id) payload.launch_id = String(launchId);
     await showSessionRecap(payload);
   } catch { /* no recap stored — nothing to show */ }
 }
@@ -548,7 +556,7 @@ async function showSessionRecapForStopped() {
 async function openSessionRecap() {
   try {
     const payload = await api('/api/v2/sessions/recap');
-    await showSessionRecap(payload);
+    await showSessionRecap(payload, { force: true });
   } catch { notify(t('recap.none')); }
 }
 

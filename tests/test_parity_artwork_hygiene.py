@@ -499,6 +499,42 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
         limited = list_undo_batches(cache, limit=1)
         self.assertEqual(len(limited), 1)
 
+    def test_list_undo_batches_survives_broken_entries_and_honours_limit_zero(self):
+        """PP-197: one hand-edited journal must not break the hygiene report."""
+        import json
+        import os
+
+        from pkg.parity.parity_artwork_hygiene import UNDO_DIRECTORY
+
+        cache = self.root / "cache"
+        root = cache / UNDO_DIRECTORY
+        root.mkdir(parents=True)
+        # A non-dict payload used to raise AttributeError out of the route.
+        (root / "list.json").write_text("[]", encoding="utf-8")
+        # A null `records` used to raise TypeError inside len().
+        (root / "nullrecords.json").write_text(
+            json.dumps({"batch_id": "nullrecords", "records": None}), encoding="utf-8"
+        )
+        # A dangling symlink used to raise FileNotFoundError from stat().
+        if hasattr(os, "symlink"):
+            try:
+                (root / "dangling.json").symlink_to("/nonexistent/openbox-undo.json")
+            except OSError:  # pragma: no cover - platform without symlinks
+                pass
+        (root / "good.json").write_text(
+            json.dumps({"batch_id": "good", "created_at": "c", "provider": "p",
+                        "records": [{"a": 1}]}),
+            encoding="utf-8",
+        )
+        batches = list_undo_batches(cache)
+        self.assertEqual(
+            sorted((batch["batch_id"], batch["count"]) for batch in batches),
+            [("good", 1), ("nullrecords", 0)],
+        )
+        self.assertEqual(list_undo_batches(cache, limit=0), [])
+        # A bad limit falls back to the default instead of raising.
+        self.assertEqual(len(list_undo_batches(cache, limit="not-a-number")), 2)
+
 
 from pkg.parity import parity_artwork_hygiene as hygiene  # noqa: E402
 

@@ -80,38 +80,64 @@ def normalize_title_identity(name: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+def _store_identity(game: dict, field: str, prefix: str) -> str:
+    """``"<prefix>:<id>"`` for a store id, with the id stripped.
+
+    `source_identities` used the raw value while `normalize_identity` and the Rust
+    layer stripped it, so the same game could produce two different identities.
+    """
+    raw = game.get(field)
+    if raw in (None, ""):
+        return ""
+    value = str(raw).strip()
+    return f"{prefix}:{value}" if value else ""
+
+
 def source_identities(game: dict) -> list[str]:
     if not game:
         return []
     identities = []
-    for identity in game.get("source_identities", []):
-        value = str(identity).strip()
-        if value and value not in identities:
-            identities.append(value)
+    # `"source_identities": null` (a stored JSON null) raised TypeError, and a bare
+    # string was iterated character by character.
+    raw_ids = game.get("source_identities")
+    if isinstance(raw_ids, str):
+        raw_ids = [raw_ids]
+    if isinstance(raw_ids, (list, tuple)):
+        for identity in raw_ids:
+            # `None`/objects became the literal strings "None"/"<...>" and then
+            # matched each other as duplicates.
+            if isinstance(identity, bool) or not isinstance(identity, (str, int, float)):
+                continue
+            value = str(identity).strip()
+            if value and value not in identities:
+                identities.append(value)
     source_identity = str(game.get("source_identity") or "").strip()
     if source_identity and source_identity not in identities:
         identities.append(source_identity)
-    if game.get("steam_app_id"):
-        identities.append(f"steam:{game['steam_app_id']}")
-    if game.get("heroic_app_id"):
+    for field, prefix in (
+        ("steam_app_id", "steam"),
+        ("lutris_id", "lutris"),
+        ("gameyfin_id", "gameyfin"),
+        ("faugus_id", "faugus"),
+        ("gog_id", "gog"),
+        ("ea_id", "ea"),
+        ("ubisoft_id", "ubisoft"),
+    ):
+        value = _store_identity(game, field, prefix)
+        if value and value not in identities:
+            identities.append(value)
+    heroic_id = _store_identity(game, "heroic_app_id", "")
+    if heroic_id:
         source = str(game.get("heroic_source") or game.get("source") or "").strip()
         if source:
-            identities.append(f"heroic:{source}:{game['heroic_app_id']}")
-    if game.get("lutris_id"):
-        identities.append(f"lutris:{game['lutris_id']}")
-    if game.get("gameyfin_id"):
-        identities.append(f"gameyfin:{game['gameyfin_id']}")
-    if game.get("faugus_id"):
-        identities.append(f"faugus:{game['faugus_id']}")
-    if game.get("gog_id"):
-        identities.append(f"gog:{game['gog_id']}")
-    if game.get("ea_id"):
-        identities.append(f"ea:{game['ea_id']}")
-    if game.get("ubisoft_id"):
-        identities.append(f"ubisoft:{game['ubisoft_id']}")
+            identities.append(f"heroic:{source}:{heroic_id.split(':', 1)[1]}")
     if game.get("rom_name"):
         source = str(game.get("source") or "arcade").strip()
-        identities.append(f"{source}:{normalize_rom_name(game['rom_name'])}")
+        norm_rom = normalize_rom_name(game["rom_name"])
+        # An empty normalized name (e.g. "(USA).zip") produced `"snes:"`, which
+        # made every unrelated ROM of that system collide as a duplicate.
+        if norm_rom:
+            identities.append(f"{source}:{norm_rom}")
     if not identities and game.get("path"):
         norm_path = normalize_path_identity(game["path"])
         if norm_path:
@@ -160,50 +186,11 @@ def normalize_identity(game: dict) -> str | None:
     source_identity = str(game.get("source_identity") or "").strip()
     if source_identity:
         return source_identity
-
-    if game.get("source_identities"):
-        identities = source_identities(game)
-        if identities:
-            return identities[0]
-
-    if game.get("steam_app_id"):
-        return f"steam:{game['steam_app_id']}"
-    
-    if game.get("heroic_app_id"):
-        source = str(game.get("heroic_source") or game.get("source") or "").strip()
-        app_id = str(game["heroic_app_id"]).strip()
-        return f"heroic:{source}:{app_id}"
-        
-    if game.get("lutris_id"):
-        return f"lutris:{game['lutris_id']}"
-        
-    if game.get("gameyfin_id"):
-        return f"gameyfin:{game['gameyfin_id']}"
-
-    if game.get("faugus_id"):
-        return f"faugus:{game['faugus_id']}"
-
-    if game.get("gog_id"):
-        return f"gog:{game['gog_id']}"
-
-    if game.get("ea_id"):
-        return f"ea:{game['ea_id']}"
-
-    if game.get("ubisoft_id"):
-        return f"ubisoft:{game['ubisoft_id']}"
-
-    rom_name = game.get("rom_name")
-    if rom_name:
-        source = str(game.get("source") or "arcade").strip()
-        norm_rom = normalize_rom_name(rom_name)
-        return f"{source}:{norm_rom}"
-        
-    if game.get("path"):
-        norm_path = normalize_path_identity(game["path"])
-        if norm_path:
-            return f"path:{norm_path}"
-            
-    return None
+    # One implementation, not two: hand-rolling the store checks here diverged
+    # from `source_identities` (a `heroic_app_id` without `source` became
+    # `heroic::abc` here but `path:...` there, and Rust agreed with neither).
+    identities = source_identities(game)
+    return identities[0] if identities else None
 
 
 def cross_source_identity(game: dict) -> str | None:
@@ -230,8 +217,12 @@ def detect_duplicate_identities(games: list[dict], *, include_cross_source: bool
     identities = {}
     cross_identities = {}
     for game in games:
-        game_id = game.get("game_id") or game.get("id")
-        if not game_id:
+        # `or` treated integer id 0 as absent and dropped index 0 from duplicate
+        # detection whenever `game_id` was missing.
+        game_id = game.get("game_id")
+        if game_id is None or game_id == "":
+            game_id = game.get("id")
+        if game_id is None or game_id == "":
             continue
         candidates = source_identities(game)
         for ident in dict.fromkeys(candidates):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1859,6 +1860,215 @@ class ResumeSlotTests(unittest.TestCase):
                 profiles={}, settings={}, resume=False, data_parent=self.data_parent,
             )
 
+
+class OlderGenerationAndResilienceTests(unittest.TestCase):
+    """PP-203/204/205/206/207/208: older generations, UTC stamps, and I/O races."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_parent = Path(self.tmp.name)
+        self.rom = _write(self.data_parent / "roms" / "Chrono.sfc", b"ROM")
+        self.adapter = {
+            "adapter_id": "t1-gen-ra",
+            "emulator_id": "org.libretro.RetroArch",
+            "label": "FakeRA",
+            "platform": "SNES",
+            "extensions": ["sfc"],
+            "native_exe": FAKE_EMULATOR,
+            "flatpak_app_id": "",
+            "startup_args": ["-L", "{retroarch_core}", "{path}"],
+            "retroarch_core": "snes9x_libretro.so",
+            "executable_patterns": [],
+            "state": {
+                "kind": "retroarch",
+                "template": ["--appendconfig", "{state_config}"],
+                "capture": ["--appendconfig", "{state_config}"],
+                "glob": ["*.state*"],
+            },
+        }
+        registry = defs._registry()
+        registry["by_adapter_id"]["t1-gen-ra"] = self.adapter
+        self.addCleanup(registry["by_adapter_id"].pop, "t1-gen-ra", None)
+        self.game = _game(emulator_adapter_id="t1-gen-ra", path=str(self.rom))
+        self.sdir = parity_resume.state_dir_for(self.game, self.data_parent)
+
+    def _write_meta(self, meta):
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        (self.sdir / "state.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def _sha(self, data):
+        return hashlib.sha256(data).hexdigest()
+
+    def test_an_older_generation_is_checked_against_its_own_hash(self):
+        """PP-203: the top-level hash describes only meta["file"]."""
+        old_bytes, new_bytes = b"OLD-STATE", b"NEW-STATE"
+        (self.sdir / "generations").mkdir(parents=True)
+        _write(self.sdir / "generations" / "old.state", old_bytes)
+        _write(self.sdir / "generations" / "new.state", new_bytes)
+        self._write_meta({
+            "adapter_id": "t1-gen-ra",
+            "emulator_version": parity_resume.emulator_fingerprint(self.adapter),
+            "file": "generations/new.state",
+            "size": len(new_bytes),
+            "sha256": self._sha(new_bytes),
+            "capture_id": "capture-new",
+            "generations": [
+                {"file": "generations/new.state", "size": len(new_bytes),
+                 "sha256": self._sha(new_bytes), "capture_id": "capture-new"},
+                {"file": "generations/old.state", "size": len(old_bytes),
+                 "sha256": self._sha(old_bytes), "capture_id": "capture-old"},
+            ],
+        })
+        validated = parity_resume.validate_resume_action(
+            self.game, self.adapter, {},
+            data_parent=self.data_parent,
+            relative_override="generations/old.state",
+        )
+        self.assertEqual(validated["relative_path"], "generations/old.state")
+        self.assertEqual(validated["sha256"], self._sha(old_bytes))
+
+        # The latest generation still validates as before.
+        latest = parity_resume.validate_resume_action(
+            self.game, self.adapter, {}, data_parent=self.data_parent,
+        )
+        self.assertEqual(latest["relative_path"], "generations/new.state")
+
+        # A tampered older generation is still caught.
+        _write(self.sdir / "generations" / "old.state", b"TAMPERED")
+        with self.assertRaises(parity_resume.ResumeError) as ctx:
+            parity_resume.validate_resume_action(
+                self.game, self.adapter, {},
+                data_parent=self.data_parent,
+                relative_override="generations/old.state",
+            )
+        self.assertEqual(ctx.exception.code, "RESUME_STATE_CORRUPT")
+
+    def test_captured_at_is_an_explicit_utc_instant(self):
+        """PP-204: a bare stamp is re-read as local time by `Date.parse`."""
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        _write(self.sdir / "Chrono.state.auto", b"STATEBYTES")
+
+        armed = {
+            "game_id": self.game["game_id"],
+            "launch_id": "launch-1",
+            "adapter_id": "t1-gen-ra",
+            "emulator_version": "",
+            "effective_core": "",
+            "kind": "retroarch",
+            "slot": "",
+            "state_dir": str(self.sdir),
+            "expected_output_rel": "Chrono.state.auto",
+            "expected_globs": ["*.state*"],
+            "template": [],
+            "capture": ["--appendconfig", "{state_config}"],
+            "capture_armed": True,
+            "is_explicit_resume": False,
+            "resumed_file": "",
+            "resumed_capture_id": "",
+            "started_at_ns": 0,
+            "pre_launch_snapshot_taken": False,
+            "pre_launch_files": [],
+            "staged_files": [],
+            "previous_capture_id": "",
+            "previous_file": "",
+            "rom_stem": "Chrono",
+            "warnings": [],
+            "precedence": "",
+        }
+        outcome = parity_resume.collect_resume_capture(
+            armed, {}, self.game, data_parent=self.data_parent,
+        )
+        captured_at = outcome["meta"]["captured_at"]
+        self.assertTrue(captured_at.endswith("+00:00"), captured_at)
+        self.assertEqual(
+            datetime.fromisoformat(captured_at).utcoffset(), timedelta(0), captured_at
+        )
+
+    def test_unreadable_directories_never_break_the_scan(self):
+        """PP-205: one unreadable subdirectory must not abort resume."""
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        _write(self.sdir / "Chrono.state.auto", b"STATE")
+        self._write_meta({})
+        (self.sdir / "state.json").unlink()
+        rom_dir = self.rom.parent
+        locked = rom_dir / "locked"
+        locked.mkdir()
+        _write(locked / "Chrono.state", b"MANUAL")
+        real_iterdir = Path.iterdir
+
+        def guarded_iterdir(path):
+            if path.name == "locked":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_iterdir(path)
+
+        with patch.object(Path, "iterdir", guarded_iterdir):
+            self.assertIsNone(
+                parity_resume._find_manual_slot_in_dir(rom_dir, "Chrono", 1)
+            )
+            self.assertIsInstance(parity_resume._scan_state_candidates(
+                self.sdir, "retroarch", ["*.state*"], parity_resume.CaptureLimits(),
+            ), list)
+
+    def test_state_meta_read_errors_are_reported_not_raised(self):
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        _write(self.sdir / "state.json", b"{}")
+        with patch("os.lstat", side_effect=OSError(errno.EIO, "I/O error")):
+            kind, meta, detail = parity_resume._load_meta_checked(self.sdir)
+        self.assertEqual(kind, "corrupt")
+        self.assertIsNone(meta)
+        self.assertIn("could not be read", detail)
+
+    def test_later_appendconfig_lines_win(self):
+        """PP-206: RetroArch is last-write-wins, so an override must survive."""
+        base = _write(self.data_parent / "base.cfg", b'video_shader_enable = "false"\n')
+        override = _write(self.data_parent / "override.cfg", b'video_shader_enable = "true"\n')
+        merged, unreadable = parity_resume._collect_merged_ra_lines(
+            ["retroarch", "--appendconfig", f"{base}|{override}", "rom.sfc"], None, "SNES",
+        )
+        self.assertEqual(merged, ['video_shader_enable = "true"'])
+        self.assertEqual(unreadable, [])
+
+    def test_collect_resume_state_honours_platform_settings(self):
+        """PP-207: the restart fallback must use the same inputs as the launch."""
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        _write(self.sdir / "Chrono.state.auto", b"STATEBYTES")
+        game = dict(self.game)
+        game.pop("retroarch_core", None)
+        settings = {"emulator_platform_settings": {"SNES": {"retroarch_core": "bsnes_libretro.so"}}}
+
+        adopted = parity_resume.collect_resume_state(
+            game, settings, data_parent=self.data_parent,
+            which=lambda name: "/usr/bin/retroarch",
+        )
+        self.assertIsNotNone(adopted)
+        self.assertIn("bsnes", adopted["effective_core"])
+        # And it is therefore not immediately stale against `resume_status`.
+        status = parity_resume.resume_status(
+            game, settings, data_parent=self.data_parent,
+            which=lambda name: "/usr/bin/retroarch",
+        )
+        self.assertFalse(status["stale"])
+
+    def test_macos_and_windows_retroarch_config_paths_are_offered(self):
+        """PP-208: without them a macOS/Windows user's manual slots are hidden."""
+        home = Path.home()
+        with patch.object(parity_resume, "_is_macos", lambda: True):
+            paths = parity_resume._default_ra_config_paths(self.adapter, which=lambda n: "")
+        self.assertIn(
+            home / "Library" / "Application Support" / "RetroArch" / "config" / "retroarch.cfg",
+            paths,
+        )
+        with patch.object(parity_resume, "_is_windows", lambda: True), \
+                patch.dict(parity_resume.os.environ, {"APPDATA": str(home / "AppData" / "Roaming")}):
+            paths = parity_resume._default_ra_config_paths(self.adapter, which=lambda n: "")
+        self.assertIn(home / "AppData" / "Roaming" / "RetroArch" / "retroarch.cfg", paths)
+        # Linux keeps its existing candidates and gains nothing else.
+        with patch.object(parity_resume, "_is_macos", lambda: False), \
+                patch.object(parity_resume, "_is_windows", lambda: False):
+            paths = parity_resume._default_ra_config_paths(self.adapter, which=lambda n: "")
+        self.assertEqual(paths[-1], home / ".config" / "retroarch" / "retroarch.cfg")
+        self.assertFalse(any("RetroArch" in str(path) for path in paths))
 
 if __name__ == "__main__":
     unittest.main()

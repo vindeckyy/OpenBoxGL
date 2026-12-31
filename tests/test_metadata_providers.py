@@ -308,6 +308,145 @@ class PlatformSymmetryTests(unittest.TestCase):
         self.assertFalse(providers.platform_equivalent("", "SNES"))
         self.assertTrue(providers.platform_equivalent("SNES", "snes"))
 
+    def test_alias_lookup_ignores_case(self):
+        """PP-176: the table is keyed by exact spelling, so "snes" used to miss it."""
+        for spelling in ("snes", "Snes", "SNES"):
+            self.assertTrue(
+                providers.platform_equivalent(spelling, "Super Nintendo Entertainment System"),
+                spelling,
+            )
+            self.assertTrue(
+                providers.platform_equivalent("Super Nintendo Entertainment System", spelling),
+                spelling,
+            )
+        self.assertTrue(providers.platform_equivalent("genesis", "Sega Genesis"))
+
+    def test_exact_match_is_not_penalised_by_rank(self):
+        candidates = [
+            {"id": "1", "name": "Game", "platform": "Super Nintendo Entertainment System"},
+            {"id": "2", "name": "Game", "platform": "Sega Genesis"},
+        ]
+        ranked = providers.rank_candidates(candidates, "Game", "snes")
+        self.assertEqual(ranked[0]["id"], "1")
+
+
+class LaunchBoxMediaTests(unittest.TestCase):
+    """PP-175: "Box - Front" feeds `cover` *and* `poster`, "Icon" `icon` and `square`."""
+
+    def test_reverse_map_keeps_every_media_kind(self):
+        import metadata as metadata_module
+
+        class FakeDatabase:
+            pass
+
+        rows = [{"database_id": 7, "name": "Game", "platform": "SNES"}]
+        images = [
+            {"type": "Box - Front", "filename": "box.png"},
+            {"type": "Icon", "filename": "icon.png"},
+        ]
+        fake_metadata = mock.Mock(
+            IMAGE_URL="https://images.example/",
+            MEDIA_TYPE_MAP=metadata_module.MEDIA_TYPE_MAP,
+            _load_media_images=mock.Mock(return_value=images),
+            _year_from_record=mock.Mock(return_value="1994"),
+            search_games=mock.Mock(return_value=rows),
+            get_db_connection=mock.Mock(return_value=FakeDatabase()),
+        )
+        provider = providers.LaunchBoxProvider()
+        with mock.patch.dict(sys.modules, {"metadata": fake_metadata}), \
+             mock.patch.object(
+                 providers.LaunchBoxProvider,
+                 "database_path",
+                 staticmethod(lambda state: Path("/nonexistent/launchbox.db")),
+             ), \
+             mock.patch("pathlib.Path.is_file", return_value=True):
+            found = provider.search({"name": "Game", "platform": "SNES"}, 1, state={})
+        self.assertEqual(len(found), 1)
+        media = found[0]["media"]
+        self.assertEqual(media["cover"], ["https://images.example/box.png"])
+        self.assertEqual(media["poster"], ["https://images.example/box.png"])
+        self.assertEqual(media["icon"], ["https://images.example/icon.png"])
+        # `MEDIA_TYPES_BY_SOURCE["launchbox"]["square"]` names both types on purpose.
+        self.assertEqual(
+            media["square"],
+            ["https://images.example/box.png", "https://images.example/icon.png"],
+        )
+
+
+class MediaUrlHardeningTests(unittest.TestCase):
+    """PP-177: CRLF, bad ports, empty userinfo, malformed candidate shapes."""
+
+    def test_control_characters_and_bad_ports_are_rejected(self):
+        for url in (
+            "https://example.com/a\r\nX-Injected: 1",
+            "https://example.com/a\nb.png",
+            "https://example.com/a b.png",
+            "https://example.com:bad/a.png",
+            "https://@example.com/a.png",
+        ):
+            self.assertEqual(clean_media_url(url, resolver=False), "", repr(url))
+
+    def test_normalize_candidate_tolerates_wrong_types(self):
+        self.assertIsNone(normalize_candidate("not a dict", "launchbox"))
+        # A non-object `fields` / `media` used to raise ValueError/AttributeError;
+        # the top-level keys still feed the field map.
+        candidate = normalize_candidate(
+            {"id": "1", "name": "X", "fields": "bad", "media": ["bad"]}, "launchbox"
+        )
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate["fields"], {"name": "X"})
+        self.assertEqual(candidate["media"], {})
+
+    def test_search_all_survives_one_malformed_row(self):
+        class FakeProvider:
+            id = "launchbox"
+
+            def search(self, game, limit, state=None):
+                return [
+                    {"id": "1", "name": "Good"},
+                    {"id": "2", "name": "Bad"},
+                ]
+
+        real_normalize = providers.normalize_candidate
+
+        def normalize(row, source):
+            if row.get("name") == "Bad":
+                raise ValueError("malformed row")
+            return real_normalize(row, source)
+
+        with mock.patch.dict(BUILTIN_PROVIDERS, {"launchbox": FakeProvider()}), \
+             mock.patch.object(providers, "normalize_candidate", side_effect=normalize):
+            results = search_all(
+                {"settings": {"metadata_provider_priority": ["launchbox"]}},
+                {"name": "Good"},
+                providers=["launchbox"],
+            )
+        self.assertEqual([item["id"] for item in results], ["1"])
+
+    def test_download_candidate_media_replaces_a_dot_filename(self):
+        captured = {}
+
+        def fake_download(url, destination, **kwargs):
+            captured["destination"] = Path(destination)
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            Path(destination).write_bytes(b"data")
+            return destination
+
+        for filename in ("..", ".", ""):
+            with tempfile.TemporaryDirectory() as folder, \
+                 mock.patch("pkg.parity.parity_metadata_providers.download_file", side_effect=fake_download):
+                result = download_candidate_media(
+                    "https://example.com/a.png",
+                    "cover",
+                    folder,
+                    filename=filename,
+                    resolver=False,
+                )
+                # `Path("..").name` is ".." and `root / ".."` is the *parent* of the
+                # media root, so the name falls back to the kind's default.
+                self.assertEqual(Path(result), Path(folder) / "cover.bin")
+                self.assertNotEqual(captured["destination"].resolve(), Path(folder).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

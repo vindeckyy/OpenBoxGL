@@ -279,8 +279,30 @@ pub fn bulk_wizard_changes(step_fields: &Value) -> Result<Map<String, Value>, St
     Ok(obj.clone())
 }
 
+/// A region marker is a parenthesised/bracketed No-Intro style tag: `(USA)`,
+/// `(Japan, Europe)`, `[U]`. Matching anywhere in the filename made "world" match
+/// "Super Mario World" and "us" match "Darius", so the Japan release scored
+/// better than the USA one and won the alphabetical tie-break (PP-184).
+static REGION_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\(\[][^\)\]]*[\)\]]").unwrap());
+
 pub fn region_score(name: &str) -> i64 {
     let lowered = name.to_lowercase();
+    let tags: Vec<&str> = REGION_TAG_RE
+        .find_iter(&lowered)
+        .map(|m| m.as_str())
+        .collect();
+    if tags.is_empty() {
+        return 5;
+    }
+    let words: HashSet<&str> = tags
+        .iter()
+        .flat_map(|tag| {
+            tag.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+        })
+        .collect();
+    let mut best = 5;
     for (token, score) in [
         ("world", 0),
         ("usa", 1),
@@ -292,11 +314,11 @@ pub fn region_score(name: &str) -> i64 {
         ("jpn", 3),
         ("asia", 4),
     ] {
-        if lowered.contains(token) {
-            return score;
+        if words.contains(token) && score < best {
+            best = score;
         }
     }
-    5
+    best
 }
 
 pub fn rom_quality_score(path: &Path) -> i64 {
@@ -442,18 +464,27 @@ pub fn download_steam_trailer(game: &mut Value, media_root: &Path) -> Result<Str
             m.values()
                 .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
         })
-        .or_else(|| {
-            movie
-                .get("webm")
-                .and_then(|w| w.get("max"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })
         .unwrap_or("");
+    // A WebM-only trailer is still a WebM file: saving it as `trailer.mp4` lied
+    // about the container and broke players that sniff the extension (PP-184).
+    let (mp4, extension) = if mp4.is_empty() {
+        let webm = movie
+            .get("webm")
+            .and_then(|w| w.get("max"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        (webm, "webm")
+    } else {
+        (mp4, "mp4")
+    };
     if mp4.is_empty() {
         return Err("Steam trailer URL was missing.".to_owned());
     }
-    let dest = media_root.join("steam").join(&app_id).join("trailer.mp4");
+    let dest = media_root
+        .join("steam")
+        .join(&app_id)
+        .join(format!("trailer.{extension}"));
     let opts = DownloadOptions {
         max_bytes: 512 * 1024 * 1024,
         timeout_secs: 20,
@@ -558,4 +589,38 @@ pub fn download_gog_media(game: &mut Value, media_root: &Path) -> Result<Value, 
         }
     }
     Ok(game.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// PP-184: "world" in the title and "us" inside "Darius" used to count as
+    /// region tags, so the Japan release beat the USA release.
+    #[test]
+    fn region_tokens_only_count_inside_bracketed_tags() {
+        assert_eq!(region_score("Super Mario World.sfc"), 5);
+        assert_eq!(region_score("Darius.rom"), 5);
+        assert_eq!(region_score("Super Mario World (Japan).sfc"), 3);
+        assert_eq!(region_score("Super Mario World (USA).sfc"), 1);
+        assert_eq!(region_score("Darius (USA).rom"), 1);
+        assert_eq!(region_score("Game (World).zip"), 0);
+        assert_eq!(region_score("Game (USA, Europe).zip"), 1);
+        assert_eq!(region_score("Game [Japan].zip"), 3);
+    }
+
+    #[test]
+    fn the_usa_release_wins_the_tie_break() {
+        let dir = std::env::temp_dir().join(format!("openbox-premium-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let japan = dir.join("Super Mario World (Japan).sfc");
+        let usa = dir.join("Super Mario World (USA).sfc");
+        fs::write(&japan, vec![b'j'; 64]).unwrap();
+        fs::write(&usa, vec![b'u'; 64]).unwrap();
+        assert!(rom_quality_score(&usa) < rom_quality_score(&japan));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

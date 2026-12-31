@@ -138,10 +138,12 @@ pub fn source_identities(game: &Value) -> Vec<String> {
             let s = str_prop(game, "source");
             if s.is_empty() { "arcade".to_owned() } else { s }
         };
-        push_unique(
-            &mut identities,
-            format!("{src}:{}", normalize_rom_name(&rom)),
-        );
+        let norm_rom = normalize_rom_name(&rom);
+        // An empty normalized name (e.g. "(USA).zip") produced `"snes:"`, which
+        // made every unrelated ROM of that system collide as a duplicate (PP-185).
+        if !norm_rom.is_empty() {
+            push_unique(&mut identities, format!("{src}:{norm_rom}"));
+        }
     }
     if identities.is_empty() {
         let path = str_prop(game, "path");
@@ -341,4 +343,25 @@ pub fn game_identity_key(game: &Value) -> Vec<String> {
         "path".into(),
         Path::new(&exp).to_string_lossy().into_owned(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// PP-185: an empty normalized ROM name produced `"snes:"`, which made every
+    /// unrelated ROM of that system collide as a duplicate.
+    #[test]
+    fn an_empty_normalized_rom_name_makes_no_identity() {
+        let game = json!({"rom_name": "(USA).zip", "source": "snes"});
+        assert!(source_identities(&game).is_empty(), "{game}");
+        assert_eq!(normalize_identity(&game), None);
+    }
+
+    #[test]
+    fn populated_rom_names_still_identify() {
+        let game = json!({"rom_name": "Sonic (USA).md", "source": "Genesis"});
+        assert_eq!(source_identities(&game), vec!["Genesis:sonic.md"]);
+    }
 }

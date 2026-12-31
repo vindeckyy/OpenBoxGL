@@ -9,9 +9,26 @@ from pkg.parity.launch_tokens import build_launch_args
 from pkg.parity.parity_insights import timeline_groups
 from pkg.platform_compat import IS_WINDOWS, launch_kwargs, open_path, split_command, user_symlink_component
 from routes.registry import route
-from webapp_state import EVENT_SEQUENCE, PROCESS_LOCK, RUNNING, SESSION_EVENTS, STATE_LOCK, bump_media_epoch, control_game_session, game_from_payload, load_state_view, start_game
+from webapp_state import EVENT_SEQUENCE, PLUGIN_EPOCH, PROCESS_LOCK, RUNNING, SESSION_EVENTS, STATE_LOCK, bump_media_epoch, clear_file_probe_cache, control_game_session, game_from_payload, load_state_view, start_game
 
 _BIGBOX_ENTERED = False
+
+
+def _invalidate_after_out_of_band_restore():
+    """Refresh every cache after recovery rewrote library.json behind them.
+
+    A snapshot restore or a backup recovery replaces the state file out of
+    band, so the public-state projection, the file-probe cache, the plugin
+    library cache, and the SQLite read model all still describe the old file.
+    """
+    from pkg.state.cache import SQLITE_READ_MODEL, invalidate_state_cache
+
+    invalidate_state_cache()
+    clear_file_probe_cache()
+    PLUGIN_EPOCH["value"] += 1
+    SQLITE_READ_MODEL.invalidate()
+    SQLITE_READ_MODEL.schedule_rebuild()
+    bump_media_epoch()
 
 
 class SessionHandlers:
@@ -78,18 +95,25 @@ class SessionHandlers:
         self.launch_extra(payload)
 
     def launch(self, payload):
-        if payload.get("id") is None and not payload.get("game_id"):
-            raise ValueError("Game id is required.")
-        try:
-            legacy_id = int(payload["id"]) if payload.get("id") is not None else int(payload.get("legacy_id", 0))
-        except (KeyError, TypeError, ValueError):
-            from api_errors import BadRequest
-            raise BadRequest("missing or invalid game id") from None
+        from api_errors import BadRequest
+
+        # Trim first: `{"game_id": "   "}` used to pass the "is an id present"
+        # guard, strip to "", and launch games[0] instead of failing. A stable id
+        # also wins over a missing/`null` legacy id instead of being rejected.
         stable_game_id = str(payload.get("game_id") or "").strip()
+        raw_id = payload.get("id")
+        raw_legacy = payload.get("legacy_id")
+        if not stable_game_id and raw_id is None and raw_legacy is None:
+            raise ValueError("Game id is required.")
         if stable_game_id:
             state = load_state()
             game = game_from_payload(state, payload)
             legacy_id = state["games"].index(game)
+        else:
+            try:
+                legacy_id = int(raw_id if raw_id is not None else raw_legacy)
+            except (KeyError, TypeError, ValueError):
+                raise BadRequest("missing or invalid game id") from None
         self.send_json(200, {"ok": True, **start_game(legacy_id, stable_game_id=stable_game_id)})
 
     def control_session(self, payload):
@@ -109,10 +133,17 @@ class SessionHandlers:
                     "games": len(games_list) if isinstance(games_list, list) else 0,
                 })
         if payload.get("snapshot"):
-            state = STATE_STORE.restore_snapshot(str(payload["snapshot"]))
-            bump_media_epoch()
+            # The restore rewrites library.json out of band, so it owns the
+            # state lock for its whole duration: a concurrent writer that read
+            # the pre-restore state would otherwise save it back over the
+            # restore, and every cache would keep answering from the old file.
+            with STATE_LOCK:
+                state = STATE_STORE.restore_snapshot(str(payload["snapshot"]))
+            _invalidate_after_out_of_band_restore()
             return self.send_json(200, {"ok": True, "games": len(state.get("games", [])), "snapshot": str(payload["snapshot"])})
-        state = recover_library_state()
+        with STATE_LOCK:
+            state = recover_library_state()
+        _invalidate_after_out_of_band_restore()
         self.send_json(200, {"ok": True, "games": len(state.get("games", []))})
 
     def shutdown(self, payload):
@@ -216,9 +247,16 @@ class SessionHandlers:
             raise BadRequest("Extra path must be absolute.")
         if user_symlink_component(path) is not None:
             raise BadRequest("Extra path may not contain symlinks.")
-        if not path.exists():
-            raise FileNotFoundError(f"File does not exist: {path}")
         if kind == "documents":
+            # Documents are stored as approved media paths; re-approve on launch
+            # so a hand-edited library cannot make the server open an arbitrary
+            # file. `must_exist=True` also rejects directories.
+            from webapp_state import approved_media_path
+
+            try:
+                path = approved_media_path(path, must_exist=True)
+            except (OSError, ValueError) as error:
+                raise BadRequest(f"Document path is not an approved media file: {error}") from None
             try:
                 open_path(path)
             except OSError as error:
@@ -227,7 +265,11 @@ class SessionHandlers:
                 raise FileNotFoundError("xdg-open is required to open documents.") from error
             self.send_json(200, {"ok": True})
             return
-        elif extra.get("command"):
+        # Applications and versions are launched, and their parent becomes the
+        # child's cwd, so a directory is not a launchable target.
+        if not path.is_file():
+            raise FileNotFoundError(f"File does not exist: {path}")
+        if extra.get("command"):
             args = build_launch_args(extra["command"], {}, path=str(path))
         else:
             args = [str(path)]

@@ -101,8 +101,17 @@ class PerfStateTests(unittest.TestCase):
             webapp_state._PLUGIN_REFRESH_IN_PROGRESS["value"] = False
 
         class DeferredThread:
-            def __init__(self, target, daemon=True):
+            """Stand-in for ``threading.Thread`` that records the work instead.
+
+            The real constructor takes ``name``/``args`` too, and the plugin
+            refresh wraps its target in a copied ContextVar context, so the
+            double mirrors that signature and replays the arguments.
+            """
+
+            def __init__(self, target, args=(), kwargs=None, daemon=True, name=None):
                 captured["target"] = target
+                captured["args"] = args
+                captured["kwargs"] = kwargs or {}
 
             def start(self):
                 return None
@@ -115,7 +124,7 @@ class PerfStateTests(unittest.TestCase):
             with mock.patch.object(webapp_state.threading, "Thread", DeferredThread), \
                  mock.patch.object(webapp_state, "run_plugins", side_effect=fake_run_plugins):
                 webapp_state._build_public_state()
-                captured["target"]()
+                captured["target"](*captured["args"], **captured["kwargs"])
             self.assertEqual([game["name"] for game in captured["games"]], ["Alpha", "Beta"])
         finally:
             with webapp_state.PLUGIN_LIBRARY_LOCK:

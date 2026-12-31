@@ -415,5 +415,71 @@ class RejectionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
 
 
+class ExtendedTagTests(unittest.TestCase):
+    """PP-178: round-trip the rest of Valve's binary KeyValues tags."""
+
+    def test_extended_tags_round_trip_byte_for_byte(self):
+        def raw(tag, key, payload):
+            # Fixed-width tags carry their payload verbatim, with no terminator.
+            return bytes((tag,)) + key.encode() + b"\x00" + payload
+
+        payload = b"".join((
+            _record(TYPE_INT32, "appid", 42),
+            _record(TYPE_STRING, "AppName", b"Extended"),
+            raw(0x03, "Float", struct.pack("<f", 1.5)),
+            raw(0x04, "Pointer", struct.pack("<I", 7)),
+            raw(0x06, "Colour", struct.pack("<I", 0xFF00FF)),
+            raw(0x07, "Big", struct.pack("<Q", 2 ** 40 + 3)),
+            raw(0x0A, "Signed", struct.pack("<q", -5)),
+            raw(0x05, "Wide", "wide".encode("utf-16-le") + b"\x00\x00"),
+        ))
+        data = _record(TYPE_RECORD, "shortcuts", _record(TYPE_RECORD, "0", payload)) + bytes((TYPE_END,))
+        document = parse_shortcuts(data)
+        self.assertEqual(encode_shortcuts(document), data)
+        children = {child.key: child for child in document.records[0].children}
+        self.assertEqual(children["Big"].value, 2 ** 40 + 3)
+        self.assertEqual(children["Signed"].value, -5)
+        self.assertAlmostEqual(children["Float"].value, 1.5)
+        self.assertEqual(children["Wide"].value, "wide")
+
+    def test_unknown_tag_is_still_corrupt(self):
+        data = _record(TYPE_RECORD, "shortcuts", _record(0x09, "Bad", b"")) + bytes((TYPE_END,))
+        with self.assertRaises(ShortcutsCorruptError):
+            parse_shortcuts(data)
+
+
+class CaseInsensitiveFieldTests(unittest.TestCase):
+    """PP-178: a Steam Deck write of `AppId` / `appname` must still be recognised."""
+
+    def _record_with(self, *children):
+        from pkg.parity.parity_steam_bridge import VDFRecord
+
+        return VDFRecord("0", TYPE_RECORD, list(children))
+
+    def test_appid_and_text_lookups_ignore_case(self):
+        from pkg.parity.parity_steam_bridge import VDFRecord, _record_appid, _record_text
+
+        record = self._record_with(
+            VDFRecord("AppID", TYPE_INT32, 7),
+            VDFRecord("appname", TYPE_STRING, "Deck"),
+        )
+        self.assertEqual(_record_appid(record), 7)
+        self.assertEqual(_record_text(record, "AppName", "name"), "Deck")
+
+    def test_merge_updates_a_differently_cased_key_in_place(self):
+        from pkg.parity.parity_steam_bridge import VDFRecord, _merge_record
+
+        current = self._record_with(
+            VDFRecord("appid", TYPE_INT32, 7),
+            VDFRecord("appname", TYPE_STRING, "old"),
+        )
+        proposed = self._record_with(
+            VDFRecord("AppName", TYPE_STRING, "new"),
+        )
+        merged = _merge_record(current, proposed)
+        self.assertEqual([child.key for child in merged.children], ["appid", "appname"])
+        self.assertEqual(merged.children[1].value, "new")
+
+
 if __name__ == "__main__":
     unittest.main()

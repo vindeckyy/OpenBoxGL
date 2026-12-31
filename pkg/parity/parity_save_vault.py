@@ -28,7 +28,7 @@ from api_errors import (
 )
 from backend_io import atomic_write_text, fsync_directory
 from pkg.parity.parity_saves import extra_save_candidates
-from pkg.platform_compat import path_identity_fold, user_symlink_component
+from pkg.platform_compat import parse_utc_instant, path_identity_fold, user_symlink_component
 from saves import SAVE_SYNC_LOCK, _reject_symlink_components, discover_save_paths, file_sha256, save_source_for
 
 LOGGER = logging.getLogger("openbox.save_vault")
@@ -1133,13 +1133,10 @@ def auto_vault_due(data_dir: Path | str, settings: dict[str, Any], *, now: datet
     # Parse straight to an aware UTC instant. `parse_timestamp` converts to naive
     # *local* time first, so relabelling it UTC shifted the comparison by the
     # host's whole UTC offset -- and detached it across a DST fall-back hour.
-    text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+    last = parse_utc_instant(raw)
+    if last is None:
         return True
-    last = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-    return (_utc_now(now) - last.astimezone(timezone.utc)).total_seconds() >= auto_days * 86400
+    return (_utc_now(now) - last).total_seconds() >= auto_days * 86400
 
 
 def run_auto_vault_pass(

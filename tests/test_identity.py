@@ -123,5 +123,39 @@ class TestIdentity(unittest.TestCase):
         self.assertIsNone(normalize_identity({}))
         self.assertIsNone(normalize_identity({"name": "Empty"}))
 
+    # PP-185: a stored `null` raised TypeError and a string was split per character.
+    def test_null_and_scalar_source_identities(self):
+        self.assertEqual(source_identities({"source_identities": None}), [])
+        self.assertEqual(source_identities({"source_identities": "steam:1"}), ["steam:1"])
+        self.assertEqual(
+            source_identities({"source_identities": [None, " gog:9 "]}),
+            ["gog:9"],
+        )
+
+    def test_integer_id_zero_is_not_dropped(self):
+        games = [
+            {"id": 0, "steam_app_id": "42"},
+            {"id": 1, "steam_app_id": "42"},
+        ]
+        duplicates = detect_duplicate_identities(games)
+        self.assertEqual(duplicates, [{"identity": "steam:42", "games": [0, 1]}])
+
+    def test_heroic_identity_agrees_with_source_identities(self):
+        game = {"heroic_app_id": "abc", "source": "gog"}
+        self.assertEqual(normalize_identity(game), "heroic:gog:abc")
+        self.assertEqual(source_identities(game)[0], "heroic:gog:abc")
+        # Without a store there is no heroic identity at all, in either function.
+        self.assertIsNone(normalize_identity({"heroic_app_id": "abc"}))
+        self.assertEqual(source_identities({"heroic_app_id": "abc"}), [])
+
+    def test_empty_normalized_rom_name_makes_no_identity(self):
+        game = {"rom_name": "(USA).zip", "source": "snes"}
+        self.assertEqual(source_identities(game), [])
+        self.assertIsNone(normalize_identity(game))
+
+    def test_store_ids_are_stripped(self):
+        self.assertEqual(source_identities({"steam_app_id": " 42 "}), ["steam:42"])
+        self.assertEqual(normalize_identity({"gog_id": " 7 "}), "gog:7")
+
 if __name__ == "__main__":
     unittest.main()

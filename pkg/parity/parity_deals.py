@@ -20,7 +20,7 @@ from api_errors import (
 )
 from backend_io import atomic_write_text, read_limited
 from notifications import add_notification
-from pkg.platform_compat import parse_timestamp
+from pkg.platform_compat import parse_utc_instant
 from updates import VERSION
 
 ALLOWED_HOST = "store.steampowered.com"
@@ -48,6 +48,18 @@ def _utc_now(now: datetime | None = None) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=timezone.utc)
     return now.astimezone(timezone.utc)
+
+
+def _parse_utc_instant(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp straight to an aware UTC instant.
+
+    ``platform_compat.parse_timestamp`` returns naive *local* time, so
+    relabelling its result as UTC shifted every age/due comparison by the
+    host's whole UTC offset -- and detached it across a DST fall-back hour.
+    Negative offsets (``-05:00``) never matched the old ``"+"`` heuristic at
+    all, so they were read as local time and then treated as UTC.
+    """
+    return parse_utc_instant(raw)
 
 
 def _utc_iso(now: datetime | None = None, now_iso: str | None = None) -> str:
@@ -218,8 +230,27 @@ def _normalize_appdetails_payload(payload: Any, appid: str, cc: str) -> dict[str
             "discount_pct": 0,
             "free": False,
         }
-    final_cents = int(po.get("final") or 0)
-    initial_cents = int(po.get("initial") or final_cents)
+    # A ``price_overview`` without an integer ``final`` (missing key, null, or a
+    # placeholder) means "this store page has no usable price", not "free".  The
+    # old ``int(po.get("final") or 0)`` produced a $0.00 priced item and fired
+    # bogus free-game drop alerts.
+    raw_final = po.get("final")
+    if not isinstance(raw_final, int) or isinstance(raw_final, bool):
+        return {
+            "status": "no_price",
+            "appid": appid,
+            "cc": cc,
+            "name": name,
+            "artwork_url": artwork_url,
+            "currency": "",
+            "price_cents": None,
+            "initial_cents": None,
+            "discount_pct": 0,
+            "free": False,
+        }
+    final_cents = raw_final
+    raw_initial = po.get("initial")
+    initial_cents = raw_initial if isinstance(raw_initial, int) and not isinstance(raw_initial, bool) else final_cents
     discount_pct = max(0, min(100, int(po.get("discount_percent") or 0)))
     currency = str(po.get("currency") or "").strip().upper()[:3]
     return {
@@ -469,6 +500,11 @@ def apply_poll_observation(
     currency = str(obs.get("currency") or "").strip().upper()[:3]
     discount_pct = int(obs.get("discount_pct") or 0)
     prev_price = entry.get("last_price_cents")
+    # Comparing cents across currencies (deals_store_cc us -> gb / jp) is
+    # meaningless: 1000 JPY is not "below" 1000 USD.  Keep the observation but
+    # suppress drop/target alerts until a same-currency prior price exists.
+    prev_currency = str(entry.get("last_currency") or "").strip().upper()[:3]
+    currency_comparable = not (prev_currency and currency and prev_currency != currency)
 
     _append_price_point(
         deals,
@@ -487,7 +523,7 @@ def apply_poll_observation(
 
     # First poll seeds silently; subsequent polls check drop / target + durable marker.
     notified = False
-    if prev_price is not None:
+    if prev_price is not None and currency_comparable:
         min_drop = clamp_min_drop_pct(settings.get("deals_min_drop_pct", DEFAULT_MIN_DROP_PCT))
         target = entry.get("target_price_cents")
         drop_hit = discount_pct >= min_drop and new_price < int(prev_price)
@@ -514,6 +550,28 @@ def apply_poll_observation(
     return {"updated": True, "notified": notified}
 
 
+def _lowest_retained_cents(history: list[dict[str, Any]], currency: str) -> int | None:
+    """Cheapest retained price point, restricted to one currency.
+
+    ``history`` mixes observations from every store region the user has polled
+    with, so a bare ``min()`` compared cents across USD/GBP/JPY.  The frontend
+    formats the result with ``item.last_currency``, so only points in that
+    currency are eligible; an unlabelled item keeps the old behaviour.
+    """
+    wanted = str(currency or "").strip().upper()[:3]
+    values = [
+        int(point["price_cents"])
+        for point in history
+        if isinstance(point.get("price_cents"), int)
+        and not isinstance(point.get("price_cents"), bool)
+        and (
+            not wanted
+            or str(point.get("currency") or "").strip().upper()[:3] in ("", wanted)
+        )
+    ]
+    return min(values) if values else None
+
+
 def list_deals(state: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
     """Read-only projection joining watchlist items with library paid prices & history stats."""
     deals = state.get("deals") if isinstance(state.get("deals"), dict) else {}
@@ -529,18 +587,14 @@ def list_deals(state: dict[str, Any], *, now: datetime | None = None) -> dict[st
     for item in watchlist:
         did = str(item.get("id") or "")
         hist = [dict(p) for p in (prices.get(did) or []) if isinstance(p, dict)]
-        price_vals = [int(p["price_cents"]) for p in hist if isinstance(p.get("price_cents"), int)]
-        lowest_retained = min(price_vals) if price_vals else None
+        lowest_retained = _lowest_retained_cents(hist, str(item.get("last_currency") or ""))
 
         age_hours: int | None = None
         seen_raw = str(item.get("last_seen_at") or "").strip()
         if seen_raw:
-            parsed_seen = parse_timestamp(seen_raw)
-            if parsed_seen is not None:
-                seen_dt = parsed_seen.astimezone(timezone.utc) if seen_raw.endswith(("Z", "z")) or "+" in seen_raw[10:] else parsed_seen.replace(tzinfo=timezone.utc)
+            seen_dt = _parse_utc_instant(seen_raw)
+            if seen_dt is not None:
                 age_hours = max(0, int((now_dt - seen_dt).total_seconds() // 3600))
-            else:
-                age_hours = None
 
         linked_game = games_by_appid.get(str(item.get("appid") or "")) if item.get("appid") else None
         paid_cents = linked_game.get("price_paid_cents") if isinstance(linked_game, dict) else None
@@ -584,10 +638,9 @@ def deals_due(state: dict[str, Any], settings: dict[str, Any], *, now: datetime 
     raw_last = str(deals.get("last_poll_at") or "").strip()
     if not raw_last:
         return True
-    parsed_last = parse_timestamp(raw_last)
-    if parsed_last is None:
+    last_dt = _parse_utc_instant(raw_last)
+    if last_dt is None:
         return True
-    last_dt = parsed_last.astimezone(timezone.utc) if raw_last.endswith(("Z", "z")) or "+" in raw_last[10:] else parsed_last.replace(tzinfo=timezone.utc)
     return (_utc_now(now) - last_dt).total_seconds() >= poll_seconds
 
 

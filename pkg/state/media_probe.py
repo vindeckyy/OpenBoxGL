@@ -11,7 +11,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-from backend_io import contained_path, download_file, read_limited
+from backend_io import contained_path, download_file, guarded_urlopen, read_limited
 from openbox import DATA
 from pkg.platform_compat import user_symlink_component
 from pkg.state.cache import (
@@ -289,8 +289,11 @@ def approved_backup_file(path):
     candidate = Path(str(path or "")).expanduser()
     if candidate.suffix.casefold() != ".zip":
         raise ValueError("Backups must be ZIP archives.")
-    if candidate.is_symlink():
-        raise ValueError("Backup path may not be a symlink.")
+    # Check every component, not just the leaf: a symlinked parent directory
+    # pointed `backups/` at anywhere on disk while `is_symlink()` stayed False.
+    component = user_symlink_component(candidate)
+    if component is not None:
+        raise ValueError(f"Backup path may not contain symlinks: {component}")
     return contained_path(candidate, [data_parent, data_parent / "backups"], must_exist=True)
 
 
@@ -321,28 +324,50 @@ def download_image(url, destination):
     return result
 
 
+def _joined_names(value):
+    """Join a Steam list-of-objects/list-of-strings field into display text."""
+    if not isinstance(value, (list, tuple)):
+        return ""
+    parts = []
+    for item in value:
+        text = str(item.get("description") or "") if isinstance(item, dict) else str(item or "")
+        text = text.strip()
+        if text:
+            parts.append(text)
+    return ", ".join(parts)
+
+
 def update_steam_metadata(game):
     data_parent = _ns("DATA", DATA).parent
     app_id = str(game.get("steam_app_id", ""))
-    if not app_id.isdigit():
+    # `isdigit()` is true for fullwidth/superscript digits, so the URL could
+    # carry non-ASCII numerals that no `app_id` ever has.
+    if not (app_id.isascii() and app_id.isdigit()):
         raise ValueError("This game has no Steam App ID.")
     request = Request(
         f"https://store.steampowered.com/api/appdetails?appids={app_id}",
         headers={"User-Agent": "OpenBox/1"},
     )
-    with urlopen(request, timeout=15) as response:
+    # Guarded opener: this is the same public-URL policy every other provider
+    # fetch goes through, with redirect and private-address checks.
+    with guarded_urlopen(request, timeout=15, https_only=True) as response:
         payload = json.loads(read_limited(response, 4 * 1024 * 1024))
-    record = payload.get(app_id, {})
-    if not record.get("success"):
+    # Steam answers `null` for an unknown app id (and `{"appid": null}` inside a
+    # success record), which crashed on `.get`/`join`.
+    record = payload.get(app_id) if isinstance(payload, dict) else None
+    if not isinstance(record, dict) or not record.get("success"):
         raise ValueError("Steam did not return metadata for this game.")
-    data = record["data"]
+    data = record.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("Steam did not return metadata for this game.")
+    release_date = data.get("release_date")
     game.update({
         "name": data.get("name") or game.get("name", ""),
-        "developer": ", ".join(data.get("developers", [])),
-        "publisher": ", ".join(data.get("publishers", [])),
-        "genre": ", ".join(item["description"] for item in data.get("genres", [])),
-        "year": data.get("release_date", {}).get("date", ""),
-        "description": html.unescape(re.sub(r"<[^>]+>", "", data.get("short_description", ""))),
+        "developer": _joined_names(data.get("developers")),
+        "publisher": _joined_names(data.get("publishers")),
+        "genre": _joined_names(data.get("genres")),
+        "year": str((release_date or {}).get("date") or "") if isinstance(release_date, dict) else "",
+        "description": html.unescape(re.sub(r"<[^>]+>", "", str(data.get("short_description") or ""))),
     })
     media = data_parent / "media" / "steam" / app_id
     try:

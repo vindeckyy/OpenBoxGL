@@ -22,10 +22,15 @@ const STATE_COLORS = {
 };
 
 let dialog;
+// FE-120: the decade filter re-issues the request; a slow earlier response could
+// paint over the filter the user is looking at.
+let loadSeq = 0;
 
 function openMastery() {
   if (!dialog) initDom();
-  dialog.showModal();
+  // FE-120: showModal() throws InvalidStateError on an already-open dialog, and
+  // the palette/shortcut can re-open this while it is up.
+  if (!dialog.open) dialog.showModal();
   loadMastery();
 }
 
@@ -37,11 +42,14 @@ function initDom() {
 
 async function loadMastery() {
   const body = $('masteryBody');
+  const request = ++loadSeq;
   body.innerHTML = `<p data-i18n="common.loading">${t('common.loading')}</p>`;
   try {
     const data = await api('/api/v2/insights/mastery');
+    if (request !== loadSeq) return;
     render(data);
   } catch (e) {
+    if (request !== loadSeq) return;
     body.innerHTML = `<p class="description">${escapeHtml(e.message)}</p>`;
   }
 }
@@ -53,10 +61,12 @@ function render(data) {
   const rows = useDecades ? Object.entries(data.decades || {}).sort() : Object.entries(data.platforms || {}).sort();
 
   let html = '<div class="mastery-list">';
+  let rendered = 0;
   for (const [name, stats] of rows) {
     if (useDecades && filter !== 'all' && name !== filter) continue;
     const total = stats.total || 0;
     if (!total) continue;
+    rendered += 1;
     html += `<div class="mastery-row" data-name="${escapeHtml(name)}">`;
     html += `<div class="mastery-label">${escapeHtml(name)} <span class="mastery-count">(${total})</span></div>`;
     html += '<div class="mastery-bar">';
@@ -74,6 +84,9 @@ function render(data) {
     html += '</div></div>';
   }
   html += '</div>';
+  // FE-120: a decade with no scored games rendered an empty <div> and the body
+  // went blank. Say so instead.
+  if (!rendered) html = `<p class="description" data-i18n="mastery.empty">${escapeHtml(t('mastery.empty'))}</p>`;
 
   $('masteryOverall').innerHTML = renderOverall(data.overall || {});
   $('masteryBody').innerHTML = html;
@@ -83,7 +96,7 @@ function render(data) {
   // nothing. A platform row now filters the library to that platform, the same
   // way the sidebar and the Explorer facets do. Decade rows have no library
   // filter to land on, so they are not clickable rather than dead.
-  if (useDecades) return;
+  if (useDecades || !rendered) return;
   $('masteryBody').querySelectorAll('.mastery-segment').forEach(seg => {
     seg.classList.add('is-clickable');
     seg.setAttribute('role', 'button');

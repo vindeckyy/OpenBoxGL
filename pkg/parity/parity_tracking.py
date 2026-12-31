@@ -26,17 +26,35 @@ STORE_CLIENTS = {
 }
 
 
+def _field_or_setting(game, settings, key, default):
+    """Per-game tracking field, falling back to the global setting.
+
+    ``dict.get(key, fallback)`` only uses the fallback when the key is
+    *missing*.  A per-game form left blank stores ``None`` or ``""``, so the
+    old code never reached the global setting and silently reset every such
+    game to delay 0 / frequency 2 (PP-194).
+    """
+    for source in (game, settings):
+        raw = source.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        return raw
+    return default
+
+
 def resolve_mode(game, settings):
     mode = str(game.get("tracking_mode") or settings.get("tracking_mode", "default")).strip().casefold()
     if mode not in TRACKING_MODES:
         mode = "default"
     try:
-        delay = int(game.get("tracking_delay", settings.get("tracking_delay", 0)) or 0)
+        delay = int(_field_or_setting(game, settings, "tracking_delay", 0) or 0)
     except (TypeError, ValueError):
         delay = 0
     delay = min(600, max(0, delay))
     try:
-        frequency = float(game.get("tracking_frequency", settings.get("tracking_frequency", 2)) or 2)
+        frequency = float(_field_or_setting(game, settings, "tracking_frequency", 2) or 2)
     except (TypeError, ValueError):
         frequency = 2
     frequency = min(60, max(0.5, frequency))

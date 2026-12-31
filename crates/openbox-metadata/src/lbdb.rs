@@ -147,35 +147,61 @@ pub fn media_type_map() -> &'static [(&'static str, &'static [&'static str])] {
     ]
 }
 
+/// Short platform name -> LaunchBox canonical name.
+///
+/// A table rather than a `match` so the exact lookup used by the SQL filters and
+/// the case-insensitive lookup used by comparisons share one definition.
+pub fn platform_aliases() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("NES", "Nintendo Entertainment System"),
+        ("SNES", "Super Nintendo Entertainment System"),
+        ("Game Boy", "Nintendo Game Boy"),
+        ("Game Boy Color", "Nintendo Game Boy Color"),
+        ("Game Boy Advance", "Nintendo Game Boy Advance"),
+        ("Nintendo 64", "Nintendo 64"),
+        ("Nintendo DS", "Nintendo DS"),
+        ("Nintendo 3DS", "Nintendo 3DS"),
+        ("GameCube", "Nintendo GameCube"),
+        ("Wii", "Nintendo Wii"),
+        ("Wii U", "Nintendo Wii U"),
+        ("Nintendo Switch", "Nintendo Switch"),
+        ("PlayStation", "Sony Playstation"),
+        ("PlayStation 2", "Sony Playstation 2"),
+        ("PlayStation 3", "Sony Playstation 3"),
+        ("PSP", "Sony PSP"),
+        ("PlayStation Vita", "Sony Playstation Vita"),
+        ("Xbox", "Microsoft Xbox"),
+        ("Xbox 360", "Microsoft Xbox 360"),
+        ("Genesis", "Sega Genesis"),
+        ("Sega Saturn", "Sega Saturn"),
+        ("Arcade", "Arcade"),
+        ("ScummVM", "ScummVM"),
+        ("PC", "Windows"),
+        ("MS-DOS", "MS-DOS"),
+        ("DOS", "MS-DOS"),
+    ]
+}
+
 pub fn platform_alias(platform: &str) -> &str {
-    match platform {
-        "NES" => "Nintendo Entertainment System",
-        "SNES" => "Super Nintendo Entertainment System",
-        "Game Boy" => "Nintendo Game Boy",
-        "Game Boy Color" => "Nintendo Game Boy Color",
-        "Game Boy Advance" => "Nintendo Game Boy Advance",
-        "Nintendo 64" => "Nintendo 64",
-        "Nintendo DS" => "Nintendo DS",
-        "Nintendo 3DS" => "Nintendo 3DS",
-        "GameCube" => "Nintendo GameCube",
-        "Wii" => "Nintendo Wii",
-        "Wii U" => "Nintendo Wii U",
-        "Nintendo Switch" => "Nintendo Switch",
-        "PlayStation" => "Sony Playstation",
-        "PlayStation 2" => "Sony Playstation 2",
-        "PlayStation 3" => "Sony Playstation 3",
-        "PSP" => "Sony PSP",
-        "PlayStation Vita" => "Sony Playstation Vita",
-        "Xbox" => "Microsoft Xbox",
-        "Xbox 360" => "Microsoft Xbox 360",
-        "Genesis" => "Sega Genesis",
-        "Sega Saturn" => "Sega Saturn",
-        "Arcade" => "Arcade",
-        "ScummVM" => "ScummVM",
-        "PC" => "Windows",
-        "MS-DOS" | "DOS" => "MS-DOS",
-        other => other,
-    }
+    platform_aliases()
+        .iter()
+        .find(|(key, _)| *key == platform)
+        .map(|(_, canonical)| *canonical)
+        .unwrap_or(platform)
+}
+
+/// `platform_alias` for comparisons: key matching ignores case and padding.
+///
+/// The table is keyed by exact spelling, so `"snes"` / `"Snes"` fell through to
+/// the identity arm and `platform_equivalent` scored a genuine platform match as
+/// a mismatch (PP-176). SQL equality keeps using the exact [`platform_alias`].
+pub fn platform_alias_ci(platform: &str) -> &str {
+    let trimmed = platform.trim();
+    platform_aliases()
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+        .map(|(_, canonical)| *canonical)
+        .unwrap_or(platform)
 }
 
 pub fn normalized(text: &str) -> String {

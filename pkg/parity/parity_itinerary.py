@@ -16,7 +16,7 @@ from backend_io import atomic_write_text
 from catalog import total_playtime_seconds
 from pkg.parity import parity_igdb
 from pkg.parity.parity_radio import _eligible, _is_completed, _norm
-from pkg.platform_compat import parse_timestamp
+from pkg.platform_compat import int_nonneg as _int_nonneg, parse_timestamp
 
 VALID_STRATEGIES = ("quick-wins", "comeback", "raided")
 DEFAULT_EST_HOURS = 8.0
@@ -146,9 +146,11 @@ def load_ra_progress_map(data_dir: Path | str | None) -> dict[str, dict[str, Any
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(raw, dict) and int(raw.get("total") or 0) > 0:
-            total = int(raw.get("total") or 0)
-            earned = int(raw.get("earned") or 0)
+        # Cache JSON is user-editable: `"total": "10.0"` or `"points": "?"`
+        # must not raise out of the estimate path (HTTP 500).
+        total = _int_nonneg(raw.get("total")) if isinstance(raw, dict) else 0
+        if total > 0:
+            earned = _int_nonneg(raw.get("earned"))
             pct = round(earned * 100.0 / total, 1)
             result[path.stem] = {
                 "earned": earned,
@@ -320,9 +322,10 @@ def estimate_game_hours(
     est = max(MIN_EST_HOURS, round(base_hours, 1))
     refined_by_ra = False
     ra_pct = 0.0
-    if isinstance(ra_info, dict) and int(ra_info.get("total") or 0) > 0:
-        total = int(ra_info["total"])
-        earned = int(ra_info.get("earned") or 0)
+    ra_total = _int_nonneg(ra_info.get("total")) if isinstance(ra_info, dict) else 0
+    if ra_total > 0:
+        total = ra_total
+        earned = _int_nonneg(ra_info.get("earned"))
         ra_pct = round(earned * 100.0 / total, 1)
         if 0 < earned < total:
             est = max(MIN_EST_HOURS, round(base_hours * (1.0 - earned / total), 1))

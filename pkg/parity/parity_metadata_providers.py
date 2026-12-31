@@ -95,24 +95,35 @@ def normalize_platform(value):
     return " ".join(text.split())
 
 
-def platform_equivalent(left, right):
-    if not left or not right:
-        return False
-    left_norm = normalize_platform(left)
-    right_norm = normalize_platform(right)
-    if left_norm == right_norm:
-        return True
+def _platform_alias_table():
+    """``PLATFORM_ALIASES`` folded to normalized names, keys *and* values.
+
+    The table is keyed by exact spelling, so ``"snes"`` and ``"Snes"`` missed it
+    and ``platform_equivalent`` scored a genuine platform match as a mismatch.
+    """
     try:
         from metadata import PLATFORM_ALIASES
     except ImportError:
+        return {}
+    table = {}
+    for key, canonical in PLATFORM_ALIASES.items():
+        folded = normalize_platform(canonical)
+        table[normalize_platform(key)] = folded
+        table.setdefault(folded, folded)
+    return table
+
+
+def platform_equivalent(left, right):
+    if not left or not right:
         return False
-    # Apply the alias table to *both* sides: running it on ``left`` only made the
-    # relation asymmetric, so ``("SNES", "Super Nintendo Entertainment System")``
-    # was true while the reversed call was false and candidate scores were
-    # penalised depending on argument order.
-    left_alias = normalize_platform(PLATFORM_ALIASES.get(str(left), str(left)))
-    right_alias = normalize_platform(PLATFORM_ALIASES.get(str(right), str(right)))
-    return left_alias == right_norm or left_norm == right_alias or left_alias == right_alias
+    # Canonicalise *both* sides through the same folded alias table: running it on
+    # ``left`` only made the relation asymmetric, so
+    # ``("SNES", "Super Nintendo Entertainment System")`` was true while the
+    # reversed call was false and candidate scores depended on argument order.
+    table = _platform_alias_table()
+    left_norm = normalize_platform(left)
+    right_norm = normalize_platform(right)
+    return table.get(left_norm, left_norm) == table.get(right_norm, right_norm)
 
 
 def title_similarity(left, right):
@@ -165,10 +176,28 @@ def clean_media_url(url, *, resolver=socket.getaddrinfo):
     candidate = str(url or "").strip()
     if not candidate or len(candidate) > MAX_URL_LENGTH:
         return ""
+    # CR/LF would split a header or smuggle a second URL once the value reaches
+    # urllib, and every other whitespace/control character is not valid in a URI.
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in candidate):
+        return ""
+    from backend_io import validate_http_url
+
+    try:
+        validate_http_url(candidate)
+    except ValueError:
+        return ""
     parsed = urlparse(candidate)
     if parsed.scheme.casefold() != "https" or not parsed.hostname:
         return ""
-    if parsed.username or parsed.password:
+    try:
+        _ = parsed.port
+    except ValueError:
+        # `urlparse` defers port validation; "https://example.com:bad/a.png"
+        # reached urllib and failed there instead of being filtered out.
+        return ""
+    # `https://@example.com/a.png` leaves `username == ""`, which is falsy, so the
+    # empty userinfo slipped through with the `@` still in the URL.
+    if parsed.username is not None or parsed.password is not None:
         return ""
     host = parsed.hostname.strip().casefold().rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
@@ -203,11 +232,11 @@ safe_media_url = clean_media_url
 
 def _candidate(source, identifier, name, platform="", year="", fields=None, media=None):
     clean_fields = {}
-    for key, value in (fields or {}).items():
+    for key, value in (fields if isinstance(fields, dict) else {}).items():
         if key in APPLY_FIELDS and value not in (None, "", []):
             clean_fields[key] = value
     clean_media = {}
-    for kind, urls in (media or {}).items():
+    for kind, urls in (media if isinstance(media, dict) else {}).items():
         if not isinstance(urls, (list, tuple)):
             urls = [urls]
         kept = []
@@ -233,10 +262,16 @@ def _candidate(source, identifier, name, platform="", year="", fields=None, medi
 def normalize_candidate(raw, source):
     if not isinstance(raw, dict):
         return None
-    fields = dict(raw.get("fields") or {})
+    # A provider or plugin can hand back `"fields": "bad"` / `"media": ["bad"]`;
+    # `dict("bad")` and `[...].items()` raised ValueError/AttributeError and took
+    # the caller's whole multi-provider search down with them.
+    raw_fields = raw.get("fields")
+    fields = dict(raw_fields) if isinstance(raw_fields, dict) else {}
     for key in APPLY_FIELDS:
         if key in raw and raw.get(key) not in (None, "") and key not in fields:
             fields[key] = raw[key]
+    raw_media = raw.get("media")
+    media = raw_media if isinstance(raw_media, dict) else {}
     return _candidate(
         source,
         raw.get("id"),
@@ -244,7 +279,7 @@ def normalize_candidate(raw, source):
         raw.get("platform", ""),
         raw.get("year", ""),
         fields,
-        raw.get("media") or {},
+        media,
     )
 
 
@@ -313,19 +348,30 @@ class LaunchBoxProvider(_Provider):
                     images = metadata_module._load_media_images(database, row["database_id"], None)
                 except Exception:  # noqa: BLE001 - optional media
                     images = []
+                # One LaunchBox image type feeds several OpenBox media kinds
+                # ("Box - Front" is both `cover` and `poster`), so the reverse map
+                # holds lists. `setdefault(lbdb_type, kind)` made the poster/square
+                # entries dead code, because MEDIA_TYPE_MAP already claimed both keys.
                 reverse = {}
                 for kind, lbdb_types in metadata_module.MEDIA_TYPE_MAP.items():
                     for lbdb_type in lbdb_types:
-                        reverse.setdefault(lbdb_type, kind)
+                        kinds = reverse.setdefault(lbdb_type, [])
+                        if kind not in kinds:
+                            kinds.append(kind)
                 for kind, types in MEDIA_TYPES_BY_SOURCE["launchbox"].items():
                     for lbdb_type in types:
-                        reverse.setdefault(lbdb_type, kind)
+                        kinds = reverse.setdefault(lbdb_type, [])
+                        if kind not in kinds:
+                            kinds.append(kind)
                 for image in images:
-                    kind = reverse.get(str(image.get("type") or ""))
-                    if not kind:
+                    kinds = reverse.get(str(image.get("type") or "")) or []
+                    if not kinds:
                         continue
                     url = metadata_module.IMAGE_URL + str(image.get("filename") or "")
-                    media.setdefault(kind, []).append(url)
+                    for kind in kinds:
+                        bucket = media.setdefault(kind, [])
+                        if url not in bucket:
+                            bucket.append(url)
             fields = {
                 "name": row.get("name"),
                 "platform": row.get("platform"),
@@ -508,7 +554,10 @@ def search_all(state, game, providers=None, limit=MAX_CANDIDATES):
             except Exception:  # noqa: BLE001 - one optional provider must not break search
                 continue
             for row in rows:
-                normalized = normalize_candidate(row, provider.id)
+                try:
+                    normalized = normalize_candidate(row, provider.id)
+                except Exception:  # noqa: BLE001 - one malformed row must not abort search
+                    continue
                 if normalized is not None:
                     collected.append(normalized)
             continue
@@ -522,11 +571,14 @@ def search_all(state, game, providers=None, limit=MAX_CANDIDATES):
         except Exception:  # noqa: BLE001 - one optional provider must not break search
             continue
         for row in rows:
-            normalized = normalize_candidate(row, key)
-            if normalized is None:
+            try:
+                normalized = normalize_candidate(row, key)
+                if normalized is None:
+                    continue
+                normalized["plugin_id"] = plugin_id
+                normalized["source_name"] = row.get("source") or plugin_id
+            except Exception:  # noqa: BLE001 - one malformed row must not abort search
                 continue
-            normalized["plugin_id"] = plugin_id
-            normalized["source_name"] = row.get("source") or plugin_id
             collected.append(normalized)
     title = str((game or {}).get("name") or "")
     platform = str((game or {}).get("platform") or "")
@@ -619,8 +671,16 @@ def download_candidate_media(
     if not safe:
         raise ValueError("Only public HTTPS media URLs are supported.")
     root = Path(destination_root).expanduser()
-    name = filename or f"{re.sub(r'[^a-z0-9_-]+', '-', kind.casefold()).strip('-') or 'media'}.bin"
-    destination = root / Path(name).name
+    default_name = f"{re.sub(r'[^a-z0-9_-]+', '-', kind.casefold()).strip('-') or 'media'}.bin"
+    # `Path("..").name` is "..", so `filename=".."` resolved to the media root
+    # itself: `contained_path` allows `candidate == root`, and `download_file`
+    # then tried to replace the directory. Only a plain file name is accepted.
+    bare = Path(str(filename if filename is not None else default_name)).name
+    if bare in {"", ".", ".."}:
+        bare = default_name
+    destination = root / bare
+    if destination.resolve() == root.resolve():
+        destination = root / default_name
     contained_path(destination, [root])
     max_bytes, expected_types = _download_limits(kind)
     download_file(

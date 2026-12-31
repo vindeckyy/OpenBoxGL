@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from api_errors import BadgeNotFound, Conflict, MediaNotFound, RangeParseError
+from api_errors import BadgeNotFound, Conflict, GameNotFound, MediaNotFound, RangeParseError
 from catalog import MEDIA_FIELDS
 from metadata import apply_game_metadata
 from openbox import load_state
@@ -92,6 +92,21 @@ def _changed_game_fields(target, game):
     return {key: value for key, value in target.items() if game.get(key) != value}
 
 
+def _media_index(raw):
+    """Parse a list index for one game's media.
+
+    Python list indexing wraps at 0, so `{"index": -1}` used to serve (or
+    launch) the *last* screenshot/clip/memory instead of failing.
+    """
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("index must be a non-negative integer.") from None
+    if value < 0:
+        raise ValueError("index must be a non-negative integer.")
+    return value
+
+
 class MediaHandlers:
     @route("GET", "/api/media/audit")
     def _api_get_api_media_audit(self, parsed):
@@ -171,10 +186,10 @@ class MediaHandlers:
             game = game_from_query(load_state_view(), query)
             kind = query["kind"][0]
             if kind == "screenshot":
-                index = int(query["index"][0])
+                index = _media_index(query["index"][0])
                 media = Path(game.get("screenshots", [])[index])
             elif kind == "clip":
-                index = int(query["index"][0])
+                index = _media_index(query["index"][0])
                 clips = game.get("clips", [])
                 if not isinstance(clips, list):
                     raise ValueError
@@ -432,9 +447,11 @@ class MediaHandlers:
             elif explicit_game_ids:
                 wanted = {str(game_id) for game_id in explicit_game_ids}
                 targets = [target for target in targets if target[0] in wanted]
-            completed_set = set(MEDIA_JOB.get("completed_game_ids") or [])
-            failed_set = set(MEDIA_JOB.get("failed_game_ids") or [])
+            completed_set = set()
+            failed_set = set()
             with PROCESS_LOCK:
+                completed_set.update(MEDIA_JOB.get("completed_game_ids") or [])
+                failed_set.update(MEDIA_JOB.get("failed_game_ids") or [])
                 MEDIA_JOB["total"] = len(targets)
             updated_count = 0
             errors = []
@@ -478,9 +495,21 @@ class MediaHandlers:
                         "failed_game_ids": sorted(failed_set),
                     })
 
+            applied_ids, gone_ids = [], []
+
             def mutate(state, changes_by_id=changes_by_id):
+                applied_ids.clear()
+                gone_ids.clear()
                 for stable_id, changes in changes_by_id.items():
-                    game_from_payload(state, {"game_id": stable_id}).update(changes)
+                    try:
+                        game_from_payload(state, {"game_id": stable_id}).update(changes)
+                    except (IndexError, KeyError, ValueError):
+                        # The game was deleted (or re-ided) while the batch ran.
+                        # One vanished game must not roll back the media every
+                        # other game in the batch just downloaded.
+                        gone_ids.append(stable_id)
+                        continue
+                    applied_ids.append(stable_id)
 
             pending = list(changes_by_id)
             if pending and len(targets) <= BULK_MEDIA_BATCH_THRESHOLD:
@@ -498,11 +527,15 @@ class MediaHandlers:
             elif pending:
                 try:
                     transact_state(mutate)
-                    updated_count += len(pending)
-                    completed_set.update(pending)
                 except (OSError, ValueError, sqlite3.Error, Exception) as error:
                     errors.append(f"batch state update failed: {error}")
                     failed_set.update(pending)
+                else:
+                    updated_count += len(applied_ids)
+                    completed_set.update(applied_ids)
+                    for stable_id in gone_ids:
+                        errors.append(f"{names_by_id.get(stable_id, stable_id)}: game is no longer in the library")
+                        failed_set.add(stable_id)
             if pending:
                 with PROCESS_LOCK:
                     MEDIA_JOB.update({
@@ -729,7 +762,13 @@ class MediaHandlers:
             entries = state.get(UNASSIGNED_FIELD)
             source = entries if isinstance(entries, list) else []
         else:
-            game = game_from_query(state, query)
+            try:
+                game = game_from_query(state, query)
+            except (IndexError, KeyError) as error:
+                # A stale/unknown `game_id` is a 404 GAME_NOT_FOUND. It used to
+                # escape as an uncaught IndexError, i.e. HTTP 500, on a
+                # read-only listing route.
+                raise GameNotFound("Game not found.") from error
             entries = game.get(MEMORIES_FIELD)
             source = entries if isinstance(entries, list) else []
         self.send_json(200, {"memories": self._memories_public(source)})
@@ -748,8 +787,7 @@ class MediaHandlers:
             # list keeps entries the projection drops (a deleted file, a
             # non-dict row), so `index` addressed a different picture.
             public = self._memories_public(source if isinstance(source, list) else [])
-            index = int(query["index"][0])
-            entry = public[index]
+            entry = public[_media_index(query["index"][0])]
             media = approved_media_path(entry.get("path"), must_exist=True)
             self._serve_media(media)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, FileNotFoundError):

@@ -510,9 +510,10 @@ pub fn mastery_summary(games: &[Value], ra_cache_dir: Option<&Path>) -> Value {
                 completed += 1;
             } else if prog.contains("beaten") {
                 beaten += 1;
-            } else if int_nonneg(g.get("playtime_seconds")) > 0
-                || int_nonneg(g.get("play_count")) > 0
-            {
+            } else if total_playtime_seconds(g).max(0) > 0 || int_nonneg(g.get("play_count")) > 0 {
+                // F4c: manual logged playtime is playtime. Reading the raw
+                // `playtime_seconds` field classified a game with only manual
+                // sessions as "never" played, unlike compute_totals.
                 played += 1;
             } else {
                 never += 1;

@@ -221,6 +221,99 @@ class RenameTests(unittest.TestCase):
             self.assertEqual(value["games"][0]["cover"], str((root / "media" / "Famicom" / "cover.png").resolve()))
 
 
+class SharedMediaMigrationTests(unittest.TestCase):
+    """PP-181: shared references, de-duplication rollback, and the remaining state maps."""
+
+    def _approved(self):
+        return patch.object(
+            admin,
+            "approved_media_path",
+            side_effect=lambda path, must_exist=False: Path(path).resolve(),
+        )
+
+    def test_two_games_sharing_one_file_are_both_remapped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            shared = media_root / "NES" / "shared-cover.jpg"
+            shared.parent.mkdir(parents=True)
+            shared.write_bytes(b"cover")
+            value = {
+                "games": [
+                    {"game_id": "g1", "name": "Alpha", "platform": "NES", "cover": str(shared)},
+                    {"game_id": "g2", "name": "Beta", "platform": "NES", "poster": str(shared)},
+                ],
+            }
+            with self._approved():
+                moved, skipped, _ = admin._migrate_paths(value, "NES", "Famicom", media_root)
+            destination = str((media_root / "Famicom" / "shared-cover.jpg").resolve())
+            self.assertEqual((moved, skipped), (1, 0))
+            self.assertEqual(value["games"][0]["cover"], destination)
+            # The second reference used to be counted as `skipped` and left dangling.
+            self.assertEqual(value["games"][1]["poster"], destination)
+            self.assertTrue((media_root / "Famicom" / "shared-cover.jpg").is_file())
+
+    def test_rollback_keeps_a_pre_existing_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            source = media_root / "NES" / "cover.png"
+            other = media_root / "Famicom" / "cover.png"
+            second = media_root / "NES" / "background.png"
+            for path in (source, other, second):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(b"same")
+            other.write_bytes(b"same")  # owned by another game and identical
+            second.write_bytes(b"background")
+            value = {
+                "games": [{
+                    "game_id": "g1",
+                    "name": "Alpha",
+                    "platform": "NES",
+                    "cover": str(source),
+                    "background": str(second),
+                }],
+            }
+            original = admin._move_file
+            calls = []
+
+            def flaky(move_source, dest):
+                calls.append(move_source)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return original(move_source, dest)
+
+            with self._approved(), patch.object(admin, "_move_file", side_effect=flaky):
+                with self.assertRaises(OSError):
+                    admin._migrate_paths(value, "NES", "Famicom", media_root)
+            # The de-duplicated source is back and the other game's file is intact:
+            # the old rollback moved `dest` (someone else's cover) over `source`.
+            self.assertEqual(source.read_bytes(), b"same")
+            self.assertTrue(other.is_file())
+            self.assertEqual(other.read_bytes(), b"same")
+            self.assertEqual(second.read_bytes(), b"background")
+
+
+class RenameStateMapTests(unittest.TestCase):
+    """PP-181: a rename must follow perf profiles and the platform list settings."""
+
+    def test_rename_updates_perf_profiles_and_platform_lists(self):
+        value = state()
+        value["perf_profiles"] = {"NES": {"enabled": True, "tdp_w": 10.0}}
+        value["settings"]["bigbox_hidden_platforms"] = ["NES", "SNES"]
+        value["settings"]["auto_import_excluded_platforms"] = ["NES"]
+        admin.rename_platform(value, "NES", "Famicom")
+        self.assertEqual(value["perf_profiles"], {"Famicom": {"enabled": True, "tdp_w": 10.0}})
+        self.assertEqual(value["settings"]["bigbox_hidden_platforms"], ["Famicom", "SNES"])
+        self.assertEqual(value["settings"]["auto_import_excluded_platforms"], ["Famicom"])
+
+    def test_rename_refuses_a_name_taken_by_a_perf_profile(self):
+        value = state()
+        value["perf_profiles"] = {"Handheld": {"enabled": True, "tdp_w": 8.0}}
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            admin.rename_platform(value, "NES", "Handheld")
+
+
 class DeleteTests(unittest.TestCase):
     def test_delete_moves_games_to_trash(self):
         value = state()

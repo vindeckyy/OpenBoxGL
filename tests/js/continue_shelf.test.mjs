@@ -211,6 +211,41 @@ test('unavailable auto-suggestions are hidden while intentional pins keep remedi
   assert.equal(classifyShelfAvailability(games[1], { isBigBox: true }).action, 'desktop_only');
 });
 
+test('running sessions match on stable_game_id as well as game_id (FE-115)', () => {
+  // The Python backend stores the row index in `game_id` and the identity in
+  // `stable_game_id` (pkg/state/launch.py); the Rust backend puts the stable id
+  // in `game_id`. Both have to light the same card.
+  const games = [
+    mkGame('g-python-index', { last_played: '2026-10-02T12:00:00' }),
+    mkGame('g-rust-stable', { last_played: '2026-10-01T12:00:00' }),
+  ];
+  const res = selectContinueShelf({
+    games,
+    continueShelf: { revision: 1, pins: [] },
+    discoveryIds: ['g-python-index', 'g-rust-stable'],
+    runningGames: [
+      { game_id: 0, stable_game_id: 'g-python-index' },
+      { game_id: 'g-rust-stable' },
+    ],
+  });
+  const byId = new Map(res.items.map(item => [item.gameId, item]));
+  assert.equal(byId.get('g-python-index').action, 'running');
+  assert.equal(byId.get('g-rust-stable').action, 'running');
+});
+
+test('a numeric legacy game_id never matches a stable id (FE-115)', () => {
+  // A pre-stable-id session carries only the row index. Treating "0" as an
+  // identity marked whichever game happened to sort first as Running.
+  const games = [mkGame('g-first', { last_played: '2026-10-01T12:00:00' })];
+  const res = selectContinueShelf({
+    games,
+    continueShelf: { revision: 1, pins: [] },
+    discoveryIds: ['g-first'],
+    runningGames: [{ game_id: 0 }],
+  });
+  assert.equal(res.items[0].action, 'play');
+});
+
 test('older server without continue_shelf degrades to simple Play strip with serverSupportsPins=false', () => {
   const games = [mkGame('g-1', { last_played: '2026-10-01T12:00:00' })];
   const res = selectContinueShelf({

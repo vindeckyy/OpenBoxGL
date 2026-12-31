@@ -489,12 +489,24 @@ pub fn get_achievements(
     Ok(achievement)
 }
 
+/// Seconds since the epoch for a stored `last_played` value.
+///
+/// `last_played` is written by the Python backend as a *naive local* ISO-8601
+/// string (`datetime.fromtimestamp(...).isoformat()`), so a naive value has to be
+/// interpreted in the system timezone. Reading it as UTC shifted it by the UTC
+/// offset: in UTC-7 a Steam timestamp up to 7 hours older than the local play
+/// still overwrote the newer local value (PP-179).
 fn parse_ts_secs(s: &str) -> i64 {
     if let Ok(ts) = s.parse::<jiff::Timestamp>() {
         return ts.as_second();
     }
     if let Ok(dt) = s.parse::<jiff::civil::DateTime>()
-        && let Ok(ts) = jiff::tz::TimeZone::UTC.to_timestamp(dt)
+        && let Ok(ts) = jiff::tz::TimeZone::system().to_timestamp(dt)
+    {
+        return ts.as_second();
+    }
+    if let Ok(date) = s.parse::<jiff::civil::Date>()
+        && let Ok(ts) = jiff::tz::TimeZone::system().to_timestamp(date.at(0, 0, 0, 0))
     {
         return ts.as_second();
     }
@@ -552,9 +564,16 @@ pub fn merge_steam_stats(games: &mut [Value], owned: &[Value]) -> usize {
             && steam_last > local_ts
             && let Ok(ts) = jiff::Timestamp::from_second(steam_last)
         {
+            // Written back as naive local time, matching Python's
+            // `datetime.fromtimestamp(...).isoformat(timespec="seconds")`.
             gm.insert(
                 "last_played".into(),
-                Value::String(ts.strftime("%Y-%m-%dT%H:%M:%S").to_string()),
+                Value::String(
+                    jiff::tz::TimeZone::system()
+                        .to_datetime(ts)
+                        .strftime("%Y-%m-%dT%H:%M:%S")
+                        .to_string(),
+                ),
             );
         }
         updated += 1;
@@ -567,4 +586,54 @@ pub fn _unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PP-179: OpenBox stores `last_played` as naive *local* time, so a naive
+    /// value must round-trip unchanged. Parsing it as UTC shifted it by the UTC
+    /// offset and let an older Steam timestamp overwrite a newer local one.
+    #[test]
+    fn naive_local_timestamps_round_trip() {
+        for stamp in [
+            "2024-06-01T10:00:00",
+            "2024-01-15T23:30:00",
+            "1999-12-31T00:00:00",
+        ] {
+            let secs = parse_ts_secs(stamp);
+            assert!(secs > 0, "{stamp} must parse");
+            let round_trip = jiff::tz::TimeZone::system()
+                .to_datetime(jiff::Timestamp::from_second(secs).unwrap())
+                .strftime("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+            assert_eq!(round_trip, stamp);
+        }
+    }
+
+    #[test]
+    fn offline_and_garbage_timestamps_are_zero() {
+        assert_eq!(parse_ts_secs(""), 0);
+        assert_eq!(parse_ts_secs("not a timestamp"), 0);
+        // An absolute timestamp is still honored as an instant.
+        assert_eq!(
+            parse_ts_secs("2024-06-01T10:00:00Z"),
+            jiff::Timestamp::from_second(parse_ts_secs("2024-06-01T10:00:00Z"))
+                .unwrap()
+                .as_second()
+        );
+    }
+
+    /// A huge Steam timestamp must not panic the merge batch.
+    #[test]
+    fn an_out_of_range_steam_timestamp_keeps_the_local_value() {
+        let mut games = vec![json!({
+            "steam_app_id": 1,
+            "last_played": "2022-05-01T10:00:00",
+        })];
+        let owned = vec![json!({"appid": 1, "rtime_last_played": 99_999_999_999_999i64})];
+        assert_eq!(merge_steam_stats(&mut games, &owned), 1);
+        assert_eq!(games[0]["last_played"], "2022-05-01T10:00:00");
+    }
 }

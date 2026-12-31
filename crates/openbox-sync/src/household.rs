@@ -182,7 +182,11 @@ fn parse_dt_opt(raw: &str) -> Option<Timestamp> {
         return jiff::tz::TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0)).ok();
     }
     if let Ok(dt) = text.parse::<jiff::civil::DateTime>() {
-        return jiff::tz::TimeZone::UTC.to_timestamp(dt).ok();
+        // `pkg/state/launch.py` writes naive **local** timestamps
+        // (`last_played`, `history[].started`) and the Python backend keeps
+        // them; reading a migrated naive value as UTC hid every session in a
+        // UTC+ zone from finite stats windows (PP-200).
+        return jiff::tz::TimeZone::system().to_timestamp(dt).ok();
     }
     None
 }
@@ -1072,7 +1076,39 @@ fn stats_window(
     let start = jiff::tz::TimeZone::UTC
         .to_timestamp(start_date.at(0, 0, 0, 0))
         .unwrap_or(end);
+    // An instant that lands exactly on a period boundary (a share created at
+    // UTC midnight) collapses the half-open window to zero width, which the
+    // payload validator rejects as an invalid window (PP-199).  Report the
+    // calendar period's exclusive end instead.
+    let end = if end <= start {
+        period_exclusive_end(&norm, start_date, end)
+    } else {
+        end
+    };
     Ok((norm, Some(start), end))
+}
+
+/// Exclusive end of the calendar period that begins at `start_date`.
+fn period_exclusive_end(
+    period: &str,
+    start_date: jiff::civil::Date,
+    fallback: Timestamp,
+) -> Timestamp {
+    let next_date = match period {
+        "daily" => start_date.checked_add(jiff::Span::new().days(1)).ok(),
+        "weekly" => start_date.checked_add(jiff::Span::new().days(7)).ok(),
+        _ => {
+            let (year, month) = if start_date.month() == 12 {
+                (start_date.year() + 1, 1)
+            } else {
+                (start_date.year(), start_date.month() + 1)
+            };
+            jiff::civil::Date::new(year, month, 1).ok()
+        }
+    };
+    next_date
+        .and_then(|d| jiff::tz::TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0)).ok())
+        .unwrap_or(fallback)
 }
 
 fn completion_marker(val: Option<&Value>) -> bool {
@@ -1161,6 +1197,7 @@ pub fn collect_stats(
         }
         let mut history_game_ids = HashSet::new();
         let mut history_comp_ids = HashSet::new();
+        let mut history_ra_ids = HashSet::new();
         let mut completions = completion_ids.len() as i64;
         for entry in history {
             let started = activity_timestamp(
@@ -1210,7 +1247,7 @@ pub fn collect_stats(
             }
             if comp || won {
                 if !gid.is_empty() {
-                    if !completion_ids.contains(&gid) && history_comp_ids.insert(gid) {
+                    if !completion_ids.contains(&gid) && history_comp_ids.insert(gid.clone()) {
                         completions += 1;
                     }
                 } else {
@@ -1225,6 +1262,9 @@ pub fn collect_stats(
             ] {
                 if let Some(v) = entry.get(f) {
                     ra_count += stat_i64(Some(v));
+                    if !gid.is_empty() {
+                        history_ra_ids.insert(gid.clone());
+                    }
                     break;
                 }
             }
@@ -1233,7 +1273,11 @@ pub fn collect_stats(
             if !history_game_ids.contains(gid) {
                 playtime += stat_i64(g.get("playtime_seconds"));
             }
-            if ra_ids.contains(gid) {
+            if ra_ids.contains(gid) && !history_ra_ids.contains(gid) {
+                // Session rows already contributed their windowed `ra_count_delta`;
+                // adding the game row's *lifetime* counter on top both
+                // double-counted the period and leaked all-time totals into a
+                // finite window (PP-200).
                 ra_count += stat_i64(
                     g.get("ra_count")
                         .or_else(|| g.get("achievements"))
@@ -2053,39 +2097,46 @@ pub fn read_household_records(folder: &str) -> Result<Vec<Value>, SyncError> {
     read_records_at_root(&target)
 }
 
+/// Apply the per-device stats opt-in at the transport boundary.
+///
+/// A `share` tombstone is a revocation, not a payload: blocking it meant an
+/// opted-out member could never remove the stats they had already published
+/// from their household (PP-202).  It only travels when every ancestor is
+/// already on the peer, so an unpublished share payload can never be dragged
+/// along with it.
+fn record_can_publish(state: &Value, record: &Value, remote_ids: Option<&HashSet<String>>) -> bool {
+    if record.get("kind").and_then(Value::as_str) != Some("share") {
+        return true;
+    }
+    if stats_sharing_enabled(state) {
+        return true;
+    }
+    if record
+        .get("tombstone")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let parents: Vec<&str> = record
+            .get("parents")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        return !parents.is_empty()
+            && remote_ids.is_some_and(|ids| parents.iter().all(|p| ids.contains(*p)));
+    }
+    false
+}
+
 pub fn publish_household_outbox(state: &mut Value, folder: &str) -> Result<Value, SyncError> {
     let (bucket, records) = state_bucket(state)?;
-    let allow_shares = stats_sharing_enabled(state);
     let pending: Vec<Value> = bucket
         .get("outbox")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let publishable: Vec<Value> = pending
-        .iter()
-        .filter(|item| item.get("kind").and_then(Value::as_str) != Some("share") || allow_shares)
-        .cloned()
-        .collect();
-    let skipped = pending.len() - publishable.len();
-
-    let mut needed = HashSet::new();
-    for item in &publishable {
-        let id = item["event_id"].as_str().unwrap_or("").to_owned();
-        needed.extend(ancestors(&id, &records));
-        needed.insert(id);
-    }
-    let candidates: Vec<Value> = needed
-        .iter()
-        .filter_map(|id| records.get(id).cloned())
-        .collect();
-    let mut published_ids: Vec<String> = publishable
-        .iter()
-        .filter_map(|i| i.get("event_id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    published_ids.sort();
 
     let target = household_sync_folder(folder, true)?;
-    {
+    let (published_ids, skipped) = {
         let _flock = file_lock(
             &target.join(HOUSEHOLD_LOCK_FILENAME),
             true,
@@ -2093,6 +2144,34 @@ pub fn publish_household_outbox(state: &mut Value, folder: &str) -> Result<Value
         )
         .map_err(|_| SyncError::Folder("Unable to lock household sync folder.".to_owned()))?;
         let remote = read_records_at_root(&target)?;
+        // The share gate needs the remote set: a revocation may only travel when
+        // the records it retracts are already on the peer.
+        let remote_ids: HashSet<String> = remote
+            .iter()
+            .filter_map(|r| r.get("event_id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let publishable: Vec<Value> = pending
+            .iter()
+            .filter(|item| record_can_publish(state, item, Some(&remote_ids)))
+            .cloned()
+            .collect();
+        let skipped = pending.len() - publishable.len();
+
+        let mut needed = HashSet::new();
+        for item in &publishable {
+            let id = item["event_id"].as_str().unwrap_or("").to_owned();
+            needed.extend(ancestors(&id, &records));
+            needed.insert(id);
+        }
+        let candidates: Vec<Value> = needed
+            .iter()
+            .filter_map(|id| records.get(id).cloned())
+            .collect();
+        let mut published_ids: Vec<String> = publishable
+            .iter()
+            .filter_map(|i| i.get("event_id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        published_ids.sort();
         validate_record_set(&candidates, &remote)?;
         let mut combined: HashMap<String, Value> = remote
             .into_iter()
@@ -2118,7 +2197,8 @@ pub fn publish_household_outbox(state: &mut Value, folder: &str) -> Result<Value
         for (_, _, _, item) in &ordered {
             write_record_at_root(&target, item)?;
         }
-    }
+        (published_ids, skipped)
+    };
 
     let acknowledged = acknowledge_outbox(state, &published_ids)?;
     let rem_pending = state
@@ -2205,6 +2285,12 @@ pub fn challenge_progress(
         .and_then(|p| p.get("target"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    // FE-114: the per-challenge projection carried no `title`, so the Household
+    // UI had nothing to put in a card heading but the raw sync id.
+    let title = ch_payload
+        .and_then(|p| p.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if ch_rec.is_some_and(|r| r.get("tombstone") == Some(&Value::Bool(true))) {
         let fallback_id = ch_rec
             .and_then(|r| r.get("sync_key"))
@@ -2214,6 +2300,7 @@ pub fn challenge_progress(
             .unwrap_or(cid);
         return Ok(json!({
             "challenge_id": if cid.is_empty() { fallback_id } else { cid },
+            "title": title,
             "status": "deleted",
             "deleted": true,
             "current": 0,
@@ -2339,6 +2426,7 @@ pub fn challenge_progress(
 
     Ok(json!({
         "challenge_id": cid,
+        "title": title,
         "member_id": member_id,
         "current": current,
         "target": target,
@@ -2508,6 +2596,179 @@ pub fn household_state_token(state: &Value) -> Result<String, SyncError> {
         "records": keys,
         "stats_sharing": stats_sharing_enabled(state),
     })))
+}
+
+#[cfg(test)]
+mod stats_and_challenge_tests {
+    use super::*;
+
+    // ── PP-199: a share created exactly on a period boundary is valid ──────
+    #[test]
+    fn a_share_at_utc_midnight_is_not_an_invalid_window() {
+        for (period, want_end) in [
+            ("daily", "2026-06-02T00:00:00Z"),
+            ("weekly", "2026-06-08T00:00:00Z"),
+            ("monthly", "2026-07-01T00:00:00Z"),
+        ] {
+            let mut state = json!({"settings": {"household_stats_sharing": true}});
+            let record = record_stats_share(
+                &mut state,
+                "alice",
+                period,
+                None,
+                None,
+                Some("2026-06-01T00:00:00+00:00"),
+            )
+            .unwrap_or_else(|e| panic!("{period} share at midnight must validate: {e:?}"))
+            .expect("a share record");
+            let payload = &record["payload"];
+            assert_eq!(
+                payload["window_start"],
+                json!("2026-06-01T00:00:00Z"),
+                "{period}"
+            );
+            assert_eq!(payload["window_end"], json!(want_end), "{period}");
+        }
+
+        // December must roll into the next year, not month 13.
+        let mut state = json!({"settings": {"household_stats_sharing": true}});
+        let record = record_stats_share(
+            &mut state,
+            "alice",
+            "monthly",
+            None,
+            None,
+            Some("2026-12-01T00:00:00+00:00"),
+        )
+        .unwrap()
+        .expect("a share record");
+        assert_eq!(
+            record["payload"]["window_end"],
+            json!("2027-01-01T00:00:00Z")
+        );
+    }
+
+    // ── PP-202: revoking published stats must work after opting out ────────
+    #[test]
+    fn a_share_tombstone_publishes_after_opt_out_but_a_payload_does_not() {
+        let opted_out = json!({"settings": {"household_stats_sharing": false}});
+        let opted_in = json!({"settings": {"household_stats_sharing": true}});
+        let remote: HashSet<String> = ["parent-1".to_owned()].into_iter().collect();
+
+        let payload = json!({
+            "kind": "share", "sync_key": "share:daily", "tombstone": false,
+            "parents": ["parent-1"],
+        });
+        let tombstone = json!({
+            "kind": "share", "sync_key": "share:daily", "tombstone": true,
+            "parents": ["parent-1"],
+        });
+        let orphan_tombstone = json!({
+            "kind": "share", "sync_key": "share:daily", "tombstone": true,
+            "parents": ["not-on-peer"],
+        });
+
+        // Opted out: only a revocation of records the peer already has travels.
+        assert!(!record_can_publish(&opted_out, &payload, Some(&remote)));
+        assert!(record_can_publish(&opted_out, &tombstone, Some(&remote)));
+        assert!(!record_can_publish(
+            &opted_out,
+            &orphan_tombstone,
+            Some(&remote)
+        ));
+        assert!(!record_can_publish(&opted_out, &tombstone, None));
+
+        // Opted in: everything travels, as before.
+        assert!(record_can_publish(&opted_in, &payload, Some(&remote)));
+        assert!(record_can_publish(&opted_in, &tombstone, Some(&remote)));
+
+        // Non-share records were never gated.
+        let member = json!({"kind": "member", "sync_key": "member:m1"});
+        assert!(record_can_publish(&opted_out, &member, Some(&remote)));
+        assert!(record_can_publish(&opted_out, &member, None));
+    }
+
+    // ── PP-200: a session delta must not be added to a lifetime counter ─────
+    #[test]
+    fn ra_count_is_not_double_counted_with_history_deltas() {
+        let state = json!({
+            "games": [{"game_id": "g1", "name": "X", "ra_count": 10,
+                       "last_played": "2026-01-06T20:00:00+00:00"}],
+            "history": [{"game_id": "g1", "started": "2026-01-06T20:00:00+00:00",
+                         "seconds": 60, "ra_count_delta": 2}],
+        });
+        let stats =
+            collect_stats(&state, "daily", Some("2026-01-06T22:00:00+00:00")).expect("stats");
+        assert_eq!(stats["ra_count"], json!(2), "{stats}");
+
+        // With no session row the game row's counter is the only signal left.
+        let state = json!({
+            "games": [{"game_id": "g1", "name": "X", "ra_count": 7,
+                       "last_played": "2026-01-06T20:00:00+00:00"}],
+            "history": [],
+        });
+        let stats =
+            collect_stats(&state, "daily", Some("2026-01-06T22:00:00+00:00")).expect("stats");
+        assert_eq!(stats["ra_count"], json!(7), "{stats}");
+    }
+
+    // ── PP-200: a bare calendar date stays UTC midnight ────────────────────
+    #[test]
+    fn date_only_timestamps_stay_utc_midnight() {
+        assert_eq!(
+            parse_dt_opt("2026-01-06").map(|t| t.to_string()),
+            Some("2026-01-06T00:00:00Z".to_owned())
+        );
+        assert_eq!(parse_dt_opt("  "), None);
+    }
+
+    // ── PP-198: `participant_ids: []` is open to every member ──────────────
+    #[test]
+    fn an_open_challenge_accepts_every_member_result() {
+        let challenge = json!({
+            "challenge_id": "c1",
+            "title": "Open challenge",
+            "metric": "completions",
+            "target": 1,
+            "created_by": "a",
+            "status": "open",
+            "participant_ids": [],
+        });
+        let record = make_record(
+            "challenge_result",
+            "device-a",
+            1,
+            "challenge_result:c1:m1",
+            Some(&json!({
+                "challenge_id": "c1",
+                "member_id": "m1",
+                "value": 1,
+                "completed": true,
+                "completed_at": "2026-01-05T00:00:00+00:00",
+            })),
+            &[],
+            false,
+            Some("2026-01-05T00:00:00+00:00"),
+        )
+        .expect("challenge result record");
+
+        let progress =
+            challenge_progress(&challenge, std::slice::from_ref(&record), None).expect("progress");
+        assert_eq!(progress["current"], json!(1));
+        assert_eq!(progress["completed"], json!(true));
+        assert_eq!(progress["winner"]["member_id"], json!("m1"));
+        // FE-114: the Household card had nothing but the sync id to print.
+        assert_eq!(progress["title"], json!("Open challenge"));
+
+        // A non-empty list still restricts.
+        let restricted = json!({
+            "challenge_id": "c1", "title": "Open challenge", "metric": "completions",
+            "target": 1, "created_by": "a", "status": "open", "participant_ids": ["m2"],
+        });
+        let progress = challenge_progress(&restricted, &[record], None).expect("progress");
+        assert_eq!(progress["current"], json!(0));
+        assert_eq!(progress["completed"], json!(false));
+    }
 }
 
 #[cfg(test)]

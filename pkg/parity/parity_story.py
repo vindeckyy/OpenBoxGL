@@ -12,24 +12,42 @@ is ``{kind, at, title, detail}`` sorted by timestamp then declaration order.
 
 from __future__ import annotations
 
-from datetime import datetime
+
+from catalog import normalize_manual_sessions, total_playtime_seconds
+from pkg.platform_compat import parse_utc_instant
 
 MILESTONE_SECONDS = (3600, 5 * 3600, 10 * 3600, 25 * 3600, 50 * 3600, 100 * 3600)
 _MILESTONE_LABELS = {s: f"{s // 3600}h played" for s in MILESTONE_SECONDS}
 _PROGRESS_ORDER = ("Playing", "Paused", "Beaten", "Completed", "Mastered")
+# The finished states are the tail of the canonical order, lowercased: compare
+# case-insensitively because imports write "completed", " Completed " and
+# "Completed (100%)".
+_COMPLETION_PROGRESS = tuple(value.lower() for value in _PROGRESS_ORDER[2:])
+# Annotations that may trail a completion word ("Completed (100%)",
+# "Beaten - NG+"); the completion state is the text before them.
+_PROGRESS_ANNOTATION_SEPARATORS = ("(", "[", " -", "/", ":", "|")
 
 
 def _stamp(value):
     """Parse an ISO timestamp to ``(epoch, raw)``; unparseable sorts first."""
     text = str(value or "")
+    parsed = parse_utc_instant(text)
     try:
-        return (int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()), text)
-    except (TypeError, ValueError, OverflowError, OSError):
+        return (int(parsed.timestamp()), text) if parsed is not None else (0, text)
+    except (OverflowError, OSError):
         return (0, text)
 
 
 def _num(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _progress_key(value):
+    """Case- and padding-insensitive completion key for a stored ``progress``."""
+    text = str(value or "").strip().lower()
+    for separator in _PROGRESS_ANNOTATION_SEPARATORS:
+        text = text.split(separator, 1)[0].strip()
+    return text
 
 
 def _hours(seconds):
@@ -67,6 +85,19 @@ def game_story(state, game):
         if not row_id and str(row.get("game") or "") != name:
             continue
         sessions.append(row)
+
+    last_played = str(game.get("last_played") or "")
+    # Manual playtime rows (F4c) live on the game record, not the journal. Fold
+    # them into the session list so hand-entered playtime counts as sessions and
+    # can cross milestones; an undated row falls back to last_played.
+    manual_rows = []
+    for entry in normalize_manual_sessions(game.get("manual_sessions")):
+        manual_rows.append({
+            "started": str(entry.get("date") or "").strip() or last_played,
+            "seconds": entry["seconds"],
+        })
+    manual_seconds = sum(_num(row.get("seconds")) for row in manual_rows)
+    sessions.extend(manual_rows)
     sessions.sort(key=lambda row: _stamp(row.get("started")))
 
     if sessions:
@@ -80,31 +111,41 @@ def game_story(state, game):
                            "title": "Longest session",
                            "detail": _hours(_num(longest.get("seconds")))})
 
-    playtime = _num(game.get("playtime_seconds"))
+    # ``total_playtime_seconds`` is the canonical observed + manual sum. A raw
+    # state record carries only ``manual_sessions`` (no derived
+    # ``manual_playtime_seconds``), so the folded session sum has to cover that
+    # case too or hand-entered playtime reads as zero.
+    playtime = max(_num(total_playtime_seconds(game)),
+                   max(_num(game.get("playtime_seconds")), 0.0) + manual_seconds)
     # Milestones are point-in-time achievements; date them by the session that
-    # crossed the mark when determinable, else by last_played.
-    if playtime > 0:
-        cumulative = 0.0
-        crossed = set()
-        for row in sessions:
-            cumulative += _num(row.get("seconds"))
-            for mark in MILESTONE_SECONDS:
-                if mark not in crossed and cumulative >= mark:
-                    crossed.add(mark)
-                    events.append({"kind": "milestone", "at": str(row.get("started") or ""),
-                                   "title": _MILESTONE_LABELS[mark],
-                                   "detail": ""})
-        # Playtime recorded outside the journal (imports, stat edits) still
-        # earns its milestones, dated at last_played.
+    # crossed the mark when determinable, else by last_played. The journal pass
+    # also runs for records whose ``playtime_seconds`` is zero, because manual
+    # sessions can cross marks on their own.
+    cumulative = 0.0
+    crossed = set()
+    for row in sessions:
+        cumulative += _num(row.get("seconds"))
         for mark in MILESTONE_SECONDS:
-            if mark not in crossed and playtime >= mark:
-                events.append({"kind": "milestone", "at": str(game.get("last_played") or ""),
-                               "title": _MILESTONE_LABELS[mark], "detail": ""})
+            if mark not in crossed and cumulative >= mark:
+                crossed.add(mark)
+                events.append({"kind": "milestone", "at": str(row.get("started") or ""),
+                               "title": _MILESTONE_LABELS[mark],
+                               "detail": ""})
+    # Playtime recorded outside the journal (imports, stat edits) still
+    # earns its milestones, dated at last_played.
+    for mark in MILESTONE_SECONDS:
+        if mark not in crossed and playtime >= mark:
+            events.append({"kind": "milestone", "at": last_played,
+                           "title": _MILESTONE_LABELS[mark], "detail": ""})
 
     progress = str(game.get("progress") or "")
-    if progress in _PROGRESS_ORDER[2:]:
-        events.append({"kind": "progress", "at": str(game.get("last_played") or ""),
-                       "title": progress, "detail": ""})
+    progress_text = progress.strip()
+    if _progress_key(progress_text) in _COMPLETION_PROGRESS:
+        # The completion date is the moment the game was finished; last_played
+        # only stands in when the record never recorded one.
+        completed_at = str(game.get("completed_at") or "")
+        events.append({"kind": "progress", "at": completed_at or last_played,
+                       "title": progress_text, "detail": ""})
 
     for item in game.get("moments") or []:
         if not isinstance(item, dict):

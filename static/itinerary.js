@@ -1,8 +1,8 @@
 /* Backlog Itinerary — dated multi-week backlog planner UI (ADR 0113). */
 import { escapeHtml } from './util.js';
-import { AppState, api, notify, waitForJob } from './state.js';
+import { AppState, api, notify, waitForJob, jobFailure } from './state.js';
 import { t } from './i18n.js';
-import { openDialog, closeDialog, confirmAction } from './dialogs.js';
+import { openDialog, disposeDialog, confirmAction } from './dialogs.js';
 import { itineraryCapacityHours } from './pure.js';
 
 function sourceLabel(src) {
@@ -130,7 +130,9 @@ async function openItineraryDialog() {
     <div id="itineraryDialogBody"><p class="description">${escapeHtml(t('common.loading'))}</p></div>
     <div class="dialog-actions"><button type="button" class="primary" data-close>${escapeHtml(t('common.close'))}</button></div>
   `;
-  const cleanup = () => { closeDialog(dialog); dialog.remove(); };
+  // FE-117: close first and remove on the 'close' event, so Escape and a
+  // ::backdrop press do not leave the element behind.
+  const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
   dialog.addEventListener('cancel', cleanup, { once: true });
   document.body.appendChild(dialog);
@@ -174,7 +176,13 @@ async function openItineraryDialog() {
             const out = await api('/api/v2/itinerary/plan', { method: 'POST', body: JSON.stringify(payload) });
             if (out.job_id) {
               notify(t('itinerary.fetching_igdb'));
-              await waitForJob(out.job_id);
+              // FE-118: a failed or cancelled IGDB fetch still announced that
+              // the plan had been created.
+              const failure = jobFailure(await waitForJob(out.job_id));
+              if (failure) {
+                notify('warning', failure);
+                return;
+              }
             }
             notify(t('itinerary.created_notice'));
             showWizard = false;
@@ -213,7 +221,14 @@ async function openItineraryDialog() {
           destructive: true,
         });
         if (!ok) return;
-        await api('/api/v2/itinerary/abandon', { method: 'POST', body: JSON.stringify({}) });
+        // FE-118: no try/catch here, so a rejected abandon was an unhandled
+        // rejection *and* the plan was reported as abandoned anyway.
+        try {
+          await api('/api/v2/itinerary/abandon', { method: 'POST', body: JSON.stringify({}) });
+        } catch (error) {
+          notify(error.message || String(error));
+          return;
+        }
         notify(t('itinerary.abandoned_notice'));
         showWizard = true;
         await renderBody();

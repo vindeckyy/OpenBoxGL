@@ -68,6 +68,41 @@ enum MoveOutcome {
     Deduplicated,
 }
 
+/// Settings that hold a plain list of platform names instead of a mapping.
+const PLATFORM_LIST_SETTINGS: &[&str] =
+    &["bigbox_hidden_platforms", "auto_import_excluded_platforms"];
+
+fn rename_platform_list_setting(settings: &mut Map<String, Value>, old: &str, new: &str) {
+    for &key in PLATFORM_LIST_SETTINGS {
+        let Some(Value::Array(values)) = settings.get_mut(key) else {
+            continue;
+        };
+        let mut renamed: Vec<Value> = Vec::with_capacity(values.len());
+        for item in values.iter() {
+            let text = if item.as_str() == Some(old) {
+                new.to_owned()
+            } else {
+                match item {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
+            };
+            if !renamed.iter().any(|v| v.as_str() == Some(text.as_str())) {
+                renamed.push(Value::String(text));
+            }
+        }
+        *values = renamed;
+    }
+}
+
+fn remove_platform_list_setting(settings: &mut Map<String, Value>, name: &str) {
+    for &key in PLATFORM_LIST_SETTINGS {
+        if let Some(Value::Array(values)) = settings.get_mut(key) {
+            values.retain(|item| item.as_str() != Some(name));
+        }
+    }
+}
+
 fn move_file(source: &Path, dest: &Path) -> Result<MoveOutcome, ApiError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -287,6 +322,9 @@ pub fn rename_platform(
     if let Some(profiles) = state.get("profiles").and_then(Value::as_object) {
         occupied.extend(profiles.keys().cloned());
     }
+    if let Some(perf) = state.get("perf_profiles").and_then(Value::as_object) {
+        occupied.extend(perf.keys().cloned());
+    }
     if let Some(settings) = state.get("settings").and_then(Value::as_object) {
         for &k in PLATFORM_SETTING_MAPS {
             if let Some(m) = settings.get(k).and_then(Value::as_object) {
@@ -348,11 +386,21 @@ pub fn rename_platform(
                 }
             }
         }
+        // Hidden / auto-import-excluded platform lists are plain string arrays, so
+        // a rename used to leave them pointing at a platform that no longer exists.
+        rename_platform_list_setting(settings, &old, &new);
     }
     if let Some(Value::Object(profiles)) = state.get_mut("profiles")
         && let Some(val) = profiles.remove(&old)
     {
         profiles.insert(new.clone(), val);
+    }
+    // Perf profiles are keyed by platform name (`effective_profile_name`), so a
+    // rename left the TDP profile behind and the platform lost its limits.
+    if let Some(Value::Object(perf)) = state.get_mut("perf_profiles")
+        && let Some(val) = perf.remove(&old)
+    {
+        perf.insert(new.clone(), val);
     }
     if let Some(Value::Object(es)) = state.get_mut("emulator_settings") {
         for entry in es.values_mut() {
@@ -482,9 +530,13 @@ pub fn delete_platform(
                     m.remove(&name);
                 }
             }
+            remove_platform_list_setting(settings, &name);
         }
         if let Some(Value::Object(profiles)) = obj.get_mut("profiles") {
             profiles.remove(&name);
+        }
+        if let Some(Value::Object(perf)) = obj.get_mut("perf_profiles") {
+            perf.remove(&name);
         }
         if let Some(Value::Object(es)) = obj.get_mut("emulator_settings") {
             for entry in es.values_mut() {
@@ -737,5 +789,69 @@ mod delete_platform_tests {
 
         fs::remove_dir_all(&data).ok();
         fs::remove_dir_all(&outside).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state() -> Value {
+        json!({
+            "games": [{"game_id": "g1", "name": "Alpha", "platform": "NES"}],
+            "settings": {
+                "bigbox_hidden_platforms": ["NES", "SNES"],
+                "auto_import_excluded_platforms": ["NES"],
+            },
+            "profiles": {"NES": "fceux {path}"},
+            "perf_profiles": {"NES": {"enabled": true, "tdp_w": 10.0}},
+        })
+    }
+
+    /// PP-181: a rename left the TDP profile and the platform lists on the old name.
+    #[test]
+    fn rename_follows_perf_profiles_and_platform_lists() {
+        let mut value = state();
+        let dir = tempfile::tempdir().unwrap();
+        rename_platform(&mut value, "NES", "Famicom", false, dir.path()).unwrap();
+        assert_eq!(
+            value["perf_profiles"],
+            json!({"Famicom": {"enabled": true, "tdp_w": 10.0}})
+        );
+        assert_eq!(
+            value["settings"]["bigbox_hidden_platforms"],
+            json!(["Famicom", "SNES"])
+        );
+        assert_eq!(
+            value["settings"]["auto_import_excluded_platforms"],
+            json!(["Famicom"])
+        );
+        assert_eq!(value["profiles"], json!({"Famicom": "fceux {path}"}));
+    }
+
+    #[test]
+    fn rename_refuses_a_name_already_used_by_a_perf_profile() {
+        let mut value = state();
+        value["perf_profiles"] = json!({"Handheld": {"enabled": true, "tdp_w": 8.0}});
+        let dir = tempfile::tempdir().unwrap();
+        let err = rename_platform(&mut value, "NES", "Handheld", false, dir.path()).unwrap_err();
+        assert!(err.message.contains("already exists"), "{err:?}");
+    }
+
+    #[test]
+    fn delete_drops_the_platform_from_perf_profiles_and_lists() {
+        let mut value = state();
+        let dir = tempfile::tempdir().unwrap();
+        delete_platform(&mut value, "NES", false, dir.path()).unwrap();
+        assert_eq!(value["perf_profiles"], json!({}));
+        assert_eq!(
+            value["settings"]["bigbox_hidden_platforms"],
+            json!(["SNES"])
+        );
+        assert_eq!(
+            value["settings"]["auto_import_excluded_platforms"],
+            json!([])
+        );
     }
 }

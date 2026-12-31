@@ -128,5 +128,57 @@ class PlayerLogHttpTests(unittest.TestCase):
                 handler_mod.capsules_delete(MockHandler(), "bad")  # type: ignore[arg-type]
 
 
+class MilestonesMarkSeenTests(unittest.TestCase):
+    """PP-216: `mark_seen=1` must persist every unlocked id and return a clean
+    payload (no stale `is_new: true`, `counts.new` back to 0)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.data_file = self.tmp / "data" / "state.json"
+        self.data_file.parent.mkdir(parents=True)
+        self.state = {
+            "games": [
+                {"game_id": f"g-{i}", "name": f"Game {i}", "platform": "SNES",
+                 "playtime_seconds": 12 * 3600, "added_at": "2020-01-01"}
+                for i in range(6)
+            ],
+            "history": [],
+            "time_capsules": [],
+            "notifications": [],
+            "ui_state": {},
+        }
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _transact(self, fn):
+        return self.state, fn(self.state)
+
+    def test_mark_seen_clears_badges_and_records_every_id(self):
+        with mock.patch.object(handler_mod, "DATA", self.data_file), mock.patch.object(
+            handler_mod, "load_state_readonly", return_value=self.state
+        ), mock.patch.object(handler_mod, "transact_state", side_effect=self._transact):
+            full = MockHandler()
+            handler_mod.insights_milestones(full, SimpleNamespace(query="limit=500"))
+            total_unlocked = full.responses[0][1]["counts"]["unlocked"]
+            self.assertGreater(total_unlocked, 1)
+
+            # One page only: every id must still be recorded as seen.
+            marked = MockHandler()
+            handler_mod.insights_milestones(marked, SimpleNamespace(query="mark_seen=1&limit=1"))
+            payload = marked.responses[0][1]
+            self.assertEqual(payload["counts"]["new"], 0)
+            self.assertFalse(any(item["is_new"] for item in payload["unlocked"]))
+            seen = self.state["ui_state"]["milestones_seen"]
+            self.assertEqual(len(seen), total_unlocked)
+            self.assertNotIn(None, seen)
+
+            # A later page is not "new" either.
+            again = MockHandler()
+            handler_mod.insights_milestones(again, SimpleNamespace(query="limit=500"))
+            self.assertEqual(again.responses[0][1]["counts"]["new"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

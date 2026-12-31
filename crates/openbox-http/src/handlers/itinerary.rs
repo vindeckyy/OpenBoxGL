@@ -267,9 +267,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         "/api/v2/itinerary/replan" => {
-            if let Some(s) = payload.get("strategy") {
+            // `null`/`""`/`"   "` means "keep the current strategy", exactly
+            // like an omitted key (and like `replan_itinerary`, which falls
+            // back to the existing plan's strategy). Rejecting them with
+            // ITINERARY_INVALID_STRATEGY made a no-op body an error.
+            if let Some(s) = payload.get("strategy").filter(|v| !v.is_null()) {
                 let st = s.as_str().map(str::trim).unwrap_or("");
-                if !VALID_STRATEGIES.contains(&st) {
+                if !st.is_empty() && !VALID_STRATEGIES.contains(&st) {
                     return Some(api_error_response(
                         &ApiError::itinerary_invalid_strategy(format!(
                             "Unsupported strategy '{st}'."

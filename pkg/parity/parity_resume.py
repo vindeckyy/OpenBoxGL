@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -122,6 +122,19 @@ def pop_armed_launch(launch_id: str) -> dict | None:
         return None
     with _ARMED_LOCK:
         return _ARMED_LAUNCHES.pop(launch_id, None)
+
+
+def peek_armed_launch(launch_id: str) -> dict | None:
+    """Read one armed-launch record without consuming it.
+
+    The post-session capture pops the record, so the launch path must only look
+    at what was actually armed (the revalidated state file a resume loaded).
+    """
+    if not launch_id:
+        return None
+    with _ARMED_LOCK:
+        armed = _ARMED_LAUNCHES.get(launch_id)
+        return dict(armed) if isinstance(armed, dict) else None
 
 
 def validate_resume_slot(value):
@@ -269,13 +282,29 @@ def _is_manual_ra_slot_name(name: str, rom_stem: str) -> bool:
     return name == base or (name.startswith(base) and name[len(base):].isdigit())
 
 
+def _iter_dir(directory: Path):
+    """Sorted directory entries, or nothing when the directory is unreadable.
+
+    A single unreadable subdirectory or a file that vanishes mid-walk must not
+    take down ``resume_status``/``arm_resume_launch``; the Rust walker already
+    ignores ``read_dir`` errors (PP-205).
+    """
+    try:
+        return sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+
 def _find_manual_slot_in_dir(directory: Path, rom_stem: str, max_depth: int) -> Path | None:
     if not directory.is_dir():
         return None
-    for path in sorted(directory.iterdir(), key=lambda p: p.name):
+    for path in _iter_dir(directory):
         if _is_symlink_or_reparse(path):
             continue
-        st = os.lstat(path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
         if stat.S_ISREG(st.st_mode) and _is_manual_ra_slot_name(path.name, rom_stem):
             return path
         if stat.S_ISDIR(st.st_mode) and max_depth > 0:
@@ -306,7 +335,28 @@ def _default_ra_config_paths(adapter: dict, *, which=None) -> list[Path]:
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     candidates = [Path(xdg) / "retroarch" / "retroarch.cfg"] if xdg else []
     candidates.append(home / ".config" / "retroarch" / "retroarch.cfg")
+    # RetroArch's own defaults off Linux.  Without them a macOS/Windows user's
+    # existing manual slots were invisible, so Quick Resume isolated
+    # `savestate_directory` and hid them (PP-208).
+    if _is_macos():
+        candidates.append(
+            home / "Library" / "Application Support" / "RetroArch"
+            / "config" / "retroarch.cfg"
+        )
+    if _is_windows():
+        appdata = os.environ.get("APPDATA", "").strip()
+        if not appdata:
+            appdata = str(home / "AppData" / "Roaming")
+        candidates.append(Path(appdata) / "RetroArch" / "retroarch.cfg")
     return candidates
+
+
+def _is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def detect_retroarch_manual_slots_with_configs(
@@ -464,6 +514,10 @@ def _load_meta_checked(state_dir: Path) -> tuple[str, dict | None, str]:
         st = os.lstat(meta_path)
     except FileNotFoundError:
         return "absent", None, ""
+    except OSError as error:
+        # A race, a dead mount, or a permission problem: report it instead of
+        # letting it escape as a 500 out of resume_status (PP-205).
+        return "corrupt", None, f"state.json could not be read: {error}"
     if _is_symlink_or_reparse(meta_path) or not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
         return "corrupt", None, "state.json is not a valid regular file."
     try:
@@ -690,12 +744,15 @@ def _scan_state_candidates(
     visited = [0]
 
     def walk(directory: Path, rel_prefix: str, depth: int) -> None:
-        for path in sorted(directory.iterdir(), key=lambda p: p.name):
+        for path in _iter_dir(directory):
             name = path.name
             if name.startswith(".") or _is_symlink_or_reparse(path):
                 continue
             rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
-            st = os.lstat(path)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
             if stat.S_ISDIR(st.st_mode):
                 if depth == 0 and name in {ARCHIVE_DIRNAME, MOMENTS_DIRNAME, GENERATIONS_DIRNAME}:
                     continue
@@ -710,7 +767,10 @@ def _scan_state_candidates(
             visited[0] += 1
             if visited[0] > limits.max_candidates:
                 raise _ScanBoundExceeded("candidate-limit-exceeded")
-            resolved_file = path.resolve()
+            try:
+                resolved_file = path.resolve()
+            except OSError:
+                continue
             if resolved_root in resolved_file.parents and rel_posix not in seen:
                 seen.add(rel_posix)
                 files.append((resolved_file, rel_posix, st.st_size, st.st_mtime_ns))
@@ -741,18 +801,28 @@ def _extract_appendconfig_paths(argv: list[str]) -> list[Path]:
 
 
 def _collect_merged_ra_lines(argv: list[str], state: dict | None, platform: str) -> tuple[list[str], list[Path]]:
+    """Concatenate the ``--appendconfig`` files RetroArch will load.
+
+    RetroArch applies ``.cfg`` lines in order and the **last** write for a key
+    wins, so a later file (a plugin or user ``extra_args`` override) must
+    replace an earlier one instead of being discarded (PP-206).
+    """
     merged: list[str] = []
     unreadable: list[Path] = []
-    seen_keys: set[str] = set()
+    key_line: dict[str, int] = {}
 
     def push_line(line: str) -> None:
         trimmed = line.strip()
         if not trimmed or trimmed.startswith("#") or "=" not in trimmed:
             return
         key = trimmed.split("=", 1)[0].strip().lower()
-        if key not in _RA_SESSION_OWNED_KEYS and key not in seen_keys:
-            seen_keys.add(key)
-            merged.append(trimmed)
+        if key in _RA_SESSION_OWNED_KEYS:
+            return
+        if key in key_line:
+            merged[key_line[key]] = trimmed
+            return
+        key_line[key] = len(merged)
+        merged.append(trimmed)
 
     for cfg_path in _extract_appendconfig_paths(argv):
         try:
@@ -905,6 +975,33 @@ def _require_resume_eligible(game: dict, adapter: dict, settings: dict) -> None:
         )
 
 
+def _normalized_rel(value) -> str:
+    return str(value or "").strip().replace("\\", "/")
+
+
+def _generation_meta(meta: dict, rel: str) -> dict | None:
+    """Metadata entry describing ``rel``.
+
+    Returns ``meta`` itself when ``rel`` is the current checkpoint, the matching
+    ``generations`` entry when it is a retained older generation, and ``None``
+    when the file is not described by this manifest (its hash is unknown).
+    """
+    if not isinstance(meta, dict):
+        return None
+    current = _normalized_rel(meta.get("file"))
+    target = _normalized_rel(rel)
+    if not target:
+        return None
+    if target == current:
+        return meta
+    for entry in meta.get("generations") or []:
+        if not isinstance(entry, dict):
+            continue
+        if _normalized_rel(entry.get("file")) == target:
+            return entry
+    return None
+
+
 def validate_resume_action(
     game: dict,
     adapter: dict,
@@ -957,10 +1054,15 @@ def validate_resume_action(
     except ValueError as err:
         raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", f"The captured state file failed validation ({err}).") from err
 
-    expected_size = meta.get("size")
+    # The top-level size/sha256 describe `meta["file"]` only.  A caller asking
+    # for an older generation (`ResumeRequest::File` / a stale file name) must
+    # be checked against that generation's own hash, or every such request
+    # failed with a bogus 409 RESUME_STATE_CORRUPT (PP-203).
+    expected = _generation_meta(meta, rel)
+    expected_size = (expected or {}).get("size")
     if isinstance(expected_size, int) and expected_size > 0 and actual_size != expected_size:
         raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", "The captured state file size no longer matches metadata.")
-    expected_sha = str(meta.get("sha256") or "").strip()
+    expected_sha = str((expected or {}).get("sha256") or "").strip()
     if expected_sha and actual_sha.lower() != expected_sha.lower():
         raise ResumeError(409, "RESUME_STATE_CORRUPT", "corrupt-state", "The captured state file failed integrity verification (checksum mismatch).")
 
@@ -1077,6 +1179,9 @@ def arm_resume_launch(
     raw_slot = validate_resume_slot(game.get("resume_slot"))
 
     if adapter is None and not precedence:
+        # Same precedence as `resume_status`; otherwise a platform override or
+        # `launch_profile` is silently ignored here (PP-207).
+        game, profiles = _effective_launch_inputs(game, profiles, settings)
         adapter, precedence = adapter_for_launch(game, profiles, which=which)
     state_cfg = adapter_state(adapter)
     if adapter is None or state_cfg["kind"] == "none":
@@ -1499,7 +1604,10 @@ def collect_resume_capture(
     except (TypeError, ValueError):
         retention = 1
 
-    captured_at = datetime.now().isoformat(timespec="seconds")
+    # Explicit UTC: a naive local stamp was re-read as local time by JavaScript
+    # (`Date.parse("YYYY-MM-DDTHH:MM:SS")` is local), shifting shelf dates and
+    # the "bookmark is older" comparison by the whole UTC offset (PP-204).
+    captured_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     generations = [{
         "capture_id": capture_id,
         "file": committed_rel,
@@ -1614,6 +1722,10 @@ def collect_resume_state(
             limits=limits,
         )["meta"]
 
+    # Match `resume_status`/`launch.py`: the fallback path (server restart plus
+    # `reattach_session`) must resolve the same adapter the launch used, or it
+    # records a fingerprint that immediately marks the new state stale (PP-207).
+    game, profiles = _effective_launch_inputs(game, profiles, settings)
     adapter, precedence = adapter_for_launch(game, profiles, which=which)
     if adapter is None or detect_unsafe_state_template(adapter) is not None or is_hardcore_restricted(game, adapter, settings):
         return None

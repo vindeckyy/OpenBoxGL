@@ -22,6 +22,10 @@ from catalog import total_playtime_seconds
 from notifications import add_notification
 from pkg.parity.parity_insights import compute_streak
 from pkg.parity.parity_radio import _is_completed
+from pkg.platform_compat import int_nonneg
+
+# RA cache JSON is user-editable; a malformed field must never 500 a route.
+_int_nonneg = int_nonneg
 
 CAPSULE_TITLE_MAX = 120
 CAPSULE_BODY_MAX = 4000
@@ -341,6 +345,11 @@ def _load_ra_cache_entries(data_dir: Path | str | None) -> list[dict[str, Any]]:
     for path in sorted(ra_dir.glob("*.json")):
         if not path.is_file():
             continue
+        # `systems.json` / `system-*.json` are RetroAchievements console
+        # metadata, not per-game achievement caches; parsing them as games
+        # invented milestones with raw file stems as titles.
+        if path.name == "systems.json" or path.name.startswith("system-"):
+            continue
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -584,7 +593,7 @@ def compute_milestones(
         if not gid:
             continue
         ra = ra_by_gid.get(gid) or {}
-        cleared = _is_completed(game) or bool(ra.get("mastered")) or int(ra.get("beaten") or 0) > 0
+        cleared = _is_completed(game) or bool(ra.get("mastered")) or _int_nonneg(ra.get("beaten")) > 0
         if not cleared:
             continue
         explicit = _parse_date_prefix(game.get("completed_at"))
@@ -646,6 +655,11 @@ def compute_milestones(
     for entry in ra_entries:
         gid = entry["game_id"]
         data = entry["data"]
+        # Hidden, trashed and deleted games are filtered out of `games` /
+        # `game_by_id` above; their RA cache files must not keep inflating
+        # points or emitting "Mastered <raw game id>" cards.
+        if gid not in game_by_id:
+            continue
         try:
             file_date = datetime.fromtimestamp(entry["path"].stat().st_mtime, tz=timezone.utc).date()
             if latest_ra_mtime is None or file_date > latest_ra_mtime:
@@ -656,15 +670,15 @@ def compute_milestones(
         for ach in data.get("achievements") or []:
             if not isinstance(ach, dict) or not ach.get("earned"):
                 continue
-            pts = max(0, int(ach.get("points") or 0))
+            pts = _int_nonneg(ach.get("points"))
             total_ra_pts += pts
             ed = _parse_date_prefix(ach.get("date_earned_hardcore") or ach.get("date_earned"))
             if ed is not None:
                 earned_dates.append(ed)
                 ra_events.append((ed, pts))
 
-        total_ach = int(data.get("total") or 0)
-        earned_ach = int(data.get("earned") or 0)
+        total_ach = _int_nonneg(data.get("total"))
+        earned_ach = _int_nonneg(data.get("earned"))
         if total_ach > 0 and (bool(data.get("mastered")) or earned_ach >= total_ach):
             game = game_by_id.get(gid)
             gname = str(game.get("name") or gid) if game else gid

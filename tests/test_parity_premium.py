@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Tests for LaunchBox Premium parity helpers."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
+from pkg.parity import parity_premium as premium
 from pkg.parity.parity_premium import (
     custom_field_defs,
     enhanced_ra_profile,
@@ -16,6 +19,7 @@ from pkg.parity.parity_premium import (
     import_xbox360_folder,
     pick_best_rom,
     rank_rom_group,
+    region_score,
     resolve_vita_title,
     rom_quality_score,
 )
@@ -91,6 +95,105 @@ class PremiumFeatureTests(unittest.TestCase):
     def test_enhanced_ra_profile(self):
         progress = enhanced_ra_profile({"earned": 3, "total": 10, "earned_hardcore": 1}, {"username": "test", "api_key": "key"})
         self.assertIn("commitment_label", progress)
+
+
+class RegionScoreTests(unittest.TestCase):
+    """PP-184: region tokens are parenthesised tags, not arbitrary substrings."""
+
+    def test_title_words_are_not_regions(self):
+        # "world" in the title used to score as a World release (best rank), and
+        # "us" inside "Darius" as a USA release.
+        self.assertEqual(region_score("Super Mario World.sfc"), 5)
+        self.assertEqual(region_score("Darius.rom"), 5)
+        self.assertEqual(region_score("Super Mario World (Japan).sfc"), 3)
+        self.assertEqual(region_score("Darius (Japan).rom"), 3)
+        self.assertEqual(region_score("Super Mario World (USA).sfc"), 1)
+        self.assertEqual(region_score("Darius (USA).rom"), 1)
+        self.assertEqual(region_score("Game (World).zip"), 0)
+
+    def test_usa_release_now_wins_the_tie_break(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            japan = root / "Super Mario World (Japan).sfc"
+            usa = root / "Super Mario World (USA).sfc"
+            japan.write_bytes(b"j" * 64)
+            usa.write_bytes(b"u" * 64)
+            self.assertEqual(pick_best_rom([str(japan), str(usa)]), str(usa))
+
+
+class TrailerParsingTests(unittest.TestCase):
+    """PP-184: null Steam payloads and WebM-only trailers."""
+
+    def _call(self, payload, media_root):
+        class Response:
+            def __init__(self):
+                self.body = json.dumps(payload).encode()
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def read(self, size=-1):
+                body, self.body = self.body, b""
+                return body
+
+        downloaded = {}
+
+        def fake_download(url, destination, opener=None):
+            downloaded["url"] = url
+            downloaded["destination"] = Path(destination)
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            Path(destination).write_bytes(b"video")
+            return str(destination)
+
+        with mock.patch.object(premium, "provider_urlopen", lambda request, timeout=0: Response()), \
+             mock.patch.object(premium, "download_bytes", side_effect=fake_download):
+            result = premium.download_steam_trailer({"steam_app_id": "1234"}, media_root)
+        return result, downloaded
+
+    def test_null_data_is_reported_not_crashed(self):
+        class Response:
+            def __init__(self):
+                self.body = b'{"1234": {"success": true, "data": null}}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def read(self, size=-1):
+                body, self.body = self.body, b""
+                return body
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.object(premium, "provider_urlopen", lambda request, timeout=0: Response()):
+                with self.assertRaises(ValueError):
+                    premium.download_steam_trailer({"steam_app_id": "1234"}, Path(temporary))
+
+    def test_webm_fallback_is_saved_as_webm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, downloaded = self._call(
+                {"1234": {"success": True, "data": {"movies": [
+                    {"mp4": None, "webm": {"max": "https://cdn.example/trailer.webm"}},
+                ]}}},
+                Path(temporary),
+            )
+            self.assertEqual(downloaded["url"], "https://cdn.example/trailer.webm")
+            self.assertEqual(Path(result).name, "trailer.webm")
+
+    def test_mp4_is_preferred_when_present(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, downloaded = self._call(
+                {"1234": {"success": True, "data": {"movies": [
+                    {"mp4": {"max": "https://cdn.example/trailer.mp4"},
+                     "webm": {"max": "https://cdn.example/trailer.webm"}},
+                ]}}},
+                Path(temporary),
+            )
+            self.assertEqual(downloaded["url"], "https://cdn.example/trailer.mp4")
+            self.assertEqual(Path(result).name, "trailer.mp4")
+
+    def test_non_ascii_app_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ValueError):
+                premium.download_steam_trailer({"steam_app_id": "\u00b2"}, Path(temporary))
 
 
 if __name__ == "__main__":

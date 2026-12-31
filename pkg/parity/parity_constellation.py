@@ -9,6 +9,8 @@ from itertools import combinations
 PLATFORM_FAMILIES = {
     "PC": "Computer",
     "MS-DOS": "Computer",
+    # Canonical `emulator_defs/dosbox-staging-dos.yaml` platform string.
+    "Microsoft MS-DOS": "Computer",
     "Windows": "Computer",
     "Linux": "Computer",
     "macOS": "Computer",
@@ -19,7 +21,12 @@ PLATFORM_FAMILIES = {
     "GameCube": "Nintendo",
     "Wii": "Nintendo",
     "Wii U": "Nintendo",
+    # Canonical `emulator_defs/` platform strings (Wii digital, Virtual Boy).
+    "WiiWare": "Nintendo",
+    "Virtual Boy": "Nintendo",
     "Switch": "Nintendo",
+    # Canonical `emulator_defs/eden-switch.yaml` platform string.
+    "Nintendo Switch": "Nintendo",
     "Game Boy": "Nintendo",
     "Game Boy Color": "Nintendo",
     "Game Boy Advance": "Nintendo",
@@ -47,6 +54,8 @@ PLATFORM_FAMILIES = {
     "MAME": "Arcade",
     "Neo Geo": "Arcade",
     "Neo Geo AES": "Arcade",
+    # Canonical `emulator_defs/retroarch-ngp.yaml` platform string.
+    "Neo Geo Pocket": "Arcade",
     "Atari 2600": "Atari",
     "Atari 5200": "Atari",
     "Atari 7800": "Atari",
@@ -54,6 +63,8 @@ PLATFORM_FAMILIES = {
     "Atari Lynx": "Atari",
     "Atari ST": "Atari",
     "Amiga": "Commodore",
+    # Canonical `emulator_defs/retroarch-amiga.yaml` platform string.
+    "Commodore Amiga": "Commodore",
     "Commodore 64": "Commodore",
     "Amstrad CPC": "Z80",
     "ZX Spectrum": "Z80",
@@ -79,8 +90,18 @@ def _normalize(value):
     return str(value).strip().lower()
 
 
+# Keyed by the normalized platform string so stored spellings that differ only
+# in case ("snes", "SNES ") still land in the same family.
+_PLATFORM_FAMILY_BY_KEY = {_normalize(name): family for name, family in PLATFORM_FAMILIES.items()}
+
+
 def _family(platform):
-    return PLATFORM_FAMILIES.get(platform, "Other")
+    return _PLATFORM_FAMILY_BY_KEY.get(_normalize(platform), "Other")
+
+
+def _genres(value):
+    """Normalized genre tokens from a comma-separated ``genre`` field."""
+    return {token for token in (_normalize(part) for part in _normalize(value).split(",")) if token}
 
 
 def _to_date(value):
@@ -92,19 +113,46 @@ def _to_date(value):
         return None
 
 
+def _int(value):
+    """Non-negative int from potentially hand-edited state; never raises."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _playtime(game):
+    """Observed + manual playtime (F4c): manual sessions are playtime."""
+    return _int(game.get("playtime_seconds")) + _int(game.get("manual_playtime_seconds"))
+
+
 def _rank_key(game):
     return (
-        -int(game.get("playtime_seconds") or 0),
-        -int(game.get("play_count") or 0),
+        -_playtime(game),
+        -_int(game.get("play_count")),
         -bool(game.get("favorite")),
         str(game.get("name") or ""),
     )
 
 
+def _near(day, other_days):
+    """True when *day* is within the co-play window of any day in *other_days*.
+
+    A plain ``date`` subtraction replaces ``date.fromordinal(toordinal+delta)``,
+    which raised ``ValueError: ordinal must be >= 1`` (and wrapped past
+    ``date.max``) on history dates in the first/last week of the calendar.
+    """
+    return any(abs((day - other).days) <= CO_PLAY_WINDOW_DAYS for other in other_days)
+
+
 def _co_play_days(history, game_ids):
-    """Return set of (i,j) tuples and shared-day counts for games played within a window."""
+    """Return {(a, b): shared-day count} for games played within a window."""
     days_for = {}
     for entry in history:
+        if not isinstance(entry, dict):
+            continue
         game_id = entry.get("game_id")
         if game_id is None:
             continue
@@ -121,12 +169,13 @@ def _co_play_days(history, game_ids):
         b_days = days_for.get(b, set())
         if not a_days or not b_days:
             continue
-        shared = 0
-        for d in a_days:
-            for delta in range(-CO_PLAY_WINDOW_DAYS, CO_PLAY_WINDOW_DAYS + 1):
-                if d.fromordinal(d.toordinal() + delta) in b_days:
-                    shared += 1
-                    break
+        # Count from both sides and keep the larger: counting only `a_days`
+        # made the weight asymmetric, so (A, B) scored 1 shared day while
+        # (B, A) scored 5 for the same pair of games.
+        shared = max(
+            sum(1 for day in a_days if _near(day, b_days)),
+            sum(1 for day in b_days if _near(day, a_days)),
+        )
         if shared:
             pairs[frozenset((a, b))] = min(shared, 5)
     return pairs
@@ -167,7 +216,7 @@ def build_graph(games, history, kinds=None, limit=400):
             "name": str(game.get("name") or ""),
             "platform": game.get("platform", ""),
             "year": game.get("year", ""),
-            "playtime_seconds": int(game.get("playtime_seconds") or 0),
+            "playtime_seconds": _playtime(game),
             "degree": 0,
             "cover": game.get("cover", ""),
             "has_cover": bool(game.get("has_cover")),
@@ -175,6 +224,9 @@ def build_graph(games, history, kinds=None, limit=400):
 
     # Pre-compute co-played pairs if requested.
     co_play = _co_play_days(history or [], [n["game_id"] for n in nodes]) if "co_played" in kinds else {}
+    # `genre` holds a comma-separated list, so a shared genre is a non-empty
+    # token intersection — not an identical full string in the same order.
+    genre_sets = [_genres(candidates[i].get("genre")) for i in range(len(nodes))] if "genre" in kinds else []
 
     edges = []
     for a_idx, b_idx in combinations(range(len(nodes)), 2):
@@ -194,6 +246,12 @@ def build_graph(games, history, kinds=None, limit=400):
                     if weight > best_weight:
                         best_kind = "platform_family"
                         best_weight = weight
+            elif kind == "genre":
+                if genre_sets[a_idx] & genre_sets[b_idx]:
+                    weight = KIND_WEIGHT["genre"]
+                    if weight > best_weight:
+                        best_kind = "genre"
+                        best_weight = weight
             else:
                 shared = _shared_value(a, b, kind)
                 if shared:
@@ -203,7 +261,10 @@ def build_graph(games, history, kinds=None, limit=400):
                         best_weight = weight
 
         # Co-play can tiebreak or win if enabled and stronger.
-        cp = co_play.get(frozenset((a.get("game_id"), b.get("game_id"))))
+        # Look the pair up by *node* ids: nodes fall back to `str(id)` when a
+        # game has no `game_id`, so the raw `game.get("game_id")` lookup was
+        # None for those games and their co-played edges silently vanished.
+        cp = co_play.get(frozenset((nodes[a_idx]["game_id"], nodes[b_idx]["game_id"])))
         if "co_played" in kinds and cp:
             weight = min(cp / 5.0, 1.0) * KIND_WEIGHT["co_played"]
             if weight > best_weight:

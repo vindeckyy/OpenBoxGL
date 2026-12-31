@@ -613,6 +613,12 @@ fn load_ra_cache_entries(data_dir: Option<&Path>) -> Vec<RaEntry> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        // `systems.json` / `system-*.json` are console metadata, not per-game
+        // achievement caches; parsing them as games invented milestones with
+        // raw file stems as titles.
+        if stem == "systems" || stem.starts_with("system-") {
+            continue;
+        }
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
             && val.is_object()
@@ -1340,6 +1346,12 @@ pub fn compute_milestones(
             })
             .collect();
         for entry in &ra_entries {
+            // Hidden, trashed and deleted games are filtered out of
+            // `game_by_id`; their cache files must not keep inflating points
+            // or emitting "Mastered <raw game id>" cards.
+            if !game_by_id.contains_key(entry.game_id.as_str()) {
+                continue;
+            }
             let file_date = std::fs::metadata(&entry.path)
                 .ok()
                 .and_then(|m| m.modified().ok())

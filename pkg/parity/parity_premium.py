@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from backend_io import download_file, read_limited
+from backend_io import download_file, provider_urlopen, read_limited
 
 try:
     import py7zr
@@ -206,12 +206,24 @@ def category_for_platform(platform, settings):
     return platform_categories(settings).get(platform or "Unspecified", "Other")
 
 
+# A region marker is a parenthesised/bracketed No-Intro style tag: `(USA)`,
+# `(Japan, Europe)`, `[U]`. Matching anywhere in the filename made "world" match
+# "Super Mario World" and "us" match "Darius", so the Japan release scored better
+# than the USA one and won the alphabetical tie-break (PP-184).
+_REGION_TAG_RE = re.compile(r"[\(\[][^\)\]]*[\)\]]")
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
 def region_score(name: str):
-    lowered = name.casefold()
+    tags = _REGION_TAG_RE.findall(str(name or "").casefold())
+    if not tags:
+        return 5
+    words = set(_WORD_SPLIT_RE.split(" ".join(tags)))
+    best = 5
     for token, score in REGION_RANK.items():
-        if token in lowered:
-            return score
-    return 5
+        if token in words and score < best:
+            best = score
+    return best
 
 
 def rom_quality_score(path: Path):
@@ -260,26 +272,43 @@ def download_bytes(url, destination, opener=urlopen):
 
 def download_steam_trailer(game, media_root, opener=urlopen):
     app_id = str(game.get("steam_app_id", ""))
-    if not app_id.isdigit():
+    # `isdigit()` accepts Unicode superscripts such as "²"; the app id is ASCII.
+    if not (app_id.isascii() and app_id.isdigit()):
         raise ValueError("Steam App ID required for trailer download.")
     request = Request(
         f"https://store.steampowered.com/api/appdetails?appids={app_id}",
         headers={"User-Agent": "OpenBox/1"},
     )
-    with opener(request, timeout=20) as response:
+    # A plain `urlopen` follows a redirect to any host, including plain HTTP and
+    # private addresses; the provider opener pins this call to Steam over HTTPS.
+    with provider_urlopen(request, timeout=20) as response:
         payload = json.loads(read_limited(response, 4 * 1024 * 1024))
-    record = payload.get(app_id, {})
-    if not record.get("success"):
+    record = payload.get(app_id) if isinstance(payload, dict) else None
+    # `"data": null` / `"movies": null` used to raise AttributeError out of the
+    # media route instead of reporting the missing trailer.
+    if not isinstance(record, dict) or not record.get("success"):
         raise ValueError("Steam did not return app details.")
-    movies = record.get("data", {}).get("movies") or []
-    if not movies:
+    data = record.get("data")
+    movies = data.get("movies") if isinstance(data, dict) else None
+    if not isinstance(movies, list) or not movies:
         raise ValueError("Steam returned no trailers for this game.")
-    movie = movies[0]
-    mp4 = next((item for item in movie.get("mp4", {}).values() if item), "") or movie.get("webm", {}).get("max", "")
-    if not mp4:
+    movie = movies[0] if isinstance(movies[0], dict) else {}
+    extension = ".mp4"
+    mp4 = movie.get("mp4")
+    url = next(
+        (item for item in mp4.values() if isinstance(item, str) and item),
+        "",
+    ) if isinstance(mp4, dict) else ""
+    if not url:
+        # A WebM-only trailer is still a WebM file: saving it as `trailer.mp4`
+        # lied about the container and broke players that sniff the extension.
+        webm = movie.get("webm")
+        url = str(webm.get("max") or "") if isinstance(webm, dict) else ""
+        extension = ".webm"
+    if not url:
         raise ValueError("Steam trailer URL was missing.")
-    destination = Path(media_root) / "steam" / app_id / "trailer.mp4"
-    game["video_trailer"] = download_bytes(mp4, destination, opener=opener)
+    destination = Path(media_root) / "steam" / app_id / f"trailer{extension}"
+    game["video_trailer"] = download_bytes(url, destination, opener=opener)
     return game["video_trailer"]
 
 

@@ -260,5 +260,52 @@ class TableTests(unittest.TestCase):
         self.assertEqual(runner.calls, [])
 
 
+class HardeningTests(unittest.TestCase):
+    """PP-226 / PP-227 / PP-228."""
+
+    def test_discover_skips_symlinks_that_escape_the_hi_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            hi = home / ".mame" / "hi"
+            hi.mkdir(parents=True)
+            (hi / "pacman.hi").write_bytes(b"1234")
+            outside = home / "secret.bin"
+            outside.write_bytes(b"leaked-bytes")
+            os.symlink(outside, hi / "escape.hi")
+            result = hs.discover(home=home)
+            self.assertEqual([item["name"] for item in result["files"]], ["pacman.hi"])
+
+    def test_pipe_name_column_is_one_cell_unless_it_is_last(self):
+        self.assertEqual(
+            hs._parse_pipe_table("RANK|NAME|SCORE\n1|ACE|50000"),
+            [{"rank": 1, "score": 50000, "name": "ACE"}],
+        )
+        self.assertEqual(
+            hs._parse_pipe_table("RANK|SCORE|NAME|STAGE\n1|50000|ACE|4-2"),
+            [{"rank": 1, "score": 50000, "name": "ACE"}],
+        )
+        # An unescaped `|` inside the final name column still joins.
+        self.assertEqual(
+            hs._parse_pipe_table("RANK|SCORE|NAME\n2|9,500|B|C"),
+            [{"rank": 2, "score": 9500, "name": "B|C"}],
+        )
+
+    def test_json_rows_reject_bools_and_read_uppercase_aliases(self):
+        rows = hs._parse_json_table(json.dumps([
+            {"rank": 1, "score": 5000, "name": None},
+            {"rank": True, "score": 10, "name": "bool rank"},
+            {"rank": 2, "score": False, "name": "bool score"},
+            {"RANK": 3, "SCORE": "1,200", "NAME": "ACE"},
+            {"place": 4, "points": 900, "player": "BOB"},
+            {"position": 5, "points": 100, "initials": "CY"},
+        ]))
+        self.assertEqual(rows, [
+            {"rank": 1, "score": 5000, "name": ""},
+            {"rank": 3, "score": 1200, "name": "ACE"},
+            {"rank": 4, "score": 900, "name": "BOB"},
+            {"rank": 5, "score": 100, "name": "CY"},
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

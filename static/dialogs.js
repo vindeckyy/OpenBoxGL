@@ -1,5 +1,5 @@
 import { $, escapeHtml, motionMs } from './util.js';
-import { AppState, api, ensureProfiles, filteredGames, nativePickFile, showToast, raiseToasts } from './state.js';
+import { AppState, api, ensureProfiles, filteredGames, nativePickFile, showToast, raiseToasts, raiseErrorBanner } from './state.js';
 import { t } from './i18n.js';
 import { closeBigBoxMenu, closeBigBoxPause } from './bigbox.js';
 import { renderGrid, renderDetails } from './library.js';
@@ -31,8 +31,10 @@ HTMLDialogElement.prototype.showModal = function () {
   // B5: a native <dialog> is itself top layer, ordered by when it was shown, so
   // a toast already on screen ends up underneath it and ::backdrop covers the
   // Undo button for the rest of its life. Re-showing moves the toast container
-  // to the top.
+  // to the top. FE-105: the error banner is a manual popover for the same
+  // reason, and has to be re-raised here or the dialog's backdrop hides it.
   raiseToasts();
+  raiseErrorBanner();
   return result;
 };
 HTMLDialogElement.prototype.close = function (returnValue) {
@@ -84,8 +86,7 @@ function openDialog(dialog, trigger = lastDialogTrigger || document.activeElemen
   const first = primaryControl(dialog);
   if (first) first.focus();
 }
-function closeDialog(dialog) {
-  // Every dialog close restores focus to the element that opened it, so no
+function closeDialog(dialog) {  // Every dialog close restores focus to the element that opened it, so no
   // caller needs its own focus dance (and competing Escape handlers can't
   // blur the restored target afterwards — this runs inside the consuming
   // handler, before later listeners fire).
@@ -103,6 +104,25 @@ function closeDialog(dialog) {
     dialog.removeAttribute('open');
     restore();
   }
+}
+
+// FE-117: dialogs built on the fly (deals, itinerary, trail, the save-vault
+// restore sheet, a capsule) have no owner that removes them, and every close
+// path -- the header ×, Escape, a ::backdrop press -- went through
+// closeDialog() only. The element stayed in the DOM with its children and
+// their ids, so opening the same sheet twice produced duplicate ids and the
+// second open's `querySelector('#…')` bound to the first, already-closed copy.
+// Removing it synchronously inside the close handler was the other half: the
+// modal vanished before its exit animation (and before the focus restore that
+// closeDialog() attaches to 'close') could run. One deferred removal fixes both.
+function disposeDialog(dialog) {
+  if (!dialog) return;
+  if (dialog.dataset.disposeWired !== '1') {
+    dialog.dataset.disposeWired = '1';
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  }
+  if (dialog.open) closeDialog(dialog);
+  else dialog.remove();
 }
 
 // B1: the two ways a browser closes a modal <dialog> without calling close().
@@ -265,7 +285,7 @@ function confirmAction({
   recovery = '',
   confirmLabel = 'Confirm',
   destructive = false,
-  focusTarget = 'confirm',
+  focusTarget = '',
 } = {}) {
   ensureA11yDialogHosts();
   const dialog = $('a11yConfirmDialog');
@@ -284,7 +304,12 @@ function confirmAction({
   setLine('a11yConfirmRecovery', 'Recovery', recovery);
   const okBtn = $('a11yConfirmOk');
   okBtn.textContent = confirmLabel;
-  okBtn.className = 'primary';
+  // FE-101: `destructive` was accepted and then ignored, so a "Delete 12
+  // saves" prompt rendered as the same orange .primary call to action as
+  // "Close" and took the default focus. A destructive prompt gets the danger
+  // treatment and lands on Cancel instead, so the safe choice is the one the
+  // focused Enter presses.
+  okBtn.className = destructive ? 'danger-button' : 'primary';
   return new Promise(resolve => {
     const finish = value => { dialog.removeEventListener('close', onClose); settleDialog(dialog, resolve, value); };
     const onClose = () => { if (!dialog.open) finish(false); };
@@ -293,7 +318,9 @@ function confirmAction({
     $('a11yConfirmClose').onclick = () => finish(false);
     dialog.addEventListener('close', onClose);
     openDialog(dialog);
-    (focusTarget === 'cancel' ? $('a11yConfirmCancel') : okBtn).focus();
+    // An explicit focusTarget still wins; only the default follows `destructive`.
+    const focus = focusTarget || (destructive ? 'cancel' : 'confirm');
+    (focus === 'cancel' ? $('a11yConfirmCancel') : okBtn).focus();
   });
 }
 
@@ -364,8 +391,13 @@ function openContextMenu(event, id) {
   const menu = $('contextMenu');
   $('contextPlaylist').innerHTML = '<option value="">Add to playlist...</option>' + AppState.playlists.filter(item => item.type === 'manual').map(item => `<option value="${escapeHtml(item.name)}">${escapeHtml(item.name)}</option>`).join('');
   menu.hidden = false;
-  menu.style.left = `${Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8)}px`;
-  menu.style.top = `${Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8)}px`;
+  // FE-103: only the far edge was clamped, so a right-click near the top of a
+  // short viewport placed the menu at a negative y and its first rows were
+  // clipped off-screen. Both edges now keep an 8px gutter.
+  const clampLeft = Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8));
+  const clampTop = Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8));
+  menu.style.left = `${clampLeft}px`;
+  menu.style.top = `${clampTop}px`;
   const items = contextMenuItems();
   items.forEach((item, index) => item.tabIndex = index === 0 ? 0 : -1);
   items[0]?.focus();
@@ -395,12 +427,18 @@ function bindContextMenuA11y() {
     closeContextMenu(true);
   });
   menu.addEventListener('keydown', event => {
+    // FE-103: the playlist <select> lives inside the menu, and this handler
+    // turned ArrowUp/ArrowDown into roving focus -- so the native select could
+    // never change its value from the keyboard. Let form controls keep their
+    // own arrow handling; Escape still closes the menu from anywhere in it.
+    const control = event.target instanceof Element
+      && event.target.closest('select, input, textarea, [contenteditable="true"]');
     const items = contextMenuItems();
     const idx = items.indexOf(document.activeElement);
-    if (event.key === 'ArrowDown') { event.preventDefault(); items[(idx + 1) % items.length]?.focus(); }
-    else if (event.key === 'ArrowUp') { event.preventDefault(); items[(idx - 1 + items.length) % items.length]?.focus(); }
-    else if (event.key === 'Home') { event.preventDefault(); items[0]?.focus(); }
-    else if (event.key === 'End') { event.preventDefault(); items[items.length - 1]?.focus(); }
+    if (event.key === 'ArrowDown' && !control) { event.preventDefault(); items[(idx + 1) % items.length]?.focus(); }
+    else if (event.key === 'ArrowUp' && !control) { event.preventDefault(); items[(idx - 1 + items.length) % items.length]?.focus(); }
+    else if (event.key === 'Home' && !control) { event.preventDefault(); items[0]?.focus(); }
+    else if (event.key === 'End' && !control) { event.preventDefault(); items[items.length - 1]?.focus(); }
     else if (event.key === 'Escape') { event.preventDefault(); closeContextMenu(true); }
     else if (event.key === 'Tab') closeContextMenu();
   });
@@ -654,7 +692,21 @@ async function openGameDialog(game = null, options = {}) {
   const platformName = $('gameForm').elements.platform.value.trim();
   if (profileSelect) {
     const currentProfile = game?.launch_profile || '';
-    profileSelect.innerHTML = '<option value="">Default platform profile</option>' + Object.keys(AppState.availableProfiles).filter(name => !platformName || name === platformName).map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+    // FE-102: this used to keep only the row's own platform profile. A game can
+    // carry a `launch_profile` that names another platform's profile -- that is
+    // what the field is for -- and dropping the option left the select on its
+    // "" placeholder, so saving silently erased the override. Every profile
+    // stays listed; the row's own platform sorts first and the rest are marked.
+    const profileNames = Object.keys(AppState.availableProfiles || {});
+    const ordered = profileNames.filter(name => name === platformName)
+      .concat(profileNames.filter(name => name !== platformName));
+    if (currentProfile && !ordered.includes(currentProfile)) ordered.push(currentProfile);
+    const optionFor = name => {
+      const label = name === platformName || !platformName ? name
+        : profileNames.includes(name) ? `${name} (other platform)` : `${name} (not configured)`;
+      return `<option value="${escapeHtml(name)}">${escapeHtml(label)}</option>`;
+    };
+    profileSelect.innerHTML = '<option value="">Default platform profile</option>' + ordered.map(optionFor).join('');
     profileSelect.value = currentProfile;
   }
   const gamescopeSelect = $('gameForm').elements.gamescope_preset;
@@ -824,6 +876,7 @@ document.addEventListener('localechange', () => {
 export {
   openDialog,
   closeDialog,
+  disposeDialog,
   openGameDialog,
   convertShelfEntry,
   openContextMenu,

@@ -237,8 +237,15 @@ class DiscoveryHandlers:
                 },
             )
             return
-        outcome = parity_dna.parse_dna_query(query, games, index, locale, limit=limit)
+        # `filters` narrow the *ranked* set, so the DNA pipeline must not
+        # truncate to `limit` first: the top `limit` global matches can all
+        # fail the filter while qualifying games sit just below the cut, which
+        # returned an empty result list. Rank everything, filter, then slice.
+        ranked_limit = max(1, len(games)) if filters else limit
+        outcome = parity_dna.parse_dna_query(query, games, index, locale, limit=ranked_limit)
         outcome["results"] = _apply_filters(outcome["results"], games, filters)
+        if filters and len(outcome["results"]) > limit:
+            outcome["results"] = outcome["results"][:limit]
         outcome["degraded"] = degraded
         self.send_json(200, outcome)
         return

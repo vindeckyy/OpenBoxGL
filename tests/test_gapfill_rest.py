@@ -399,13 +399,13 @@ class PluginMergeTests(unittest.TestCase):
             root = Path(tmp)
             make_plugin_package(root, "hookplug")
 
-            def fake_run(command, **kwargs):
-                kwargs["stdout"].write(payload_bytes)
-                return SimpleNamespace(returncode=0)
-
             with mock.patch.object(
                 plugins, "_plugin_command", return_value=["true"]
-            ), mock.patch.object(plugins.subprocess, "run", side_effect=fake_run):
+            ), mock.patch.object(
+                plugins,
+                "_run_plugin_process",
+                return_value=(payload_bytes[: plugins.MAX_PLUGIN_OUTPUT_V2 + 1], "", 0, len(payload_bytes) > plugins.MAX_PLUGIN_OUTPUT_V2),
+            ):
                 return plugins._run_manifest_hook(root, manifest, "library", payload)
 
     def test_run_manifest_hook_output_too_large(self):

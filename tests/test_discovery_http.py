@@ -161,6 +161,17 @@ class DiscoveryHttpTests(unittest.TestCase):
         for row in payload["results"]:
             self.assertNotEqual(row["game_id"], self.ids["Stardew Valley"])
 
+    def test_search_filters_apply_before_the_limit_slice(self):
+        # PP-213: the filter used to run *after* `parse_dna_query` truncated to
+        # `limit`, so a qualifying game ranked just below the cut returned an
+        # empty list. "pc" is in every game's platform vector.
+        status, payload = self.request(
+            "/api/v2/library/dna/search",
+            {"query": "pc", "limit": 1, "filters": {"genre": ["Shooter"]}},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([row["game_id"] for row in payload["results"]], [self.ids["DOOM"]])
+
     def test_search_degraded_title_fallback(self):
         import handlers.discovery as discovery
 

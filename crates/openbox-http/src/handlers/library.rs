@@ -1461,6 +1461,28 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         return Some(api_error_response(&err, ctx.request_id, ctx.instance));
                     }
                 };
+            // The wizard edits N games at once, so it has to honour the same
+            // `settings.progress_values` whitelist `/api/v2/games/bulk` enforces:
+            // otherwise a bulk step could write a progress value the library says
+            // is retired (PP-184).
+            if changes_map.contains_key("progress") {
+                let state_snap = match ctx.app.load_state_view() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                };
+                let prog = canon_progress(changes_map.get("progress"));
+                if !prog.is_empty() && !allowed_progress(&state_snap).contains(&prog) {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(
+                            "Progress value is not allowed by the current progress whitelist.",
+                        ),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            }
             let fields: Vec<String> = changes_map.keys().cloned().collect();
             let changes_val = Value::Object(changes_map);
             let migrate_media = payload.get("migrate_media") == Some(&Value::Bool(true));
@@ -3516,6 +3538,42 @@ mod tests {
 
     /// RH-21: a new shelf entry gets (and returns) its canonical id, and an update that
     /// omits the price clears it, exactly like `POST /api/v2/game`.
+    /// PP-184: the bulk wizard writes N games at once, so it must honour the same
+    /// `settings.progress_values` whitelist `/api/v2/games/bulk` enforces instead of
+    /// writing a progress value the library has retired.
+    #[tokio::test]
+    async fn bulk_wizard_rejects_a_progress_value_outside_the_whitelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = shelf_app(
+            &dir,
+            json!([{"game_id": "game-1", "name": "Chrono Trigger", "progress": ""}]),
+        );
+        let mut state = app.store.load().unwrap();
+        state["settings"]["progress_values"] = json!(["", "Unplayed", "Playing"]);
+        app.store.save(&state).unwrap();
+
+        let ids = json!(["game-1"]);
+        let (status, body) = post_any(
+            app.clone(),
+            "/api/v2/games/bulk-wizard",
+            json!({"ids": ids, "changes": {"progress": "Abandoned"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let saved = app.store.load().unwrap();
+        assert_eq!(saved["games"][0]["progress"], "", "{saved}");
+
+        let (status, body) = post_any(
+            app.clone(),
+            "/api/v2/games/bulk-wizard",
+            json!({"ids": ids, "changes": {"progress": "Playing"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let saved = app.store.load().unwrap();
+        assert_eq!(saved["games"][0]["progress"], "Playing", "{saved}");
+    }
+
     #[tokio::test]
     async fn manual_entry_returns_an_id_and_update_can_clear_the_price() {
         let dir = tempfile::tempdir().unwrap();

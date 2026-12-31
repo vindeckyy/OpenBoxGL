@@ -28,6 +28,9 @@ EMUMOVIES_ENDPOINT = "https://api.emumovies.com/v1/media"
 EMUMOVIES_HOST = "api.emumovies.com"
 EMUMOVIES_MAX_RETRIES = 2
 EMUMOVIES_RETRY_DELAYS = (2, 8)
+# Longest `Retry-After` a 429 may ask us to wait before falling back to the
+# built-in backoff.
+EMUMOVIES_MAX_RETRY_AFTER = 60
 EMUMOVIES_RATE_LIMIT_SECONDS = 1.0
 EMUMOVIES_TIMEOUT = 30
 
@@ -198,6 +201,21 @@ def _request_once(opener, request, timeout):
         return None, error
 
 
+def _retry_delay(response, error, attempt):
+    """Backoff before the next attempt, honoring a short ``Retry-After``."""
+    default = EMUMOVIES_RETRY_DELAYS[min(attempt, len(EMUMOVIES_RETRY_DELAYS) - 1)]
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(error, "headers", None)
+    try:
+        value = int(str(headers.get("Retry-After", "")).strip()) if headers else 0
+    except (TypeError, ValueError):
+        value = 0
+    if 0 < value <= EMUMOVIES_MAX_RETRY_AFTER:
+        return value
+    return default
+
+
 def search(game, kind, credentials, *, opener=urlopen, sleep=time.sleep, clock=time.monotonic, timeout=EMUMOVIES_TIMEOUT):
     """Resolve one media kind to a download candidate.
 
@@ -234,15 +252,18 @@ def search(game, kind, credentials, *, opener=urlopen, sleep=time.sleep, clock=t
             raise ValueError(f"EmuMovies request failed: {last_error}") from transport_error
         try:
             status = _status_of(response, error)
+            if status == 429 or status >= 500:
+                # 429 is a "come back later", not a permanent client error: every
+                # other provider retries it, and treating it as fatal failed the
+                # download outright while EmuMovies was rate limiting (PP-180).
+                last_error = f"HTTP {status}"
+                if attempt < EMUMOVIES_MAX_RETRIES:
+                    sleep(_retry_delay(response, error, attempt))
+                    continue
+                raise ValueError(f"EmuMovies request failed: {last_error}")
             if 400 <= status < 500:
                 detail = _body_excerpt(response, error)
                 raise ValueError(f"EmuMovies request failed (HTTP {status}): {detail or 'permanent error'}")
-            if status >= 500:
-                last_error = f"HTTP {status}"
-                if attempt < EMUMOVIES_MAX_RETRIES:
-                    sleep(EMUMOVIES_RETRY_DELAYS[min(attempt, len(EMUMOVIES_RETRY_DELAYS) - 1)])
-                    continue
-                raise ValueError(f"EmuMovies request failed: {last_error}")
             content_type = _content_type(response, error)
             return {
                 "kind": kind,
@@ -270,7 +291,9 @@ def extension_for(content_type="", url="", kind=""):
     candidate = EXTENSION_BY_CONTENT_TYPE.get(content_type)
     if candidate:
         return candidate
-    suffix = Path(str(url or "")).suffix.casefold()
+    # EmuMovies search URLs carry `?system=PC&search=F.E.A.R`, so taking the
+    # suffix of the whole URL yielded ".r" / ".do" instead of the media type.
+    suffix = Path(urlsplit(str(url or "")).path).suffix.casefold()
     if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix or ""):
         return suffix
     if kind in _VIDEO_TYPES:

@@ -71,5 +71,40 @@ class ReattachmentTests(unittest.TestCase):
             launch.PENDING_LAUNCHES.update(saved)
 
 
+class ResolveModeFallbackTests(unittest.TestCase):
+    """PP-194: a blank per-game field must not shadow the global tracking setting."""
+
+    def test_blank_per_game_fields_fall_back_to_the_global_setting(self):
+        settings = {"tracking_delay": 15, "tracking_frequency": 5}
+        for game in ({"tracking_delay": None, "tracking_frequency": None},
+                     {"tracking_delay": "", "tracking_frequency": ""},
+                     {"tracking_delay": "   ", "tracking_frequency": "  "},
+                     {"tracking_delay": None, "tracking_frequency": ""}):
+            config = parity_tracking.resolve_mode(game, settings)
+            self.assertEqual(config["delay"], 15, game)
+            self.assertEqual(config["frequency"], 5.0, game)
+
+    def test_explicit_per_game_values_still_win(self):
+        config = parity_tracking.resolve_mode(
+            {"tracking_delay": 30, "tracking_frequency": 4},
+            {"tracking_delay": 15, "tracking_frequency": 5},
+        )
+        self.assertEqual(config["delay"], 30)
+        self.assertEqual(config["frequency"], 4.0)
+
+    def test_explicit_zero_is_an_override_not_an_absence(self):
+        config = parity_tracking.resolve_mode(
+            {"tracking_delay": 0, "tracking_frequency": 0},
+            {"tracking_delay": 15, "tracking_frequency": 5},
+        )
+        self.assertEqual(config["delay"], 0)
+        self.assertEqual(config["frequency"], 2.0)  # 0 is clamped to the 0.5 floor
+
+    def test_unset_everywhere_uses_the_hard_defaults(self):
+        config = parity_tracking.resolve_mode({}, {})
+        self.assertEqual(config["delay"], 0)
+        self.assertEqual(config["frequency"], 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

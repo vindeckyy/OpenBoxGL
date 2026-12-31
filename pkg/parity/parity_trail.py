@@ -11,7 +11,7 @@ from typing import Any
 
 from api_errors import RaNotLinked, TrailGameUnknown
 from backend_io import atomic_write_text
-from pkg.platform_compat import parse_timestamp
+from pkg.platform_compat import int_nonneg as _int_nonneg, parse_timestamp
 import retroachievements
 from retroachievements import cached as ra_cached, game_progress, match_game
 
@@ -119,7 +119,7 @@ def _velocity_and_eta(
             key = (iso.year, iso.week)
             if key in buckets:
                 buckets[key]["count"] += 1
-                buckets[key]["points"] += max(0, int(pts or 0))
+                buckets[key]["points"] += _int_nonneg(pts)
 
     trail_12 = [
         {"week": label, "count": buckets[(yr, wk)]["count"], "points": buckets[(yr, wk)]["points"]}
@@ -182,9 +182,13 @@ def compute_game_trail(
     """Compute pure Achievement Trail analytics for one cached game."""
     now_dt = _utc_now(now)
     achievements = [a for a in (ra_cache.get("achievements") or []) if isinstance(a, dict)]
-    earned_count = int(ra_cache.get("earned") or sum(1 for a in achievements if a.get("earned")))
-    earned_hardcore = int(ra_cache.get("earned_hardcore") or sum(1 for a in achievements if a.get("hardcore")))
-    total_count = int(ra_cache.get("total") or len(achievements))
+    # Cache fields are user-editable JSON; a malformed value must degrade to
+    # the achievements-list fallback instead of raising out of the route.
+    earned_count = _int_nonneg(ra_cache.get("earned"), sum(1 for a in achievements if a.get("earned")))
+    earned_hardcore = _int_nonneg(
+        ra_cache.get("earned_hardcore"), sum(1 for a in achievements if a.get("hardcore"))
+    )
+    total_count = _int_nonneg(ra_cache.get("total"), len(achievements))
     mastered = bool(ra_cache.get("mastered")) or (total_count > 0 and earned_hardcore >= total_count)
     remaining = max(0, total_count - earned_count)
 
@@ -351,7 +355,7 @@ def compute_trail_index(
             if isinstance(ach, dict) and ach.get("earned"):
                 dt = parse_ra_timestamp(ach.get("date_earned_hardcore")) or parse_ra_timestamp(ach.get("date_earned"))
                 if dt is not None:
-                    pts = int(ach.get("points") or 0) if isinstance(ach.get("points"), (int, float)) else 0
+                    pts = _int_nonneg(ach.get("points"))
                     all_events.append((dt, max(0, pts)))
 
     lib_has_dates = (total_earned == 0) or any_has_dates
@@ -580,16 +584,16 @@ def refresh_trail_progress(
 
             def _fetch_one(rid=ra_id, creds=credentials):
                 progress = game_progress(rid, creds, fetch=fetch_fn)
-                earned = int(progress.get("earned") or 0)
-                total_ach = int(progress.get("total") or 0)
+                earned = _int_nonneg(progress.get("earned"))
+                total_ach = _int_nonneg(progress.get("total"))
                 return {
                     "game_id": rid,
                     "earned": earned,
-                    "earned_hardcore": int(progress.get("earned_hardcore") or 0),
+                    "earned_hardcore": _int_nonneg(progress.get("earned_hardcore")),
                     "total": total_ach,
                     "progress_pct": round(earned * 100.0 / total_ach, 1) if total_ach > 0 else 0.0,
                     "mastered": bool(progress.get("mastered", False)),
-                    "beaten": int(progress.get("beaten") or 0),
+                    "beaten": _int_nonneg(progress.get("beaten")),
                     "achievements": (progress.get("achievements") or [])[:500],
                 }
 

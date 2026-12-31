@@ -361,7 +361,7 @@ try {
         if (banner) {
           $('errorBannerText').textContent = text;
           lastBannerDetails = [text, opts.code ? `code: ${opts.code}` : '', opts.requestId ? `request id: ${opts.requestId}` : '', opts.detail ? String(opts.detail) : ''].filter(Boolean).join('\n');
-          banner.hidden = false;
+          revealErrorBanner();
           clearTimeout(showErrorBanner.timer);
         }
       }
@@ -566,6 +566,38 @@ try {
       if (newest != null) dismissToast(newest);
     }
     let lastBannerDetails = '';
+    // FE-105: the banner is a manual popover, so it lives in the top layer and
+    // stays above an open modal <dialog> and its ::backdrop -- a z-index could
+    // never do that. `hidden` still tracks the logical state (and keeps the
+    // element out of layout when the Popover API is unavailable), but the two
+    // have to be updated together: showPopover() throws InvalidStateError on a
+    // display:none element.
+    function revealErrorBanner() {
+      const banner = $('errorBanner');
+      if (!banner) return;
+      banner.hidden = false;
+      try {
+        if (typeof banner.showPopover === 'function' && !popoverOpen(banner)) banner.showPopover();
+      } catch { /* no Popover API, or a dialog owns the layer */ }
+    }
+    function hideErrorBanner() {
+      const banner = $('errorBanner');
+      if (!banner) return;
+      try {
+        if (typeof banner.hidePopover === 'function' && popoverOpen(banner)) banner.hidePopover();
+      } catch { /* already closed */ }
+      banner.hidden = true;
+    }
+    // A dialog shown after the banner would otherwise sit on top of it, so the
+    // shared showModal() path calls this the same way it calls raiseToasts().
+    function raiseErrorBanner() {
+      const banner = $('errorBanner');
+      if (!banner || banner.hidden || typeof banner.showPopover !== 'function') return;
+      try {
+        if (popoverOpen(banner)) banner.hidePopover();
+        banner.showPopover();
+      } catch { /* nothing to raise */ }
+    }
     function showErrorBanner(error) {
       const text = error?.message || String(error || 'Something went wrong.');
       $('errorBannerText').textContent = text;
@@ -575,10 +607,10 @@ try {
         error?.requestId ? `request id: ${error.requestId}` : '',
         error?.detail ? String(error.detail) : '',
       ].filter(Boolean).join('\n');
-      $('errorBanner').hidden = false;
+      revealErrorBanner();
       if (!error?.actionable) {
         clearTimeout(showErrorBanner.timer);
-        showErrorBanner.timer = setTimeout(() => { $('errorBanner').hidden = true; }, 10000);
+        showErrorBanner.timer = setTimeout(hideErrorBanner, 10000);
       } else {
         clearTimeout(showErrorBanner.timer);
       }
@@ -591,7 +623,7 @@ try {
         notify(tr('notify.state.copy_failed'));
       }
     }
-    $('errorBannerDismiss').onclick = () => { $('errorBanner').hidden = true; };
+    $('errorBannerDismiss').onclick = hideErrorBanner;
     $('errorBannerCopy').onclick = copyDiagnostics;
     window.addEventListener('unhandledrejection', event => {
       if (event.reason && (event.reason.code === 'INTERNAL_ERROR' || event.reason.requestId || event.reason instanceof Error)) {
@@ -849,7 +881,11 @@ try {
         const effectiveView = presetRules.view || view;
         const viewMatch = (effectiveView === 'all' && !game.hidden) || (effectiveView === 'favorites' && game.favorite && !game.hidden) || (effectiveView === 'recent' && game.last_played && !game.hidden) || (effectiveView === 'never' && !game.play_count && !game.hidden) || (effectiveView === 'playing' && ['Playing','Paused'].includes(game.progress) && !game.hidden) || (effectiveView === 'completed' && completed && !game.hidden) || (effectiveView === 'unplayed' && !game.progress && !game.hidden) || (effectiveView === 'installed' && installed && !game.hidden) || (effectiveView === 'owned' && ownedUninstalled && !game.hidden) || (effectiveView === 'saves' && game.has_saves && !game.hidden) || (effectiveView === 'shelf' && game.manual_entry && !game.hidden) || (effectiveView === 'missing' && !game.path_exists && !game.manual_entry && !game.hidden) || (effectiveView === 'hidden' && game.hidden);
         const effectivePlatform = presetRules.platform || AppState.platform;
-        const platformMatch = effectivePlatform === 'all' || game.platform === effectivePlatform;
+        // FE-120: every facet and the Big Box shelf normalise a missing platform
+        // to "Unspecified", but this comparison did not -- so clicking the
+        // Unspecified row in the completion ranking filtered the library to
+        // nothing at all.
+        const platformMatch = effectivePlatform === 'all' || (game.platform || 'Unspecified') === effectivePlatform;
         const category = presetRules.platform_category || AppState.platformCategory;
         const categoryMatch = category === 'all' || platformCategoryFor(game) === category;
         const esrb = presetRules.esrb || $('esrbFilter')?.value || '';
@@ -945,4 +981,19 @@ try {
       }
     }
 
-export { fetchJobById, waitForJob, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeOpenLocalFile, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };
+    // FE-118: `waitForJob()` resolves as soon as a job leaves the active states,
+    // and callers treated that as success. A cancelled or failed job then toasted
+    // "Refresh finished". One reading of the outcome, so every caller agrees:
+    // returns a user-facing reason when the job did not finish cleanly, '' when
+    // it did.
+    function jobFailure(job) {
+      if (!job || typeof job !== 'object') return '';
+      const state = String(job.state || '').trim();
+      if (job.missing || state === 'missing') return job.message || tr('notify.job.missing');
+      if (state === 'done' || state === '') return '';
+      if (state === 'cancelled') return job.message || tr('notify.job.cancelled');
+      if (state === 'interrupted') return job.message || tr('notify.job.interrupted');
+      return job.message || job.detail || tr('notify.job.failed');
+    }
+
+export { fetchJobById, waitForJob, jobFailure, gameIdOf, nativeCaps, revealToast, hideToast, showToast, dismissToast, raiseToasts, raiseErrorBanner, hideErrorBanner, token, AppState, selectedIds, media, coverPlaceholder, coverSource, badgeVisibility, playlistFor, playlistMembers, gameInPlaylist, renderBadges, api, gameForSession, nativeBridge, detectNative, nativeEnabled, nativePrompt, nativeConfirm, nativePickFolder, nativePickFile, nativeReveal, nativeOpenExternal, nativeOpenLocalFile, nativeWindowAction, nativeFullscreenOn, nativeFullscreen, notify, lastBannerDetails, showErrorBanner, copyDiagnostics, setButtonBusy, profilesFetched, ensureProfiles, applyLocaleStrings, applySidebarVisibility, platformCategoryFor, filteredGames, warmSearchIndex, loadExplorerFacets, invalidateFilterCache, markSearchIndexDirty, scheduleSearch, resetQuery, resolveDeeplinkGameId, isPageHidden, gameExcluded, registerLifecycleStream, unregisterLifecycleStream };

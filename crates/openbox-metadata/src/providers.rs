@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::http::{download_file_sync, sequence_matcher_ratio};
 use crate::igdb;
 use crate::lbdb::{
-    IMAGE_URL, load_media_images, media_type_map, platform_alias, search_games as lbdb_search,
+    IMAGE_URL, load_media_images, media_type_map, platform_alias_ci, search_games as lbdb_search,
     year_from_record,
 };
 use crate::screenscraper::{self, clean_media_url as ss_clean_media_url};
@@ -113,12 +113,14 @@ pub fn platform_equivalent(left: &str, right: &str) -> bool {
     if l == r {
         return true;
     }
-    // Apply the alias table to *both* sides. Running it on `left` only made the
-    // relation asymmetric: `("SNES", "Super Nintendo Entertainment System")` was
-    // true while the reversed call was false, so candidate scores were penalised
-    // depending on which order the two platforms arrived in (RH-168).
-    let l_alias = normalize_platform(platform_alias(left));
-    let r_alias = normalize_platform(platform_alias(right));
+    // Apply the alias table to *both* sides, case-insensitively. Running it on
+    // `left` only made the relation asymmetric: `("SNES", "Super Nintendo
+    // Entertainment System")` was true while the reversed call was false, so
+    // candidate scores were penalised depending on which order the two platforms
+    // arrived in (RH-168). The table is keyed by exact spelling, so `"snes"` also
+    // missed it and scored an exact match as a mismatch (PP-176).
+    let l_alias = normalize_platform(platform_alias_ci(left));
+    let r_alias = normalize_platform(platform_alias_ci(right));
     l_alias == r || l == r_alias || l_alias == r_alias
 }
 
@@ -294,6 +296,33 @@ pub fn provider_priority(state: &Value) -> Vec<String> {
     priority
 }
 
+/// LaunchBox image type -> the OpenBox media kinds it feeds.
+///
+/// One image type can feed several kinds (`Box - Front` is both `cover` and
+/// `poster`), so the reverse map holds lists. `or_insert(kind)` made the
+/// poster/square entries dead code because `media_type_map` already claimed
+/// both keys (PP-175).
+fn launchbox_reverse_media_map() -> HashMap<&'static str, Vec<&'static str>> {
+    let mut reverse: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+    for (kind, types) in media_type_map() {
+        for t in *types {
+            reverse.entry(*t).or_default().push(*kind);
+        }
+    }
+    for (kind, types) in [
+        ("poster", &["Box - Front"][..]),
+        ("square", &["Icon", "Box - Front"][..]),
+    ] {
+        for t in types {
+            let kinds = reverse.entry(*t).or_default();
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    reverse
+}
+
 fn search_launchbox(database_path: &Path, game: &Value, limit: usize) -> Vec<Value> {
     if !database_path.is_file() {
         return Vec::new();
@@ -321,14 +350,7 @@ fn search_launchbox(database_path: &Path, game: &Value, limit: usize) -> Vec<Val
             break;
         }
     }
-    let mut reverse: HashMap<&str, &str> = HashMap::new();
-    for (kind, types) in media_type_map() {
-        for t in *types {
-            reverse.entry(*t).or_insert(*kind);
-        }
-    }
-    reverse.entry("Box - Front").or_insert("poster");
-    reverse.entry("Icon").or_insert("square");
+    let reverse = launchbox_reverse_media_map();
 
     let mut out = Vec::new();
     for row in rows {
@@ -337,16 +359,23 @@ fn search_launchbox(database_path: &Path, game: &Value, limit: usize) -> Vec<Val
         if let Ok(images) = load_media_images(database_path, db_id, None) {
             for img in images {
                 let itype = img.get("type").and_then(Value::as_str).unwrap_or("");
-                if let Some(&kind) = reverse.get(itype) {
-                    let fname = img.get("filename").and_then(Value::as_str).unwrap_or("");
-                    if !fname.is_empty() {
-                        let url = format!("{IMAGE_URL}{fname}");
-                        if let Some(arr) = media
-                            .entry(kind.to_owned())
-                            .or_insert_with(|| Value::Array(Vec::new()))
-                            .as_array_mut()
-                        {
-                            arr.push(Value::String(url));
+                let Some(kinds) = reverse.get(itype) else {
+                    continue;
+                };
+                let fname = img.get("filename").and_then(Value::as_str).unwrap_or("");
+                if fname.is_empty() {
+                    continue;
+                }
+                let url = format!("{IMAGE_URL}{fname}");
+                for kind in kinds {
+                    if let Some(arr) = media
+                        .entry((*kind).to_owned())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                    {
+                        let value = Value::String(url.clone());
+                        if !arr.contains(&value) {
+                            arr.push(value);
                         }
                     }
                 }
@@ -748,6 +777,33 @@ mod tests {
         assert!(platform_equivalent("SNES", "snes"));
     }
 
+    /// PP-176: the alias table is keyed by exact spelling, so a lower-case
+    /// platform name used to miss it and score an exact match as a mismatch.
+    #[test]
+    fn platform_alias_lookup_ignores_case() {
+        for spelling in ["snes", "Snes", "SNES"] {
+            assert!(
+                platform_equivalent(spelling, "Super Nintendo Entertainment System"),
+                "{spelling}"
+            );
+            assert!(
+                platform_equivalent("Super Nintendo Entertainment System", spelling),
+                "{spelling}"
+            );
+        }
+        assert!(platform_equivalent("genesis", "Sega Genesis"));
+        let ranked = rank_candidates(
+            vec![
+                json!({"id": "2", "name": "Game", "platform": "Sega Genesis"}),
+                json!({"id": "1", "name": "Game", "platform": "Super Nintendo Entertainment System"}),
+            ],
+            "Game",
+            "snes",
+            5,
+        );
+        assert_eq!(ranked[0]["id"], "1");
+    }
+
     // RH-168: without a registered bridge `plugin:<id>` keys must simply produce
     // no candidates instead of panicking or aborting provider search.
     #[test]
@@ -768,5 +824,17 @@ mod tests {
                 .iter()
                 .all(|k| !k.starts_with("plugin:"))
         );
+    }
+
+    /// PP-175: poster/square were registered in the forward map but the reverse
+    /// lookup kept only the first kind, so LaunchBox never produced those kinds.
+    #[test]
+    fn launchbox_media_types_map_to_every_kind() {
+        let reverse = launchbox_reverse_media_map();
+        let kinds = |image_type: &str| reverse.get(image_type).cloned().unwrap_or_default();
+        assert_eq!(kinds("Box - Front"), vec!["cover", "poster", "square"]);
+        assert_eq!(kinds("Icon"), vec!["icon", "square"]);
+        assert_eq!(kinds("Screenshot - Gameplay"), vec!["screenshots"]);
+        assert!(kinds("Not A LaunchBox Type").is_empty());
     }
 }

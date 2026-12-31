@@ -1043,6 +1043,34 @@ fn metadata_mtime_ns(meta: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
+/// Metadata entry describing `rel`: the manifest itself for the current file,
+/// the matching `generations` entry for a retained older one, or `None` when
+/// this manifest does not describe the file at all.
+fn generation_meta<'a>(meta: &'a Map<String, Value>, rel: &str) -> Option<&'a Map<String, Value>> {
+    let normalize = |value: Option<&Value>| -> String {
+        value
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .replace('\\', "/")
+    };
+    let target = rel.trim().replace('\\', "/");
+    if target.is_empty() {
+        return None;
+    }
+    if normalize(meta.get("file")) == target {
+        return Some(meta);
+    }
+    meta.get("generations")
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| normalize(entry.get("file")) == target)
+                .and_then(Value::as_object)
+        })
+}
+
 /// Stream a regular file in bounded chunks to compute SHA-256 and verify nonempty, size cap,
 /// and stability across the read (detecting files truncated or modified mid-read).
 pub fn streaming_sha256_bounded(
@@ -1883,7 +1911,12 @@ pub fn validate_resume_action(
             ),
         })?;
 
-    if let Some(expected_size) = meta.get("size").and_then(Value::as_u64)
+    // The top-level size/sha256 describe `meta["file"]` only.  A caller asking
+    // for an older generation (`ResumeRequest::File` / a stale file name) must
+    // be checked against that generation's own hash, or every such request
+    // failed with a bogus 409 RESUME_STATE_CORRUPT (PP-203).
+    let expected = generation_meta(&meta, &rel);
+    if let Some(expected_size) = expected.and_then(|e| e.get("size")).and_then(Value::as_u64)
         && expected_size > 0
         && actual_size != expected_size
     {
@@ -1894,8 +1927,8 @@ pub fn validate_resume_action(
             "The captured state file size no longer matches its recorded metadata.",
         ));
     }
-    if let Some(expected_sha) = meta
-        .get("sha256")
+    if let Some(expected_sha) = expected
+        .and_then(|e| e.get("sha256"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3265,7 +3298,10 @@ pub fn collect_resume_capture(
         .clamp(1, ARCHIVE_LIMIT as u64) as usize;
 
     // Build updated retained generations history (without deleting previous generation yet!).
-    let captured_at = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    // Explicit UTC.  A bare stamp is re-read as *local* time by
+    // `Date.parse`, which shifted shelf dates and the "bookmark is older"
+    // comparison by the host's whole UTC offset (PP-204).
+    let captured_at = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let new_gen_entry = json!({
         "capture_id": capture_id,
         "file": committed_rel,
@@ -4071,6 +4107,31 @@ mod tests {
         assert!(mame.state.template.contains(&"-state".to_owned()));
     }
 
+    // PP-203: an older generation must be checked against its own metadata.
+    #[test]
+    fn generation_meta_selects_the_matching_generation() {
+        let meta = json!({
+            "file": "generations/new.state",
+            "size": 10,
+            "sha256": "aa",
+            "generations": [
+                {"file": "generations/new.state", "size": 10, "sha256": "aa"},
+                {"file": "generations/old.state", "size": 5, "sha256": "bb"},
+            ],
+        });
+        let map = meta.as_object().unwrap();
+        assert_eq!(
+            generation_meta(map, "generations/new.state").unwrap()["sha256"],
+            json!("aa")
+        );
+        assert_eq!(
+            generation_meta(map, "generations\\old.state").unwrap()["sha256"],
+            json!("bb")
+        );
+        assert!(generation_meta(map, "generations/unknown.state").is_none());
+        assert!(generation_meta(map, "").is_none());
+    }
+
     #[test]
     fn bounded_glob_matches_wildcards_question_mark_compound_and_nested_mame() {
         assert!(match_rel_path_glob("*.state*", "Super Mario.state.auto"));
@@ -4833,6 +4894,14 @@ mod tests {
             CaptureLimits::default(),
         );
         assert!(cap1.captured);
+        // PP-204: `captured_at` must be explicit UTC, or JS `Date.parse` reads
+        // the bare stamp as local time and shifts every shelf date.
+        let captured_at = cap1.meta.as_ref().unwrap()["captured_at"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(captured_at.ends_with('Z'), "{captured_at}");
+        assert!(captured_at.parse::<Timestamp>().is_ok(), "{captured_at}");
         let cid1 = cap1.meta.as_ref().unwrap()["capture_id"]
             .as_str()
             .unwrap()

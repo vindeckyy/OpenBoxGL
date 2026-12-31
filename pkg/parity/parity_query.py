@@ -40,7 +40,9 @@ RETRO_YEAR_MAX = 2000         # "retro" / "classic" -> released <= 2000
 RECENT_DAYS = 31              # "recently played" / "newly added" window
 DAYS_PER = {"y": 365, "mo": 30, "w": 7, "d": 1}   # year/month/week/day units
 FINISHED_PROGRESS = ("Beaten", "Completed", "Mastered")
-BACKLOG_PROGRESS = ("", "Playing", "Paused")
+# "Unplayed" is a real stored value (the UI's label for an untouched game), so it
+# is a backlog state, not a finished one (PP-190).
+BACKLOG_PROGRESS = ("", "Unplayed", "Playing", "Paused")
 PLAYING_PROGRESS = ("Playing", "Paused")
 KIDS_ESRB = ("E", "E10+", "EC")
 MATURE_ESRB = ("M", "AO")
@@ -86,7 +88,9 @@ _RATING = re.compile(r"\d(?:\.\d)?\+?")
 _STARS = re.compile(r"stars?")
 _PLAYERS = re.compile(r"players?|people|peeps|ppl|friends?")
 _ESRB_WORD = re.compile(r"e10\+?|e|t|m|ao|rp|ec")
-_TYPED = re.compile(r"([a-z_]+):(.+)")
+# Hyphens are part of a typed key: `_typed` handles "my-rating", but the pattern
+# only allowed `[a-z_]`, so that branch was unreachable dead code (PP-188).
+_TYPED = re.compile(r"([a-z_-]+):(.+)")
 _NEGATED = re.compile(r"-\w+")
 _HASHTAG = re.compile(r"#\w+")
 
@@ -314,8 +318,23 @@ def _rating_rated(words, now=None):
     return _clause(kind="rating_min", value=float(words[1].rstrip("+")))
 
 
+def _decimal_word(word):
+    """Numeric value of a digit word, decimals included ("4.5"); else ``None``.
+
+    `_numword` only accepts `.isdigit()` tokens and the small number words, so
+    the grammar's `_RATING` pattern matched "4.5 stars" and the converter then
+    rejected it, silently demoting the query to plain text.
+    """
+    text = str(word).strip().rstrip("+")
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return _numword(text)
+    return value if math.isfinite(value) else None
+
+
 def _rating_stars(words, now=None):
-    value = _numword(words[0].rstrip("+"))
+    value = _decimal_word(words[0])
     if value is None:
         return None
     return _clause(kind="rating_min", value=float(value))
@@ -323,7 +342,7 @@ def _rating_stars(words, now=None):
 
 def _user_rating_stars(words, now=None):
     """F4b: personal star rating predicate ("my 4 stars")."""
-    value = _numword(words[1].rstrip("+"))
+    value = _decimal_word(words[1])
     if value is None:
         return None
     return _clause(kind="user_rating_min", value=int(value))
@@ -765,6 +784,10 @@ def _build_grammar():
         (("no", "notes"), lambda w, now=None: _flag("notes", False)),
         (("without", "notes"), lambda w, now=None: _flag("notes", False)),
         # platform / store / credit / tag (generic catch-alls LAST per prefix)
+        # "on <year>" is declared before the generic catch-all: both are length 2
+        # and equal-length patterns keep declaration order, so `("on", WORD)` won
+        # and "games on 1998" became `Platform: 1998` (PP-189).
+        (("on", _YEAR4), _year_exact),
         (("on", WORD), lambda w, now=None: _source(w) or _platform_any(w)),
         (("for", WORD), _platform_any),
         (("from", WORD), lambda w, now=None: _source(w) or _credit(w)),
@@ -776,7 +799,6 @@ def _build_grammar():
         (("tagged", WORD), _tag),
         (("tag", WORD), _tag),
         ((_HASHTAG,), _hashtag),
-        (("on", _YEAR4), _year_exact),
         # negation catch-alls (after every specific not/no/without pattern)
         (("not", WORD), _not_query),
         (("no", WORD), _not_query),
@@ -861,10 +883,17 @@ _BOUND_MERGE = {
 
 
 def _merge_clause(clauses, clause):
-    """Fold one clause into the list, merging bounds and deduping repeats."""
+    """Fold one clause into the list, merging bounds and deduping repeats.
+
+    Returns the index of the clause that now carries this constraint.  When
+    the constraint folded into an already-present clause the index is smaller
+    than ``len(clauses)`` before the call, so callers can tell a fresh clause
+    (``index == before``) from a deduped/merged one and avoid emitting a
+    second chip for a constraint that already has one.
+    """
     kind = clause["kind"]
     if kind == "year_range":
-        for existing in clauses:
+        for index, existing in enumerate(clauses):
             if existing["kind"] != "year_range":
                 continue
             low = max(v for v in (existing.get("min"), clause.get("min")) if v is not None) \
@@ -874,22 +903,23 @@ def _merge_clause(clauses, clause):
                 if existing.get("max") is not None and clause.get("max") is not None \
                 else existing.get("max") if clause.get("max") is None else clause.get("max")
             existing["min"], existing["max"] = low, high
-            return
+            return index
         clauses.append(clause)
-        return
+        return len(clauses) - 1
     bound = _BOUND_MERGE.get(kind)
     if bound is not None:
         field, combine = bound
-        for existing in clauses:
+        for index, existing in enumerate(clauses):
             if existing["kind"] == kind:
                 existing[field] = combine(existing[field], clause[field])
-                return
+                return index
         clauses.append(clause)
-        return
-    for existing in clauses:
+        return len(clauses) - 1
+    for index, existing in enumerate(clauses):
         if existing == clause:
-            return
+            return index
     clauses.append(clause)
+    return len(clauses) - 1
 
 
 def _dedupe(values):
@@ -992,13 +1022,23 @@ def compile_nodes(nodes, leftover):
     seq = 0
     genre_terms, progress_vals, esrb_vals = [], [], []
     group_pos = {}
+    rule_keys = set()
+
+    def _push_rule(rule_pos, key):
+        """Emit one rule chip per rule key; repeats only update the value."""
+        nonlocal seq
+        if key in rule_keys:
+            return
+        rule_keys.add(key)
+        order.append((rule_pos, seq, ("rule", key)))
+        seq += 1
+
     for node in nodes:
         pos = node.get("pos", 0)
         kind = node["kind"]
         if kind == "rule":
             rules[node["key"]] = node["value"]
-            order.append((pos, seq, ("rule", node["key"])))
-            seq += 1
+            _push_rule(pos, node["key"])
         elif kind == "genre":
             genre_terms.extend(node["terms"])
             group_pos.setdefault("genre", pos)
@@ -1010,51 +1050,50 @@ def compile_nodes(nodes, leftover):
             group_pos.setdefault("esrb", pos)
         elif kind == "clause":
             before = len(clauses)
-            _merge_clause(clauses, node["clause"])
-            if len(clauses) > before:
-                clause_positions[len(clauses) - 1] = pos
-                order.append((pos, seq, ("clause", len(clauses) - 1)))
+            index = _merge_clause(clauses, node["clause"])
+            if index == before:
+                clause_positions[index] = pos
+                order.append((pos, seq, ("clause", index)))
                 seq += 1
     if genre_terms:
         terms = _dedupe(genre_terms)
         if len(terms) == 1:
             rules["genre"] = terms[0]
-            order.append((group_pos["genre"], seq, ("rule", "genre")))
+            _push_rule(group_pos["genre"], "genre")
         else:
             before = len(clauses)
-            _merge_clause(clauses, {"kind": "genre_any", "terms": terms})
-            if len(clauses) > before:
-                clause_positions[len(clauses) - 1] = group_pos["genre"]
-            order.append((group_pos["genre"], seq, ("clause", len(clauses) - 1)))
-        seq += 1
+            index = _merge_clause(clauses, {"kind": "genre_any", "terms": terms})
+            if index == before:
+                clause_positions[index] = group_pos["genre"]
+                order.append((group_pos["genre"], seq, ("clause", index)))
+                seq += 1
     if progress_vals:
         values = _dedupe(progress_vals)
         if len(values) == 1:
             rules["progress"] = values[0]
-            order.append((group_pos["progress"], seq, ("rule", "progress")))
+            _push_rule(group_pos["progress"], "progress")
         else:
             before = len(clauses)
-            _merge_clause(clauses, {"kind": "progress_any", "values": values})
-            if len(clauses) > before:
-                clause_positions[len(clauses) - 1] = group_pos["progress"]
-            order.append((group_pos["progress"], seq, ("clause", len(clauses) - 1)))
-        seq += 1
+            index = _merge_clause(clauses, {"kind": "progress_any", "values": values})
+            if index == before:
+                clause_positions[index] = group_pos["progress"]
+                order.append((group_pos["progress"], seq, ("clause", index)))
+                seq += 1
     if esrb_vals:
         values = _dedupe(esrb_vals)
         if len(values) == 1:
             rules["esrb"] = values[0]
-            order.append((group_pos["esrb"], seq, ("rule", "esrb")))
+            _push_rule(group_pos["esrb"], "esrb")
         else:
             before = len(clauses)
-            _merge_clause(clauses, {"kind": "esrb_any", "values": values})
-            if len(clauses) > before:
-                clause_positions[len(clauses) - 1] = group_pos["esrb"]
-            order.append((group_pos["esrb"], seq, ("clause", len(clauses) - 1)))
-        seq += 1
+            index = _merge_clause(clauses, {"kind": "esrb_any", "values": values})
+            if index == before:
+                clause_positions[index] = group_pos["esrb"]
+                order.append((group_pos["esrb"], seq, ("clause", index)))
+                seq += 1
     if leftover:
         rules["query"] = " ".join(word for _, word in leftover)
-        order.append((min(pos for pos, _ in leftover), seq, ("rule", "query")))
-        seq += 1
+        _push_rule(min(pos for pos, _ in leftover), "query")
     if len(clauses) > 1:
         permutation = sorted(
             range(len(clauses)),
@@ -1207,7 +1246,11 @@ def _was_played(game):
         return True
     if str(game.get("last_played") or "").strip():
         return True
-    return bool(str(game.get("progress") or "").strip())
+    progress = str(game.get("progress") or "").strip()
+    # "Unplayed" is a valid stored value and means the opposite of played; the
+    # truthiness test classified those games as played, so they vanished from both
+    # "unplayed" and "backlog" (PP-190).
+    return progress.casefold() not in ("", "unplayed")
 
 
 def _is_installed(game):

@@ -278,8 +278,11 @@ def default_media_queue_path():
     return DATA.parent / "media-queue.json"
 
 
-def _media_item_id(game_id, source, kind):
-    digest = hashlib.sha1(f"{game_id}|{source}|{kind}".encode("utf-8")).hexdigest()[:12]
+def _media_item_id(game_id, source, kind, variant=""):
+    seed = f"{game_id}|{source}|{kind}"
+    if variant:
+        seed = f"{seed}|{variant}"
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
     return f"mq-{digest}"
 
 
@@ -372,7 +375,13 @@ def normalize_media_queue_item(item):
     data["state"] = state if state in MEDIA_QUEUE_STATES else "queued"
     data["last_error"] = str(data.get("last_error") or "")[:500]
     data["next_attempt_at"] = _clean_timestamp(data.get("next_attempt_at"))
-    data["id"] = str(data.get("id") or "").strip() or _media_item_id(game_id, source, kind)
+    # `variant` keeps several URLs of one kind apart (e.g. the plugin provider's
+    # screenshots): without it the `(game_id, source, kind)` dedupe key replaced
+    # the previous entry and only the last screenshot survived (PP-182).
+    variant = str(data.get("variant") or "").strip()[:64]
+    if variant:
+        data["variant"] = variant
+    data["id"] = str(data.get("id") or "").strip() or _media_item_id(game_id, source, kind, variant)
     return data
 
 
@@ -389,7 +398,12 @@ def load_normalized_media_queue(queue_path):
 
 
 def _queue_key(item):
-    return (str(item.get("game_id") or ""), str(item.get("source") or ""), str(item.get("kind") or ""))
+    return (
+        str(item.get("game_id") or ""),
+        str(item.get("source") or ""),
+        str(item.get("kind") or ""),
+        str(item.get("variant") or ""),
+    )
 
 
 def _append_media_item(items, item):
@@ -506,6 +520,39 @@ def _field_for_kind(kind):
     return kind if kind in MEDIA_PATH_FIELDS else ""
 
 
+_SLUG_MAX_LEN = 60
+
+
+def _title_slug(name, fallback="game"):
+    """Readable, filesystem-safe, length-capped directory slug."""
+    slug = "".join(
+        character if character.isalnum() or character in "-_ " else ""
+        for character in str(name or "")
+    ).strip().replace(" ", "-")[:_SLUG_MAX_LEN]
+    return slug or fallback
+
+
+def _media_slug(game, fallback="game"):
+    """Title-readable but identity-unique media directory name.
+
+    A bare title collided across platforms (the SNES and Genesis *Aladdin*
+    overwrote each other's ``cover.jpg``) and blew past the 255-byte filename
+    limit for long titles.  Matches ``handlers/steamgrid.py::_media_root``: a
+    truncated slug plus a short hash of the stable game id.
+    """
+    data = game if isinstance(game, dict) else {}
+    stable_id = str(data.get("game_id") or data.get("id") or fallback or "game").strip()
+    digest = hashlib.sha256(stable_id.encode("utf-8")).hexdigest()[:12]
+    return f"{_title_slug(data.get('name'), stable_id or 'game')}-{digest}"
+
+
+def _url_suffix(url, default=".jpg"):
+    """Filename-safe extension from a URL, ignoring query and fragment."""
+    from urllib.parse import urlsplit
+
+    return Path(urlsplit(str(url or "")).path).suffix or default
+
+
 def _resolve_data_dir(data_dir=None):
     if data_dir:
         return Path(data_dir).expanduser()
@@ -543,12 +590,11 @@ def _download_steamgrid_item(game, kind, media_root):
     if not entries:
         raise ValueError(f"SteamGridDB has no {kind} artwork.")
     url = str(entries[0].get("url") or "")
-    suffix = Path(url.split("?", 1)[0]).suffix or ".jpg"
-    slug = "".join(character if character.isalnum() else "-" for character in str(game.get("name") or "game").casefold()).strip("-")
+    suffix = _url_suffix(url)
     return download_candidate_media(
         url,
         kind,
-        media_root / "steamgriddb" / (slug or "game"),
+        media_root / "steamgriddb" / _media_slug(game),
         filename=f"{kind}{suffix}",
     )
 
@@ -623,7 +669,6 @@ def download_media_for_item(game, kind, item, state, data_dir=None):
             download_candidate_media,
             search_all,
         )
-        from urllib.parse import urlsplit
 
         candidates = search_all(state, game, providers=[source], limit=5)
         for candidate in candidates:
@@ -633,13 +678,11 @@ def download_media_for_item(game, kind, item, state, data_dir=None):
             for url in urls:
                 if not isinstance(url, str) or not url.strip():
                     continue
-                suffix = Path(urlsplit(url).path).suffix or ".jpg"
-                slug = "".join(character if character.isalnum() else "-" for character in str(game.get("name") or "game").casefold()).strip("-") or "game"
                 return download_candidate_media(
                     url,
                     kind,
-                    media_root / source / slug,
-                    filename=f"{kind}{suffix}",
+                    media_root / source / _media_slug(game),
+                    filename=f"{kind}{_url_suffix(url)}",
                 )
         raise ValueError(f"{source} has no {kind} media for this game.")
     raise ValueError(f"Unsupported media source: {source}")
@@ -905,8 +948,24 @@ def media_queue_worker(
     sleep=time.sleep,
     idle_seconds=5.0,
 ):
-    """Daemon worker loop. Tests call :func:`process_media_queue` directly."""
+    """Daemon worker loop. Tests call :func:`process_media_queue` directly.
+
+    ``media_download_limit`` caps distinct games *per run*, so a run that hits
+    it must stay stopped instead of being restarted every ``idle_seconds`` with
+    fresh counters (which downloaded the whole queue in 5-second bursts).  A
+    limit hit therefore parks the worker on its pause event, which the resume
+    route clears.
+    """
     queue_path = Path(queue_path or default_media_queue_path())
+
+    def wait_idle():
+        # Honour cancel immediately instead of blocking a full idle window.
+        # An injected ``sleep`` (tests) drives the clock, so it wins.
+        if sleep is not time.sleep or cancel_event is None or not hasattr(cancel_event, "wait"):
+            sleep(idle_seconds)
+        else:
+            cancel_event.wait(idle_seconds)
+
     while cancel_event is None or not cancel_event.is_set():
         summary = process_media_queue(
             queue_path,
@@ -921,9 +980,13 @@ def media_queue_worker(
         )
         if summary.get("cancelled"):
             return summary
-        if summary.get("paused"):
-            sleep(idle_seconds)
+        if summary.get("limit_reached"):
+            if pause_event is None:
+                # No pause channel: stop rather than silently defeat the cap.
+                return {"cancelled": False, "limit_reached": True}
+            pause_event.set()
+            wait_idle()
             continue
-        if summary.get("limit_reached") or not summary.get("processed"):
-            sleep(idle_seconds)
+        if summary.get("paused") or not summary.get("processed"):
+            wait_idle()
     return {"cancelled": True}

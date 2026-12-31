@@ -70,8 +70,11 @@ function render(data, notice = '') {
   const memberMarkup = members.length
     ? members.map(member => `<li><strong>${escapeHtml(member.display_name)}</strong><span class="description">${escapeHtml(member.member_id)} · ${escapeHtml(member.avatar_color || t('household.avatar_default'))}</span></li>`).join('')
     : `<li class="description">${escapeHtml(t('household.no_members'))}</li>`;
+  // FE-114: `challenges[].title` is the challenge's own name. The card used to
+  // render the 32-character `challenge_id` because the projection carried no
+  // title at all; the id is only the fallback for a legacy record.
   const challengeMarkup = challenges.length
-    ? challenges.map(challenge => `<article class="detail-card household-challenge"><div class="dialog-head"><strong>${escapeHtml(challenge.challenge_id)}</strong><span class="description">${escapeHtml(challengeStatusLabel(challenge.status))}</span></div><p>${escapeHtml(String(challenge.current ?? 0))} / ${escapeHtml(String(challenge.target ?? 0))} · ${escapeHtml(String(challenge.percent ?? 0))}%</p>${challengeForm(challenge)}</article>`).join('')
+    ? challenges.map(challenge => `<article class="detail-card household-challenge"><div class="dialog-head"><strong>${escapeHtml(challenge.title || challenge.challenge_id)}</strong><span class="description">${escapeHtml(challengeStatusLabel(challenge.status))}</span></div><p>${escapeHtml(String(challenge.current ?? 0))} / ${escapeHtml(String(challenge.target ?? 0))} · ${escapeHtml(String(challenge.percent ?? 0))}%</p>${challengeForm(challenge)}</article>`).join('')
     : `<p class="description">${escapeHtml(t('household.no_challenges'))}</p>`;
   const leaderboardMarkup = data.leaderboard?.available && entries.length
     ? `<ol>${entries.map(entry => `<li><strong>#${escapeHtml(String(entry.rank))} ${escapeHtml(entry.display_name)}</strong><span class="description">${escapeHtml(String(entry.completions || 0))} ${escapeHtml(t('household.completions'))} · ${escapeHtml(String(entry.playtime_seconds || 0))} ${escapeHtml(t('household.seconds'))}</span></li>`).join('')}</ol>`
@@ -142,7 +145,12 @@ async function publishHousehold() {
       acknowledged: result.acknowledged || 0,
       skipped,
     }));
-  } catch (error) { notify(error.message); }
+  } catch (error) {
+    // FE-114: the status line stayed on "Publishing…" forever, so a failed sync
+    // looked like one still in progress.
+    statusText(error.message || t('household.sync_failed'));
+    notify(error.message);
+  }
 }
 
 async function pullHousehold() {
@@ -155,7 +163,11 @@ async function pullHousehold() {
       record_label: result.pulled === 1 ? t('household.shared_record_singular') : t('household.shared_record_plural'),
       applied: result.applied || 0,
     }));
-  } catch (error) { notify(error.message); }
+  } catch (error) {
+    // FE-114: same stuck "Pulling…" line as publish above.
+    statusText(error.message || t('household.sync_failed'));
+    notify(error.message);
+  }
 }
 
 function exportRecords() {

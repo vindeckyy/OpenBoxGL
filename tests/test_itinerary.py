@@ -146,5 +146,33 @@ class ItineraryUnitTests(unittest.TestCase):
         self.assertEqual([e["game_id"] for e in plan["entries"]], ["g-high", "g-low"])
 
 
+class MalformedRaCacheTests(unittest.TestCase):
+    """PP-217: a malformed RA cache JSON must not crash the estimate path."""
+
+    def test_malformed_cache_fields_do_not_raise(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            ra_dir = data_dir / "cache" / "retroachievements"
+            ra_dir.mkdir(parents=True)
+            (ra_dir / "g1.json").write_text(
+                json.dumps({"total": "10.0", "earned": "?", "beaten": "x"}),
+                encoding="utf-8",
+            )
+            (ra_dir / "systems.json").write_text(
+                json.dumps({"total": 5, "earned": 1}), encoding="utf-8"
+            )
+            progress = pi.load_ra_progress_map(data_dir)
+            self.assertEqual(progress["g1"]["total"], 10)
+            self.assertEqual(progress["g1"]["earned"], 0)
+            self.assertNotIn("systems", progress)
+
+            game = {"game_id": "g1", "name": "Game", "platform": "SNES",
+                    "playtime_seconds": 3600}
+            estimate = pi.estimate_game_hours(
+                game, data_dir=data_dir, ra_info={"total": "?", "earned": "?"}
+            )
+            self.assertGreaterEqual(estimate["est_hours"], pi.MIN_EST_HOURS)
+
+
 if __name__ == "__main__":
     unittest.main()

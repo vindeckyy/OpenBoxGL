@@ -221,5 +221,28 @@ class TrailUnitTests(unittest.TestCase):
             self.assertEqual(stop_res["refreshed"], 0)
 
 
+class MalformedCacheTests(unittest.TestCase):
+    """PP-217: a malformed RA cache value cannot raise out of the trail."""
+
+    def test_malformed_cache_fields_degrade_to_the_achievement_list(self):
+        now = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+        game = {"game_id": "g-ra", "name": "Super Metroid", "platform": "SNES"}
+        ra_cache = {
+            "earned": "?",
+            "earned_hardcore": "?",
+            "total": None,
+            "achievements": [
+                {"title": "One", "earned": True, "hardcore": True, "points": "?"},
+                {"title": "Two", "earned": True, "points": "bad"},
+            ],
+        }
+        trail = pt.compute_game_trail(game, ra_cache, now=now)
+        # Malformed counters fall back to the achievements list, not a crash.
+        self.assertEqual(trail["earned"], 2)
+        self.assertEqual(trail["total"], 2)
+        self.assertEqual(trail["earned_hardcore"], 1)
+        self.assertEqual(trail["earned_points"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

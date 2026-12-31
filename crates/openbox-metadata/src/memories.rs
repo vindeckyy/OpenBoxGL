@@ -69,12 +69,67 @@ pub fn configured_roots(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn normalize_memory_key(value: &str) -> String {
+fn normalize_key(value: &str, strip_stamps: bool) -> String {
     let low = value.to_lowercase();
     let t1 = TAG_NOISE_RE.replace_all(&low, " ");
-    let t2 = RETROARCH_STAMP_RE.replace(&t1, "");
-    let t3 = DOLPHIN_STAMP_RE.replace(&t2, "");
+    let t2 = if strip_stamps {
+        RETROARCH_STAMP_RE.replace(&t1, "")
+    } else {
+        t1
+    };
+    let t3 = if strip_stamps {
+        DOLPHIN_STAMP_RE.replace(&t2, "")
+    } else {
+        t2
+    };
     NON_ALNUM_RE.replace_all(&t3, "").into_owned()
+}
+
+/// Normalize a screenshot / rom *stem*: tags and capture stamps removed.
+pub fn normalize_memory_key(value: &str) -> String {
+    normalize_key(value, true)
+}
+
+/// Normalize a library *title*: capture stamps are never stripped.
+///
+/// `-\d+$` is a Dolphin/RetroArch capture stamp on a screenshot filename, not
+/// part of a game title. Stripping it from titles collapsed distinct games
+/// onto one key — "Final Fantasy X-2" became "Final Fantasy X", and
+/// "F-15"/"F-16"/"F-22" all became "f" — so a screenshot of either game
+/// matched both and was parked as ambiguous.
+pub fn normalize_title_key(value: &str) -> String {
+    normalize_key(value, false)
+}
+
+/// Ordered match keys for a screenshot / rom *stem*, most precise first.
+///
+/// Capture stamps are peeled one at a time (`<title>-240101-120000` and
+/// `<title>-3`), so a title that legitimately ends in digits — "Final
+/// Fantasy X-2" — keeps its own key and is tried *before* the peeled one.
+fn stem_keys(value: &str) -> Vec<String> {
+    let mut variants: Vec<String> = vec![value.to_owned()];
+    let mut peeled = value.to_lowercase();
+    for _ in 0..2 {
+        let once = RETROARCH_STAMP_RE.replace(&peeled, "");
+        let once = if once == peeled {
+            DOLPHIN_STAMP_RE.replace(&peeled, "")
+        } else {
+            once
+        };
+        if once == peeled {
+            break;
+        }
+        peeled = once.into_owned();
+        variants.push(peeled.clone());
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for variant in variants {
+        let key = normalize_key(&variant, false);
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 fn safe_component(val: &str) -> String {
@@ -103,18 +158,38 @@ fn is_memory_image(path: &Path) -> bool {
 
 fn retroarch_cfg_screenshot_dir(home: &Path) -> Option<PathBuf> {
     let cfg = home.join(".config").join("retroarch").join("retroarch.cfg");
-    let raw = fs::read_to_string(cfg).ok()?;
+    let raw = fs::read_to_string(&cfg).ok()?;
+    let cfg_dir = cfg.parent().unwrap_or(home);
     for line in raw.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with("screenshot_directory")
-            && let Some((_, rhs)) = stripped.split_once('=')
-        {
-            let val = rhs.trim().trim_matches('"');
-            if !val.is_empty() && val != "default" {
-                return Some(expand_user(Path::new(val)));
-            }
+        // Exact key only: `starts_with("screenshot_directory")` also matched
+        // options such as `screenshot_directory_append_timestamp`.
+        let Some((key, rhs)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() != "screenshot_directory" {
+            continue;
+        }
+        let val = rhs.trim().trim_matches('"').trim();
+        if val.is_empty() || val == "default" {
             return None;
         }
+        // RetroArch's `:/` prefix means "relative to the config dir", not an
+        // absolute path. Treating it as relative-to-CWD produced a path that
+        // never exists and silently suppressed the default screenshot dirs.
+        let candidate =
+            if let Some(rest) = val.strip_prefix(":/").or_else(|| val.strip_prefix(":\\")) {
+                cfg_dir.join(rest)
+            } else {
+                let expanded = expand_user(Path::new(val));
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    cfg_dir.join(expanded)
+                }
+            };
+        // A configured directory that is not there must not hide the default
+        // roots.
+        return candidate.is_dir().then_some(candidate);
     }
     None
 }
@@ -319,18 +394,25 @@ pub fn scan_candidates(
 
 fn game_name_keys(game: &Value) -> HashSet<String> {
     let mut keys = HashSet::new();
-    for field in ["name", "sort_title", "rom_name"] {
+    for field in ["name", "sort_title"] {
         if let Some(s) = game.get(field).and_then(Value::as_str) {
-            let k = normalize_memory_key(s);
+            let k = normalize_title_key(s);
             if !k.is_empty() {
                 keys.insert(k);
             }
         }
     }
+    // A rom name and a rom path are file stems, so they may carry capture
+    // stamps. Peel them precisely first: blindly stripping `-<digits>` turned
+    // the rom "Final Fantasy X-2" into "Final Fantasy X" and re-created the
+    // collision on the library side.
+    if let Some(s) = game.get("rom_name").and_then(Value::as_str) {
+        keys.extend(stem_keys(s));
+    }
     if let Some(alts) = game.get("alternate_names").and_then(Value::as_array) {
         for a in alts {
             if let Some(s) = a.as_str() {
-                let k = normalize_memory_key(s);
+                let k = normalize_title_key(s);
                 if !k.is_empty() {
                     keys.insert(k);
                 }
@@ -340,10 +422,7 @@ fn game_name_keys(game: &Value) -> HashSet<String> {
     if let Some(p) = game.get("path").and_then(Value::as_str)
         && let Some(stem) = Path::new(p).file_stem().and_then(|s| s.to_str())
     {
-        let k = normalize_memory_key(stem);
-        if !k.is_empty() {
-            keys.insert(k);
-        }
+        keys.extend(stem_keys(stem));
     }
     keys
 }
@@ -388,17 +467,36 @@ pub fn match_memory_game(games: &[Value], candidate: &MemoryCandidate) -> (Optio
             }
         }
     }
-    let name_keys: HashSet<String> = candidate
-        .names
-        .iter()
-        .map(|n| normalize_memory_key(n))
-        .filter(|k| !k.is_empty())
-        .collect();
+    let mut name_keys: Vec<String> = Vec::new();
+    for name in &candidate.names {
+        for key in stem_keys(name) {
+            if !name_keys.contains(&key) {
+                name_keys.push(key);
+            }
+        }
+    }
     if !name_keys.is_empty() {
-        for g in games {
-            let gid = g.get("game_id").and_then(Value::as_str).unwrap_or("");
-            if !gid.is_empty() && !game_name_keys(g).is_disjoint(&name_keys) {
-                matched.insert(gid.to_owned());
+        let indexed: Vec<(String, HashSet<String>)> = games
+            .iter()
+            .filter_map(|g| {
+                let gid = g.get("game_id").and_then(Value::as_str).unwrap_or("");
+                (!gid.is_empty()).then(|| (gid.to_owned(), game_name_keys(g)))
+            })
+            .collect();
+        // Most precise key first: the un-stamped stem must win over a peeled
+        // one, or a screenshot of "Final Fantasy X-2" lands on "Final
+        // Fantasy X".
+        for key in &name_keys {
+            let hits: Vec<&String> = indexed
+                .iter()
+                .filter(|(_, keys)| keys.contains(key))
+                .map(|(gid, _)| gid)
+                .collect();
+            if !hits.is_empty() {
+                for gid in hits {
+                    matched.insert(gid.clone());
+                }
+                break;
             }
         }
     }
@@ -899,5 +997,72 @@ mod tests {
         assert!(validated_stamp("2026-13-01T00:00:00".to_owned()).is_none());
         assert!(validated_stamp("2026-02-30T00:00:00".to_owned()).is_none());
         assert!(validated_stamp("2026-01-01T24:00:00".to_owned()).is_none());
+    }
+    fn memory_game(id: &str, name: &str) -> Value {
+        json!({"game_id": id, "id": id, "name": name})
+    }
+
+    fn screenshot_candidate(stem: &str) -> MemoryCandidate {
+        MemoryCandidate {
+            path: PathBuf::from(format!("/x/{stem}.png")),
+            source: "custom".to_owned(),
+            appid: String::new(),
+            title_id: String::new(),
+            names: vec![stem.to_owned()],
+        }
+    }
+
+    /// PP-219: `-<digits>` is a capture stamp on a *filename*, not part of a
+    /// game title. Stripping it from titles collapsed "Final Fantasy X-2" onto
+    /// "Final Fantasy X" and made every screenshot ambiguous.
+    #[test]
+    fn title_keys_keep_numeric_suffixes() {
+        assert_eq!(normalize_memory_key("My Game-240101-120000"), "mygame");
+        assert_ne!(
+            normalize_title_key("Final Fantasy X-2"),
+            normalize_title_key("Final Fantasy X")
+        );
+        assert_ne!(normalize_title_key("F-15"), normalize_title_key("F-16"));
+
+        let games = vec![
+            memory_game("g1", "Final Fantasy X"),
+            memory_game("g2", "Final Fantasy X-2"),
+        ];
+        let (matched, count) =
+            match_memory_game(&games, &screenshot_candidate("Final Fantasy X-2"));
+        assert_eq!(
+            count, 1,
+            "screenshot of X-2 must resolve to exactly one game"
+        );
+        assert_eq!(matched.as_deref(), Some("g2"));
+    }
+
+    /// PP-220: RetroArch's `:/` prefix is relative to the config directory, an
+    /// exact key is required, and a missing directory must not shadow the
+    /// default screenshot roots.
+    #[test]
+    fn retroarch_cfg_resolves_config_relative_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path();
+        let retro = home.join(".config").join("retroarch");
+        fs::create_dir_all(retro.join("shots")).expect("shots dir");
+        fs::write(
+            retro.join("retroarch.cfg"),
+            "screenshot_directory_append_timestamp = \"true\"\nscreenshot_directory = \":/shots\"\n",
+        )
+        .expect("cfg");
+        assert_eq!(
+            retroarch_cfg_screenshot_dir(home),
+            Some(retro.join("shots")),
+            "`:/shots` must resolve under the config dir"
+        );
+
+        // A missing configured dir falls back to `None` so the defaults apply.
+        fs::write(
+            retro.join("retroarch.cfg"),
+            "screenshot_directory = \":/nope\"\n",
+        )
+        .expect("cfg");
+        assert_eq!(retroarch_cfg_screenshot_dir(home), None);
     }
 }

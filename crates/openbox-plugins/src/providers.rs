@@ -40,6 +40,8 @@ const VIDEO_KINDS: &[&str] = &[
     "video_trailer",
     "video_recording",
 ];
+/// Kinds a library record stores as a list: every URL is a separate queue entry.
+const MULTI_VALUE_KINDS: &[&str] = &["screenshots"];
 const PUBLIC_GAME_FIELDS: &[&str] = &[
     "game_id",
     "name",
@@ -191,7 +193,31 @@ fn download_limits(kind: &str) -> (usize, &'static [&'static str], &'static str)
     if kind == "manual" {
         return (MANUAL_MAX_BYTES, &["application/pdf"], ".pdf");
     }
-    (IMAGE_MAX_BYTES, &["image/"], ".bin")
+    (IMAGE_MAX_BYTES, &["image/"], ".jpg")
+}
+
+/// Extensions accepted from the download URL's path.
+const SAFE_MEDIA_EXTENSIONS: &[&str] = &[
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mkv", ".mp3", ".ogg",
+    ".pdf",
+];
+
+/// File extension for one plugin media download.
+///
+/// The URL path wins so a PNG/SVG cover keeps its real type; the kind's default
+/// is used otherwise. Every image kind used to fall through to `.bin`, which
+/// `/api/media` served as `application/octet-stream` with `nosniff` (PP-182).
+fn media_extension(kind: &str, url: &str) -> String {
+    let parsed = Url::parse(url).ok();
+    let suffix = parsed
+        .as_ref()
+        .and_then(|u| Path::new(u.path()).extension())
+        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
+    if SAFE_MEDIA_EXTENSIONS.contains(&suffix.as_str()) {
+        return suffix;
+    }
+    download_limits(kind).2.to_owned()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +252,8 @@ pub fn download_plugin_media(
     } else {
         &game_name
     };
-    let (max_bytes, expected_types, ext) = download_limits(&clean_kind);
+    let (max_bytes, expected_types, _) = download_limits(&clean_kind);
+    let ext = media_extension(&clean_kind, &safe);
     let file_name = format!("{}-{}-{}{}", slug(prefix, 60), clean_kind, digest, ext);
     let dest = contained_path(&root, &[file_name.as_str()]).map_err(|e| e.to_string())?;
     let opts = DownloadOptions {
@@ -567,6 +594,7 @@ pub fn plugin_metadata_apply(
                 Value::Array(a) => a.iter().collect(),
                 other => vec![other],
             };
+            let mut urls: Vec<String> = Vec::new();
             for item in items {
                 let Some(raw_url) = item.as_str() else {
                     continue;
@@ -574,13 +602,29 @@ pub fn plugin_metadata_apply(
                 let Ok(url) = safe_media_url(raw_url, false) else {
                     continue;
                 };
-                let job = json!({
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+            let multi = MULTI_VALUE_KINDS.contains(&kind.as_str());
+            if !multi {
+                // A single-value kind holds one URL. Queueing the fallbacks under
+                // the same `(game_id, source, kind)` key replaced the primary with
+                // the last URL, exactly like the screenshot list below.
+                urls.truncate(1);
+            }
+            for url in urls {
+                let mut job = json!({
                     "game_id": game_id,
                     "source": format!("plugin:{id}"),
                     "kind": kind,
                     "url": url,
                     "overwrite": overwrite,
                 });
+                if multi {
+                    let digest = hex::encode(Sha1::digest(url.as_bytes()));
+                    job["variant"] = json!(&digest[..12]);
+                }
                 if enqueue_media_job(queue_path, &job).is_err() {
                     break 'outer;
                 }
@@ -688,4 +732,31 @@ pub fn plugin_media_search(
         out.push(Value::Object(item));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PP-182: image downloads used to get `.bin`, which `/api/media` served as
+    /// `application/octet-stream` + `nosniff`, so covers and screenshots never
+    /// rendered. The URL path extension wins; otherwise the kind's image default.
+    #[test]
+    fn media_downloads_use_a_real_image_extension() {
+        assert_eq!(media_extension("cover", "https://cdn/x/cover.png"), ".png");
+        assert_eq!(
+            media_extension("screenshots", "https://cdn/x/shot.webp?w=800"),
+            ".webp"
+        );
+        assert_eq!(
+            media_extension("background", "https://cdn/x/art.JPEG"),
+            ".jpeg"
+        );
+        // An unknown or missing suffix falls back to the kind's default.
+        assert_eq!(media_extension("cover", "https://cdn/x/cover"), ".jpg");
+        assert_eq!(media_extension("cover", "https://cdn/x/cover.svg"), ".jpg");
+        assert_eq!(media_extension("cover", "not a url"), ".jpg");
+        assert_eq!(media_extension("video", "https://cdn/x/clip"), ".mp4");
+        assert_eq!(media_extension("manual", "https://cdn/x/doc"), ".pdf");
+    }
 }

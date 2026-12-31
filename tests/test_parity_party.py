@@ -20,6 +20,7 @@ from pkg.parity.parity_party import (  # noqa: E402
     queue_exclusion_breakdown,
     save_deck,
 )
+from pkg.parity.parity_party import _stable_id  # noqa: E402
 
 
 def game(game_id, **overrides):
@@ -188,6 +189,21 @@ class DeckTest(unittest.TestCase):
         self.assertFalse(delete_deck(state, "Co-op"))
         self.assertEqual(list_decks(state), [])
 
+    def test_delete_matches_the_way_save_deduplicates(self):
+        # PP-196: save_deck and normalize_decks dedupe on strip().casefold(),
+        # so a differently-cased or padded name must still delete.
+        state = {"party_decks": []}
+        save_deck(state, name="Friday Night", players=2, minutes=0)
+        self.assertTrue(delete_deck(state, "friday night"))
+        self.assertEqual(list_decks(state), [])
+
+        save_deck(state, name="  Friday Night  ", players=2, minutes=0)
+        self.assertTrue(delete_deck(state, " Friday Night "))
+        self.assertEqual(list_decks(state), [])
+
+        save_deck(state, name="Co-op", players=2, minutes=0)
+        self.assertFalse(delete_deck(state, "co-op2"))
+
     def test_bounds_and_invalid_query(self):
         state = {"party_decks": []}
         with self.assertRaises(ValueError):
@@ -243,5 +259,43 @@ class DeckTest(unittest.TestCase):
         self.assertEqual(list_decks(state), [{"name": "Good", "query": "", "players": 2, "minutes": 0}])
 
 
+class StableIdTests(unittest.TestCase):
+    """PP-196: a numeric ``id`` of 0 is a real identity, not a missing one."""
+
+    def test_zero_id_games_survive_the_party_queue(self):
+        queue = build_party_queue(
+            [{"id": 0, "name": "Smash", "platform": "SNES", "max_players": 4}],
+            players=2,
+        )
+        self.assertEqual(queue, ["0"])
+
+    def test_game_id_wins_over_numeric_id(self):
+        self.assertEqual(_stable_id({"game_id": "g1", "id": 0}), "g1")
+        self.assertEqual(_stable_id({"id": 0}), "0")
+        self.assertEqual(_stable_id({"id": None}), "")
+
+
+class ControllerSupportTruthinessTests(unittest.TestCase):
+    """PP-196: Rust and Python must agree on boolean ``controller_support``."""
+
+    def _eligible(self, value):
+        game = {"game_id": "g", "name": "X", "platform": "PC", "max_players": 4,
+                "path_exists": True, "controller_support": value}
+        return bool(eligible_party_games([game], players=2))
+
+    def test_boolean_true_counts_as_support(self):
+        self.assertTrue(self._eligible(True))
+
+    def test_boolean_false_does_not(self):
+        self.assertFalse(self._eligible(False))
+
+    def test_string_and_numeric_forms(self):
+        self.assertTrue(self._eligible("full"))
+        self.assertFalse(self._eligible(""))
+        self.assertFalse(self._eligible(None))
+        self.assertTrue(self._eligible(1))
+        self.assertFalse(self._eligible(0))
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

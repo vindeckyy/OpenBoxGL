@@ -11,7 +11,7 @@ import { $, escapeHtml } from './util.js';
 import { AppState, api, notify, nativePickFolder, showToast } from './state.js';
 import { isJobActive } from './machines.js';
 import { t } from './i18n.js';
-import { render, openRepairWizard } from './library.js';
+import { refresh, render, openRepairWizard } from './library.js';
 import { confirmAction } from './dialogs.js';
 
 const DIMENSIONS = ['file_integrity', 'duplicates', 'artwork', 'metadata', 'launch_readiness'];
@@ -69,8 +69,15 @@ async function loadIssuePage(dimension, offset) {
   host.insertAdjacentHTML('beforeend', (result.issues || []).map(issueRow).join(''));
   host.querySelectorAll('[data-health-game]').forEach(button => {
     button.onclick = () => {
-      const id = Number(button.dataset.healthGame);
-      if (Number.isFinite(id)) AppState.selectedId = id;
+      // FE-110: `data-health-game` is empty for an issue with no row index, and
+      // `Number('') === 0` -- so clicking one selected the first game in the
+      // library. Resolve the stable id first and treat an empty index as "none".
+      const gid = String(button.dataset.healthGid || '');
+      const fromStable = gid ? AppState.games.find(item => String(item.game_id || '') === gid) : null;
+      const raw = button.dataset.healthGame;
+      const index = raw === undefined || raw === '' ? NaN : Number(raw);
+      if (fromStable) AppState.selectedId = fromStable.id;
+      else if (Number.isInteger(index) && index >= 0 && index < AppState.games.length) AppState.selectedId = index;
       $('healthScoreDialog')?.close();
       render();
     };
@@ -104,8 +111,16 @@ function bindDialog(snapshot) {
   });
   $('healthSourceFilter')?.addEventListener('change', () => {
     dialog.querySelectorAll('[data-health-body]').forEach(async body => {
-      if (body.hidden) return;
       const dimension = body.dataset.healthBody;
+      // FE-110: a collapsed dimension was skipped entirely and kept its
+      // `loaded` flag, so expanding it later showed the previous source's
+      // issues under the new filter. The filter invalidates every fetched page,
+      // and only the visible bodies are refetched now.
+      delete body.dataset.loaded;
+      body.querySelector('[data-health-issues]')?.replaceChildren();
+      const more = body.querySelector('[data-health-more]');
+      if (more) more.hidden = true;
+      if (body.hidden) return;
       body.dataset.loaded = '1';
       try { await loadIssuePage(dimension, 0); } catch (error) { notify(error.message); }
     });
@@ -197,10 +212,17 @@ function showHealthUndoToast(message, fixId, undoKind) {
     ms: 8000,
     onAction: async () => {
       try {
-        await api('/api/v2/library/health/undo', { method: 'POST', body: JSON.stringify({ fix_id: fixId }) });
+        const result = await api('/api/v2/library/health/undo', { method: 'POST', body: JSON.stringify({ fix_id: fixId }) });
+        // FE-110: both backends answer 200 with `{undone: false, detail}` when
+        // there is no undo batch (an Artwork Doctor job, for one), so the old
+        // unconditional toast claimed a revert that never happened.
+        if (result?.undone === false) {
+          notify('warning', result.detail || t('health.undo_unavailable'));
+          return;
+        }
         notify(t('health.undone'));
-        render();
-        openHealthScore();
+        await refresh();
+        await openHealthScore();
       } catch (error) { notify(error.message); }
     },
   });
@@ -245,7 +267,11 @@ async function fixDimension(dimension) {
     const doneMsg = t('health.fix_done', { count: summary.merged ?? summary.updated ?? summary.games ?? 0 });
     if (result.undo?.fix_id) showHealthUndoToast(doneMsg, result.undo.fix_id, result.undo.kind);
     else notify(doneMsg);
-    render();
+    // FE-110: render() repainted from the pre-fix AppState, so the merged or
+    // relinked records the fix wrote were invisible until the next refresh, and
+    // the health dialog kept showing the issues that had just been fixed.
+    await refresh();
+    await openHealthScore();
   } catch (error) { notify(error.message); }
 }
 

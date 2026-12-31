@@ -24,7 +24,6 @@ from pkg.platform_compat import (
     external_open_disabled,
     launch_kwargs,
     open_path,
-    resolve_browser_application,
     url_opener_command,
     windows_process_table as _platform_process_table,
 )

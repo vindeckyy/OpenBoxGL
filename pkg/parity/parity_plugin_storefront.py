@@ -10,9 +10,10 @@ the normal storefront path.
 from __future__ import annotations
 
 import logging
+import math
 import os
-import shutil
 import shlex
+import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -187,7 +188,15 @@ def _clean_entry(raw, manifest, capability):
         return None
     their_id = raw.get("id", raw.get("game_id"))
     if isinstance(their_id, (int, float)) and not isinstance(their_id, bool):
-        their_id = str(int(their_id))
+        # `NaN` / `Infinity` reached `int()` and raised an uncaught
+        # ValueError/OverflowError that aborted the whole catalog or import for
+        # one bad entry (PP-183).
+        try:
+            if not math.isfinite(their_id):
+                return None
+            their_id = str(int(their_id))
+        except (OverflowError, ValueError):
+            return None
     if not isinstance(their_id, str) or not their_id.strip():
         return None
     their_id = their_id.strip()[:MAX_ID_LENGTH]
@@ -348,7 +357,11 @@ def plugin_storefront_catalog(plugin_id, settings=None, cursor="", installed_onl
     )
     entries = []
     for raw in rows:
-        entry = _clean_entry(raw, manifest, capability)
+        try:
+            entry = _clean_entry(raw, manifest, capability)
+        except (OverflowError, TypeError, ValueError):
+            # One malformed or non-finite entry must not abort the page.
+            continue
         if entry is not None:
             entries.append(entry)
         if len(entries) >= MAX_ENTRIES:
@@ -402,7 +415,11 @@ def plugin_storefront_import(plugin_id, settings=None, installed_only=False, uni
     )
     games = []
     for raw in rows:
-        entry = _clean_entry(raw, manifest, capability)
+        try:
+            entry = _clean_entry(raw, manifest, capability)
+        except (OverflowError, TypeError, ValueError):
+            # One malformed or non-finite entry must not abort the import.
+            continue
         if entry is None:
             continue
         if entry.get("installed_known"):

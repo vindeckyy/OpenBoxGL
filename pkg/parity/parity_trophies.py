@@ -16,6 +16,8 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
+from catalog import total_playtime_seconds
+
 STATE_KEY = "trophies"
 AWARDS_KEY = "awarded"
 
@@ -170,7 +172,10 @@ def _game_stats(games: Any, history_ids: set[str], stats: dict[str, int]) -> Non
         if not isinstance(game, dict):
             continue
         stats["games"] += 1
-        playtime = _int(game.get("playtime_seconds"))
+        # F4c: manual logged sessions are playtime. Reading `playtime_seconds`
+        # alone gave a game with 200h of manual time 0 seconds, so it missed
+        # century_club/deep_diver and never counted as played.
+        playtime = _int(total_playtime_seconds(game))
         stats["total_playtime"] += playtime
         stats["max_game_playtime"] = max(stats["max_game_playtime"], playtime)
         if game.get("has_cover"):

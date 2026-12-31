@@ -13,7 +13,7 @@ from api_errors import BadRequest
 from pkg.state import library_v7
 from pkg.state.paths import PathTokenError
 from routes.registry import route
-from webapp_state import DATA, load_state_view, update_state_with_result
+from webapp_state import DATA, load_state_view, transact_state
 
 
 def _roots(payload) -> tuple[str, str]:
@@ -53,5 +53,5 @@ def move_apply(handler, payload):
         except PathTokenError as error:
             raise BadRequest(str(error)) from error
 
-    _state, result = update_state_with_result(mutate)
+    _state, result = transact_state(mutate)
     handler.send_json(200, result)

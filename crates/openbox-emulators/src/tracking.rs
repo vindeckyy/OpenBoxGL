@@ -239,6 +239,23 @@ impl PreLaunchBaseline {
     }
 }
 
+/// Per-game tracking field, falling back to the global setting.
+///
+/// `Value::get(...).or_else(|| settings.get(...))` only falls back when the key
+/// is *absent*.  A per-game form left blank stores `null` or `""`, so the old
+/// code never reached the global setting and silently reset every such game to
+/// delay 0 / frequency 2 (PP-194).
+fn tracking_number<'a>(game: &'a Value, settings: &'a Value, key: &str) -> Option<&'a Value> {
+    let blank = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    };
+    game.get(key)
+        .filter(|v| !blank(v))
+        .or_else(|| settings.get(key).filter(|v| !blank(v)))
+}
+
 pub fn resolve_mode(game: &Value, settings: &Value) -> TrackingConfig {
     let raw_mode = game
         .get("tracking_mode")
@@ -253,16 +270,12 @@ pub fn resolve_mode(game: &Value, settings: &Value) -> TrackingConfig {
     } else {
         "default".to_owned()
     };
-    let delay = game
-        .get("tracking_delay")
-        .or_else(|| settings.get("tracking_delay"))
-        .and_then(Value::as_i64)
+    let delay = tracking_number(game, settings, "tracking_delay")
+        .and_then(|v| v.as_i64())
         .unwrap_or(0)
         .clamp(0, 600) as u64;
-    let frequency = game
-        .get("tracking_frequency")
-        .or_else(|| settings.get("tracking_frequency"))
-        .and_then(Value::as_f64)
+    let frequency = tracking_number(game, settings, "tracking_frequency")
+        .and_then(|v| v.as_f64())
         .unwrap_or(2.0)
         .clamp(0.5, 60.0);
     let process_name = game

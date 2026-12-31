@@ -434,5 +434,30 @@ class TrophyHttpTest(unittest.TestCase):
             self.assertEqual(entry["progress"]["current"], 0)
 
 
+class ManualPlaytimeTests(unittest.TestCase):
+    """PP-229: manual logged playtime (F4c) counts as playtime for trophies."""
+
+    def test_manual_playtime_unlocks_playtime_trophies(self):
+        games = [
+            {
+                "game_id": f"g{i}",
+                "name": f"Manual {i}",
+                "platform": platform,
+                "year": 1985,
+                "genre": "Platformer",
+                "playtime_seconds": 0,
+                "manual_playtime_seconds": 60 * 3600,
+            }
+            for i, platform in enumerate(("SNES", "Genesis", "Atari 2600", "PC"))
+        ]
+        awarded = {row["id"] for row in parity_trophies.evaluate(games, []) if row["awarded"]}
+        self.assertIn("century_club", awarded)      # 240 h of manual time
+        self.assertIn("deep_diver", awarded)        # 60 h for a single game
+        self.assertIn("old_school", awarded)        # a 1985 game counts as played
+        self.assertIn("platform_hopper", awarded)   # 4 platforms counted as played
+        # All four games are from the 1980s, so only one decade is covered.
+        self.assertNotIn("decade_tourist", awarded)
+
+
 if __name__ == "__main__":
     unittest.main()

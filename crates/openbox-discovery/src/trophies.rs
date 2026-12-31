@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::fmt::temporal::DateTimeParser;
+use openbox_imports::catalog::total_playtime_seconds;
 use serde_json::{Map, Value, json};
 
 pub const STATE_KEY: &str = "trophies";
@@ -214,7 +215,10 @@ pub fn collect_stats(games: &[Value], history: &[Value]) -> HashMap<&'static str
             continue;
         }
         bump_stat(&mut stats, "games", 1);
-        let playtime = int_nonneg(game.get("playtime_seconds"));
+        // F4c: manual logged sessions are playtime. Reading `playtime_seconds`
+        // alone gave a game with 200h of manual time 0 seconds, so it missed
+        // century_club/deep_diver and never counted as played.
+        let playtime = total_playtime_seconds(game).max(0);
         bump_stat(&mut stats, "total_playtime", playtime);
         if let Some(max_g) = stats.get_mut("max_game_playtime")
             && playtime > *max_g
@@ -489,5 +493,26 @@ mod tests {
             started.hour() > NIGHT_OWL_LAST_HOUR,
             "10:30 PM local must not count as night owl"
         );
+    }
+    /// PP-229: manual logged playtime (F4c) counts as playtime for trophies.
+    /// A 200 h manual-only game used to contribute 0 to total_playtime and
+    /// max_game_playtime and never counted as played.
+    #[test]
+    fn manual_playtime_counts_toward_trophy_stats() {
+        let games = vec![json!({
+            "game_id": "g1",
+            "name": "Manual Hours",
+            "playtime_seconds": 0,
+            "manual_playtime_seconds": 720_000,
+            "platform": "SNES",
+            "year": 1994,
+            "genre": "Platformer",
+        })];
+        let stats = collect_stats(&games, &[]);
+        assert_eq!(stats.get("total_playtime").copied(), Some(720_000));
+        assert_eq!(stats.get("max_game_playtime").copied(), Some(720_000));
+        // Played-only breadth counters must include it too.
+        assert_eq!(stats.get("platforms_played").copied(), Some(1));
+        assert_eq!(stats.get("decades_played").copied(), Some(1));
     }
 }

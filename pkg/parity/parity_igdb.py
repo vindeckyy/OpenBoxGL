@@ -52,7 +52,11 @@ def access_token(client_id=None, client_secret=None):
             payload = json.loads(read_limited(response, 2 * 1024 * 1024).decode())
         except json.JSONDecodeError as error:
             raise ValueError("IGDB token request returned an invalid response.") from error
+    if not isinstance(payload, dict):
+        raise ValueError("IGDB token request returned an invalid response.")
     token = payload.get("access_token", "")
+    if not isinstance(token, str):
+        token = ""
     if not token:
         raise ValueError("IGDB token request failed.")
     with _TOKEN_LOCK:
@@ -87,19 +91,17 @@ def search_games(name, platform="", limit=12):
         limit = min(50, max(1, int(limit)))
     except (TypeError, ValueError):
         limit = 12
-    query = f'search "{name.replace(chr(34), "")}"; fields id,name,summary,first_release_date,genres.name,platforms.name,rating,aggregated_rating; limit {int(limit)};'
+    query = f'search "{_escape_apicalypse(name)}"; fields id,name,summary,first_release_date,genres.name,platforms.name,rating,aggregated_rating; limit {int(limit)};'
     records = igdb_request("games", query)
     results = []
-    for record in records:
-        if not isinstance(record, dict):
-            continue
+    for record in _records(records):
         results.append({
             "id": record.get("id"),
             "name": record.get("name", ""),
             "summary": record.get("summary", ""),
             "year": _year_from_timestamp(record.get("first_release_date")),
-            "genres": ", ".join(item.get("name", "") for item in record.get("genres", []) if isinstance(item, dict)),
-            "platforms": ", ".join(item.get("name", "") for item in record.get("platforms", []) if isinstance(item, dict)),
+            "genres": _names(record.get("genres")),
+            "platforms": _names(record.get("platforms")),
             "rating": record.get("rating"),
             "critic_score": record.get("aggregated_rating"),
         })
@@ -119,12 +121,12 @@ def fetch_game(game_id):
         f"rating,aggregated_rating;"
         f" where id = {game_id};"
     )
-    records = igdb_request("games", query)
+    records = _records(igdb_request("games", query))
     if not records:
         raise ValueError("IGDB game not found.")
     record = records[0]
     developers, publishers = [], []
-    for entry in record.get("involved_companies", []):
+    for entry in record.get("involved_companies") or []:
         if not isinstance(entry, dict):
             continue
         company = entry.get("company", {})
@@ -140,7 +142,7 @@ def fetch_game(game_id):
         "name": record.get("name", ""),
         "description": record.get("summary") or record.get("storyline") or "",
         "year": _year_from_timestamp(record.get("first_release_date")),
-        "genre": ", ".join(item.get("name", "") for item in record.get("genres", []) if isinstance(item, dict)),
+        "genre": _names(record.get("genres")),
         "developer": ", ".join(developers),
         "publisher": ", ".join(publishers),
         "rating": round(float(record.get("rating", 0) or 0) / 20, 2) if record.get("rating") else None,
@@ -163,9 +165,10 @@ def _fetch_time_to_beat(game_id):
         )
     except (OSError, ValueError):
         return None
-    if not records or not isinstance(records[0], dict):
+    first = _records(records)
+    if not first:
         return None
-    seconds = records[0].get("normally")
+    seconds = first[0].get("normally")
     if not isinstance(seconds, int) or seconds <= 0:
         return None
     return round(seconds / 3600, 1)
@@ -185,6 +188,38 @@ def apply_to_game(game, metadata):
     if metadata.get("time_to_beat_hours"):
         game["time_to_beat_hours"] = metadata["time_to_beat_hours"]
     return game
+
+
+def _escape_apicalypse(name):
+    """``name`` with everything that can break an Apicalypse string literal removed.
+
+    IGDB queries are `search "Title"; fields ...`, so a title ending in a
+    backslash escapes the closing quote and the whole query is a syntax error
+    (HTTP 400). Carriage returns and newlines split the query the same way.
+    """
+    return str(name).translate({ord(char): None for char in '\\"\r\n\t'})
+
+
+def _records(payload):
+    """The dict records in an IGDB response list, ignoring error objects.
+
+    IGDB answers an error with a JSON object instead of a list, and any field may
+    be an explicit `null`; both used to raise `KeyError: 0` / `TypeError` deep in
+    the provider and abort the caller's whole refresh.
+    """
+    if not isinstance(payload, list):
+        return []
+    return [record for record in payload if isinstance(record, dict)]
+
+
+def _names(value):
+    """Comma-joined `name` fields from an IGDB expansion list."""
+    if not isinstance(value, list):
+        return ""
+    return ", ".join(
+        str(item.get("name") or "") for item in value
+        if isinstance(item, dict) and item.get("name")
+    )
 
 
 def _year_from_timestamp(value):

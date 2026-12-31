@@ -65,9 +65,14 @@ def insights_milestones(handler, parsed):
     except (TypeError, ValueError):
         limit = 100
     state = load_state_readonly()
-    report = compute_milestones(state, data_dir=DATA.parent, limit=limit)
-    if mark_seen and report["unlocked"]:
-        seen_ids = [item["id"] for item in report["unlocked"]]
+    if mark_seen:
+        # Collect every unlocked id first (no `limit`): persisting only the
+        # truncated page left milestones past `limit` permanently unseen. Then
+        # re-render from the post-write state — the pre-write report kept
+        # `is_new: true` badges and `counts.new > 0` on screen until a manual
+        # reload ("Mark all seen" looked like a no-op).
+        everything = compute_milestones(state, data_dir=DATA.parent, limit=None)
+        seen_ids = [item["id"] for item in everything["unlocked"]]
 
         def _mark(current):
             ui = current.setdefault("ui_state", {})
@@ -79,7 +84,8 @@ def insights_milestones(handler, parsed):
             ui["milestones_seen"] = merged
             return merged
 
-        transact_state(_mark)
+        state, _ = transact_state(_mark)
+    report = compute_milestones(state, data_dir=DATA.parent, limit=limit)
     handler.send_json(200, report)
 
 

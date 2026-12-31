@@ -80,23 +80,34 @@ pub fn kind_weight(kind: &str) -> f64 {
     }
 }
 
+/// Static platform → family map (`PLATFORM_FAMILIES`).
+///
+/// The lookup is case-insensitive: imports and manual edits store mixed
+/// spellings ("snes", "SNES "), and a case-sensitive miss silently bucketed
+/// them as "Other". The canonical `emulator_defs/*.yaml` platform strings
+/// ("Nintendo Switch", "Microsoft MS-DOS", "Commodore Amiga", "WiiWare",
+/// "Virtual Boy", "Neo Geo Pocket") are listed too, so a platform that came
+/// from an emulator def keeps its family.
 pub fn platform_family(platform: &str) -> &'static str {
-    match platform {
-        "PC" | "MS-DOS" | "Windows" | "Linux" | "macOS" | "Steam" => "Computer",
-        "SNES" | "NES" | "Nintendo 64" | "GameCube" | "Wii" | "Wii U" | "Switch" | "Game Boy"
-        | "Game Boy Color" | "Game Boy Advance" | "Nintendo DS" | "Nintendo 3DS" => "Nintendo",
-        "Sega Genesis" | "Sega Mega Drive" | "Sega Master System" | "Sega Game Gear"
-        | "Sega Saturn" | "Sega Dreamcast" | "Sega CD" => "Sega",
-        "PlayStation" | "PlayStation 2" | "PlayStation 3" | "PlayStation 4" | "PlayStation 5"
-        | "PSP" | "PlayStation Vita" => "Sony",
-        "Xbox" | "Xbox 360" | "Xbox One" | "Xbox Series X" => "Microsoft",
-        "Arcade" | "MAME" | "Neo Geo" | "Neo Geo AES" => "Arcade",
-        "Atari 2600" | "Atari 5200" | "Atari 7800" | "Atari Jaguar" | "Atari Lynx" | "Atari ST" => {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "pc" | "ms-dos" | "microsoft ms-dos" | "windows" | "linux" | "macos" | "steam" => {
+            "Computer"
+        }
+        "snes" | "nes" | "nintendo 64" | "gamecube" | "wii" | "wii u" | "wiiware"
+        | "virtual boy" | "switch" | "nintendo switch" | "game boy" | "game boy color"
+        | "game boy advance" | "nintendo ds" | "nintendo 3ds" => "Nintendo",
+        "sega genesis" | "sega mega drive" | "sega master system" | "sega game gear"
+        | "sega saturn" | "sega dreamcast" | "sega cd" => "Sega",
+        "playstation" | "playstation 2" | "playstation 3" | "playstation 4" | "playstation 5"
+        | "psp" | "playstation vita" => "Sony",
+        "xbox" | "xbox 360" | "xbox one" | "xbox series x" => "Microsoft",
+        "arcade" | "mame" | "neo geo" | "neo geo aes" | "neo geo pocket" => "Arcade",
+        "atari 2600" | "atari 5200" | "atari 7800" | "atari jaguar" | "atari lynx" | "atari st" => {
             "Atari"
         }
-        "Amiga" | "Commodore 64" => "Commodore",
-        "Amstrad CPC" | "ZX Spectrum" => "Z80",
-        "Turbografx-16" | "PC Engine" => "NEC",
+        "amiga" | "commodore amiga" | "commodore 64" => "Commodore",
+        "amstrad cpc" | "zx spectrum" => "Z80",
+        "turbografx-16" | "pc engine" => "NEC",
         _ => "Other",
     }
 }
@@ -247,6 +258,9 @@ fn game_id_cow(g: &Value) -> Cow<'_, str> {
 
 /// Counts days in `a_days` that have at least one day in `b_days` within `±CO_PLAY_WINDOW_DAYS`,
 /// capped at 5. Both slices must be sorted and deduplicated.
+///
+/// Asymmetric by construction (it walks `a_days` only), so callers must
+/// symmetrize — see [`co_play_shared_days`].
 #[inline]
 fn shared_co_play_days(a_days: &[i64], b_days: &[i64]) -> usize {
     let mut shared = 0usize;
@@ -266,6 +280,17 @@ fn shared_co_play_days(a_days: &[i64], b_days: &[i64]) -> usize {
         }
     }
     shared
+}
+
+/// Symmetric co-play count for a pair of games.
+///
+/// Counting only `a_days` made the edge weight depend on iteration order: with
+/// A played on 1 day and B on 5 overlapping days, (A, B) scored 1 shared day
+/// (weight 0.12, losing to genre/platform_family) while (B, A) scored 5
+/// (weight 0.60, winning over publisher/genre/platform_family).
+#[inline]
+fn co_play_shared_days(a_days: &[i64], b_days: &[i64]) -> usize {
+    shared_co_play_days(a_days, b_days).max(shared_co_play_days(b_days, a_days))
 }
 
 struct CandidateKey<'a> {
@@ -295,23 +320,60 @@ struct Interner {
 impl Interner {
     fn intern(&mut self, value: Option<&Value>) -> u32 {
         let norm = normalize(value);
+        self.intern_str(&norm)
+    }
+
+    /// Intern an already-normalized token. Empty tokens intern to 0, which
+    /// never matches, so a missing field cannot create an edge.
+    fn intern_str(&mut self, norm: &str) -> u32 {
         if norm.is_empty() {
             return 0;
         }
-        if let Some(&id) = self.map.get(&norm) {
+        if let Some(&id) = self.map.get(norm) {
             return id;
         }
         let next = (self.map.len() as u32) + 1;
-        self.map.insert(norm, next);
+        self.map.insert(norm.to_owned(), next);
         next
     }
+}
+
+/// Sorted, deduplicated tokens of a comma-separated field.
+///
+/// `genre` stores a list ("Action, RPG"), so two games share a genre when the
+/// token sets intersect — comparing the raw strings missed every reordered or
+/// partially-overlapping pair.
+fn split_tokens(value: Option<&Value>) -> Vec<String> {
+    let norm = normalize(value);
+    let mut tokens: Vec<String> = norm
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
+/// True when two sorted token-id lists share at least one id.
+fn shares_token(a: &[u32], b: &[u32]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => return true,
+        }
+    }
+    false
 }
 
 struct NodeFeatures {
     series: u32,
     developer: u32,
     publisher: u32,
-    genre: u32,
+    genres: Vec<u32>,
     platform_family: u8,
 }
 
@@ -393,10 +455,16 @@ pub fn build_graph_typed<'a>(
             } else {
                 0
             },
-            genre: if active_genre {
-                genre_intern.intern(game.get("genre"))
+            genres: if active_genre {
+                let mut ids: Vec<u32> = split_tokens(game.get("genre"))
+                    .into_iter()
+                    .map(|token| genre_intern.intern_str(&token))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
             } else {
-                0
+                Vec::new()
             },
             platform_family: if active_pf {
                 platform_family_id(game.get("platform").and_then(Value::as_str).unwrap_or(""))
@@ -489,7 +557,7 @@ pub fn build_graph_typed<'a>(
                 (Some("developer"), 0.8f64)
             } else if fa.publisher != 0 && fa.publisher == fb.publisher {
                 (Some("publisher"), 0.5f64)
-            } else if fa.genre != 0 && fa.genre == fb.genre {
+            } else if shares_token(&fa.genres, &fb.genres) {
                 (Some("genre"), 0.4f64)
             } else if fa.platform_family != 0 && fa.platform_family == fb.platform_family {
                 (Some("platform_family"), 0.3f64)
@@ -500,7 +568,7 @@ pub fn build_graph_typed<'a>(
             if best_weight < 0.6 && !a_days.is_empty() {
                 let b_days = &days_by_node[b_idx];
                 if !b_days.is_empty() {
-                    let cp = shared_co_play_days(a_days, b_days);
+                    let cp = co_play_shared_days(a_days, b_days);
                     if cp > 0 {
                         let w = (cp as f64 / 5.0).min(1.0) * 0.6;
                         if w > best_weight {
@@ -567,5 +635,74 @@ mod tests {
             late,
             parse_date_ordinal(Some(&json!("2026-01-01"))).expect("plain date")
         );
+    }
+
+    fn edge_pairs(graph: &Value) -> Vec<(u64, u64)> {
+        graph["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .map(|e| (e["s"].as_u64().expect("s"), e["t"].as_u64().expect("t")))
+            .collect()
+    }
+
+    // PP-231: `genre` holds a comma-separated list, so a shared genre is a token
+    // intersection — comparing the whole string missed reordered and partially
+    // overlapping pairs.
+    #[test]
+    fn genre_edges_come_from_token_intersection() {
+        let games = vec![
+            json!({"game_id": "a", "name": "A", "genre": "Action, RPG"}),
+            json!({"game_id": "b", "name": "B", "genre": "RPG, Action"}),
+            json!({"game_id": "c", "name": "C", "genre": "Action, Adventure"}),
+            json!({"game_id": "d", "name": "D", "genre": "Puzzle"}),
+        ];
+        let kinds: HashSet<String> = ["genre".to_owned()].into_iter().collect();
+        let graph = build_graph(&games, &[], Some(&kinds), 50);
+        assert_eq!(edge_pairs(&graph), vec![(0, 1), (0, 2), (1, 2)]);
+        assert!(
+            graph["edges"]
+                .as_array()
+                .expect("edges")
+                .iter()
+                .all(|e| e["kind"] == json!("genre"))
+        );
+    }
+
+    // PP-231: the canonical `emulator_defs/*.yaml` platforms must not bucket as
+    // "Other", and a stored casing difference must not change the family.
+    #[test]
+    fn platform_families_cover_emulator_defs_and_ignore_case() {
+        assert_eq!(platform_family("Nintendo Switch"), "Nintendo");
+        assert_eq!(platform_family("Microsoft MS-DOS"), "Computer");
+        assert_eq!(platform_family("Commodore Amiga"), "Commodore");
+        assert_eq!(platform_family("WiiWare"), "Nintendo");
+        assert_eq!(platform_family("Virtual Boy"), "Nintendo");
+        assert_eq!(platform_family("Neo Geo Pocket"), "Arcade");
+        assert_eq!(platform_family("snes"), "Nintendo");
+        assert_eq!(platform_family("  SNES  "), "Nintendo");
+        assert_eq!(platform_family(""), "Other");
+        assert_eq!(platform_family("Unknown Thing"), "Other");
+
+        let games = vec![
+            json!({"game_id": "a", "name": "A", "platform": "Nintendo Switch"}),
+            json!({"game_id": "b", "name": "B", "platform": "snes"}),
+        ];
+        let kinds: HashSet<String> = ["platform_family".to_owned()].into_iter().collect();
+        let graph = build_graph(&games, &[], Some(&kinds), 50);
+        assert_eq!(edge_pairs(&graph), vec![(0, 1)]);
+    }
+    /// PP-230: co-play weight must not depend on iteration order. With A on one
+    /// day and B on five overlapping days, counting only `a_days` gave 1 for
+    /// (A, B) and 5 for (B, A).
+    #[test]
+    fn co_play_counts_are_symmetric() {
+        let a_days = vec![10];
+        let b_days = vec![10, 11, 12, 13, 14];
+        assert_eq!(co_play_shared_days(&a_days, &b_days), 5);
+        assert_eq!(co_play_shared_days(&b_days, &a_days), 5);
+        // Disjoint windows stay zero in both directions.
+        assert_eq!(co_play_shared_days(&[0], &[100]), 0);
+        assert_eq!(co_play_shared_days(&[100], &[0]), 0);
     }
 }

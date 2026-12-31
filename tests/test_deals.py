@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from urllib.error import HTTPError
 from unittest import mock
@@ -312,6 +315,128 @@ class DealsUnitTests(unittest.TestCase):
             opener=bad_opener,
         )
         self.assertGreaterEqual(len(err_res["errors"]), 1)
+
+
+def _fixed_tz(name):
+    """Pin the process local timezone; restored on exit."""
+    if not hasattr(time, "tzset"):
+        raise unittest.SkipTest("requires POSIX time.tzset")
+
+    @contextlib.contextmanager
+    def _ctx():
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = name
+        time.tzset()
+        try:
+            yield
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+    return _ctx()
+
+
+class UtcInstantParsingTests(unittest.TestCase):
+    """PP-192: age/due parsing must not depend on the host UTC offset or DST."""
+
+    def test_negative_offset_timestamp_is_parsed_as_the_real_instant(self):
+        parsed = pd._parse_utc_instant("2026-04-01T12:00:00-05:00")
+        self.assertEqual(parsed, datetime(2026, 4, 1, 17, 0, tzinfo=timezone.utc))
+
+    def test_z_suffix_and_naive_values_still_parse(self):
+        want = datetime(2026, 4, 1, 17, 0, tzinfo=timezone.utc)
+        self.assertEqual(pd._parse_utc_instant("2026-04-01T17:00:00Z"), want)
+        self.assertEqual(pd._parse_utc_instant("2026-04-01T17:00:00"), want)
+        self.assertEqual(pd._parse_utc_instant("2026-04-01T17:00:00+00:00"), want)
+        self.assertIs(pd._parse_utc_instant(""), None)
+        self.assertIs(pd._parse_utc_instant("not-a-date"), None)
+
+    def test_price_age_hours_matches_on_negative_offsets(self):
+        # Under a non-UTC host the old code parsed to naive local time and then
+        # relabelled it UTC, so a -05:00 stamp reported 5 hours too old.
+        with _fixed_tz("America/New_York"):
+            state = {"deals": {"watchlist": [{
+                "id": "1", "appid": "10", "name": "G",
+                "last_seen_at": "2026-04-01T12:00:00-05:00",
+            }]}}
+            now = datetime(2026, 4, 1, 18, 0, tzinfo=timezone.utc)
+            item = pd.list_deals(state, now=now)["watchlist"][0]
+        self.assertEqual(item["price_age_hours"], 1)
+
+    def test_deals_due_agrees_across_every_utc_encoding(self):
+        now = datetime(2026, 4, 1, 18, 0, tzinfo=timezone.utc)
+        settings = {"deals_enabled": True, "deals_poll_hours": 24}
+        with _fixed_tz("America/New_York"):
+            # 2026-03-30T12:00-05:00 == 2026-03-30T17:00Z -> 25h ago -> due
+            for stamp in ("2026-03-30T17:00:00Z", "2026-03-30T17:00:00+00:00",
+                          "2026-03-30T12:00:00-05:00", "2026-03-30T17:00:00"):
+                state = {"deals": {"last_poll_at": stamp,
+                                   "watchlist": [{"id": "1", "appid": "10"}]}}
+                self.assertTrue(pd.deals_due(state, settings, now=now), stamp)
+            # 1h ago -> not due, whatever the encoding
+            for stamp in ("2026-04-01T17:00:00Z", "2026-04-01T17:00:00+00:00",
+                          "2026-04-01T12:00:00-05:00", "2026-04-01T17:00:00"):
+                state = {"deals": {"last_poll_at": stamp,
+                                   "watchlist": [{"id": "1", "appid": "10"}]}}
+                self.assertFalse(pd.deals_due(state, settings, now=now), stamp)
+
+
+class CurrencyAwareDealsTests(unittest.TestCase):
+    """PP-193: an empty price_overview is not free, and cents never cross currencies."""
+
+    def test_price_overview_without_final_is_not_a_free_price(self):
+        payload = {"10": {"success": True, "data": {"name": "G", "price_overview": {}}}}
+        obs = pd._normalize_appdetails_payload(payload, "10", "us")
+        self.assertEqual(obs["status"], "no_price")
+        self.assertIsNone(obs["price_cents"])
+        self.assertFalse(obs["free"])
+
+    def test_price_overview_with_a_real_final_still_prices(self):
+        payload = {"10": {"success": True, "data": {"name": "G", "price_overview": {
+            "final": 499, "initial": 999, "currency": "usd", "discount_percent": 50,
+        }}}}
+        obs = pd._normalize_appdetails_payload(payload, "10", "us")
+        self.assertEqual(obs["status"], "priced")
+        self.assertEqual(obs["price_cents"], 499)
+        self.assertEqual(obs["currency"], "USD")
+
+    def _state(self, entry):
+        return {"deals": {"watchlist": [entry], "prices": {}}, "notifications": []}
+
+    def test_cross_currency_observation_does_not_fire_a_drop_alert(self):
+        entry = {"id": "1", "appid": "10", "name": "G",
+                 "last_price_cents": 2000, "last_currency": "USD"}
+        result = pd.apply_poll_observation(
+            self._state(entry), "1",
+            {"status": "priced", "price_cents": 1500, "currency": "GBP", "discount_pct": 50},
+            {"deals_min_drop_pct": 10},
+        )
+        self.assertFalse(result["notified"])
+
+    def test_same_currency_drop_still_alerts(self):
+        entry = {"id": "1", "appid": "10", "name": "G",
+                 "last_price_cents": 2000, "last_currency": "USD"}
+        result = pd.apply_poll_observation(
+            self._state(entry), "1",
+            {"status": "priced", "price_cents": 1500, "currency": "USD", "discount_pct": 50},
+            {"deals_min_drop_pct": 10},
+        )
+        self.assertTrue(result["notified"])
+
+    def test_lowest_retained_price_stays_inside_the_current_currency(self):
+        state = {"deals": {
+            "watchlist": [{"id": "1", "appid": "10", "name": "G", "last_currency": "JPY"}],
+            "prices": {"1": [
+                {"price_cents": 900, "currency": "USD"},
+                {"price_cents": 1500, "currency": "JPY"},
+                {"price_cents": 1200, "currency": "JPY"},
+            ]},
+        }}
+        item = pd.list_deals(state)["watchlist"][0]
+        self.assertEqual(item["lowest_retained_cents"], 1200)
 
 
 if __name__ == "__main__":

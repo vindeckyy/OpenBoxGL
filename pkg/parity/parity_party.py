@@ -39,7 +39,17 @@ MAX_DECK_MINUTES = 1440
 
 
 def _stable_id(game: dict[str, Any]) -> str:
-    return str(game.get("game_id") or game.get("id") or "")
+    """Stable identity for scoring and queue de-duplication.
+
+    ``or`` treats a legitimate numeric ``id`` of ``0`` as missing, which made
+    ``build_party_queue`` silently drop that game (PP-196).
+    """
+    for key in ("game_id", "id"):
+        value = game.get(key)
+        if value is None or value == "":
+            continue
+        return str(value)
+    return ""
 
 
 def _clean_deck_name(name) -> str:
@@ -98,7 +108,7 @@ def normalize_decks(state) -> bool:
             minutes = _clean_deck_minutes(item.get("minutes", 0))
         except ValueError:
             continue
-        key = name.casefold()
+        key = _clean_deck_name(name).casefold()
         if key in seen:
             continue
         seen.add(key)
@@ -147,15 +157,40 @@ def save_deck(state, *, name, query="", players=2, minutes=0) -> dict[str, Any]:
 
 
 def delete_deck(state, name) -> bool:
-    name = str(name or "").strip()
+    """Remove one deck by name.
+
+    Decks are saved and de-duplicated case-insensitively (``save_deck`` and
+    ``normalize_decks`` both use ``.strip().casefold()``), so deletion has to
+    match the same way or a deck the UI shows can never be removed (PP-196).
+    """
+    wanted = str(name or "").strip().casefold()
     items = state.get("party_decks", [])
     if not isinstance(items, list):
         return False
-    kept = [item for item in items if not isinstance(item, dict) or str(item.get("name") or "") != name]
+    kept = [
+        item for item in items
+        if not isinstance(item, dict)
+        or str(item.get("name") or "").strip().casefold() != wanted
+    ]
     if len(kept) == len(items):
         return False
     state["party_decks"] = kept
     return True
+
+
+def _has_controller_support(game: dict[str, Any]) -> bool:
+    """Normalized `controller_support` truthiness.
+
+    The field is written as a non-empty string (``"full"``, ``"partial"``) by
+    imports but an edited record can carry a JSON boolean.  ``str(value or "")``
+    read a boolean ``false`` as support and diverged from Rust (PP-196).
+    """
+    value = game.get("controller_support")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return bool(str(value or "").strip())
 
 
 def _max_players(game: dict[str, Any]) -> int:
@@ -197,8 +232,7 @@ def eligible_party_games(games: list[dict[str, Any]], *, players: int = 2) -> li
         if _max_players(game) < players:
             continue
         platform = str(game.get("platform") or "").strip()
-        has_controller = bool(str(game.get("controller_support") or "").strip())
-        if not has_controller and platform not in COUCH_PLATFORMS:
+        if not _has_controller_support(game) and platform not in COUCH_PLATFORMS:
             continue
         eligible.append(game)
     return eligible
@@ -242,7 +276,7 @@ def queue_exclusion_breakdown(
             counts["too_few_players"] += 1
             continue
         platform = str(game.get("platform") or "").strip()
-        if not str(game.get("controller_support") or "").strip() and platform not in COUCH_PLATFORMS:
+        if not _has_controller_support(game) and platform not in COUCH_PLATFORMS:
             counts["no_controller_or_platform"] += 1
             continue
         if budget is not None:

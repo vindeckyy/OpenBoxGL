@@ -287,7 +287,23 @@ fn normalize_appdetails(payload: &Value, appid: &str, cc: &str) -> Value {
             "free": false,
         });
     };
-    let final_cents = po.get("final").and_then(Value::as_i64).unwrap_or(0);
+    // A ``price_overview`` without an integer ``final`` (missing key, null, or a
+    // placeholder) means "this store page has no usable price", not "free".  The
+    // old fallback produced a $0.00 priced item and fired bogus free-game alerts.
+    let Some(final_cents) = po.get("final").and_then(Value::as_i64) else {
+        return json!({
+            "status": "no_price",
+            "appid": appid,
+            "cc": cc,
+            "name": name,
+            "artwork_url": artwork_url,
+            "currency": "",
+            "price_cents": Value::Null,
+            "initial_cents": Value::Null,
+            "discount_pct": 0,
+            "free": false,
+        });
+    };
     let initial_cents = po
         .get("initial")
         .and_then(Value::as_i64)
@@ -749,6 +765,20 @@ pub fn apply_poll_observation(
         let prev_price = deals["watchlist"][idx]
             .get("last_price_cents")
             .and_then(Value::as_i64);
+        // Comparing cents across currencies (deals_store_cc us -> gb / jp) is
+        // meaningless: 1000 JPY is not "below" 1000 USD.  Keep the observation
+        // but suppress drop/target alerts until a same-currency prior exists.
+        let prev_currency: String = deals["watchlist"][idx]
+            .get("last_currency")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .take(3)
+            .collect();
+        let currency_comparable =
+            prev_currency.is_empty() || currency.is_empty() || prev_currency == currency;
 
         append_price_point(
             deals,
@@ -766,7 +796,7 @@ pub fn apply_poll_observation(
         entry["last_seen_at"] = Value::String(stamp.clone());
         entry["fetch_error"] = Value::String(String::new());
 
-        if let Some(prev) = prev_price {
+        if let (Some(prev), true) = (prev_price, currency_comparable) {
             let target = entry.get("target_price_cents").and_then(Value::as_i64);
             let drop_hit = discount_pct >= min_drop && new_price < prev;
             let target_hit = target.is_some_and(|t| new_price <= t);
@@ -858,8 +888,35 @@ pub fn list_deals(state: &Value) -> Value {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter(|x| x.is_object()).cloned().collect())
             .unwrap_or_default();
+        // ``history`` mixes observations from every store region the user has
+        // polled with, so a bare ``min()`` compared cents across USD/GBP/JPY.
+        // The frontend formats the result with ``item.last_currency``, so only
+        // points in that currency are eligible.
+        let wanted_currency: String = im
+            .get("last_currency")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .take(3)
+            .collect();
         let lowest = hist
             .iter()
+            .filter(|p| {
+                wanted_currency.is_empty() || {
+                    let point_currency: String = p
+                        .get("currency")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase()
+                        .chars()
+                        .take(3)
+                        .collect();
+                    point_currency.is_empty() || point_currency == wanted_currency
+                }
+            })
             .filter_map(|p| p.get("price_cents").and_then(Value::as_i64))
             .min();
         let age_hours = im
@@ -1112,4 +1169,83 @@ pub fn deals_compat_section(state: &Value, settings: &Value) -> Value {
         "payload": "appid_and_search_query_only",
         "watchlist_count": count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    // ── PP-193: an empty price_overview is not "$0.00 free" ────────────────
+    #[test]
+    fn price_overview_without_final_is_not_a_free_price() {
+        let payload = json!({"10": {"success": true, "data": {"name": "G", "price_overview": {}}}});
+        let obs = normalize_appdetails(&payload, "10", "us");
+        assert_eq!(obs["status"], "no_price", "{obs}");
+        assert!(obs["price_cents"].is_null(), "{obs}");
+        assert_eq!(obs["free"], false, "{obs}");
+    }
+
+    #[test]
+    fn a_real_price_overview_still_prices() {
+        let payload = json!({"10": {"success": true, "data": {"name": "G", "price_overview": {
+            "final": 499, "initial": 999, "currency": "usd", "discount_percent": 50,
+        }}}});
+        let obs = normalize_appdetails(&payload, "10", "us");
+        assert_eq!(obs["status"], "priced", "{obs}");
+        assert_eq!(obs["price_cents"], 499);
+        assert_eq!(obs["currency"], "USD");
+    }
+
+    fn priced_state(entry: Value) -> Value {
+        json!({"games": [], "deals": {"watchlist": [entry], "prices": {}}, "notifications": []})
+    }
+
+    // ── PP-193: drop/target alerts never compare across currencies ─────────
+    #[test]
+    fn cross_currency_observation_does_not_fire_a_drop_alert() {
+        let mut state = priced_state(json!({
+            "id": "1", "appid": "10", "name": "G",
+            "last_price_cents": 2000, "last_currency": "USD",
+        }));
+        let out = apply_poll_observation(
+            &mut state,
+            "1",
+            &json!({"status": "priced", "price_cents": 1500, "currency": "GBP", "discount_pct": 50}),
+            &json!({"deals_min_drop_pct": 10}),
+        );
+        assert_eq!(out["updated"], true, "{out}");
+        assert_eq!(out["notified"], false, "{out}");
+    }
+
+    #[test]
+    fn same_currency_drop_still_alerts() {
+        let mut state = priced_state(json!({
+            "id": "1", "appid": "10", "name": "G",
+            "last_price_cents": 2000, "last_currency": "USD",
+        }));
+        let out = apply_poll_observation(
+            &mut state,
+            "1",
+            &json!({"status": "priced", "price_cents": 1500, "currency": "USD", "discount_pct": 50}),
+            &json!({"deals_min_drop_pct": 10}),
+        );
+        assert_eq!(out["notified"], true, "{out}");
+    }
+
+    // ── PP-193: lowest retained price stays inside one currency ────────────
+    #[test]
+    fn lowest_retained_price_stays_inside_the_current_currency() {
+        let state = json!({"games": [], "deals": {
+            "watchlist": [{"id": "1", "appid": "10", "name": "G", "last_currency": "JPY"}],
+            "prices": {"1": [
+                {"price_cents": 900, "currency": "USD"},
+                {"price_cents": 1500, "currency": "JPY"},
+                {"price_cents": 1200, "currency": "JPY"},
+            ]},
+        }});
+        let listed = list_deals(&state);
+        assert_eq!(listed["watchlist"][0]["lowest_retained_cents"], 1200);
+    }
 }

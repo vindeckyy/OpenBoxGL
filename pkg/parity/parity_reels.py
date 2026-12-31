@@ -304,6 +304,15 @@ def reel_path(output_root, subject=None, *, game=None, game_id=None, year=None, 
     return Path(output_root).expanduser() / "reels" / f"{_slug(label)}{suffix}"
 
 
+def _is_animated_gif(entry):
+    """True when the input is a `.gif` file (an animated *video* stream).
+
+    The kind is `cover`/`moment`/`image`, but the demuxer is chosen by the
+    file extension, so the extension is authoritative here.
+    """
+    return Path(str(entry.get("path") or "")).suffix.casefold() == ".gif"
+
+
 def _is_image(entry):
     if entry["kind"] in {"cover", "moment", "image"}:
         return True
@@ -319,7 +328,13 @@ def _ffmpeg_command(manifest, output, ffmpeg):
     labels = []
     valid_entries = [entry for entry in entries if isinstance(entry, dict) and entry.get("path")]
     for index, entry in enumerate(valid_entries):
-        if _is_image(entry):
+        if _is_image(entry) and _is_animated_gif(entry):
+            # ffmpeg's gif demuxer has no `-loop` option ("Option loop not
+            # found", exit 8); its image2 option is `-ignore_loop 0`.
+            command.extend([
+                "-ignore_loop", "0", "-t", str(_duration(entry.get("duration"))), "-i", str(entry["path"]),
+            ])
+        elif _is_image(entry):
             command.extend(["-loop", "1", "-t", str(_duration(entry.get("duration"))), "-i", str(entry["path"])])
         else:
             command.extend(["-i", str(entry["path"])])

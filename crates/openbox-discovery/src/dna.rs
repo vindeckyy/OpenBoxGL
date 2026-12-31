@@ -1385,11 +1385,15 @@ pub fn note_game_upserted(index: &mut Value, game: &Value, locale: &str) {
         }
     }
 
+    // Clamp at zero: an index without `avg_len` (a fresh `empty_index`, an
+    // older snapshot) reconstructs the running total as 0.0, so subtracting
+    // the old document length drove the average negative (RH-158 follow-up).
     let total = if existed {
         prev_avg * prev_count + (new_len - old_len)
     } else {
         prev_avg * prev_count + new_len
-    };
+    }
+    .max(0.0);
     let v_map: Map<String, Value> = new_vec.into_iter().map(|(k, w)| (k, json!(w))).collect();
     let games_val = root
         .entry("games".to_owned())
@@ -2147,4 +2151,50 @@ pub fn parse_dna_query(
         "parse": parsed,
         "results": results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, name: &str) -> Value {
+        json!({
+            "game_id": id,
+            "id": id,
+            "name": name,
+            "platform": "SNES",
+            "genre": "Platformer",
+        })
+    }
+
+    /// PP-214: an index without `avg_len` (a fresh `empty_index`, an older
+    /// snapshot) used to go negative on the first upsert of an existing doc,
+    /// poisoning BM25's length normalisation.
+    #[test]
+    fn upsert_never_drives_avg_len_negative() {
+        let mut index = empty_index(None);
+        // Seed one doc, then forget the running average as a legacy/partial
+        // snapshot would.
+        note_game_upserted(&mut index, &game("g1", "Super Mario World"), "en");
+        index.as_object_mut().expect("object").remove("avg_len");
+        index["doc_count"] = json!(2);
+
+        note_game_upserted(&mut index, &game("g1", "Super Mario World"), "en");
+        let avg = index
+            .get("avg_len")
+            .and_then(Value::as_f64)
+            .expect("avg_len");
+        assert!(avg >= 0.0, "avg_len went negative: {avg}");
+        assert!(avg_doc_len(&index) > 0.0);
+    }
+
+    /// PP-214: a negative cached `avg_len` must be recomputed, not returned
+    /// verbatim (`cached > 0.0`, not `cached` truthiness).
+    #[test]
+    fn negative_cached_avg_len_is_ignored() {
+        let mut index = empty_index(None);
+        note_game_upserted(&mut index, &game("g1", "Super Mario World"), "en");
+        index["avg_len"] = json!(-50.0);
+        assert!(avg_doc_len(&index) > 0.0);
+    }
 }

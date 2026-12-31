@@ -163,15 +163,50 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             coverage.insert("matched_ratio".into(), json!(ratio));
             let mut sorted_types: Vec<&str> = MEDIA_TYPES_ALL.to_vec();
             sorted_types.sort_unstable();
+            // Coverage counts a game when one of its stored paths is an
+            // *approved* media path that still exists. Two bugs hid behind the
+            // old `as_str().is_file()` probe: `screenshots` is an array on every
+            // game, so `as_str()` never matched and `with_screenshots` was
+            // permanently 0, and a raw path outside the media roots counted as
+            // coverage. Sanitize once, then read every path through the shared
+            // file-probe cache instead of stat-ing the library on each poll.
+            let mut raw_values: Vec<String> = Vec::new();
+            for field in &sorted_types {
+                for game in games {
+                    match game.get(*field) {
+                        Some(Value::Array(items)) => {
+                            for item in items {
+                                if let Some(text) = item.as_str() {
+                                    raw_values.push(text.to_owned());
+                                }
+                            }
+                        }
+                        Some(Value::String(text)) => raw_values.push(text.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            let sanitized: Vec<String> = raw_values
+                .iter()
+                .map(|value| ctx.app.media_probe.sanitize_media_path(value))
+                .collect();
+            let probed = ctx.app.media_probe.probe_paths_batch(&sanitized, true);
+            let covered = |game: &Value, field: &str| -> bool {
+                let mut values: Vec<&str> = Vec::new();
+                match game.get(field) {
+                    Some(Value::Array(items)) => {
+                        values.extend(items.iter().filter_map(Value::as_str));
+                    }
+                    Some(Value::String(text)) => values.push(text.as_str()),
+                    _ => {}
+                }
+                values.iter().any(|value| {
+                    let safe = ctx.app.media_probe.sanitize_media_path(value);
+                    !safe.is_empty() && probed.get(&safe).copied().unwrap_or(false)
+                })
+            };
             for field in sorted_types {
-                let with_cnt = games
-                    .iter()
-                    .filter(|g| {
-                        g.get(field)
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| !p.is_empty() && Path::new(p).is_file())
-                    })
-                    .count();
+                let with_cnt = games.iter().filter(|g| covered(g, field)).count();
                 coverage.insert(format!("with_{field}"), json!(with_cnt));
             }
             Some(json_response(
@@ -2225,5 +2260,90 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use openbox_core::default_state;
+    use openbox_runtime::AppState;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use crate::{HttpState, build_router};
+
+    const TOKEN: &str = "metadata-status-token";
+
+    async fn get(app: Arc<AppState>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router(HttpState::new(app, None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// PC-92: `screenshots` is an array, so coverage has to look inside it, and
+    /// a raw path outside the media roots is not coverage.
+    #[tokio::test]
+    async fn metadata_status_counts_screenshot_arrays_and_approves_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let media = app.data_dir.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let cover = media.join("cover.png");
+        let shot = media.join("shot.png");
+        std::fs::write(&cover, b"png").unwrap();
+        std::fs::write(&shot, b"png").unwrap();
+
+        let mut state = default_state();
+        state["games"] = json!([
+            {
+                "game_id": "g1",
+                "name": "Doom",
+                "path": "/games/doom.wad",
+                "cover": cover.to_string_lossy(),
+                "screenshots": [shot.to_string_lossy()],
+                "banner": "/etc/passwd",
+            },
+            {"game_id": "g2", "name": "Quake", "path": "/games/quake.wad"},
+        ]);
+        app.store.save(&state).unwrap();
+
+        let (status, body) = get(Arc::clone(&app), "/api/v2/metadata/status").await;
+        assert_eq!(status, StatusCode::OK);
+        let coverage = &body["coverage"];
+        assert_eq!(coverage["games"], json!(2));
+        assert_eq!(
+            coverage["with_screenshots"],
+            json!(1),
+            "an array of shots is coverage: {coverage}"
+        );
+        assert_eq!(coverage["with_cover"], json!(1));
+        assert_eq!(
+            coverage["with_banner"],
+            json!(0),
+            "a path outside the media roots is not coverage"
+        );
     }
 }

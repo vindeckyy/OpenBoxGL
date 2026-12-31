@@ -443,5 +443,41 @@ class SpendTest(unittest.TestCase):
         self.assertEqual(spend["currencies"][0]["total_cents"], 100)
 
 
+class MalformedStateTest(unittest.TestCase):
+    """PP-223: hand-edited state values must not crash an insights route, and
+    manual playtime counts as playtime in `mastery_summary`."""
+
+    def test_malformed_history_seconds_do_not_crash(self):
+        from pkg.parity import parity_insights as insights
+
+        today = datetime.date.today()
+        days = [(today - datetime.timedelta(days=offset)).isoformat() for offset in (1, 2, 3)]
+        state = {
+            "games": [{"game_id": "g1", "name": "Game", "platform": "PC"}],
+            "history": [
+                {"game_id": "g1", "started": f"{days[0]}T10:00:00", "seconds": "bad"},
+                {"game_id": "g1", "started": f"{days[1]}T10:00:00", "seconds": "12.5"},
+                {"game_id": "g1", "started": f"{days[2]}T10:00:00", "seconds": None},
+            ],
+        }
+        wrapped = insights.wrapped_summary(state, year=today.year)
+        self.assertEqual(wrapped["totals"]["sessions"], 3)
+        groups = insights.timeline_groups(state, days=90)
+        self.assertEqual(sum(group["entries"] and len(group["entries"]) for group in groups["groups"]), 3)
+
+    def test_mastery_counts_manual_playtime(self):
+        from pkg.parity import parity_insights as insights
+
+        games = [
+            {"game_id": "g1", "name": "Manual", "platform": "PC",
+             "playtime_seconds": 0, "manual_playtime_seconds": 7200},
+            {"game_id": "g2", "name": "Untouched", "platform": "PC"},
+        ]
+        summary = insights.mastery_summary(games)
+        self.assertEqual(summary["overall"]["played"], 1)
+        self.assertEqual(summary["overall"]["never"], 1)
+        self.assertEqual(summary["platforms"]["PC"]["played"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

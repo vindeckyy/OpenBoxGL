@@ -244,6 +244,43 @@ def test_missing_capability_rejected():
             assert "capability" in str(error).lower() or "manifest" in str(error).lower()
 
 
+def test_caller_settings_override_reaches_the_hook():
+    """PP-183: `_hook_payload` used to replace the caller's settings with stored ones."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins", settings={
+            "type": "object",
+            "properties": {
+                "region": {"type": "string", "default": "us"},
+                "api_key": {"type": "string", "format": "password"},
+            },
+        })
+        set_plugin_permissions(root, "vendor.store", ["network"])
+        set_plugin_settings(root, "vendor.store", {"region": "us", "api_key": "secret"})
+        calls = []
+        pages = {"": {"entries": [{"id": "one", "name": "One"}]}}
+        with mock.patch.object(store, "run_plugin_hook", _catalog_hook(pages, calls)):
+            store.plugin_storefront_catalog("vendor.store", {"region": "EU"}, plugins_dir=root)
+        settings = calls[0][1]["settings"]
+        assert settings["region"] == "EU"
+        # Password-format values are still never handed to the hook.
+        assert "api_key" not in settings
+
+
+def test_non_finite_entry_ids_are_skipped_not_fatal():
+    """PP-183: `int(NaN)` raised out of the whole catalog page."""
+    with TemporaryDirectory() as directory:
+        root = _make_plugin(Path(directory) / "plugins")
+        set_plugin_permissions(root, "vendor.store", ["network"])
+        pages = {"": {"entries": [
+            {"id": float("nan"), "name": "NaN"},
+            {"id": float("inf"), "name": "Inf"},
+            {"id": 7, "name": "Seven"},
+        ]}}
+        with mock.patch.object(store, "run_plugin_hook", _catalog_hook(pages)):
+            entries = store.plugin_storefront_catalog("vendor.store", plugins_dir=root)
+        assert [entry["plugin_store_id"] for entry in entries] == ["7"]
+
+
 if __name__ == "__main__":
     for name, value in sorted(globals().items()):
         if name.startswith("test_") and callable(value):

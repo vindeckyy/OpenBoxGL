@@ -94,7 +94,9 @@ class StorageHandlerTests(unittest.TestCase):
         store.save(raw)
         plan = library_v7.plan_move(store.load()["games"], str(old_root), str(self.new_root))
         handler = _Recorder()
-        with mock.patch.object(library_storage, "update_state_with_result", store.update_with_result):
+        # move_apply commits through transact_state (STATE_LOCK + cache
+        # invalidation), so the store shim replaces that entry point.
+        with mock.patch.object(library_storage, "transact_state", store.update_with_result):
             library_storage.move_apply(handler, {
                 "old_root": str(old_root), "new_root": str(self.new_root), "plan_id": plan["plan_id"],
             })

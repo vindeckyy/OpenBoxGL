@@ -1346,6 +1346,8 @@ pub fn clean_settings(merged: &Map<String, Value>) -> Result<Map<String, Value>,
         "OBS WebSocket timeout must be between 0.1 and 30 seconds.",
     )?
     .clamp(0.1, 30.0);
+    // The message has always promised 0..3600; clamp so a stored or posted
+    // value outside it cannot wedge the attract-mode timer.
     let attract_mode_seconds = safe_int(
         merged.get("attract_mode_seconds"),
         if screensaver_seconds > 0 {
@@ -1354,7 +1356,8 @@ pub fn clean_settings(merged: &Map<String, Value>) -> Result<Map<String, Value>,
             90
         },
         "Attract mode delay must be between 0 and 3600 seconds.",
-    )?;
+    )?
+    .clamp(0, 3600);
 
     let health_rescan = match merged
         .get("health_rescan")
@@ -1688,7 +1691,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             }
             let known: HashSet<&str> = KNOWN_SETTINGS.iter().copied().collect();
-            let incoming: HashSet<String> = payload
+            let mut incoming: HashSet<String> = payload
                 .iter()
                 .filter(|(k, v)| {
                     known.contains(k.as_str())
@@ -1698,6 +1701,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
+            // The two mood toggles are one setting: Big Box mood is forced off
+            // when desktop mood is off. A partial save that flips only one of
+            // them has to write both, or the stored pair stays contradictory.
+            if incoming.contains("mood_match_enabled") || incoming.contains("mood_match_bigbox") {
+                incoming.insert("mood_match_enabled".to_owned());
+                incoming.insert("mood_match_bigbox".to_owned());
+            }
             match ctx.app.transact_state(|state| {
                 let settings = state.as_object_mut().and_then(|o| {
                     o.entry("settings".to_owned())
@@ -2121,7 +2131,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{publish_native_host_flags, safe_float, safe_int};
+    use super::{clean_settings, publish_native_host_flags, safe_float, safe_int};
 
     /// RH-18: non-finite floats and containers are client errors, not silent resets.
     #[test]
@@ -2142,6 +2152,29 @@ mod tests {
         assert_eq!(safe_int(Some(&Value::Null), 7, "bad int").unwrap(), 7);
         assert_eq!(safe_int(Some(&json!("12")), 0, "bad int").unwrap(), 12);
         assert_eq!(safe_float(Some(&json!("1.5")), 0.0, "bad").unwrap(), 1.5);
+    }
+
+    /// PC-94: the message promised 0..3600 but nothing enforced it.
+    #[test]
+    fn attract_mode_seconds_is_clamped_to_the_documented_range() {
+        let mut merged = serde_json::Map::new();
+        merged.insert("attract_mode_seconds".into(), json!(999_999));
+        assert_eq!(
+            clean_settings(&merged).unwrap()["attract_mode_seconds"],
+            json!(3600)
+        );
+
+        merged.insert("attract_mode_seconds".into(), json!(-5));
+        assert_eq!(
+            clean_settings(&merged).unwrap()["attract_mode_seconds"],
+            json!(0)
+        );
+
+        merged.insert("attract_mode_seconds".into(), json!(120));
+        assert_eq!(
+            clean_settings(&merged).unwrap()["attract_mode_seconds"],
+            json!(120)
+        );
     }
 
     /// RH-17: the tray mirror is what the native host reads, so a save must rewrite it.
@@ -2225,5 +2258,59 @@ mod tests {
         assert_eq!(committed["settings"]["tray_enabled"], json!(true));
         let flags = std::fs::read_to_string(app.data_dir.join("native-host-flags")).unwrap();
         assert_eq!(flags, "1 0\n");
+    }
+
+    /// PC-94: the two mood toggles are one setting, so a partial save that
+    /// turns desktop mood off must not leave Big Box mood on.
+    #[tokio::test]
+    async fn partial_save_keeps_the_mood_toggles_consistent() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use http_body_util::BodyExt;
+        use openbox_core::default_state;
+        use tower::ServiceExt;
+
+        use crate::{HttpState, build_router};
+
+        const TOKEN: &str = "settings-mood-token";
+        let dir = tempfile::tempdir().unwrap();
+        let app = openbox_runtime::AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some(TOKEN.to_owned()),
+        );
+        let mut state = default_state();
+        state["settings"] = json!({
+            "mood_match_enabled": true,
+            "mood_match_bigbox": true,
+        });
+        app.store.save(&state).unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/settings")
+            .header("Host", "127.0.0.1:8080")
+            .header("X-OpenBox-Token", TOKEN)
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"mood_match_enabled": false})).unwrap(),
+            ))
+            .unwrap();
+        let response = build_router(HttpState::new(Arc::clone(&app), None))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        let committed = app.load_state_view().unwrap();
+        assert_eq!(committed["settings"]["mood_match_enabled"], json!(false));
+        assert_eq!(
+            committed["settings"]["mood_match_bigbox"],
+            json!(false),
+            "bigbox mood cannot outlive desktop mood"
+        );
     }
 }

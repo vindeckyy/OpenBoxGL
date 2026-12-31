@@ -622,7 +622,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let path_str = path.to_string_lossy().into_owned();
             let path_str = path_str.as_str();
             let path = path.as_path();
-            if !path.exists() {
+            if !path.is_file() {
                 return Some(api_error_response(
                     &ApiError::bad_request("File does not exist."),
                     ctx.request_id,
@@ -630,7 +630,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             }
             if kind == "documents" {
-                if let Err(err) = open_path(path_str) {
+                // Documents are stored as approved media paths; re-approve on
+                // launch so a hand-edited library cannot make the server open
+                // an arbitrary file (`must_exist` also rejects directories).
+                let Ok(document) = ctx.app.media_probe.approved_media_path(path_str, true) else {
+                    return Some(api_error_response(
+                        &ApiError::bad_request("Document path is not an approved media file."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                };
+                if let Err(err) = open_path(&document.to_string_lossy()) {
                     return Some(api_error_response(
                         &ApiError::bad_request(err.to_string()),
                         ctx.request_id,
@@ -791,6 +801,60 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], json!("Extra path must be absolute."));
+    }
+
+    /// PC-99: an extra must be a launchable file, not a directory.
+    #[tokio::test]
+    async fn extra_launch_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("extras");
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = app_with_game(
+            &dir,
+            json!({
+                "game_id": "game-1",
+                "name": "Doom",
+                "path": "/games/doom.wad",
+                "applications": [{"name": "App", "path": folder.to_string_lossy()}],
+            }),
+        );
+        let (status, body) = post(
+            Arc::clone(&app),
+            "/api/v2/extra/launch",
+            json!({"game_id": "game-1", "kind": "applications", "index": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], json!("File does not exist."));
+    }
+
+    /// PC-99: documents are stored as approved media paths, so launching one
+    /// re-checks the media roots instead of opening any file on disk.
+    #[tokio::test]
+    async fn extra_launch_requires_approved_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("manual.pdf");
+        std::fs::write(&doc, b"pdf").unwrap();
+        let app = app_with_game(
+            &dir,
+            json!({
+                "game_id": "game-1",
+                "name": "Doom",
+                "path": "/games/doom.wad",
+                "documents": [{"name": "Manual", "path": doc.to_string_lossy()}],
+            }),
+        );
+        let (status, body) = post(
+            Arc::clone(&app),
+            "/api/v2/extra/launch",
+            json!({"game_id": "game-1", "kind": "documents", "index": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            json!("Document path is not an approved media file.")
+        );
     }
 
     /// RH-25: Big Box state belongs to the instance, not a process-wide static.

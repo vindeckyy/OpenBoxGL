@@ -97,7 +97,11 @@ def discover(home=None) -> dict:
         entries = []
     for path in entries:
         try:
-            if not path.is_file():
+            # `is_file()` follows symlinks: a link to a file outside `hi/`
+            # leaked its existence and exact byte size, contradicting both the
+            # docstring ("only regular files") and `table()`'s refusal to
+            # follow links.
+            if path.is_symlink() or not path.is_file():
                 continue
         except OSError:
             continue
@@ -132,6 +136,10 @@ def _run_once(run, command, timeout):
 
 
 def _score_row(raw_rank, raw_score, raw_name=""):
+    # JSON `true`/`false` are ints to Python (`int(True) == 1`), but a boolean
+    # rank or score is malformed data, not a value of 1 or 0.
+    if isinstance(raw_rank, bool) or isinstance(raw_score, bool):
+        return None
     if isinstance(raw_rank, str):
         raw_rank = raw_rank.strip()
     if isinstance(raw_score, str):
@@ -141,8 +149,25 @@ def _score_row(raw_rank, raw_score, raw_name=""):
         score = int(raw_score)
     except (TypeError, ValueError):
         return None
-    name = str(raw_name).strip()[:200]
+    name = "" if raw_name is None else str(raw_name).strip()[:200]
     return {"rank": rank, "score": score, "name": name}
+
+
+# JSON rows name their columns differently per hi2txt plugin; the pipe
+# fallback already accepts every alias, case-insensitively.
+_JSON_FIELD_ALIASES = {
+    "rank": ("rank", "place", "position"),
+    "score": ("score", "points"),
+    "name": ("name", "player", "initials"),
+}
+
+
+def _json_field(fields, name):
+    """Alias-aware lookup in an already case-folded JSON row."""
+    for alias in _JSON_FIELD_ALIASES[name]:
+        if alias in fields:
+            return fields[alias]
+    return None
 
 
 def _parse_json_table(text):
@@ -157,10 +182,13 @@ def _parse_json_table(text):
     for row in payload[:MAX_ROWS]:
         if not isinstance(row, dict):
             continue
+        # `RANK`/`SCORE`/`NAME` and the documented aliases (player, initials,
+        # points, place) were only recognized in the pipe table.
+        fields = {str(key).casefold(): value for key, value in row.items()}
         parsed = _score_row(
-            row.get("rank", row.get("Rank")),
-            row.get("score", row.get("Score")),
-            row.get("name", row.get("Name", "")),
+            _json_field(fields, "rank"),
+            _json_field(fields, "score"),
+            _json_field(fields, "name"),
         )
         if parsed is None:
             continue
@@ -186,6 +214,7 @@ def _pipe_columns(header):
 def _parse_pipe_table(text):
     """Parse hi2txt's fallback pipe-delimited table."""
     columns = None
+    header_len = 0
     scores = []
     for line in str(text or "").splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -194,12 +223,21 @@ def _parse_pipe_table(text):
         header = _pipe_columns(cells)
         if header:
             columns = header
+            header_len = len(cells)
             continue
         if columns:
             rank_cell = cells[columns["rank"]] if columns["rank"] < len(cells) else ""
             score_cell = cells[columns["score"]] if columns["score"] < len(cells) else ""
             name_index = columns.get("name")
-            name_cell = "|".join(cells[name_index:]) if name_index is not None and name_index < len(cells) else ""
+            name_cell = ""
+            if name_index is not None and name_index < len(cells):
+                # One header column is one value: joining every remaining cell
+                # turned `1|ACE|50000` under `RANK|NAME|SCORE` into
+                # "ACE|50000". Extra cells belong to the name only when it is
+                # the header's *last* column (an unescaped `|` in a name).
+                name_cell = cells[name_index]
+                if name_index == header_len - 1 and len(cells) > header_len:
+                    name_cell = "|".join(cells[name_index:])
         else:
             rank_cell, score_cell = cells[0], cells[1]
             name_cell = "|".join(cells[2:])

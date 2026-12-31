@@ -71,6 +71,10 @@ _PLUGIN_REFRESH_IN_PROGRESS = {"value": False}
 MEDIA_EPOCH = {"value": 0}
 MEDIA_EPOCH_LOCK = threading.Lock()
 PLUGIN_EPOCH = {"value": 0}
+# Guards PLUGIN_EPOCH the way MEDIA_EPOCH_LOCK guards MEDIA_EPOCH: a read-modify
+# write from two threads could otherwise lose a bump and leave the public
+# projection serving plugin-decorated games after a plugin was removed.
+PLUGIN_EPOCH_LOCK = threading.Lock()
 
 PUBLIC_STATE_LOCK = threading.Lock()
 PUBLIC_SETTINGS_LOCK = threading.Lock()
@@ -421,7 +425,8 @@ class CacheEpoch:
                 MEDIA_EPOCH["value"] += 1
         if bump_plugin:
             self.plugin += 1
-            PLUGIN_EPOCH["value"] += 1
+            with PLUGIN_EPOCH_LOCK:
+                PLUGIN_EPOCH["value"] += 1
         with _KNOWN_MEDIA_SET_LOCK:
             self.media_set.update({"key": None, "result": None, "mtime_key": None})
         with _GAME_PROJECTION_LOCK:
@@ -1242,6 +1247,8 @@ def _build_public_state():
     if not os.environ.get("OPENBOX_SAFE_MODE"):
         now = time.monotonic()
         cached = PLUGIN_LIBRARY_CACHE
+        hit = None
+        spawn_refresh = None
         with PLUGIN_LIBRARY_LOCK:
             epoch = PLUGIN_EPOCH["value"]
             if (
@@ -1250,7 +1257,7 @@ def _build_public_state():
                 and cached.get("epoch") == epoch
             ):
                 # Return cached result immediately; refresh in background if stale
-                result = cached["payload"]
+                hit = cached["payload"]
                 if now - cached["at"] >= PLUGIN_LIBRARY_TTL and not _PLUGIN_REFRESH_IN_PROGRESS["value"]:
                     _PLUGIN_REFRESH_IN_PROGRESS["value"] = True
                     refresh_games = games
@@ -1266,12 +1273,14 @@ def _build_public_state():
                                 with PLUGIN_LIBRARY_LOCK:
                                     if PLUGIN_EPOCH["value"] != expected_epoch:
                                         return
-                                    PLUGIN_EPOCH["value"] += 1
+                                    with PLUGIN_EPOCH_LOCK:
+                                        PLUGIN_EPOCH["value"] += 1
+                                        fresh_epoch = PLUGIN_EPOCH["value"]
                                     PLUGIN_LIBRARY_CACHE.update({
                                         "at": time.monotonic(),
                                         "payload": fresh,
                                         "state_signature": expected_signature,
-                                        "epoch": PLUGIN_EPOCH["value"],
+                                        "epoch": fresh_epoch,
                                     })
                             with PUBLIC_STATE_LOCK:
                                 PUBLIC_STATE_CACHE.update({"signature": None, "payload": None, "raw": None, "raw_gzip": None, "games_by_id": None})
@@ -1281,10 +1290,28 @@ def _build_public_state():
                             with PLUGIN_LIBRARY_LOCK:
                                 _PLUGIN_REFRESH_IN_PROGRESS["value"] = False
 
-                    threading.Thread(target=_refresh_plugins, daemon=True).start()
-            else:
-                # First call or changed state: block and populate cache
-                result = run_pl(data_parent / "plugins", "library", {"games": games})
+                    def _spawn_refresh_thread(target=_refresh_plugins):
+                        # A bare Thread starts with an empty context, so the
+                        # plugin host would see BUILDING_PUBLIC_STATE as False
+                        # and a library-service hook could recurse back into
+                        # public_state(). Run with the caller's context.
+                        context = contextvars.copy_context()
+                        threading.Thread(
+                            target=context.run, args=(target,), name="plugin-library-refresh", daemon=True,
+                        ).start()
+
+                    spawn_refresh = _spawn_refresh_thread
+        # Never call run_plugins() while holding PLUGIN_LIBRARY_LOCK: the plugin
+        # host acquires STATE_LOCK, and the refresh thread above takes the two
+        # locks in the opposite order, which is a lock-order inversion.
+        if spawn_refresh is not None:
+            spawn_refresh()
+        if hit is not None:
+            result = hit
+        else:
+            # First call or changed state: block and populate cache
+            result = run_pl(data_parent / "plugins", "library", {"games": games})
+            with PLUGIN_LIBRARY_LOCK:
                 cached.update({"at": now, "payload": result, "state_signature": state_signature, "epoch": epoch})
         decorated = result.get("games", games) if isinstance(result, dict) else games
     if isinstance(decorated, list) and len(decorated) == len(games) and all(isinstance(game, dict) for game in decorated):

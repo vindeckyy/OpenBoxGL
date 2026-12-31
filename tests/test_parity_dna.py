@@ -533,5 +533,26 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
 
 
+class AvgLenGuardTests(unittest.TestCase):
+    """PP-214: `avg_len` must never go negative, and a negative cache is ignored."""
+
+    def test_upsert_of_existing_doc_never_drives_avg_len_negative(self):
+        games = [{"game_id": "g1", "name": "Super Mario World", "platform": "SNES",
+                  "genre": "Platformer"}]
+        index = dna.rebuild_index(games, "en", None)
+        index.pop("avg_len", None)  # legacy / partial snapshot
+        index["doc_count"] = 2
+        dna.note_game_upserted(index, games[0], "en")
+        self.assertGreaterEqual(index["avg_len"], 0.0)
+        self.assertGreater(dna._avg_doc_len(index), 0.0)
+
+    def test_negative_cached_avg_len_is_recomputed(self):
+        games = [{"game_id": "g1", "name": "Super Mario World", "platform": "SNES",
+                  "genre": "Platformer"}]
+        index = dna.rebuild_index(games, "en", None)
+        index["avg_len"] = -50.0
+        self.assertGreater(dna._avg_doc_len(index), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

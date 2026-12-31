@@ -362,6 +362,23 @@ class StatsMergeTests(unittest.TestCase):
         steam.merge_steam_stats([game], [{"appid": 440, "playtime_forever": 5}])
         self.assertEqual(game, {"name": "Local", "playtime_seconds": 10})
 
+    def test_out_of_range_timestamp_keeps_the_local_value(self):
+        """PP-179: a millisecond/huge `rtime_last_played` raised out of the batch."""
+        newer = datetime(2024, 6, 1, 12, 0, 0)
+        games = [
+            {"steam_app_id": 1, "last_played": "2022-05-01T10:00:00"},
+            {"steam_app_id": 2, "last_played": "2022-05-01T10:00:00"},
+        ]
+        owned = [
+            {"appid": 1, "rtime_last_played": 99999999999999},
+            {"appid": 2, "rtime_last_played": int(newer.timestamp())},
+        ]
+        updated = steam.merge_steam_stats(games, owned)
+        self.assertEqual(len(updated), 2)
+        self.assertEqual(games[0]["last_played"], "2022-05-01T10:00:00")
+        # The sane game still merged: one bad row must not stop the batch.
+        self.assertEqual(games[1]["last_played"], newer.isoformat(timespec="seconds"))
+
 
 if __name__ == "__main__":
     unittest.main()

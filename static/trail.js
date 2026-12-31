@@ -1,8 +1,8 @@
 /* Achievement Trail — offline RetroAchievements analytics UI (ADR 0110). */
 import { escapeHtml } from './util.js';
-import { api, notify, waitForJob } from './state.js';
+import { api, notify, waitForJob, jobFailure } from './state.js';
 import { t } from './i18n.js';
-import { openDialog, closeDialog } from './dialogs.js';
+import { openDialog, disposeDialog } from './dialogs.js';
 
 function renderVelocityBars(weeks) {
   if (!Array.isArray(weeks) || !weeks.length) {
@@ -53,7 +53,10 @@ function openTrailAllDialog(sortInit = 'closest') {
     <div id="trailDialogRows" class="history-list"><p class="description">${escapeHtml(t('common.loading'))}</p></div>
     <div class="dialog-actions"><button type="button" class="primary" data-close>${escapeHtml(t('common.close'))}</button></div>
   `;
-  const cleanup = () => { closeDialog(dialog); dialog.remove(); };
+  // FE-117: one exit path for the header ×, Escape and a ::backdrop press, and
+  // the element is removed only after it closes (so the exit animation and the
+  // focus restore still run, and reopening cannot leave a second copy behind).
+  const cleanup = () => disposeDialog(dialog);
   dialog.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', cleanup));
   dialog.addEventListener('cancel', cleanup, { once: true });
   document.body.appendChild(dialog);
@@ -62,10 +65,15 @@ function openTrailAllDialog(sortInit = 'closest') {
   const select = dialog.querySelector('#trailDialogSort');
   const rowsHost = dialog.querySelector('#trailDialogRows');
   if (select) select.value = sortInit;
+  // FE-119: switching sort twice quickly could land the first response last and
+  // repaint the rows in the previous order. Only the newest request writes.
+  let rowsSeq = 0;
   const loadRows = async () => {
     const sort = select?.value || 'closest';
+    const request = ++rowsSeq;
     try {
       const res = await api(`/api/v2/ra/trail?sort=${encodeURIComponent(sort)}&limit=100`);
+      if (request !== rowsSeq) return;
       const items = res.items || [];
       rowsHost.innerHTML = items.length
         ? items.map(item => `
@@ -85,6 +93,7 @@ function openTrailAllDialog(sortInit = 'closest') {
         });
       });
     } catch (error) {
+      if (request !== rowsSeq) return;
       rowsHost.innerHTML = `<p class="description">${escapeHtml(error.message || String(error))}</p>`;
     }
   };
@@ -95,9 +104,14 @@ function openTrailAllDialog(sortInit = 'closest') {
 async function mountTrailShelf(container) {
   if (!container) return;
   let sort = 'closest';
+  // FE-119: the sort <select> re-issues the request, so two responses can land
+  // out of order and repaint the shelf in the sort order the user left.
+  let loadSeq = 0;
   const load = async () => {
+    const request = ++loadSeq;
     try {
       const res = await api(`/api/v2/ra/trail?sort=${encodeURIComponent(sort)}&limit=5`);
+      if (request !== loadSeq) return;
       if (res.available === false) {
         container.innerHTML = `
           <div class="insight-section">
@@ -162,7 +176,14 @@ async function mountTrailShelf(container) {
         try {
           const queued = await api('/api/v2/ra/trail/refresh', { method: 'POST', body: JSON.stringify({}) });
           notify(t('trail.refresh_started'));
-          await waitForJob(queued.job_id);
+          // FE-118: the job's outcome was discarded, so a failed or cancelled
+          // refresh still reported "Trail refreshed".
+          const job = await waitForJob(queued.job_id);
+          const failure = jobFailure(job);
+          if (failure) {
+            notify('warning', failure);
+            return;
+          }
           notify(t('trail.refresh_done'));
           await load();
         } catch (error) {
@@ -178,10 +199,18 @@ async function mountTrailShelf(container) {
   await load();
 }
 
+// FE-119: the details pane reuses one container for every game, so a slow card
+// for the game the user already left could overwrite the current one. The token
+// lives on the container: only the newest mount may write.
+const gameCardSeq = new WeakMap();
+
 async function mountGameTrailCard(container, gameId) {
   if (!container || !gameId) return;
+  const request = (gameCardSeq.get(container) || 0) + 1;
+  gameCardSeq.set(container, request);
   try {
     const res = await api(`/api/v2/ra/trail/game?game_id=${encodeURIComponent(gameId)}`);
+    if (gameCardSeq.get(container) !== request || !container.isConnected) return;
     if (res.available === false || !res.game) return;
     const g = res.game;
     const nextUp = Array.isArray(g.next_up) ? g.next_up : [];

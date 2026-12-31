@@ -9,11 +9,28 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from catalog import total_playtime_seconds
+from pkg.platform_compat import int_nonneg as _int_nonneg
+
+
+def _float_nonneg(value: Any) -> float:
+    """Coerce *value* to a finite non-negative float, never raising.
+
+    Hand-written or partially edited state JSON ("12.5", "bad", "nan") must
+    not take an insights route down with a ValueError or a NaN average.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, parsed) if math.isfinite(parsed) else 0.0
 
 
 def _basename(value: Any) -> str:
@@ -383,7 +400,10 @@ def mastery_summary(games, ra_cache_dir=None):
                 counts["completed"] += 1
             elif "beaten" in prog:
                 counts["beaten"] += 1
-            elif int(g.get("playtime_seconds") or 0) or int(g.get("play_count") or 0):
+            elif total_playtime_seconds(g) > 0 or _int_nonneg(g.get("play_count")) > 0:
+                # F4c: manual logged playtime is playtime. Reading the raw
+                # `playtime_seconds` field classified a game with only manual
+                # sessions as "never" played, unlike compute_totals.
                 counts["played"] += 1
             else:
                 counts["never"] += 1
@@ -393,7 +413,7 @@ def mastery_summary(games, ra_cache_dir=None):
                 ra_tracked += 1
                 if ra.get("mastered"):
                     ra_mastered += 1
-                ra_progress_total += float(ra.get("progress_pct", 0) or 0)
+                ra_progress_total += _float_nonneg(ra.get("progress_pct"))
         return {
             **{s: counts[s] for s in states},
             "ra_tracked": ra_tracked,
@@ -483,7 +503,7 @@ def wrapped_summary(state: dict[str, Any], year: int) -> dict[str, Any]:
         d = _parse_date(started)
         if d is None:
             continue
-        seconds = max(0, int(entry.get("seconds", 0) or 0))
+        seconds = _int_nonneg(entry.get("seconds"))
         playtime += seconds
         sessions += 1
         played_ids.add(game_id)
@@ -619,7 +639,7 @@ def timeline_groups(state: dict[str, Any], days: int = 90) -> dict[str, Any]:
             continue
         game_id = str(entry.get("game_id", ""))
         game = game_by_id.get(game_id) or {}
-        seconds = max(0, int(entry.get("seconds", 0) or 0))
+        seconds = _int_nonneg(entry.get("seconds"))
         recording = _basename(entry.get("recording"))
         started = str(entry.get("started", "") or "")
         by_date.setdefault(d, []).append({

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use openbox_platform::{contained_path, expand_user, home_dir, which};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const MAX_ROWS: usize = 100;
 pub const MAX_DISCOVERY_FILES: usize = 500;
@@ -47,7 +47,14 @@ pub fn discover(home: Option<&Path>) -> Value {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file())
+                // `is_file()` follows symlinks, so a link inside `hi/` pointing
+                // outside leaked that file's existence and exact byte size.
+                // `symlink_metadata` never follows: only real regular files.
+                .filter(|p| {
+                    fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -70,6 +77,27 @@ pub fn discover(home: Option<&Path>) -> Value {
         "count": files.len(),
         "files": files,
     })
+}
+
+/// Column aliases accepted in both table shapes (the pipe header already
+/// matched all of them case-insensitively; the JSON rows only knew
+/// `rank`/`Rank` and friends).
+fn json_field<'a>(obj: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
+    let aliases: &[&str] = match field {
+        "rank" => &["rank", "place", "position"],
+        "score" => &["score", "points"],
+        "name" => &["name", "player", "initials"],
+        _ => return None,
+    };
+    for alias in aliases {
+        if let Some((_, value)) = obj
+            .iter()
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(alias))
+        {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn parse_score_row(
@@ -105,9 +133,9 @@ pub fn parse_hi2txt_output(text: &str) -> Result<Vec<Value>, String> {
                 continue;
             };
             if let Some(row) = parse_score_row(
-                obj.get("rank").or_else(|| obj.get("Rank")),
-                obj.get("score").or_else(|| obj.get("Score")),
-                obj.get("name").or_else(|| obj.get("Name")),
+                json_field(obj, "rank"),
+                json_field(obj, "score"),
+                json_field(obj, "name"),
             ) {
                 rows.push(row);
             }
@@ -120,6 +148,7 @@ pub fn parse_hi2txt_output(text: &str) -> Result<Vec<Value>, String> {
     let mut rank_col: Option<usize> = None;
     let mut score_col: Option<usize> = None;
     let mut name_col: Option<usize> = None;
+    let mut header_len = 0usize;
     for line in text.lines() {
         let cells: Vec<&str> = line
             .trim()
@@ -145,6 +174,7 @@ pub fn parse_hi2txt_output(text: &str) -> Result<Vec<Value>, String> {
             rank_col = hdr_rank;
             score_col = hdr_score;
             name_col = hdr_name;
+            header_len = cells.len();
             continue;
         }
         let r_str = rank_col
@@ -156,7 +186,18 @@ pub fn parse_hi2txt_output(text: &str) -> Result<Vec<Value>, String> {
             .copied()
             .unwrap_or(cells[1]);
         let n_str = match name_col {
-            Some(i) if i < cells.len() => cells[i..].join("|"),
+            // One header column is one value: joining every remaining cell
+            // turned `1|ACE|50000` under `RANK|NAME|SCORE` into "ACE|50000".
+            // Extra cells belong to the name only when it is the header's last
+            // column (an unescaped `|` in a name).
+            Some(i)
+                if i < cells.len()
+                    && i == header_len.saturating_sub(1)
+                    && cells.len() > header_len =>
+            {
+                cells[i..].join("|")
+            }
+            Some(i) if i < cells.len() => cells[i].to_owned(),
             None if cells.len() > 2 => cells[2..].join("|"),
             _ => String::new(),
         };
@@ -379,5 +420,56 @@ mod tests {
                 .contains("Invalid ROM name"),
             "unexpected message: {result:?}"
         );
+    }
+    /// PP-228: `{"rank": 1, "score": 5000, "name": null}` used to render the
+    /// literal "None", and uppercase/alias keys were ignored entirely.
+    #[test]
+    fn json_rows_accept_uppercase_and_alias_keys() {
+        let rows = parse_hi2txt_output(
+            r#"[{"RANK": 1, "SCORE": 5000, "NAME": null}, {"place": 2, "points": "1,200", "player": "ACE"}]"#,
+        )
+        .expect("rows");
+        assert_eq!(rows[0]["rank"], json!(1));
+        assert_eq!(rows[0]["score"], json!(5000));
+        assert_eq!(rows[0]["name"], json!(""));
+        assert_eq!(rows[1]["rank"], json!(2));
+        assert_eq!(rows[1]["score"], json!(1200));
+        assert_eq!(rows[1]["name"], json!("ACE"));
+    }
+
+    /// PP-227: `1|ACE|50000` under `RANK|NAME|SCORE` used to yield the name
+    /// "ACE|50000"; only a trailing name column absorbs extra cells.
+    #[test]
+    fn name_column_is_one_cell_unless_it_is_last() {
+        let rows = parse_hi2txt_output("RANK|NAME|SCORE\n1|ACE|50000").expect("rows");
+        assert_eq!(rows[0], json!({"rank": 1, "score": 50000, "name": "ACE"}));
+        let rows = parse_hi2txt_output("RANK|SCORE|NAME|STAGE\n1|50000|ACE|4-2").expect("rows");
+        assert_eq!(rows[0], json!({"rank": 1, "score": 50000, "name": "ACE"}));
+        // A pipe inside the final name column still joins (unescaped `|`).
+        let rows = parse_hi2txt_output("RANK|SCORE|NAME\n2|9,500|B|C").expect("rows");
+        assert_eq!(rows[0], json!({"rank": 2, "score": 9500, "name": "B|C"}));
+    }
+
+    /// PP-226: discovery must not follow symlinks out of the MAME `hi` dir.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_skips_symlinks_that_escape_the_hi_dir() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path();
+        let hi = home.join(".mame").join("hi");
+        fs::create_dir_all(&hi).expect("hi dir");
+        fs::write(hi.join("pacman.hi"), b"1234").expect("regular file");
+        let outside = home.join("secret.bin");
+        fs::write(&outside, b"leaked-bytes").expect("outside file");
+        symlink(&outside, hi.join("escape.hi")).expect("symlink");
+        let result = discover(Some(home));
+        let names: Vec<String> = result["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .filter_map(|f| f["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names, vec!["pacman.hi".to_owned()]);
     }
 }

@@ -1,7 +1,10 @@
 """Tests for Backlog Radio + abandonment radar (parity_radio) — T4 / 1.11."""
 
+import contextlib
 import io
+import os
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,6 +65,28 @@ def _game(
 
 def _entry(gid, started, seconds=1800, note=""):
     return {"game_id": str(gid), "started": started, "seconds": seconds, "note": note}
+
+
+@contextlib.contextmanager
+def _fixed_tz(name):
+    """Pin the process local timezone; restored on exit.
+
+    Dayparts are derived from the *local* hour (PP-210), so a test about them
+    has to fix the zone instead of inheriting the developer's.
+    """
+    if not hasattr(time, "tzset"):
+        raise unittest.SkipTest("requires POSIX time.tzset")
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
 
 
 def _iso(days_ago, hour=20):
@@ -144,8 +169,11 @@ class HabitModelTest(unittest.TestCase):
     def test_daypart_histogram(self):
         games = [_game(1, "A")]
         history = [_entry(1, _iso(1, hour=h), 600) for h in (9, 9, 21)]
-        model = parity_radio.build_habit_model(games, history, now=NOW)
-        self.assertEqual(model["dayparts"].get("morning", 0) > model["dayparts"].get("evening", 0), True)
+        # Dayparts follow the local hour, so the fixture's UTC hours only mean
+        # "morning"/"evening" when the local zone is UTC (PP-210).
+        with _fixed_tz("UTC"):
+            model = parity_radio.build_habit_model(games, history, now=NOW)
+            self.assertEqual(model["dayparts"].get("morning", 0) > model["dayparts"].get("evening", 0), True)
 
     def test_bad_entries_skipped(self):
         games = [_game(1, "A")]
@@ -449,6 +477,48 @@ class ManagedPlaylistTest(unittest.TestCase):
         hydrated = parity_radio.entry_payload(parity_radio.managed_playlist(state), state)
         self.assertNotIn(removed, {p["game_id"] for p in hydrated["picks"]})
 
+    def test_entry_payload_drops_newly_ineligible_games(self):
+        """PP-209: a pick hidden/completed after caching must not be served."""
+        games, history = _platformer_habit()
+        state = self._state(games, history)
+        payload = parity_radio.radio_payload(state, now=NOW, force=True)
+        hidden_id = payload["picks"][0]["game_id"]
+        completed_id = payload["picks"][1]["game_id"] if len(payload["picks"]) > 1 else None
+        for game in state["games"]:
+            if game["game_id"] == hidden_id:
+                game["hidden"] = True
+            if completed_id and game["game_id"] == completed_id:
+                game["progress"] = "Beaten"
+        hydrated = parity_radio.entry_payload(parity_radio.managed_playlist(state), state)
+        served = {p["game_id"] for p in hydrated["picks"]}
+        self.assertNotIn(hidden_id, served)
+        if completed_id:
+            self.assertNotIn(completed_id, served)
+
+    def test_naive_now_does_not_raise(self):
+        """PP-210: a naive `now` used to raise a TypeError out of the model."""
+        games, history = _platformer_habit()
+        naive = datetime(2026, 9, 12, 20, 0, 0)
+        model = parity_radio.build_habit_model(games, history, now=naive)
+        self.assertEqual(model["now"], NOW)
+        entry = {"generated_at": naive.isoformat()}
+        self.assertIsInstance(parity_radio.playlist_stale(entry, naive), bool)
+
+    def test_dayparts_use_local_hours(self):
+        """PP-210: dayparts are a local-time concept, not a UTC one."""
+        with _fixed_tz("America/New_York"):
+            # 22:00Z on the previous day is 18:00 EDT: an evening session, and a
+            # "night" one if the UTC hour is used instead.
+            games = [_game(1, "A")]
+            local_evening = datetime(2026, 9, 11, 22, 0, tzinfo=timezone.utc)
+            history = [_entry(1, local_evening.isoformat(), 600)]
+            model = parity_radio.build_habit_model(games, history, now=NOW)
+            self.assertGreater(model["dayparts"].get("evening", 0.0), 0.0)
+            self.assertEqual(model["dayparts"].get("night", 0.0), 0.0)
+            # And the fit sees the same local daypart.
+            fit = parity_radio._genre_daypart_fit(model, games[0], local_evening)
+            self.assertGreater(fit, 0.5)
+
     def test_entry_payload_carries_estimated_minutes(self):
         # Regression: stored-playlist reads rendered "undefinedm" because the
         # hydrated picks lacked estimated_minutes (only force payloads had it).
@@ -596,6 +666,54 @@ class HandlerTest(unittest.TestCase):
                                side_effect=lambda fn: (state, fn(state))):
             with self.assertRaises(GameNotFound):
                 h._api_post_api_v2_insights_radar_park({"game_id": "ghost"})
+
+
+class HabitCasingTest(unittest.TestCase):
+    """PP-211: habit buckets are keyed case-insensitively and chips stay true."""
+
+    @staticmethod
+    def _rpg_habit():
+        games = [_game(1, "Played RPG", genre="RPG", platform="SNES",
+                       play_count=9, playtime=9 * 1800, last_played=_iso(2))]
+        history = [_entry(1, _iso(day), 1800) for day in range(1, 10)]
+        return games, history
+
+    def test_metadata_casing_does_not_split_buckets(self):
+        games, history = self._rpg_habit()
+        model = parity_radio.build_habit_model(games, history, now=NOW)
+        self.assertIn("rpg", model["genre_seconds"])
+        self.assertIn("snes", model["platform_seconds"])
+        self.assertEqual(model["top_genre"], "RPG")
+        self.assertEqual(model["top_platform"], "SNES")
+        candidate = _game(2, "Backlog Lower", genre="rpg", platform="snes")
+        scored = parity_radio.score_candidates([candidate], model, now=NOW)
+        self.assertEqual(len(scored), 1)
+        self.assertAlmostEqual(scored[0]["genre_aff"], 1.0)
+        self.assertAlmostEqual(scored[0]["platform_aff"], 1.0)
+
+    def test_reason_chip_names_the_matched_genre(self):
+        games, history = self._rpg_habit()
+        model = parity_radio.build_habit_model(games, history, now=NOW)
+        candidate = _game(2, "Backlog Multi", genre="Puzzle, RPG", platform="SNES")
+        scored = parity_radio.score_candidates([candidate], model, now=NOW)
+        reasons = parity_radio._reasons(scored[0], model, NOW)
+        genre_reasons = [r for r in reasons if r["key"].startswith("radio.reason.genre_")]
+        self.assertTrue(genre_reasons, reasons)
+        self.assertEqual(genre_reasons[0]["params"]["genre"], "RPG")
+
+    def test_fallback_reason_never_invents_affinity(self):
+        games, history = self._rpg_habit()
+        # Short median session so `radio.reason.short` cannot fire for a
+        # candidate whose remaining length floors at 15 minutes.
+        model = parity_radio.build_habit_model(
+            games, [_entry(1, _iso(day), 300) for day in range(1, 10)], now=NOW
+        )
+        candidate = _game(9, "Unrelated", genre="Simulation", platform="PC",
+                          play_count=3, playtime=3600)
+        scored = parity_radio.score_candidates([candidate], model, now=NOW)
+        reasons = parity_radio._reasons(scored[0], model, NOW)
+        self.assertEqual([r["key"] for r in reasons], ["radio.reason.fallback_fresh"])
+        self.assertEqual(reasons[0]["params"], {})
 
 
 class RouteTableTest(unittest.TestCase):

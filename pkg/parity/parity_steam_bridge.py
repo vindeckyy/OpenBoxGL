@@ -36,7 +36,32 @@ from typing import Any
 TYPE_RECORD = 0x00
 TYPE_STRING = 0x01
 TYPE_INT32 = 0x02
+TYPE_FLOAT32 = 0x03
+TYPE_POINTER = 0x04
+TYPE_WSTRING = 0x05
+TYPE_COLOR = 0x06
+TYPE_UINT64 = 0x07
 TYPE_END = 0x08
+TYPE_INT64 = 0x0A
+
+# Valve writes these fixed-width tags too.  Rejecting them as corrupt broke a
+# lossless round trip of any file a newer Steam client or another tool wrote, so
+# the payload is retained verbatim in ``raw_value`` (PP-178).
+_FIXED_WIDTH_TAGS = {
+    TYPE_FLOAT32: 4,
+    TYPE_POINTER: 4,
+    TYPE_COLOR: 4,
+    TYPE_UINT64: 8,
+    TYPE_INT64: 8,
+}
+_STRUCT_FORMATS = {
+    TYPE_FLOAT32: "<f",
+    TYPE_POINTER: "<I",
+    TYPE_COLOR: "<I",
+    TYPE_UINT64: "<Q",
+    TYPE_INT64: "<q",
+}
+_VDF_TAGS = frozenset({TYPE_RECORD, TYPE_STRING, TYPE_INT32, TYPE_WSTRING, *_FIXED_WIDTH_TAGS})
 
 ROOT_KEY = "shortcuts"
 OPENBOX_APPID_MASK = 0x80000000
@@ -283,6 +308,26 @@ class _Parser:
             raise ShortcutsCorruptError("VDF keys cannot be empty.")
         return _decode_text(raw), raw
 
+    def _wstring(self, *, what: str) -> tuple[str, bytes]:
+        """Read one UTF-16LE NUL-terminated payload (Valve tag ``0x05``)."""
+        start = self.position
+        index = start
+        while True:
+            if index + 1 >= len(self.data):
+                raise ShortcutsCorruptError(f"Unterminated VDF {what}.")
+            if self.data[index] == 0 and self.data[index + 1] == 0:
+                break
+            index += 2
+        raw = self.data[start:index]
+        self.position = index + 2
+        if len(raw) > MAX_STRING_BYTES:
+            raise ShortcutsTooLargeError(f"VDF {what} is too large.")
+        try:
+            text = raw.decode("utf-16-le", errors="surrogatepass")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-16-le", errors="replace")
+        return text, raw
+
     def _count_record(self) -> None:
         self.record_count += 1
         if self.record_count > MAX_RECORDS:
@@ -296,7 +341,7 @@ class _Parser:
             tag = self._byte()
             if tag == TYPE_END:
                 return children
-            if tag not in {TYPE_RECORD, TYPE_INT32, TYPE_STRING}:
+            if tag not in _VDF_TAGS:
                 raise ShortcutsCorruptError(f"Unknown VDF record tag 0x{tag:02x}.")
             self._count_record()
             key, raw_key = self._cstring(what="key")
@@ -308,6 +353,16 @@ class _Parser:
                 value = struct.unpack_from("<I", self.data, self.position)[0]
                 self.position += 4
                 children.append(VDFRecord(key, tag, value, raw_key=raw_key))
+            elif tag in _FIXED_WIDTH_TAGS:
+                width = _FIXED_WIDTH_TAGS[tag]
+                self._require(width)
+                raw_value = self.data[self.position:self.position + width]
+                self.position += width
+                value = struct.unpack(_STRUCT_FORMATS[tag], raw_value)[0]
+                children.append(VDFRecord(key, tag, value, raw_key=raw_key, raw_value=raw_value))
+            elif tag == TYPE_WSTRING:
+                value, raw_value = self._wstring(what="wstring")
+                children.append(VDFRecord(key, tag, value, raw_key=raw_key, raw_value=raw_value))
             else:
                 value, raw_value = self._cstring(what="string")
                 children.append(VDFRecord(key, tag, value, raw_key=raw_key, raw_value=raw_value))
@@ -383,7 +438,7 @@ def parse_shortcuts(
 def _record_value_to_python(record: VDFRecord) -> Any:
     if record.tag == TYPE_RECORD:
         return _records_to_mapping(record.children)
-    if record.tag in {TYPE_INT32, TYPE_STRING}:
+    if record.tag in _VDF_TAGS:
         return record.value
     raise SteamBridgeError(f"Unsupported VDF record tag 0x{record.tag:02x}.")
 
@@ -406,6 +461,14 @@ def _mapping_record_descriptor(value: Mapping[str, Any], *, key: str = "") -> VD
             "int32": TYPE_INT32,
             "int": TYPE_INT32,
             "string": TYPE_STRING,
+            "float": TYPE_FLOAT32,
+            "float32": TYPE_FLOAT32,
+            "ptr": TYPE_POINTER,
+            "pointer": TYPE_POINTER,
+            "wstring": TYPE_WSTRING,
+            "color": TYPE_COLOR,
+            "uint64": TYPE_UINT64,
+            "int64": TYPE_INT64,
         }
         raw_tag = tags.get(raw_tag.casefold(), raw_tag)
     try:
@@ -420,6 +483,8 @@ def _mapping_record_descriptor(value: Mapping[str, Any], *, key: str = "") -> VD
     if tag == TYPE_INT32:
         return VDFRecord(str(record_key), tag, _coerce_int32(raw_value))
     if tag == TYPE_STRING:
+        return VDFRecord(str(record_key), tag, "" if raw_value is None else raw_value)
+    if tag in _FIXED_WIDTH_TAGS or tag == TYPE_WSTRING:
         return VDFRecord(str(record_key), tag, "" if raw_value is None else raw_value)
     raise SteamBridgeError(f"Unsupported VDF record tag 0x{tag:02x}.")
 
@@ -534,12 +599,38 @@ def _encoded_string(record: VDFRecord) -> bytes:
     return current
 
 
+def _encoded_fixed_width(record: VDFRecord) -> bytes:
+    """Payload of a fixed-width Valve tag, preferring the exact parsed bytes."""
+    width = _FIXED_WIDTH_TAGS[record.tag]
+    if record.raw_value is not None and len(bytes(record.raw_value)) == width:
+        return bytes(record.raw_value)
+    try:
+        return struct.pack(_STRUCT_FORMATS[record.tag], record.value)
+    except (TypeError, ValueError, struct.error) as error:
+        raise SteamBridgeError(
+            f"VDF tag 0x{record.tag:02x} needs a numeric value."
+        ) from error
+
+
+def _encoded_wstring(record: VDFRecord) -> bytes:
+    """``utf-16-le`` payload without its NUL terminator."""
+    if record.raw_value is not None:
+        return bytes(record.raw_value)
+    try:
+        encoded = str(record.value).encode("utf-16-le", errors="surrogatepass")
+    except (UnicodeEncodeError, TypeError) as error:
+        raise SteamBridgeError("VDF wstring is not valid UTF-16 text.") from error
+    if len(encoded) > MAX_STRING_BYTES:
+        raise ShortcutsTooLargeError("VDF wstring is too large.")
+    return encoded
+
+
 def _encode_record(record: VDFRecord, output: bytearray, *, max_bytes: int, depth: int, count: list[int]) -> None:
     if not isinstance(record, VDFRecord):
         raise SteamBridgeError("VDF records must be VDFRecord instances.")
     if depth > MAX_DEPTH:
         raise ShortcutsTooLargeError("Encoded shortcuts.vdf nesting is too deep.")
-    if record.tag not in {TYPE_RECORD, TYPE_INT32, TYPE_STRING}:
+    if record.tag not in _VDF_TAGS:
         raise SteamBridgeError(f"Unsupported VDF record tag 0x{record.tag:02x}.")
     count[0] += 1
     if count[0] > MAX_RECORDS:
@@ -554,6 +645,10 @@ def _encode_record(record: VDFRecord, output: bytearray, *, max_bytes: int, dept
         _append_checked(output, bytes((TYPE_END,)), max_bytes=max_bytes)
     elif record.tag == TYPE_INT32:
         _append_checked(output, struct.pack("<I", _coerce_int32(record.value)), max_bytes=max_bytes)
+    elif record.tag in _FIXED_WIDTH_TAGS:
+        _append_checked(output, _encoded_fixed_width(record), max_bytes=max_bytes)
+    elif record.tag == TYPE_WSTRING:
+        _append_checked(output, _encoded_wstring(record) + b"\x00\x00", max_bytes=max_bytes)
     else:
         _append_checked(output, _encoded_string(record) + b"\x00", max_bytes=max_bytes)
 
@@ -901,28 +996,25 @@ def _record_fields(record: VDFRecord) -> dict[str, VDFRecord]:
 
 
 def _record_appid(record: VDFRecord) -> int | None:
-    field = _record_fields(record).get("appid")
-    if field is None:
+    # Case-insensitive: a Steam Deck / SteamOS write of `AppId` or `AppID` used to
+    # miss the exact-key dictionary and the shortcut lost its identity (PP-178).
+    for entry in record.children if record.tag == TYPE_RECORD else ():
+        if entry.key.casefold() != "appid":
+            continue
+        if entry.tag in {TYPE_INT32, TYPE_STRING}:
+            try:
+                return _coerce_int32(entry.value)
+            except SteamBridgeError:
+                return None
         return None
-    if field.tag == TYPE_INT32:
-        try:
-            return _coerce_int32(field.value)
-        except SteamBridgeError:
-            return None
-    if field.tag == TYPE_STRING:
-        try:
-            return _coerce_int32(field.value)
-        except SteamBridgeError:
-            return None
     return None
 
 
 def _record_text(record: VDFRecord, *keys: str) -> str:
-    fields = _record_fields(record)
-    for key in keys:
-        field = fields.get(key)
-        if field is not None and field.tag == TYPE_STRING:
-            return str(field.value)
+    wanted = {key.casefold() for key in keys}
+    for entry in record.children if record.tag == TYPE_RECORD else ():
+        if entry.key.casefold() in wanted and entry.tag == TYPE_STRING:
+            return str(entry.value)
     return ""
 
 
@@ -1007,16 +1099,23 @@ def _merge_record(current: VDFRecord, proposed: VDFRecord) -> VDFRecord:
     if current.tag != TYPE_RECORD or proposed.tag != TYPE_RECORD:
         return proposed.clone(key=current.key)
     children = [child.clone() for child in current.children]
+    # Positions are keyed case-insensitively so a foreign `appname` is updated in
+    # place instead of duplicated next to OpenBox's `AppName` (PP-178); the
+    # existing key's spelling is what stays in the file.
     positions: dict[str, int] = {}
     for index, child in enumerate(children):
-        positions.setdefault(child.key, index)
+        positions.setdefault(child.key.casefold(), index)
     for child in proposed.children:
-        index = positions.get(child.key)
+        folded = child.key.casefold()
+        index = positions.get(folded)
         if index is None:
-            positions[child.key] = len(children)
+            positions[folded] = len(children)
             children.append(child.clone())
         else:
-            children[index] = child.clone()
+            # Keep the file's own spelling (and raw key bytes) for a field that is
+            # already there: Steam and third-party tools write `appname` and
+            # `AppName`, and rewriting the case churns the file for no reason.
+            children[index] = child.clone(key=children[index].key)
     return VDFRecord(current.key, TYPE_RECORD, children, raw_key=current.raw_key)
 
 

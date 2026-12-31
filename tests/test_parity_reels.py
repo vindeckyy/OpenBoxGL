@@ -114,5 +114,31 @@ class ReelTests(unittest.TestCase):
         self.assertTrue(Path(result["path"]).is_file())
 
 
+class GifCommandTests(unittest.TestCase):
+    """PP-225: ffmpeg's gif demuxer rejects `-loop` (exit 8)."""
+
+    def test_gif_inputs_use_ignore_loop(self):
+        manifest = {"inputs": [
+            {"path": "/x/anim.gif", "kind": "image"},
+            {"path": "/x/cover.png", "kind": "cover"},
+            {"path": "/x/clip.mp4", "kind": "clip"},
+        ]}
+        command = reels._ffmpeg_command(manifest, "/x/reel.mp4", "ffmpeg")
+        joined = " ".join(command)
+        self.assertIn("-ignore_loop 0 -t", joined)
+        gif_index = command.index("/x/anim.gif")
+        self.assertEqual(command[gif_index - 5], "-ignore_loop")
+        # The still image keeps the image2 demuxer's `-loop 1`.
+        png_index = command.index("/x/cover.png")
+        self.assertEqual(command[png_index - 5], "-loop")
+        self.assertEqual(command.count("-ignore_loop"), 1)
+        self.assertEqual(command.count("-loop"), 1)
+
+    def test_uppercase_gif_extension_is_recognised(self):
+        manifest = {"inputs": [{"path": "/x/ANIM.GIF", "kind": "image"}]}
+        command = reels._ffmpeg_command(manifest, "/x/reel.mp4", "ffmpeg")
+        self.assertIn("-ignore_loop", command)
+
+
 if __name__ == "__main__":
     unittest.main()

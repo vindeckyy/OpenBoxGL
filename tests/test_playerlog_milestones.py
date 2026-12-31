@@ -132,5 +132,73 @@ class MilestoneDerivationTests(unittest.TestCase):
         self.assertIn("m:playtime_game:g-keep:10h", ids)
 
 
+class RaCacheHygieneTests(unittest.TestCase):
+    """PP-215 / PP-217: RA cache files for filtered games are ignored, and a
+    malformed cache value cannot 500 the endpoint."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        self.ra_dir = self.data_dir / "cache" / "retroachievements"
+        self.ra_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, name, payload):
+        (self.ra_dir / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def _state(self, **extra):
+        state = {
+            "games": [
+                {"game_id": "g-keep", "name": "Keep", "added_at": "2025-01-01",
+                 "playtime_seconds": 10 * 3600},
+                {"game_id": "g-hide", "name": "Hide", "hidden": True, "playtime_seconds": 0},
+                {"game_id": "g-trash", "name": "Trash", "playtime_seconds": 0},
+            ],
+            "history": [],
+            "trash": [{"game_id": "g-trash"}],
+            "ui_state": {},
+        }
+        state.update(extra)
+        return state
+
+    def test_hidden_and_trashed_ra_caches_are_ignored(self):
+        self._write("g-keep.json", {"total": 1, "earned": 0, "achievements": []})
+        self._write("g-hide.json", {"total": 1, "earned": 1, "mastered": True,
+                                    "achievements": [{"earned": True, "points": 400,
+                                                      "date_earned": "2026-05-01"}]})
+        self._write("g-trash.json", {"total": 1, "earned": 1, "mastered": True,
+                                     "achievements": [{"earned": True, "points": 400,
+                                                       "date_earned": "2026-05-01"}]})
+        # A deleted game: cache file remains, game does not.
+        self._write("g-gone.json", {"total": 1, "earned": 1, "mastered": True,
+                                    "achievements": [{"earned": True, "points": 400,
+                                                      "date_earned": "2026-05-01"}]})
+        res = compute_milestones(self._state(), data_dir=self.data_dir, today=date(2026, 6, 1))
+        titles = [m["title"] for m in res["unlocked"]]
+        self.assertFalse([t for t in titles if t.startswith("Mastered ")], titles)
+        self.assertFalse([m for m in res["unlocked"] if m["kind"] in ("ra_points", "ra_complete")],
+                         titles)
+
+    def test_console_metadata_files_are_not_games(self):
+        self._write("systems.json", {"total": 1, "earned": 1, "mastered": True})
+        self._write("system-1.json", {"total": 1, "earned": 1, "mastered": True})
+        res = compute_milestones(self._state(), data_dir=self.data_dir, today=date(2026, 6, 1))
+        self.assertFalse([m for m in res["unlocked"] if m["kind"] in ("ra_points", "ra_complete")],
+                         [m["title"] for m in res["unlocked"]])
+
+    def test_malformed_ra_cache_values_do_not_crash(self):
+        self._write("g-keep.json", {
+            "total": "10.0",
+            "earned": "?",
+            "beaten": None,
+            "achievements": [{"earned": True, "points": "?"}],
+        })
+        res = compute_milestones(self._state(), data_dir=self.data_dir, today=date(2026, 6, 1))
+        self.assertIn("unlocked", res)
+        self.assertEqual(res["counts"]["unlocked"], len(res["unlocked"]))
+
+
 if __name__ == "__main__":
     unittest.main()

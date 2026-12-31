@@ -65,6 +65,20 @@ fn is_couch_platform(platform: &str) -> bool {
     COUCH_PLATFORMS.contains(&platform)
 }
 
+/// Normalized `controller_support` truthiness.
+///
+/// The field is written as a non-empty string (`"full"`, `"partial"`) by
+/// imports but an edited record can carry a JSON boolean.  `.as_str()` alone
+/// read a boolean `true` as unsupported and diverged from Python (PP-196).
+fn has_controller_support(game: &Value) -> bool {
+    match game.get("controller_support") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    }
+}
+
 fn stable_id(game: &Value) -> String {
     if let Some(s) = game
         .get("game_id")
@@ -206,12 +220,21 @@ pub fn save_deck(
 }
 
 pub fn delete_deck(state: &mut Value, name: &str) -> bool {
-    let clean = name.trim();
+    // Decks are saved and de-duplicated case-insensitively (`save_deck`), so
+    // deletion has to match the same way or a deck the UI shows can never be
+    // removed (PP-196).
+    let wanted = name.trim().to_lowercase();
     let Some(arr) = state.get_mut("party_decks").and_then(Value::as_array_mut) else {
         return false;
     };
     let before = arr.len();
-    arr.retain(|item| item.get("name").and_then(Value::as_str) != Some(clean));
+    arr.retain(|item| {
+        item.get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .as_deref()
+            != Some(wanted.as_str())
+    });
     arr.len() != before
 }
 
@@ -278,11 +301,7 @@ pub fn eligible_party_games(games: &[Value], players: i64) -> Vec<&Value> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let has_ctrl = g
-                .get("controller_support")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            has_ctrl || is_couch_platform(platform)
+            has_controller_support(g) || is_couch_platform(platform)
         })
         .collect()
 }
@@ -328,11 +347,7 @@ pub fn queue_exclusion_breakdown(games: &[Value], players: i64, minutes: i64) ->
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let has_ctrl = game
-            .get("controller_support")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_ctrl && !is_couch_platform(platform) {
+        if !has_controller_support(game) && !is_couch_platform(platform) {
             no_controller_or_platform += 1;
             continue;
         }

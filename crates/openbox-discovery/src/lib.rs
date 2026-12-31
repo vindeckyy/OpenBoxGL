@@ -207,6 +207,62 @@ mod tests {
         assert!(tc["earned"].as_u64().unwrap() >= 2); // first_launch + night_owl
     }
 
+    // ── PP-196: deck delete matches save's dedupe; id 0 / boolean controller ─
+    #[test]
+    fn party_decks_delete_case_insensitively_and_ids_survive() {
+        let mut state = json!({"party_decks": []});
+        party::save_deck(&mut state, Some(&json!("Friday Night")), None, None, None).unwrap();
+        assert!(party::delete_deck(&mut state, "friday night"));
+        assert!(party::list_decks(&state).is_empty());
+        assert!(!party::delete_deck(&mut state, "friday night"));
+
+        party::save_deck(
+            &mut state,
+            Some(&json!("  Friday Night  ")),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(party::delete_deck(&mut state, " Friday Night "));
+        assert!(party::list_decks(&state).is_empty());
+
+        // A numeric id of 0 is a real identity, not a missing one.
+        let zero_id = json!([{"id": 0, "name": "Smash", "platform": "SNES",
+                             "max_players": 4, "path_exists": true}]);
+        assert_eq!(
+            party::build_party_queue(zero_id.as_array().unwrap(), 2, 0, 10, Some(42)),
+            vec!["0".to_owned()]
+        );
+
+        // Boolean controller_support must read the same as Python's helper.
+        let base = |value: Value| {
+            json!({"game_id": "g", "name": "X", "platform": "PC",
+                   "max_players": 4, "path_exists": true, "controller_support": value})
+        };
+        for (value, want) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!("full"), true),
+            (json!(""), false),
+            (json!(null), false),
+            (json!(1), true),
+            (json!(0), false),
+        ] {
+            let games = vec![base(value.clone())];
+            assert_eq!(
+                party::eligible_party_games(&games, 2).len(),
+                usize::from(want),
+                "controller_support {value}"
+            );
+            assert_eq!(
+                party::queue_exclusion_breakdown(&games, 2, 0)["no_controller_or_platform"],
+                json!(u64::from(!want)),
+                "controller_support {value}"
+            );
+        }
+    }
+
     #[test]
     fn utf8_multibyte_dates_do_not_panic_discovery_parsers() {
         let state = json!({
@@ -319,6 +375,49 @@ mod tests {
         );
     }
 
+    // ── PP-209: a cached pick must not outlive its eligibility ─────────────
+    #[test]
+    fn radio_entry_payload_drops_newly_ineligible_games() {
+        let mut state = json!({
+            "games": [
+                {"game_id": "g1", "name": "A", "platform": "SNES", "path_exists": true},
+                {"game_id": "g2", "name": "B", "platform": "SNES", "path_exists": true},
+                {"game_id": "g3", "name": "C", "platform": "SNES", "path_exists": true},
+            ],
+            "history": [],
+        });
+        let entry = json!({
+            "name": "Backlog Radio",
+            "managed": "radio",
+            "generated_at": "2026-02-01T20:00:00Z",
+            "picks": [
+                {"game_id": "g1", "score": 1.0, "reasons": []},
+                {"game_id": "g2", "score": 0.9, "reasons": []},
+                {"game_id": "g3", "score": 0.8, "reasons": []},
+            ],
+            "rules": {},
+        });
+        let served: Vec<String> = radio::entry_payload(&entry, &state)["picks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["game_id"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(served, vec!["g1", "g2", "g3"]);
+
+        // Hidden, completed, and uninstalled after the pick was stored.
+        state["games"][0]["hidden"] = json!(true);
+        state["games"][1]["progress"] = json!("Beaten");
+        state["games"][2]["path_exists"] = json!(false);
+        let served: Vec<String> = radio::entry_payload(&entry, &state)["picks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["game_id"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert!(served.is_empty(), "{served:?}");
+    }
+
     // ── RH-162: rating filters reject nan/inf ───────────────────────────────
     #[test]
     fn query_grammar_rejects_non_finite_rating_filters() {
@@ -332,6 +431,67 @@ mod tests {
                 )
             });
             assert!(!leaked, "{q} must not produce a rating clause: {parsed}");
+        }
+    }
+
+    // ── PP-191: deduped clauses/rules emit exactly one chip, correctly indexed
+    #[test]
+    fn query_grammar_deduped_clauses_and_rules_emit_one_chip_each() {
+        let chip_refs = |parsed: &Value| {
+            parsed["chips"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|c| {
+                    (
+                        c.get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        c.get("display")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // "mature" builds an esrb_any clause node; the trailing grouped
+        // "rated m rated adults" folds into that same clause.  The old code
+        // still pushed an order entry pointing at ``clauses.len() - 1`` -- the
+        // unrelated ttb_max clause -- so the length chip rendered twice.
+        let parsed = query::parse_query("mature short rated m rated adults", None);
+        assert_eq!(
+            chip_refs(&parsed),
+            vec![
+                ("ESRB".to_owned(), "M / AO".to_owned()),
+                ("Length".to_owned(), "\u{2264} 5 h".to_owned()),
+            ],
+            "{parsed}"
+        );
+
+        let parsed = query::parse_query("favorite favorites", None);
+        assert_eq!(chip_refs(&parsed).len(), 1, "{parsed}");
+
+        for q in [
+            "short short games",
+            "rpg rpg games",
+            "beaten beaten",
+            "mature rpg",
+            "unplayed 1990s rpg",
+        ] {
+            let parsed = query::parse_query(q, None);
+            let chips = parsed["chips"].as_array().cloned().unwrap_or_default();
+            let clauses = parsed["clauses"].as_array().cloned().unwrap_or_default();
+            let rules = parsed["rules"].as_object().cloned().unwrap_or_default();
+            assert_eq!(chips.len(), clauses.len() + rules.len(), "{q}: {parsed}");
+            let mut keys = std::collections::HashSet::new();
+            for chip in &chips {
+                let key = chip.get("key").and_then(Value::as_str).unwrap_or("");
+                assert!(keys.insert(key.to_owned()), "{q} duplicate chip {key}");
+            }
         }
     }
 

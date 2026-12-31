@@ -719,6 +719,43 @@ class OffsetTimestampTest(unittest.TestCase):
         self.assertFalse(self._matches("played recently", ""))
 
 
+class ChipDedupeTests(unittest.TestCase):
+    """PP-191: deduped clauses/rules must not emit duplicate or mis-indexed chips."""
+
+    def test_grouped_clause_deduped_against_earlier_node_does_not_duplicate_a_chip(self):
+        # "mature" builds an esrb_any clause node; the trailing "rated m rated
+        # adults" group folds into that same clause.  The old code still pushed
+        # an order entry pointing at ``len(clauses) - 1`` -- the unrelated
+        # ttb_max clause -- so the length chip was rendered twice.
+        result = parse("mature short rated m rated adults")
+        self.assertEqual(
+            [(c["label"], c["display"]) for c in result["chips"]],
+            [("ESRB", "M / AO"), ("Length", "\u2264 5 h")],
+        )
+        self.assertEqual(len(result["chips"]), len(result["clauses"]))
+
+    def test_repeated_rule_key_emits_a_single_chip(self):
+        result = parse("favorite favorites")
+        self.assertEqual(result["rules"], {"favorite": True})
+        self.assertEqual(len(result["chips"]), 1)
+        self.assertEqual(result["chips"][0]["key"], "favorite")
+
+    def test_one_chip_per_clause_and_rule_for_typical_queries(self):
+        for text in ("short short games", "rpg rpg games", "beaten beaten",
+                     "mature rpg", "unplayed 1990s rpg"):
+            result = parse(text)
+            self.assertEqual(
+                len(result["chips"]),
+                len(result["clauses"]) + len(result["rules"]),
+                text,
+            )
+            self.assertEqual(
+                len({chip["key"] for chip in result["chips"]}),
+                len(result["chips"]),
+                text,
+            )
+
+
 class NonFiniteFilterTests(unittest.TestCase):
     """RH-162: non-finite rating filters must not degrade to match-all."""
 
@@ -735,6 +772,76 @@ class NonFiniteFilterTests(unittest.TestCase):
     def test_finite_values_still_parse(self):
         self.assertIn("rating_min", self._kinds("rating:4"))
         self.assertIn("user_rating_min", self._kinds("myrating:4"))
+
+
+class RatingAndPrefixTests(unittest.TestCase):
+    """PP-187/188: decimal star ratings and a hyphenated typed prefix."""
+
+    def test_decimal_star_rating_parses(self):
+        parsed = parse("4.5 stars")
+        self.assertEqual(parsed["clauses"][0]["kind"], "rating_min")
+        self.assertEqual(parsed["clauses"][0]["value"], 4.5)
+        # The trailing "+" of "4.5+ stars" is still tolerated.
+        self.assertEqual(parse("4.5+ stars")["clauses"][0]["value"], 4.5)
+        self.assertEqual(parse("4 stars")["clauses"][0]["value"], 4.0)
+
+    def test_decimal_personal_rating_parses(self):
+        parsed = parse("my 4.5 stars")
+        self.assertEqual(parsed["clauses"][0]["kind"], "user_rating_min")
+        self.assertEqual(parsed["clauses"][0]["value"], 4)
+
+    def test_non_finite_values_are_rejected_by_the_converter(self):
+        self.assertIsNone(parity_query._decimal_word("nan"))
+        self.assertIsNone(parity_query._decimal_word("inf"))
+        self.assertEqual(parity_query._decimal_word("4.5+"), 4.5)
+        self.assertEqual(parity_query._decimal_word("four"), 4.0)
+
+    def test_hyphenated_typed_prefix_is_reachable(self):
+        for phrase in ("my-rating:4", "my_rating:4", "myrating:4"):
+            with self.subTest(phrase=phrase):
+                clauses = parse(phrase)["clauses"]
+                self.assertEqual([clause["kind"] for clause in clauses], ["user_rating_min"])
+                self.assertEqual(clauses[0]["value"], 4)
+
+
+class OnYearPatternTests(unittest.TestCase):
+    """PP-189: `("on", _YEAR4)` must be reachable past the `("on", WORD)` catch-all."""
+
+    def test_a_bare_year_after_on_is_a_year_filter(self):
+        parsed = parse("games on 1998")
+        self.assertEqual(parsed["clauses"], [{"kind": "year_range", "min": 1998, "max": 1998}])
+
+    def test_a_platform_after_on_is_still_a_platform(self):
+        kinds = [clause["kind"] for clause in parse("games on SNES")["clauses"]]
+        self.assertIn(kinds[0], {"platform_any", "source"})
+
+
+class UnplayedProgressTests(unittest.TestCase):
+    """PP-190: `progress="Unplayed"` is untouched, not played."""
+
+    def _game(self, progress):
+        return {
+            "name": "Foo",
+            "progress": progress,
+            "play_count": 0,
+            "last_played": "",
+        }
+
+    def test_unplayed_progress_is_not_played(self):
+        game = self._game("Unplayed")
+        self.assertTrue(parity_query.game_matches_query(game, parse("unplayed"), now=NOW))
+        self.assertTrue(parity_query.game_matches_query(game, parse("backlog"), now=NOW))
+        self.assertFalse(parity_query.game_matches_query(game, parse("played"), now=NOW))
+
+    def test_empty_and_playing_still_behave(self):
+        self.assertTrue(parity_query.game_matches_query(self._game(""), parse("unplayed"), now=NOW))
+        self.assertFalse(parity_query.game_matches_query(self._game("Playing"), parse("unplayed"), now=NOW))
+        self.assertTrue(parity_query.game_matches_query(self._game("Playing"), parse("played"), now=NOW))
+
+    def test_finished_progress_is_played_but_not_backlog(self):
+        game = self._game("Beaten")
+        self.assertTrue(parity_query.game_matches_query(game, parse("played"), now=NOW))
+        self.assertFalse(parity_query.game_matches_query(game, parse("backlog"), now=NOW))
 
 
 if __name__ == "__main__":

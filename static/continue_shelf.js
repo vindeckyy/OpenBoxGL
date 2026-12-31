@@ -213,8 +213,14 @@ export function selectContinueShelf({
 
   const runningGameIds = new Set();
   for (const session of Array.isArray(runningGames) ? runningGames : []) {
-    const gid = String(session?.game_id || '').trim();
-    if (gid) runningGameIds.add(gid);
+    // FE-115: `game_id` is the stable id on the Rust backend but the *row index*
+    // on the Python one (pkg/state/launch.py), where the identity travels in
+    // `stable_game_id`. Matching only `game_id` meant no session ever matched a
+    // game there, so the shelf never showed "Running".
+    const stable = String(session?.stable_game_id || '').trim();
+    const legacy = String(session?.game_id || '').trim();
+    const key = stable || (legacy && !/^\d+$/.test(legacy) ? legacy : '');
+    if (key) runningGameIds.add(key);
   }
 
   const hiddenPlatformSet = new Set(Array.isArray(hiddenPlatforms) ? hiddenPlatforms : []);
@@ -338,6 +344,12 @@ export function isBookmarkSnapshotLoadable({ momentPayload = null, resumeStatus 
   if (!link || typeof link !== 'object' || link.immutable !== true || !link.file) {
     return false;
   }
+  // RA hardcore makes every resume attempt a 409 RESUME_HARDCORE_RESTRICTED;
+  // offering the button anyway is a dead end. Checked before the
+  // `resume_state_available` shortcut so both paths honor it.
+  if (resumeStatus && resumeStatus.hardcore_restricted === true) {
+    return false;
+  }
   if (typeof payload?.resume_state_available === 'boolean') {
     return payload.resume_state_available;
   }
@@ -368,14 +380,31 @@ export function momentScreenshotIndex(item) {
 }
 
 /**
+ * Parse a captured-at style timestamp as an absolute instant in ms.
+ *
+ * `Date.parse('YYYY-MM-DDTHH:MM:SS')` reads a suffix-less stamp as *local*
+ * time, but the backends only ever stored UTC there (Rust wrote naive UTC
+ * without a `Z`; older Python builds wrote naive local time).  Both now emit an
+ * explicit `Z`/offset, so only stored values from an older build take this
+ * path -- and reading them as UTC is the reading that matches the default
+ * backend (PP-204).
+ */
+function parseShelfTimestamp(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return NaN;
+  const bare = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text);
+  return Date.parse(bare ? `${text.replace(' ', 'T')}Z` : text);
+}
+
+/**
  * Compare bookmark capture time against the latest rolling checkpoint capture
  * time. Returns true when both timestamps parse and the bookmark is strictly
  * older than the latest checkpoint.
  */
 export function isBookmarkOlderThanLatest(bookmarkCapturedAt, latestCapturedAt) {
   if (!bookmarkCapturedAt || !latestCapturedAt) return false;
-  const bMs = Date.parse(String(bookmarkCapturedAt));
-  const lMs = Date.parse(String(latestCapturedAt));
+  const bMs = parseShelfTimestamp(bookmarkCapturedAt);
+  const lMs = parseShelfTimestamp(latestCapturedAt);
   if (!Number.isFinite(bMs) || !Number.isFinite(lMs)) return false;
   return bMs < lMs;
 }
@@ -386,7 +415,8 @@ export function isBookmarkOlderThanLatest(bookmarkCapturedAt, latestCapturedAt) 
 export function formatShortShelfDate(value, locale = undefined) {
   if (!value) return '';
   const text = String(value).trim();
-  const parsed = new Date(text);
+  const stamp = parseShelfTimestamp(text);
+  const parsed = new Date(stamp);
   if (Number.isNaN(parsed.getTime())) {
     return text.replace('T', ' ').slice(0, 16);
   }
