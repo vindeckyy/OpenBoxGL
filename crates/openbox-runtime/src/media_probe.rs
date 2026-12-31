@@ -295,7 +295,10 @@ impl MediaProbeService {
         // `parent().is_none()` also catches Windows drive roots: "C:\"
         // resolves to a verbatim "\\?\C:\" path whose parent is itself, so
         // comparing against POSIX "/" alone approved an entire drive.
-        if resolved.parent().is_none() {
+        if resolved
+            .parent()
+            .is_none_or(|parent| parent == resolved.as_path())
+        {
             return Err("Filesystem root is not an approved media root.".to_owned());
         }
         Ok(resolved)
@@ -473,7 +476,7 @@ mod tests {
     fn the_filesystem_root_is_not_an_approved_media_root() {
         let probe = service();
         let err = probe
-            .resolve_media_root("/")
+            .resolve_media_root(if cfg!(windows) { r"C:\" } else { "/" })
             .expect_err("the filesystem root must be refused");
         assert!(err.contains("Filesystem root"), "unexpected error: {err}");
         // A normal directory is still accepted.
