@@ -158,7 +158,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // bubblewrap masking is Linux-only, and the test relies on the temp dir
+    // living under a masked prefix (/tmp), which macOS temp dirs do not.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_masked_interpreter_directory_is_bound_back() {
         let tmp = TempDir::new().unwrap();
