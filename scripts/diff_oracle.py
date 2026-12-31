@@ -72,6 +72,7 @@ VOLATILE_KEYS = frozenset({
     "elapsed_seconds",
     "duration_seconds",
     "last_played",
+    "last_auto_backup",
     "last_seen",
     "saved_at",
     "migrated_at",
@@ -408,6 +409,10 @@ def seed_data_dir(target: Path, fixtures: dict[str, Path]) -> None:
             "save_vault_on_close": True,
             "track_session_history": True,
             "session_recap_enabled": True,
+            # Not due for a week on either server: otherwise the startup
+            # maintenance tick stamps last_auto_backup with each server's own
+            # clock and every state-bound payload diverges by a second.
+            "last_auto_backup": "2999-01-01T00:00:00Z",
         },
         "playlists": [{"id": "pl-1", "name": "Favorites", "game_ids": []}],
     })

@@ -738,7 +738,11 @@ mod tests {
         std::fs::write(&file, b"SAVE").expect("write");
         // A resolvable path is passed as its canonical absolute form.
         let arg = macos_reveal_argument(&file);
+        // Canonical form is a POSIX absolute path on macOS/Linux and the
+        // verbatim long path on Windows; either way it is never flag-like.
+        #[cfg(not(windows))]
         assert!(arg.starts_with('/'), "arg={arg}");
+        assert!(!arg.starts_with('-'), "arg={arg}");
         assert!(arg.ends_with("save.sav"), "arg={arg}");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -750,7 +754,8 @@ mod tests {
     #[test]
     fn which_resolves_multi_component_paths_without_probing_path_var() {
         let dir = scratch_dir("which");
-        let tool = dir.join("tool");
+        // Windows executables need a PATHEXT suffix to count as executable.
+        let tool = dir.join(if cfg!(windows) { "tool.exe" } else { "tool" });
         std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").expect("write");
         #[cfg(unix)]
         {
