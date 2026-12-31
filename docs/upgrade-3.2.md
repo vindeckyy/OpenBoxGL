@@ -14,14 +14,14 @@ Coming from OpenBox 1.19 (schema 6) or earlier? Read [`docs/upgrade-3.0.md`](upg
 ## Upgrade
 
 1. Quit OpenBox (and confirm no game session is currently active).
-2. Install 3.2.0 over 3.1, 3.0, or 2.x (AppImage, Flatpak, Windows portable zip / `install.ps1`, or macOS `install-macos.sh --replace`).
-3. Start OpenBox. `GET /api/v2/version` reports `version` `3.2.0`, `api_version` `2`, `state_schema` `7`, `plugin_api_version` `2`, `backup_format` `2`, and `sync_format` `3`.
+2. Install 3.2.1 over 3.2.0, 3.1, 3.0, or 2.x (AppImage, Flatpak, Windows portable zip / `install.ps1`, or macOS `install-macos.sh --replace`).
+3. Start OpenBox. `GET /api/v2/version` reports `version` `3.2.1`, `api_version` `2`, `state_schema` `7`, `plugin_api_version` `2`, `backup_format` `2`, and `sync_format` `3`.
 
 ## Compatibility and round-trip with 3.1
 
 - **Schema 7 and Continue shelf pins:** Pinned games and bookmark references are stored in `ui_state.continue_shelf` inside `library.json` (schema 7). OpenBox 3.1 preserves `ui_state.continue_shelf` and unrelated fields across a read/write round trip without error; reopening on 3.2 prunes any stale references cleanly on the next pin mutation.
 - **Existing Quick Resume states:** Existing `resume_states/` metadata stays readable where valid. OpenBox 3.2 performs no in-place bulk conversion of older state files; invalid, corrupt, or stale states are reported honestly rather than loaded silently.
-- **Python source fallback retained (ADR 0118):** Shipped 3.2.0 release packages remain Rust-only (`openbox-server`, zero bundled Python). Source checkouts continue to support `OPENBOX_BACKEND=python` and `scripts/diff_oracle.py` through the 3.2.x cycle while cross-host lifecycle verification completes on Linux, macOS, and Windows.
+- **Python source fallback retained (ADR 0118):** Shipped 3.2.1 release packages remain Rust-only (`openbox-server`, zero bundled Python). Source checkouts continue to support `OPENBOX_BACKEND=python` and `scripts/diff_oracle.py` through the 3.2.x cycle while cross-host lifecycle verification completes on Linux, macOS, and Windows.
 
 ## What did not change
 

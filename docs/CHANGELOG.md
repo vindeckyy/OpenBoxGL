@@ -4,6 +4,17 @@ All notable changes to OpenBox are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.1] - 2026-12-30
+
+### Security
+- **Plugin, launch, export, and path-containment hardening (`crates/openbox-plugins`, `crates/openbox-http`, `crates/openbox-emulators`, `app/plugins.py`, `pkg/parity/`, `native/native_host_win.c`).** Contained `plugin_checksum` and `_legacy_plugin_checksum` to the plugins root without bypassing symlink/traversal/reserved-ID checks, tightened Windows `file://` local-target checks to require explicit drive-qualified paths (`C:\...`), validated media path settings (`library_music`, `bigbox_startup_video`, `platform_videos`) on write in Rust, blocked secret/linker variables (`LD_PRELOAD`, `LD_AUDIT`, `DYLD_*`) in `launch_env`, enforced XML general-entity resolution across importers, tightened SSRF/allowlist handling in Deal Radar and Gameyfin redirect cookie capture, and added symlink/escape guards across Save Vault, library sync, Flatpak grants, and exports.
+
+### Fixed
+- **Rust/Python parity and HTTP contract alignment (`crates/openbox-http`, `crates/openbox-discovery`, `crates/openbox-sync`, `crates/openbox-emulators`, `crates/openbox-cli`, `web_app.py`, `handlers/`, `app/`, `pkg/parity/`).** Added `continue_shelf`, `discovery`, `smart_collections`, and `ra_hardcore` to streaming `GET /api/v2/library` pages; mapped missing-game `GET /api/v2/memories` to `404 GAME_NOT_FOUND`; aligned `POST /api/v2/obs/attach` empty-body validation; standardized `403`/`429` `UNAUTHORIZED` / `request_id` envelopes and query-less problem `instance` paths; emitted node index `i` in Constellation when `id` is null; mapped `library-health-scan` to `library.health_scan` and `trail-rebuild` to `metadata.apply` consistently across Rust, Python, and SSE listeners; sorted artwork health deductions deterministically across both backends; matched Launch Audit job projection, progress counts, and missing-default-adapter detection; and fixed `get_db_connection()` mutating `journal_mode` on cached SQLite readers.
+- **Importers, emulators, media queue, and metadata reliability (`crates/openbox-emulators`, `crates/openbox-imports`, `crates/openbox-metadata`, `crates/openbox-http`, `pkg/parity/`).** Added rollback and retracted-file cleanup on emulator definition pack updates, fixed RetroArch `screen_effect` / monitor / `-maximize` / `--appendconfig` generation, kept `_request_sources` across setup revalidation, switched Setup Wizard `files` source matching to multi-suffix helpers (`.p8.png`), unwrapped Heroic nested library arrays, fixed metadata match/media job drop guards and `replace_existing` format-2 safety backups, fixed Gameyfin/plugin storefront scan and import routing, and fixed `tray_recent`, `time_machine`, `repair`, `export`, `radio`, `picker`, `deals`, `netplay`, `deeplinks`, and `household` edge cases.
+- **Frontend workflows, dialogs, and accessibility (`static/`, `themes/Harbor Light.css`, `index.html`).** Removed unsupported `media_allow_list` checkboxes/payload from Match Review (`FE-35`), sent `choose` on `possible` matches (`FE-36`), wired async `202` `waitForJob` across Setup/Settings/Metadata (`FE-30`, `FE-31`, `FE-34`, `FE-37`), updated `FACADE_ACTIVE` and `update_all` watching (`FE-38`), fixed `promptInput` signatures and manual playlist note edits (`FE-39`), fixed Game Editor Prev/Next modal guard, multi-browse `Name | ` formatting, focus filtering, `cancel` listeners, Command Palette deferred close, and popped-out Details scrolling/geometry (`FE-42`–`FE-48`), resolved Harbor Light and Launch Doctor contrast failures (`FE-49`, `FE-59`), fixed locale defaulting (`FE-50`), Time Machine `game_id` revert (`FE-51`), `game_id` casing (`FE-52`), health/DNA/activity SSE handling (`FE-53`–`FE-56`), `openSessions` replay (`FE-57`), fallback clip rendering (`FE-58`), `renderPlatformDetails` race (`FE-63`), ephemeral dialog cleanup (`FE-117`), and theme-switch listener cleanup (`FE-131`).
+- **Launchers, native hosts, release workflow, and test stability (`openbox.sh`, `openbox-native.sh`, `openbox.ps1`, `openbox-native.ps1`, `scripts/install.ps1`, `scripts/build_macos_app.sh`, `native/native_host_win.c`, `.github/workflows/release.yml`, `tests/`).** Routed `--bigbox` and leading `--web` consistently across all 5 launchers, added `-All` to Windows `Get-Command` interpreter discovery, fixed `pipe_server_thread` shutdown handoff with `InterlockedExchangePointer`, fixed the macOS release installer artifact fallback, restored POSIX/Linux decorators on `test_staged_install_locale_endpoints`, enabled `[licenses.private]` in `deny.toml`, and hardened timing-sensitive tests in both Python and Rust.
+
 ## [3.2.0] - 2026-12-25
 
 ### Added
@@ -2317,7 +2328,8 @@ If you jumped from an older build and skipped the last two releases:
 - Session tracking and plugin hooks
 - AppImage, Flatpak manifest, and Makefile install targets
 
-[Unreleased]: https://github.com/vindeckyy/OpenBoxGL/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/vindeckyy/OpenBoxGL/compare/v3.2.1...HEAD
+[3.2.1]: https://github.com/vindeckyy/OpenBoxGL/compare/v3.2.0...v3.2.1
 [3.2.0]: https://github.com/vindeckyy/OpenBoxGL/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/vindeckyy/OpenBoxGL/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/vindeckyy/OpenBoxGL/compare/v2.1.0...v3.0.0

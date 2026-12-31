@@ -72,7 +72,7 @@ regenerated with `make contracts` after an intentional surface change.
 - `RELEASE_NOTES.md` — release notes for the current version
 - `flathub-checklist.md` — remaining steps toward Flathub store submission
 
-The current shipped release is **v3.2.0** ("Pick Up & Play"), building on the 3.0 architecture recorded in ADR 0115, ADR 0116, ADR 0117, ADR 0118, `upgrade-3.0.md`, and `upgrade-3.2.md`:
+The current shipped release is **v3.2.1** (patch hardening for **v3.2.0** "Pick Up & Play"), building on the 3.0 architecture recorded in ADR 0115, ADR 0116, ADR 0117, ADR 0118, `upgrade-3.0.md`, and `upgrade-3.2.md`:
 JSON stays canonical, schema 6 loads only through `--migrate-library`, plugin
 API v1 and `--rollback-library` are removed, the Python floor is 3.11, packaged
 releases ship the Rust `openbox-server` with zero bundled Python, and the source
@@ -92,6 +92,6 @@ The planning records below are historical archives.
 
 ## Archive
 
-- `archive/` — historical release notes kept for traceability: `release-notes-1.7.2.md`, `release-notes-1.8.0.md`, `release-notes-1.11.0.md`, `release-notes-1.12.x-1.13.x.md`, `release-notes-1.14.0.md`, `release-notes-1.15.0.md`, `release-notes-1.16.0.md`, `release-notes-1.16.1.md`, `release-notes-2.0.0.md`, `release-notes-2.1.0.md`, `release-notes-3.0.0.md`, `release-notes-3.1.0.md`, and `v1_contracts.json` (the frozen v1 route list, retired per ADR 0099)
+- `archive/` — historical release notes kept for traceability: `release-notes-1.7.2.md`, `release-notes-1.8.0.md`, `release-notes-1.11.0.md`, `release-notes-1.12.x-1.13.x.md`, `release-notes-1.14.0.md`, `release-notes-1.15.0.md`, `release-notes-1.16.0.md`, `release-notes-1.16.1.md`, `release-notes-2.0.0.md`, `release-notes-2.1.0.md`, `release-notes-3.0.0.md`, `release-notes-3.1.0.md`, `release-notes-3.2.0.md`, and `v1_contracts.json` (the frozen v1 route list, retired per ADR 0099)
 
 Do not add user-facing markdown here. Edit the docs site repo instead.

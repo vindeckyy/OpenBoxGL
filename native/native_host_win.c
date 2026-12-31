@@ -58,7 +58,7 @@
  * NATIVE_HOST_VERSION must equal VERSION in app/updates.py;
  * scripts/check_version_sync.py fails the gate when the two drift apart.
  */
-#define NATIVE_HOST_VERSION "3.2.0"
+#define NATIVE_HOST_VERSION "3.2.1"
 #define WEBVIEW2_SDK_VERSION "1.0.2651.64"
 
 #define WM_APP_NATIVE_REQUEST (WM_APP + 1)
@@ -1911,8 +1911,7 @@ pipe_server_thread(LPVOID parameter)
          * passes create the next instance, since each accepted connection
          * disconnects and closes its handle.
          */
-        HANDLE pipe = g_pipe;
-        g_pipe = NULL;
+        HANDLE pipe = (HANDLE)InterlockedExchangePointer((PVOID volatile *)&g_pipe, NULL);
         if (!pipe) {
             pipe = CreateNamedPipeW(
                 g_pipe_name,
@@ -1929,6 +1928,11 @@ pipe_server_thread(LPVOID parameter)
         if (!connected) {
             CloseHandle(pipe);
             continue;
+        }
+        if (g_pipe_stop && WaitForSingleObject(g_pipe_stop, 0) == WAIT_OBJECT_0) {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            return 0;
         }
         char buffer[MAX_IPC_MESSAGE_BYTES];
         DWORD used = 0;
@@ -2037,10 +2041,10 @@ release_single_instance(void)
     if (g_pipe_stop) {
         SetEvent(g_pipe_stop);
     }
-    if (g_pipe) {
+    HANDLE pending_pipe = (HANDLE)InterlockedExchangePointer((PVOID volatile *)&g_pipe, NULL);
+    if (pending_pipe) {
         /* An instance the listener has not taken yet. */
-        CloseHandle(g_pipe);
-        g_pipe = NULL;
+        CloseHandle(pending_pipe);
     }
     if (g_pipe_thread) {
         /*
@@ -2252,16 +2256,11 @@ path_is_local_target(const wchar_t *path)
     if (!path || path[0] == L'\0') {
         return 0;
     }
-    const wchar_t *rest = path;
-    if (path[0] == L'\\' || path[0] == L'/') {
-        if (path[1] == L'\0' || path[1] == L'\\' || path[1] == L'/') {
-            return 0;
-        }
-    } else if (path[1] == L':') {
-        rest = path + 2; /* Drive-qualified: C:\... */
-    } else {
-        return 0; /* Relative: resolves against the process directory. */
+    if (!iswalpha(path[0]) || path[1] != L':' ||
+        (path[2] != L'\\' && path[2] != L'/')) {
+        return 0; /* Require an explicit absolute drive path (C:\...). */
     }
+    const wchar_t *rest = path + 2;
     return wcschr(rest, L':') == NULL;
 }
 

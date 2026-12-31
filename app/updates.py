@@ -47,7 +47,7 @@ from archives import safe_zip_extract
 
 logger = logging.getLogger("openbox")
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 RELEASE_API = "https://api.github.com/repos/vindeckyy/OpenBoxGL/releases/latest"
 TRUSTED_RELEASE_PREFIX = "https://github.com/vindeckyy/OpenBoxGL/releases/download/"
 # The GitHub token is only ever attached to the GitHub API origin. Release
@@ -735,25 +735,32 @@ def _install_update_appimage(update, destination=None, opener=None):
     # Verify the Ed25519 signature before anything is downloaded. The checksum
     # remains an independent corruption check during the download.
     verify_release_signature(update, expected, opener=opener)
-    temporary = destination.with_name(f".{destination.name}.update")
-    try:
-        download_file(
-            update["artifact"], temporary, max_bytes=2 * 1024 * 1024 * 1024,
-            timeout=60, opener=opener, sha256=expected,
-        )
-        temporary.chmod(destination.stat().st_mode)
-        backup = destination.with_name(f"{destination.stem}.previous{destination.suffix}")
-        if backup.exists():
-            backup.unlink()
-        destination.replace(backup)
+    import uuid
+    from pkg.platform_compat import try_file_lock
+
+    lock_path = destination.with_name(f".{destination.name}.update.lock")
+    with try_file_lock(lock_path) as acquired:
+        if not acquired:
+            raise ValueError("Another update is already in progress.")
+        temporary = destination.with_name(f".{destination.name}.update-{os.getpid()}-{uuid.uuid4().hex[:8]}")
         try:
-            temporary.replace(destination)
-        except OSError:
-            backup.replace(destination)
-            raise
-        fsync_directory(destination.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
+            download_file(
+                update["artifact"], temporary, max_bytes=2 * 1024 * 1024 * 1024,
+                timeout=60, opener=opener, sha256=expected,
+            )
+            temporary.chmod(destination.stat().st_mode)
+            backup = destination.with_name(f"{destination.stem}.previous{destination.suffix}")
+            if backup.exists():
+                backup.unlink()
+            destination.replace(backup)
+            try:
+                temporary.replace(destination)
+            except OSError:
+                backup.replace(destination)
+                raise
+            fsync_directory(destination.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
     return {"installed": update["latest"], "backup": str(backup)}
 
 

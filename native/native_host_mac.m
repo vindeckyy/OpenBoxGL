@@ -43,7 +43,7 @@ extern char **environ;
 #define IPC_SOCKET_TIMEOUT_MS 500
 /* Must equal VERSION in app/updates.py; scripts/check_version_sync.py fails
  * the gate when the two drift apart. */
-#define NATIVE_HOST_VERSION "3.2.0"
+#define NATIVE_HOST_VERSION "3.2.1"
 #define DEFAULT_WINDOW_WIDTH 1280
 #define DEFAULT_WINDOW_HEIGHT 780
 

@@ -41,6 +41,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="3.2.1" date="2026-12-30">
+      <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.2.1</url>
+      <description>
+        <p>OpenBox 3.2.1 is a security, correctness, and Rust/Python parity hardening release across openbox-server, the Python fallback, the frontend, and the native desktop hosts. It closes launch-command and path-containment gaps, aligns error envelopes, job event types, and health/audit/projection parity across Rust and Python, fixes frontend workflow and accessibility bugs (including Match Review, dialogs, Harbor Light contrast, and Launch Doctor controls), routes --bigbox and --web cleanly across all launchers, and stabilizes timing-sensitive tests while keeping library schema 7 and /api/v2 unchanged.</p>
+      </description>
+    </release>
     <release version="3.2.0" date="2026-12-25">
       <url>https://github.com/vindeckyy/OpenBoxGL/releases/tag/v3.2.0</url>
       <description>
