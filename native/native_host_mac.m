@@ -867,8 +867,11 @@ static NSString *BridgeScript(void)
         action = @"showgame";
         break;
     }
+    if (_native_request_value.length == 0) {
+        return [NSString stringWithFormat:@"openbox://%@", action];
+    }
     return [NSString stringWithFormat:@"openbox://%@/%@", action,
-            component_escape(_native_request_value ?: @"")];
+            component_escape(_native_request_value)];
 }
 
 - (BOOL)parseUri:(NSString *)uri

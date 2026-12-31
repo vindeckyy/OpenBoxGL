@@ -19,7 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "tests"
-TIMEOUT_SECONDS = 120
+# Same per-suite budget as scripts/check_tests.py (300s): test_packaging
+# hashes the whole tree for SBOM checks and needs it on the ARM runner.
+TIMEOUT_SECONDS = 300
 # Same tolerance as scripts/check_tests.py, so a timing-flaky suite cannot fail
 # in the Windows CI job while passing in the local gate.
 ATTEMPTS = 3
