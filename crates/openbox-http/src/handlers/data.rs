@@ -1458,14 +1458,19 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 ));
             }
-            let p = expand_user_path(str_field(payload, "path"));
-            if !p.is_absolute() || !is_video_file(&p) {
-                return Some(api_error_response(
-                    &ApiError::bad_request("Platform video must be an existing video file."),
-                    ctx.request_id,
-                    ctx.instance,
-                ));
-            }
+            let raw_path = str_field(payload, "path");
+            let p = match ctx.app.media_probe.approved_media_path(raw_path, true) {
+                Ok(ok) if is_video_file(&ok) => ok,
+                _ => {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(
+                            "Platform video must be an existing video file inside an approved media root.",
+                        ),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             let p_str = p.to_string_lossy().into_owned();
             let plat_c = platform.clone();
             let ps_c = p_str.clone();

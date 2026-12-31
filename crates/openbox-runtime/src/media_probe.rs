@@ -268,8 +268,12 @@ impl MediaProbeService {
             return Err(format!("{MEDIA_ROOTS_ENV} contains too many roots."));
         }
         let mut roots = Vec::new();
-        let base = self.data_dir.join("media");
-        let base = self.resolve_media_root(&base.to_string_lossy())?;
+        let base_cand = expand_user(&self.data_dir.join("media"));
+        reject_media_symlink_components(&base_cand)?;
+        let base = resolve_non_strict(&base_cand);
+        if base.parent().is_none() {
+            return Err("Filesystem root is not an approved media root.".to_owned());
+        }
         roots.push(base);
         for entry in entries {
             let resolved = self.resolve_media_root(&entry)?;

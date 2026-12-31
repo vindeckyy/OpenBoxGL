@@ -119,44 +119,42 @@ fn clip_destination(
     } else {
         safe_id
     };
-    // Every level is checked before and after creation, and the resolved root must
-    // stay inside the resolved media root, so a symlinked `media`, `clips`, or game
-    // directory can never redirect the copy outside `data_dir/media`
-    // (`handlers/clips.py:116-135`) (RH-103).
-    let media_root = data_dir.join("media");
-    if has_symlink_component(&media_root) {
+    // Canonicalize `data_dir` first so OS-level ancestor symlinks (macOS `/var -> /private/var`,
+    // Silverblue/Bazzite `/home -> /var/home`, or a symlinked OPENBOX_DATA_DIR) do not break
+    // clip capture. Check only the relative directories inside `data_dir` before and after
+    // creation (RH-103).
+    fs::create_dir_all(data_dir)?;
+    let data_resolved = fs::canonicalize(data_dir)?;
+    let check_child = |p: &Path, label: &str| -> Result<(), std::io::Error> {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::other(format!(
+                "The OpenBox {label} directory contains a symlink."
+            )));
+        }
+        Ok(())
+    };
+    let media_root = data_resolved.join("media");
+    check_child(&media_root, "media")?;
+    fs::create_dir_all(&media_root)?;
+    check_child(&media_root, "media")?;
+    let media_resolved = fs::canonicalize(&media_root)?;
+    if !media_resolved.starts_with(&data_resolved) {
         return Err(std::io::Error::other(
-            "The OpenBox media directory contains a symlink.",
+            "The OpenBox media directory escapes the data directory.",
         ));
     }
-    fs::create_dir_all(&media_root)?;
-    let media_resolved = fs::canonicalize(&media_root)?;
 
     let clips_root = media_resolved.join("clips");
-    if has_symlink_component(&clips_root) {
-        return Err(std::io::Error::other(
-            "The OpenBox clips directory contains a symlink.",
-        ));
-    }
+    check_child(&clips_root, "clip")?;
     fs::create_dir_all(&clips_root)?;
-    if has_symlink_component(&clips_root) {
-        return Err(std::io::Error::other(
-            "The OpenBox clips directory contains a symlink.",
-        ));
-    }
+    check_child(&clips_root, "clip")?;
 
     let root = clips_root.join(&safe_id);
-    if has_symlink_component(&root) {
-        return Err(std::io::Error::other(
-            "The OpenBox clip directory contains a symlink.",
-        ));
-    }
+    check_child(&root, "clip")?;
     fs::create_dir_all(&root)?;
-    if has_symlink_component(&root) {
-        return Err(std::io::Error::other(
-            "The OpenBox clip directory contains a symlink.",
-        ));
-    }
+    check_child(&root, "clip")?;
     let root_resolved = fs::canonicalize(&root)?;
     if !root_resolved.starts_with(&media_resolved) {
         return Err(std::io::Error::other(
@@ -261,7 +259,7 @@ fn game_from_query(state: &Value, ctx: &RequestCtx<'_>) -> Result<Value, ApiErro
         if let Ok(n) = id.parse::<i64>() {
             payload.insert("id".into(), json!(n));
         } else {
-            payload.insert("id".into(), Value::String(id));
+            payload.insert("game_id".into(), Value::String(id));
         }
     }
     let idx = find_game_index_in_state_strict(state, &payload)?;
@@ -502,14 +500,17 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let sid_c = stable_id.clone();
             let clip_c = clip.clone();
             let path_c = final_path.clone();
+            let missing_game = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let missing_game_tx = std::sync::Arc::clone(&missing_game);
             if let Err(e) = ctx.app.transact_state(move |st| {
                 let mut lookup = Map::new();
                 lookup.insert("game_id".into(), Value::String(sid_c));
-                let idx = find_game_index_in_state(st, &lookup).map_err(|_| {
-                    openbox_store::StateError::Corrupt(
+                let Ok(idx) = find_game_index_in_state(st, &lookup) else {
+                    missing_game_tx.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(openbox_store::StateError::Corrupt(
                         "Game disappeared while saving the clip.".into(),
-                    )
-                })?;
+                    ));
+                };
                 if let Some(g) = st
                     .get_mut("games")
                     .and_then(Value::as_array_mut)
@@ -533,6 +534,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
                 Ok(())
             }) {
+                if missing_game.load(std::sync::atomic::Ordering::Acquire) {
+                    return Some(api_error_response(
+                        &ApiError::game_not_found("Game disappeared while saving the clip."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
                 return Some(state_error_response(&e, ctx.request_id, ctx.instance));
             }
             ctx.app.bump_media_epoch();

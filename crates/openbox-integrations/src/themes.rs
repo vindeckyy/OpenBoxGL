@@ -146,7 +146,25 @@ fn theme_css_remote_reference(text: &str) -> Option<&'static str> {
         }
         decoded.push(c);
     }
-    let lowered = decoded.to_lowercase();
+    // Strip CSS /* ... */ comments before scanning so `url(/*c*/"https://...")`
+    // cannot bypass prefix checks (NEW-RHD-10).
+    let mut uncommented = String::with_capacity(decoded.len());
+    let mut chars = decoded.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            uncommented.push(' ');
+        } else {
+            uncommented.push(ch);
+        }
+    }
+    let lowered = uncommented.to_lowercase();
     if lowered.contains("@import") {
         return Some("Theme CSS may not use @import.");
     }

@@ -3,6 +3,7 @@
 //! premium helpers, and Memories auto-import (`handlers/media.py`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -509,7 +510,14 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 }
                 let idx = match find_game_index_in_state_strict(&state, &lookup) {
                     Ok(i) => i,
-                    Err(e) => return Some(api_error_response(&e, ctx.request_id, ctx.instance)),
+                    Err(e) => {
+                        let mapped = if e.message.to_ascii_lowercase().contains("not found") {
+                            ApiError::game_not_found("Game not found.")
+                        } else {
+                            e
+                        };
+                        return Some(api_error_response(&mapped, ctx.request_id, ctx.instance));
+                    }
                 };
                 let game = state
                     .get("games")
@@ -950,6 +958,75 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let groups = find_duplicate_media(&games, &allowed);
             let apply = bool_field(payload, "apply");
             let deleted = cleanup_duplicates(&groups, !apply, &allowed);
+            if apply && !deleted.is_empty() {
+                // Remap every library reference from deleted duplicates to the kept file
+                // so cleanup never leaves games pointing at unlinked artwork (RH-96 / NEW-RH-03).
+                let deleted_set: HashSet<String> = deleted.iter().cloned().collect();
+                let mut keep_for: HashMap<String, String> = HashMap::new();
+                for group in &groups {
+                    let keep = group
+                        .get("keep")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if keep.is_empty() {
+                        continue;
+                    }
+                    if let Some(dups) = group.get("duplicates").and_then(Value::as_array) {
+                        for dup in dups {
+                            if let Some(d) = dup.as_str()
+                                && deleted_set.contains(d)
+                            {
+                                keep_for.insert(d.to_owned(), keep.clone());
+                            }
+                        }
+                    }
+                }
+                if !keep_for.is_empty() {
+                    let remap_media = |raw: &str| -> Option<String> {
+                        let p = openbox_platform::expand_user(Path::new(raw));
+                        let key = fs::canonicalize(&p)
+                            .unwrap_or_else(|_| openbox_platform::resolve_non_strict(&p))
+                            .to_string_lossy()
+                            .into_owned();
+                        keep_for.get(&key).cloned()
+                    };
+                    if let Err(err) = ctx.app.transact_state(|state| {
+                        if let Some(all_games) =
+                            state.get_mut("games").and_then(Value::as_array_mut)
+                        {
+                            for game in all_games.iter_mut() {
+                                let Some(obj) = game.as_object_mut() else {
+                                    continue;
+                                };
+                                for field in MEDIA_TYPES_ALL {
+                                    if let Some(val) =
+                                        obj.get(*field).and_then(Value::as_str).map(str::to_owned)
+                                        && !val.is_empty()
+                                        && let Some(new_path) = remap_media(&val)
+                                    {
+                                        obj.insert((*field).to_owned(), Value::String(new_path));
+                                    }
+                                }
+                                if let Some(shots) =
+                                    obj.get_mut("screenshots").and_then(Value::as_array_mut)
+                                {
+                                    for shot in shots.iter_mut() {
+                                        if let Some(val) = shot.as_str().map(str::to_owned)
+                                            && let Some(new_path) = remap_media(&val)
+                                        {
+                                            *shot = Value::String(new_path);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }) {
+                        return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                }
+            }
             let cache = if apply || payload.contains_key("cache_days") {
                 let cd = match payload.get("cache_days") {
                     None | Some(Value::Null) => 30i64,
@@ -1247,6 +1324,22 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .app
                 .jobs
                 .submit("media-bulk", false, None, None, move |jctx| {
+                    // RH-22: reset MEDIA_JOB on any early return or panic so
+                    // later /api/v2/media/bulk calls cannot stay wedged on "running".
+                    struct MediaJobGuard {
+                        armed: bool,
+                    }
+                    impl Drop for MediaJobGuard {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut job = MEDIA_JOB.lock();
+                                if job.get("state").and_then(Value::as_str) == Some("running") {
+                                    job.insert("state".into(), Value::String("error".to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    let mut guard = MediaJobGuard { armed: true };
                     let st = app.load_state().map_err(|e| e.to_string())?;
                     let games = st
                         .get("games")
@@ -1463,6 +1556,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         "failed_game_ids".into(),
                         json!(failed_set.iter().cloned().collect::<Vec<_>>()),
                     );
+                    guard.armed = false;
                     Ok(json!({"state": final_state, "updated": updated_count}))
                 });
             if let Err(err) = submitted {

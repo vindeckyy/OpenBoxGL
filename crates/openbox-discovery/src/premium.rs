@@ -408,10 +408,19 @@ pub fn archive_rom_bytes(path: &Path) -> Result<Vec<u8>, String> {
         if size as usize > MAX_ROM_ARCHIVE_BYTES {
             return Err("ROM archive member is too large.".to_owned());
         }
-        let mut ent = archive.by_index(idx).map_err(|e| e.to_string())?;
-        let mut buf = Vec::with_capacity(size as usize);
-        ent.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let ent = archive.by_index(idx).map_err(|e| e.to_string())?;
+        // Never trust the central-directory `size` for allocation or termination (RH-95).
+        let mut buf = Vec::with_capacity((size as usize).min(1024 * 1024));
+        ent.take((MAX_ROM_ARCHIVE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_ROM_ARCHIVE_BYTES {
+            return Err("ROM archive member is too large.".to_owned());
+        }
         return Ok(buf);
+    }
+    if ext == ".7z" {
+        return Err("7z archives are not supported for direct ROM hashing.".to_owned());
     }
     let meta = std::fs::metadata(path)
         .map_err(|_| format!("Could not stat ROM file: {}", path.display()))?;
@@ -516,6 +525,16 @@ pub fn download_gog_media(game: &mut Value, media_root: &Path) -> Result<Value, 
         return Err("Heroic/GOG app id required.".to_owned());
     }
     let slug = app_id.replace("gog_", "");
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.len() > 120
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("GOG app id is invalid.".to_owned());
+    }
     let url = format!(
         "https://embed.gog.com/games/ajax/filtered?mediaType=game&search={}",
         quote_path(&slug)
@@ -549,10 +568,16 @@ pub fn download_gog_media(game: &mut Value, media_root: &Path) -> Result<Value, 
     }) else {
         return Err("GOG metadata lookup returned no product.".to_owned());
     };
-    let root = media_root.join("gog").join(&slug);
+    let gog_base = media_root.join("gog");
+    let root = openbox_platform::contained_path(&gog_base, &[&slug])
+        .map_err(|_| "GOG media path escapes the media root.".to_owned())?;
+    if root == openbox_platform::resolve_non_strict(&gog_base) {
+        return Err("GOG app id is invalid.".to_owned());
+    }
     let opts = DownloadOptions {
         max_bytes: 512 * 1024 * 1024,
         timeout_secs: 20,
+        expected_types: &["image/"],
         ..Default::default()
     };
     if let Some(img) = product

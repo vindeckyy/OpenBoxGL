@@ -329,13 +329,20 @@ pub fn import_heroic(home: Option<&Path>) -> Result<Vec<Value>, ApiError> {
                 .iter()
                 .find_map(|k| record.get(*k).and_then(Value::as_str))
                 .unwrap_or("");
+            let launch = if cfg!(target_os = "macos") {
+                format!("open heroic://launch/{runner}/{{heroic_app_id}}")
+            } else if cfg!(windows) {
+                format!("cmd /c start \"\" heroic://launch/{runner}/{{heroic_app_id}}")
+            } else {
+                format!("xdg-open heroic://launch/{runner}/{{heroic_app_id}}")
+            };
             games.push(json!({
                 "name": title,
                 "platform": "PC",
                 "source": source,
                 "collection": source,
                 "path": opener,
-                "launch": format!("xdg-open heroic://launch/{runner}/{{heroic_app_id}}"),
+                "launch": launch,
                 "heroic_app_id": app_id,
                 "install_dir": install_dir,
             }));

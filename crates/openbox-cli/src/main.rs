@@ -592,11 +592,9 @@ fn parse_ui_dimensions(argv: &[String]) -> (Option<u32>, Option<u32>) {
 
 fn queue_scheduled_scans(app: &Arc<AppState>) {
     let app_scan = Arc::clone(app);
-    let _ = app
-        .jobs
-        .submit(SCAN_JOB_NAME, true, Some("health.scan"), None, move |_| {
-            run_health_scan_for(&app_scan)
-        });
+    let _ = app.jobs.submit(SCAN_JOB_NAME, true, None, None, move |_| {
+        run_health_scan_for(&app_scan)
+    });
     let audit_state = app
         .jobs
         .snapshot(AUDIT_JOB_NAME)
@@ -624,12 +622,17 @@ fn queue_scheduled_scans(app: &Arc<AppState>) {
                     &app_audit.root_dir,
                     Some(&app_audit.data_dir),
                 );
+                let game_count = games.len();
                 let rep = openbox_emulators::audit::audit_library(
                     &games,
                     &profiles,
                     &adapters,
                     &app_audit.data_dir,
                     false,
+                );
+                app_audit.jobs.update_progress(
+                    AUDIT_JOB_NAME,
+                    json!({"current": game_count, "total": game_count, "phase": "audit"}),
                 );
                 openbox_emulators::audit::store_audit(&app_audit.data_dir, &rep)?;
                 Ok(json!({"game_count": rep["game_count"], "totals": rep["totals"]}))

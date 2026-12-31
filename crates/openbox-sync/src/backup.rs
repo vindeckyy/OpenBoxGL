@@ -208,6 +208,7 @@ fn restore_target(target_root: &Path, relative: &str) -> Result<PathBuf, ApiErro
             .symlink_metadata()
             .map(|m| m.is_symlink())
             .unwrap_or(false)
+            || user_symlink_component(&cursor).is_some()
         {
             return Err(ApiError::bad_request(
                 "Backup destination contains a symlink.",
@@ -1132,6 +1133,19 @@ pub fn restore_backup(
             }
         }
     }
+
+    let _lib_lock = if restored_state.is_some() || archived_settings.is_some() {
+        Some(
+            openbox_platform::file_lock(
+                &data_dir.join("library.json.lock"),
+                true,
+                openbox_platform::DEFAULT_LOCK_TIMEOUT,
+            )
+            .map_err(|e| ApiError::internal(format!("Could not lock library.json: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     if let Some(ref st) = restored_state {
         if redacted_secrets {

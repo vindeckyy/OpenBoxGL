@@ -48,7 +48,7 @@ fn run_ryzenadj(tdp_w: f64) -> Result<(), String> {
     };
     let mw = (tdp_w * 1000.0).round() as i64;
     let mut cmd = Command::new(bin);
-    cmd.arg(format!("-stapm-limit={mw}"));
+    cmd.arg(format!("--stapm-limit={mw}"));
     let out =
         openbox_platform::run_command_timeout(cmd, std::time::Duration::from_secs(10), 64 * 1024)
             .map_err(|e| e.to_string())?;
@@ -84,7 +84,7 @@ pub fn apply_perf_profile(profile_name: &str, state: &Value) -> bool {
     let Some(tdp) = perf
         .get("tdp_w")
         .and_then(Value::as_f64)
-        .filter(|&v| v > 0.0)
+        .filter(|&v| v.is_finite() && v > 0.0 && v <= 200.0)
     else {
         return false;
     };
@@ -106,7 +106,7 @@ pub fn restore_perf_profile(profile_name: &str, state: &Value) -> Value {
         .and_then(|p| p.get(profile_name))
         .and_then(|p| p.get("restore_tdp_w"))
         .and_then(Value::as_f64)
-        .filter(|&v| v > 0.0)
+        .filter(|&v| v.is_finite() && v > 0.0 && v <= 200.0)
     else {
         return json!({"profile": profile_name, "applied": false, "reason": "no-restore", "tdp_w": 0});
     };

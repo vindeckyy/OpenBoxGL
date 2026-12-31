@@ -253,7 +253,7 @@ pub fn build_database(metadata_zip: &Path, destination: &Path) -> Result<(), Str
     let mut conn = Connection::open(&temporary).map_err(|e| e.to_string())?;
     conn.execute_batch(
         r#"
-        PRAGMA journal_mode=WAL;
+        PRAGMA journal_mode=DELETE;
         PRAGMA synchronous=NORMAL;
         CREATE TABLE games (
             database_id INTEGER PRIMARY KEY, name TEXT, normalized TEXT, platform TEXT,
@@ -410,6 +410,12 @@ pub fn build_database(metadata_zip: &Path, destination: &Path) -> Result<(), Str
         tx.commit().map_err(|e| e.to_string())?;
     }
     drop(conn);
+    // Remove stale WAL/SHM sidecars left by an older DB so the new DELETE-mode
+    // file can never replay orphaned WAL frames (RH-91).
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", destination.to_string_lossy()));
+        let _ = fs::remove_file(sidecar);
+    }
     fs::rename(&temporary, destination).map_err(|e| e.to_string())?;
     Ok(())
 }

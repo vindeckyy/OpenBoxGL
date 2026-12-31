@@ -124,8 +124,43 @@ fn group_target(pid: i32, pgid: Option<i32>) -> Option<i32> {
     match candidate {
         Some(target) if target == own_process_group() => None,
         Some(target) => Some(target),
-        None => Some(pid),
+        None => None,
     }
+}
+
+/// Collect `pid` and its recursive descendants (excluding self and init), used when
+/// `group_target` declines to signal a shared process group (RC-10).
+#[cfg(unix)]
+fn collect_tree_pids(root_pid: i32) -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root_pid];
+    let mut order = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if pid <= 1 || pid == self_pid || !visited.insert(pid) {
+            continue;
+        }
+        order.push(pid);
+        for child in child_pids(pid) {
+            if !visited.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    order
+}
+
+#[cfg(unix)]
+fn signal_tree_fallback(pid: i32, sig: libc::c_int) -> bool {
+    let pids = collect_tree_pids(pid);
+    let mut any = false;
+    for target in pids.into_iter().rev() {
+        // SAFETY: `collect_tree_pids` guarantees `target > 1 && target != self_pid`.
+        if unsafe { libc::kill(target, sig) == 0 } {
+            any = true;
+        }
+    }
+    any
 }
 
 pub fn process_alive(pid: i32) -> bool {
@@ -177,7 +212,10 @@ pub fn terminate_process_tree(pid: i32, force: bool, pgid: Option<i32>) -> bool 
             }
         }
         // SAFETY: pid > 1 verified above.
-        unsafe { libc::kill(pid, sig) == 0 }
+        if pid == std::process::id() as i32 {
+            return false;
+        }
+        signal_tree_fallback(pid, sig)
     }
     #[cfg(windows)]
     {
@@ -197,7 +235,10 @@ pub fn suspend_process_tree(pid: i32, pgid: Option<i32>) -> bool {
         {
             return true;
         }
-        unsafe { libc::kill(pid, libc::SIGSTOP) == 0 }
+        if pid == std::process::id() as i32 {
+            return false;
+        }
+        signal_tree_fallback(pid, libc::SIGSTOP)
     }
     #[cfg(windows)]
     {
@@ -217,7 +258,10 @@ pub fn resume_process_tree(pid: i32, pgid: Option<i32>) -> bool {
         {
             return true;
         }
-        unsafe { libc::kill(pid, libc::SIGCONT) == 0 }
+        if pid == std::process::id() as i32 {
+            return false;
+        }
+        signal_tree_fallback(pid, libc::SIGCONT)
     }
     #[cfg(windows)]
     {

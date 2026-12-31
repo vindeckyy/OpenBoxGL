@@ -11,7 +11,9 @@ use openbox_core::ApiError;
 use openbox_emulators::{
     control_game_session, resolve_game_from_payload, start_game, tokens::build_launch_args,
 };
-use openbox_platform::{expand_user, open_path, split_command, user_symlink_component};
+use openbox_platform::{
+    apply_scrubbed_env, expand_user, open_path, split_command, user_symlink_component,
+};
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
@@ -484,14 +486,13 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     {
                         let exe = expand_user(Path::new(&parts[0]));
                         parts[0] = exe.to_string_lossy().into_owned();
-                        if Command::new(&parts[0])
-                            .args(&parts[1..])
+                        let mut cmd = Command::new(&parts[0]);
+                        cmd.args(&parts[1..])
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .is_ok()
-                        {
+                            .stderr(Stdio::null());
+                        apply_scrubbed_env(&mut cmd);
+                        if cmd.spawn().is_ok() {
                             commands += 1;
                         }
                     }
@@ -674,6 +675,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            apply_scrubbed_env(&mut proc);
             if let Some(parent) = path.parent() {
                 proc.current_dir(parent);
             }

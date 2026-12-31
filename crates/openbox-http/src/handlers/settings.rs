@@ -35,7 +35,7 @@ use crate::handlers::projection::{
     REGION_PRIORITY_DEFAULT, find_game_index_in_state as find_game_index, public_settings,
 };
 use crate::handlers::shared::{RequestCtx, str_field};
-use crate::middleware::{api_error_response, json_response};
+use crate::middleware::{api_error_response, json_response, state_error_response};
 
 const SIDEBAR_SECTION_IDS: &[&str] = &[
     "search",
@@ -894,7 +894,14 @@ pub fn clean_settings(merged: &Map<String, Value>) -> Result<Map<String, Value>,
                     || key.len() > 80
                     || (!matches!(
                         key.as_str(),
-                        "steam" | "heroic" | "lutris" | "gameyfin" | "gog" | "ea" | "ubisoft"
+                        "steam"
+                            | "heroic"
+                            | "epic"
+                            | "lutris"
+                            | "gameyfin"
+                            | "gog"
+                            | "ea"
+                            | "ubisoft"
                     ) && !key.starts_with("plugin:"))
                 {
                     continue;
@@ -1665,6 +1672,47 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok(n) => n,
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
+            // RH-01: validate user-supplied host media paths against approved roots
+            // so write routes match the GET serving checks.
+            if let Some(music) = normalized
+                .get("library_music")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Err(msg) = ctx.app.media_probe.approved_media_path(music, true)
+            {
+                return Some(api_error_response(
+                    &ApiError::bad_request(msg),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if let Some(startup) = normalized
+                .get("bigbox_startup_video")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Err(msg) = ctx.app.media_probe.approved_media_path(startup, true)
+            {
+                return Some(api_error_response(
+                    &ApiError::bad_request(msg),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if let Some(pv) = normalized.get("platform_videos").and_then(Value::as_object) {
+                for val in pv.values() {
+                    if let Some(p) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && let Err(msg) = ctx.app.media_probe.approved_media_path(p, true)
+                    {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(msg),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                }
+            }
             let old_pm = existing
                 .get("path_mode")
                 .and_then(Value::as_str)
@@ -1724,7 +1772,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                     }
                 }
-                if openbox_sync::library_sync::sync_enabled(state) {
+                if openbox_sync::library_sync::sync_enabled(state)
+                    || openbox_sync::library_sync::journal_enabled(state)
+                {
                     let _ = openbox_sync::library_sync::bootstrap_local_catalog(state, None, None);
                 }
                 Ok(())
@@ -1851,11 +1901,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     &json!({"saved": saved}),
                     ctx.instance,
                 )),
-                Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                Err(err) => Some(state_error_response(&err, ctx.request_id, ctx.instance)),
             }
         }
         "/api/v2/integration-tokens" => {

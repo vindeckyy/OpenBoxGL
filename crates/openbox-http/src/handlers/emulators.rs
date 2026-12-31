@@ -63,10 +63,37 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 }
                 let job_upd = ctx.app.jobs.snapshot(&format!("update:{app_id}"));
                 let job_inst = ctx.app.jobs.snapshot(&format!("emulator-install:{app_id}"));
-                item["job"] = if job_upd.as_object().is_some_and(|o| !o.is_empty()) {
-                    job_upd
-                } else {
-                    job_inst
+                // RH-41: prefer an active job, otherwise the most recently updated snapshot,
+                // so a completed update never permanently shadows a later install.
+                let is_non_empty = |v: &Value| v.as_object().is_some_and(|o| !o.is_empty());
+                let is_active = |v: &Value| {
+                    matches!(
+                        v.get("state").and_then(Value::as_str),
+                        Some("queued" | "running" | "cancelling")
+                    )
+                };
+                fn updated_at(v: &Value) -> &str {
+                    v.get("updated_at")
+                        .or_else(|| v.get("finished_at"))
+                        .or_else(|| v.get("created_at"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                }
+                item["job"] = match (is_non_empty(&job_upd), is_non_empty(&job_inst)) {
+                    (true, true) => {
+                        if is_active(&job_upd) && !is_active(&job_inst) {
+                            job_upd
+                        } else if (is_active(&job_inst) && !is_active(&job_upd))
+                            || updated_at(&job_inst) > updated_at(&job_upd)
+                        {
+                            job_inst
+                        } else {
+                            job_upd
+                        }
+                    }
+                    (true, false) => job_upd,
+                    (false, true) => job_inst,
+                    (false, false) => Value::Null,
                 };
             }
             Some(json_response(
@@ -487,8 +514,32 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
         }
         "/api/v2/emulators/install" => {
-            let app_id = str_field(payload, "app_id").to_owned();
+            let app_id = str_field(payload, "app_id").trim().to_owned();
+            if app_id.is_empty() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("An emulator app_id is required."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if let Ok(st) = ctx.app.load_state_view()
+                && st
+                    .get("settings")
+                    .and_then(|s| s.get("emulator_update_checks"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(app_id.as_str())))
+            {
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "state": "skipped",
+                        "reason": "Update checks are disabled for this emulator.",
+                    }),
+                    ctx.instance,
+                ));
+            }
             let app = Arc::clone(&ctx.app);
+            let app_id_job = app_id.clone();
             match ctx.app.jobs.submit(
                 &format!("emulator-install:{app_id}"),
                 false,
@@ -496,16 +547,32 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Some(&json!({"app_id": app_id})),
                 move |_jctx| {
                     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
-                    let profiles = emu_ops::install_emulator(&adapters, &app_id)?;
+                    let profiles = emu_ops::install_emulator(&adapters, &app_id_job)?;
+                    let canonical = emu_settings::canonical_emulator_id(&app_id_job);
                     let _ = app.transact_state(|st| {
                         if let Some(p) = st.get_mut("profiles").and_then(Value::as_object_mut) {
                             for (k, v) in profiles {
-                                p.insert(k, v);
+                                p.entry(k).or_insert(v);
+                            }
+                        }
+                        if let Ok(cid) = canonical.as_deref()
+                            && let Some(root) = st.as_object_mut()
+                        {
+                            let es = root
+                                .entry("emulator_settings".to_owned())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if let Some(esm) = es.as_object_mut() {
+                                let entry = esm
+                                    .entry(cid.to_owned())
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if let Some(em) = entry.as_object_mut() {
+                                    em.insert("managed".into(), Value::Bool(true));
+                                }
                             }
                         }
                         Ok(())
                     });
-                    Ok(json!({"installed": app_id}))
+                    Ok(json!({"installed": app_id_job}))
                 },
             ) {
                 Ok(job) => Some(json_response(
@@ -514,7 +581,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 )),
                 Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err),
+                    &ApiError::job_state_conflict(err),
                     ctx.request_id,
                     ctx.instance,
                 )),
@@ -539,9 +606,19 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                         let aid = item["app_id"].as_str().unwrap_or("");
                         match emu_ops::install_emulator(&adapters, aid) {
-                            Ok(_) => {
+                            Ok(new_profiles) => {
                                 installed.push(item["name"].clone());
                                 installed_ids.push(aid.to_owned());
+                                let _ = app.transact_state(|st| {
+                                    if let Some(p) =
+                                        st.get_mut("profiles").and_then(Value::as_object_mut)
+                                    {
+                                        for (k, v) in new_profiles {
+                                            p.entry(k).or_insert(v);
+                                        }
+                                    }
+                                    Ok(())
+                                });
                             }
                             Err(e) => errors.push(Value::String(format!(
                                 "{}: {e}",
@@ -592,14 +669,37 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 )),
                 Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err),
+                    &ApiError::job_state_conflict(err),
                     ctx.request_id,
                     ctx.instance,
                 )),
             }
         }
         "/api/v2/emulators/update" => {
-            let app_id = str_field(payload, "app_id").to_owned();
+            let app_id = str_field(payload, "app_id").trim().to_owned();
+            if app_id.is_empty() {
+                return Some(api_error_response(
+                    &ApiError::bad_request("An emulator app_id is required."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            if let Ok(st) = ctx.app.load_state_view()
+                && st
+                    .get("settings")
+                    .and_then(|s| s.get("emulator_update_checks"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(app_id.as_str())))
+            {
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "state": "skipped",
+                        "reason": "Update checks are disabled for this emulator.",
+                    }),
+                    ctx.instance,
+                ));
+            }
             let app = Arc::clone(&ctx.app);
             match ctx.app.jobs.submit(
                 &format!("update:{app_id}"),
@@ -617,7 +717,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 )),
                 Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err),
+                    &ApiError::job_state_conflict(err),
                     ctx.request_id,
                     ctx.instance,
                 )),
@@ -632,6 +732,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 None,
                 move |_jctx| {
                     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
+                    let skip: HashSet<String> = app
+                        .load_state_view()
+                        .ok()
+                        .and_then(|st| {
+                            st.get("settings")
+                                .and_then(|s| s.get("emulator_update_checks"))
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                        })
+                        .unwrap_or_default();
                     let status = emu_ops::emulator_status(&adapters);
                     let mut updated = Vec::new();
                     let mut errors = Vec::new();
@@ -640,6 +755,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             continue;
                         }
                         let aid = item["app_id"].as_str().unwrap_or("");
+                        if skip.contains(aid) {
+                            continue;
+                        }
                         match emu_ops::update_emulator(&adapters, aid) {
                             Ok(_) => updated.push(item["name"].clone()),
                             Err(e) => errors.push(Value::String(format!(
@@ -657,7 +775,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.instance,
                 )),
                 Err(err) => Some(api_error_response(
-                    &ApiError::bad_request(err),
+                    &ApiError::job_state_conflict(err),
                     ctx.request_id,
                     ctx.instance,
                 )),
@@ -733,31 +851,25 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 }
             };
             let found = scanned.len();
-            let to_add = scanned.clone();
-            match ctx.app.transact_state(move |st| {
-                let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) else {
-                    return Ok(0);
-                };
-                let mut existing: HashSet<String> = games
-                    .iter()
-                    .filter_map(|g| g.get("path").and_then(Value::as_str).map(str::to_owned))
-                    .collect();
-                let mut added = 0usize;
-                for item in to_add {
-                    let p = item.get("path").and_then(Value::as_str).unwrap_or("");
-                    if existing.insert(p.to_owned()) {
-                        games.push(item);
-                        added += 1;
-                    }
-                }
-                Ok(added)
+            match openbox_imports::state_imports::merge_imported_games(&ctx.app, scanned, |g| {
+                let p = g
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let plat = g
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                vec!["emulator_scan".into(), plat, p]
             }) {
-                Ok((_, added)) => Some(json_response(
+                Ok((added, _)) => Some(json_response(
                     StatusCode::OK,
                     &json!({"found": found, "added": added}),
                     ctx.instance,
                 )),
-                Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             }
         }
         _ => None,

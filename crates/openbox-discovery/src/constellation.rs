@@ -21,8 +21,6 @@ pub const KINDS: &[&str] = &[
 
 pub const CO_PLAY_WINDOW_DAYS: i64 = 7;
 
-static NULL_VALUE: Value = Value::Null;
-
 #[derive(Clone, Copy)]
 pub enum ValueOrEmpty<'a> {
     Val(&'a Value),
@@ -38,6 +36,21 @@ impl Serialize for ValueOrEmpty<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum ValueOrIndex<'a> {
+    Val(&'a Value),
+    Index(usize),
+}
+
+impl Serialize for ValueOrIndex<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Val(v) => v.serialize(serializer),
+            Self::Index(i) => serializer.serialize_u64(*i as u64),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ConstellationNode<'a> {
     pub cover: ValueOrEmpty<'a>,
@@ -45,7 +58,7 @@ pub struct ConstellationNode<'a> {
     pub game_id: Cow<'a, str>,
     pub has_cover: bool,
     pub i: usize,
-    pub id: &'a Value,
+    pub id: ValueOrIndex<'a>,
     pub name: &'a str,
     pub platform: ValueOrEmpty<'a>,
     pub playtime_seconds: i64,
@@ -475,7 +488,10 @@ pub fn build_graph_typed<'a>(
         nodes.push(ConstellationNode {
             i,
             game_id: gid,
-            id: game.get("id").unwrap_or(&NULL_VALUE),
+            id: game
+                .get("id")
+                .filter(|v| !v.is_null())
+                .map_or(ValueOrIndex::Index(i), ValueOrIndex::Val),
             name: cand.name,
             platform: game
                 .get("platform")

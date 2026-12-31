@@ -246,7 +246,8 @@ impl GameyfinClient {
         let base_for_redirect = norm.clone();
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
             .redirect(Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error("Too many redirects");
@@ -393,12 +394,103 @@ impl GameyfinClient {
             ("username", self.username.clone()),
             ("password", self.password.clone()),
         ]);
-        let _ = self.send_json_or_text(
-            reqwest::Method::POST,
-            "/login",
-            Some(body.into_bytes()),
-            Some("application/x-www-form-urlencoded"),
-        )?;
+        // RH-75: reqwest has no cookie_store feature here, so follow login
+        // redirects manually to capture Set-Cookie headers emitted on 302 hops.
+        let base_url = self.base_url.clone();
+        let initial_url = format!("{}/login", self.base_url);
+        let initial_cookies = self.cookie_header();
+        let mut collected = self.cookies.clone();
+        let no_redirect = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let final_cookies = block_on_io(async move {
+            let mut url = initial_url;
+            let mut method = reqwest::Method::POST;
+            let mut req_body = Some(body.into_bytes());
+            let mut ct = Some("application/x-www-form-urlencoded");
+            for _ in 0..10 {
+                let mut req = no_redirect
+                    .request(method.clone(), &url)
+                    .header("User-Agent", "OpenBox/Gameyfin")
+                    .header("Accept", "application/json, */*");
+                let ch = if collected.is_empty() {
+                    initial_cookies.clone()
+                } else {
+                    Some(
+                        collected
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                };
+                if let Some(ch) = ch
+                    && let Ok(hv) = HeaderValue::from_str(&ch)
+                {
+                    req = req.header(COOKIE, hv);
+                }
+                if let Some(content_type) = ct {
+                    req = req.header("Content-Type", content_type);
+                }
+                if let Some(b) = req_body.take() {
+                    req = req.body(b);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("Could not reach Gameyfin: {e}"))?;
+                for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+                    if let Ok(raw) = val.to_str()
+                        && let Some((pair, _)) = raw.split_once(';').or(Some((raw, "")))
+                        && let Some((k, v)) = pair.split_once('=')
+                    {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            collected.insert(key.to_owned(), v.trim().to_owned());
+                        }
+                    }
+                }
+                let status = resp.status();
+                if status.is_redirection()
+                    && let Some(loc) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    let next = Url::parse(&url)
+                        .and_then(|base| base.join(loc))
+                        .map_err(|_| "Gameyfin returned an invalid redirect.".to_owned())?;
+                    if !same_origin(&base_url, next.as_str()) {
+                        return Err("Gameyfin redirect leaves the configured origin.".to_owned());
+                    }
+                    url = next.to_string();
+                    if matches!(status.as_u16(), 301..=303) {
+                        method = reqwest::Method::GET;
+                        ct = None;
+                    }
+                    continue;
+                }
+                if !status.is_success() {
+                    let detail = error_detail(resp).await;
+                    return Err(format!(
+                        "Gameyfin request failed ({}): {}",
+                        status.as_u16(),
+                        if detail.is_empty() {
+                            status.canonical_reason().unwrap_or("error").to_owned()
+                        } else {
+                            detail
+                        }
+                    ));
+                }
+                return Ok(collected);
+            }
+            Err("Too many redirects".to_owned())
+        })?;
+        self.cookies = final_cookies;
         self.logged_in = true;
         Ok(true)
     }
@@ -611,7 +703,8 @@ fn canonical_install_root(install_root: &Path) -> Result<PathBuf, String> {
             sym.display()
         ));
     }
-    let root = fs::canonicalize(&raw).unwrap_or(raw);
+    let root = openbox_platform::resolve_non_strict_checked(&raw)
+        .map_err(|_| "Gameyfin install root contains an invalid symlink loop.".to_owned())?;
     if root.parent().is_none() {
         return Err("Refusing to use the filesystem root for Gameyfin installs.".to_owned());
     }
@@ -637,7 +730,8 @@ fn contained_install_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
             sym.display()
         ));
     }
-    let candidate = fs::canonicalize(&raw).unwrap_or(raw);
+    let candidate = openbox_platform::resolve_non_strict_checked(&raw)
+        .map_err(|_| "Gameyfin path contains an invalid symlink loop.".to_owned())?;
     if !candidate.starts_with(root) {
         return Err(format!(
             "Gameyfin path escapes the configured install root: {}",

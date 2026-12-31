@@ -401,13 +401,22 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
 
 fn ra_cache_record(game_id: &str, data_dir: &std::path::Path) -> Map<String, Value> {
     let gid = game_id.trim();
-    if gid.is_empty() {
+    if gid.is_empty()
+        || gid == "."
+        || gid == ".."
+        || !gid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return Map::new();
     }
-    let path = data_dir
-        .join("cache")
-        .join("retroachievements")
-        .join(format!("{gid}.json"));
+    let base = data_dir.join("cache").join("retroachievements");
+    let Ok(path) = openbox_platform::contained_path(&base, &[&format!("{gid}.json")]) else {
+        return Map::new();
+    };
+    if openbox_platform::user_symlink_component(&path).is_some() {
+        return Map::new();
+    }
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1096,16 +1105,22 @@ struct StreamingLibraryPage<'a> {
     limit: usize,
     playlists: &'a Value,
     filter_presets: Vec<Value>,
-    settings: Value,
-    media_epoch: u64,
+    smart_collections: Vec<Value>,
     ra_configured: bool,
+    ra_hardcore: bool,
+    settings: Value,
+    continue_shelf: Value,
+    discovery: Value,
+    media_epoch: u64,
     startup_errors: Vec<Value>,
     source_labels: Arc<Map<String, Value>>,
 }
 
 impl Serialize for StreamingLibraryPage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(11))?;
+        let mut map = serializer.serialize_map(Some(15))?;
+        map.serialize_entry("continue_shelf", &self.continue_shelf)?;
+        map.serialize_entry("discovery", &self.discovery)?;
         map.serialize_entry("filter_presets", &self.filter_presets)?;
         map.serialize_entry("games", &self.games)?;
         map.serialize_entry("limit", &self.limit)?;
@@ -1113,7 +1128,9 @@ impl Serialize for StreamingLibraryPage<'_> {
         map.serialize_entry("offset", &self.offset)?;
         map.serialize_entry("playlists", self.playlists)?;
         map.serialize_entry("ra_configured", &self.ra_configured)?;
+        map.serialize_entry("ra_hardcore", &self.ra_hardcore)?;
         map.serialize_entry("settings", &self.settings)?;
+        map.serialize_entry("smart_collections", &self.smart_collections)?;
         map.serialize_entry("source_labels", self.source_labels.as_ref())?;
         map.serialize_entry("startup_errors", &self.startup_errors)?;
         map.serialize_entry("total_count", &self.total_count)?;
@@ -1240,7 +1257,22 @@ pub fn public_library_page_bytes(
     let pub_set = public_settings(app, &state);
     let ra_configured =
         openbox_metadata::retroachievements::load_credentials(&app.data_dir).is_some();
+    let ra_hardcore = settings
+        .get("ra_hardcore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut discovery = openbox_discovery::discovery::discovery_lists(raw_games, 12);
+    openbox_plugins::discovery::merge_plugin_discovery(
+        &mut discovery,
+        raw_games,
+        &app.data_dir.join("plugins"),
+        12,
+        Some(&state),
+        None,
+        Some(&app.root_dir),
+    );
     let playlists = state.get("playlists").unwrap_or(&empty_arr);
+    let continue_shelf = crate::handlers::pins::sanitize_continue_shelf(&state);
     let page = StreamingLibraryPage {
         games: StreamingGames {
             app,
@@ -1255,9 +1287,13 @@ pub fn public_library_page_bytes(
         limit,
         playlists,
         filter_presets: openbox_discovery::filter_presets::list_presets(&state),
-        settings: pub_set,
-        media_epoch: epochs.0,
+        smart_collections: openbox_discovery::collections::list_collections(&state),
         ra_configured,
+        ra_hardcore,
+        settings: pub_set,
+        continue_shelf,
+        discovery,
+        media_epoch: epochs.0,
         startup_errors,
         source_labels,
     };

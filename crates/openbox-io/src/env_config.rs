@@ -236,17 +236,15 @@ pub fn bootstrap_env(data_dir: Option<&Path>) {
             extra.push(p);
         }
     }
-    // Filter under the lock so concurrent bootstraps never load a file twice.
-    let pending: Vec<PathBuf> = {
-        let mut loaded = LOADED_ENV_FILES.write();
-        discover_env_files(&extra)
-            .into_iter()
-            .filter(|path| loaded.insert(path.clone()))
-            .collect()
-    };
-    for path in pending {
-        load_dotenv(&path);
+    // Hold the write lock across loading so concurrent bootstraps wait until
+    // newly discovered `.env` keys are populated in LOADED_DOTENV (NEW-RC-04).
+    let mut loaded = LOADED_ENV_FILES.write();
+    for path in discover_env_files(&extra) {
+        if loaded.insert(path.clone()) {
+            load_dotenv(&path);
+        }
     }
+    drop(loaded);
     ENV_BOOTSTRAPPED.store(true, Ordering::Release);
 }
 

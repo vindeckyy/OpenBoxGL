@@ -472,7 +472,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 job.insert("state".into(), Value::String("downloading".to_owned()));
             }
             let db_path = metadata_db_path(&ctx.app);
-            let _ = ctx
+            let job = match ctx
                 .app
                 .jobs
                 .submit("metadata", false, None, None, move |_ctx| {
@@ -496,10 +496,23 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             Err(err)
                         }
                     }
-                });
+                }) {
+                Ok(j) => j,
+                Err(err) => {
+                    let mut job = METADATA_JOB.lock();
+                    job.clear();
+                    job.insert("state".into(), Value::String("error".to_owned()));
+                    job.insert("error".into(), Value::String(err.clone()));
+                    return Some(api_error_response(
+                        &ApiError::job_state_conflict(err),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+            };
             Some(json_response(
                 StatusCode::ACCEPTED,
-                &json!({"state": "downloading"}),
+                &json!({"state": "downloading", "job_id": job.get("job_id")}),
                 ctx.instance,
             ))
         }
@@ -530,10 +543,25 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 job.insert("errors".into(), json!([]));
             }
             let app = Arc::clone(&ctx.app);
-            let _ = ctx
+            let submitted = ctx
                 .app
                 .jobs
                 .submit("metadata-match", false, None, None, move |_ctx| {
+                    // RH-32: reset MATCH_JOB if load_state fails or the worker panics.
+                    struct MatchJobGuard {
+                        armed: bool,
+                    }
+                    impl Drop for MatchJobGuard {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut job = MATCH_JOB.lock();
+                                if job.get("state").and_then(Value::as_str) == Some("running") {
+                                    job.insert("state".into(), Value::String("error".to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    let mut guard = MatchJobGuard { armed: true };
                     let state = app.load_state().map_err(|e| e.to_string())?;
                     let candidates: Vec<&Value> = state
                         .get("games")
@@ -634,8 +662,20 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                 .collect::<Vec<_>>()
                         ),
                     );
+                    guard.armed = false;
                     Ok(json!({"scanned": scanned, "matched": matched_count}))
                 });
+            if let Err(err) = submitted {
+                let mut job = MATCH_JOB.lock();
+                job.insert("state".into(), Value::String("error".to_owned()));
+                job.insert("error".into(), Value::String(err.clone()));
+                drop(job);
+                return Some(api_error_response(
+                    &ApiError::job_state_conflict(err),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
             Some(json_response(
                 StatusCode::ACCEPTED,
                 &json!({"state": "running"}),
@@ -760,10 +800,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 let item_root = lb_media_root.join(db_id.to_string());
                 for (kind, url) in &exact_urls {
                     if !overwrite
-                        && original
-                            .get(kind)
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
+                        && original.get(kind).is_some_and(|v| match v {
+                            Value::String(s) => !s.is_empty(),
+                            Value::Array(a) => !a.is_empty(),
+                            _ => false,
+                        })
                     {
                         continue;
                     }
@@ -1053,7 +1094,6 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             } else if source.starts_with("plugin:") {
-                // Plugin achievement refresh is wired in Phase 9.
                 let parts: Vec<&str> = source.splitn(3, ':').collect();
                 if parts.len() != 3 || parts[1].is_empty() || parts[2].is_empty() {
                     return Some(api_error_response(
@@ -1063,6 +1103,62 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         ctx.request_id,
                         ctx.instance,
                     ));
+                }
+                let plugins_dir = ctx.app.data_dir.join("plugins");
+                let hook_payload = json!({
+                    "action": "achievements",
+                    "source": parts[2],
+                    "game": game,
+                });
+                let db_path = metadata_db_path(&ctx.app);
+                let (result, err) = openbox_plugins::host::run_plugin_hook(
+                    &plugins_dir,
+                    parts[1],
+                    "stats",
+                    &hook_payload,
+                    Some(20),
+                    Some(&state),
+                    db_path.is_file().then_some(db_path.as_path()),
+                    Some(&ctx.app.root_dir),
+                );
+                if !err.is_empty() {
+                    return Some(api_error_response(
+                        &ApiError::bad_request(err),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                }
+                if let Some(res_obj) = result
+                    && let Some(achievements) =
+                        res_obj.get("achievements").and_then(Value::as_array)
+                {
+                    let gid_s = game
+                        .get("game_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let ach_val = Value::Array(achievements.clone());
+                    let src_key = source.to_owned();
+                    if !gid_s.is_empty()
+                        && let Err(e) = ctx.app.transact_state(|st| {
+                            if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
+                                && let Some(t) = games.iter_mut().find(|g| {
+                                    g.get("game_id").and_then(Value::as_str) == Some(&gid_s)
+                                })
+                                && let Some(m) = t.as_object_mut()
+                            {
+                                let entry = m
+                                    .entry("plugin_achievements".to_owned())
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if let Some(map) = entry.as_object_mut() {
+                                    map.insert(src_key.to_owned(), ach_val);
+                                }
+                            }
+                            Ok(())
+                        })
+                    {
+                        return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                    }
                 }
             } else {
                 return Some(api_error_response(
@@ -1543,9 +1639,36 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             if let Err(e) = load_match_preview(&ctx.app.data_dir, &pid, false) {
                 return Some(api_error_response(&e, ctx.request_id, ctx.instance));
             }
+            let backup_path = if replace_existing {
+                let state = match ctx.app.load_state() {
+                    Ok(s) => s,
+                    Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                };
+                let keep = state
+                    .get("settings")
+                    .and_then(|s| s.get("backup_auto_keep"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(1, 50) as usize)
+                    .unwrap_or(5);
+                match openbox_sync::backup::create_backup(
+                    &ctx.app.data_dir,
+                    &state,
+                    None,
+                    keep,
+                    false,
+                    2,
+                ) {
+                    Ok(p) => Some(p.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                }
+            } else {
+                None
+            };
             let app = Arc::clone(&ctx.app);
             let pid_c = pid.clone();
-            let target = json!({"preview_id": pid, "revision": revision});
+            let target = json!({"preview_id": pid, "revision": revision, "backup": backup_path});
             let job = match ctx.app.jobs.submit(
                 &format!("metadata-match-apply:{pid}"),
                 true,
@@ -1925,13 +2048,43 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                                     .into_owned();
                                 match search_igdb_games(name, plat, 5) {
                                     Ok(cands) => {
+                                        let game_year = g
+                                            .get("year")
+                                            .and_then(|v| {
+                                                v.as_i64().or_else(|| {
+                                                    v.as_str()
+                                                        .and_then(|s| s.trim().get(..4))
+                                                        .and_then(|y| y.parse::<i64>().ok())
+                                                })
+                                            })
+                                            .filter(|y| *y >= 1950);
                                         let hit = cands.into_iter().find(|c| {
                                             let cn = c
                                                 .get("name")
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("")
                                                 .to_lowercase();
-                                            NON_ALNUM_RE.replace_all(&cn, "") == wanted
+                                            if NON_ALNUM_RE.replace_all(&cn, "") != wanted {
+                                                return false;
+                                            }
+                                            if let Some(gy) = game_year {
+                                                let cy = c
+                                                    .get("release_year")
+                                                    .or_else(|| c.get("year"))
+                                                    .and_then(|v| {
+                                                        v.as_i64().or_else(|| {
+                                                            v.as_str()
+                                                                .and_then(|s| s.trim().get(..4))
+                                                                .and_then(|y| y.parse::<i64>().ok())
+                                                        })
+                                                    });
+                                                if let Some(cy) = cy
+                                                    && (cy - gy).abs() > 1
+                                                {
+                                                    return false;
+                                                }
+                                            }
+                                            true
                                         });
                                         if let Some(top) = hit
                                             && let Some(id) = top.get("id").and_then(Value::as_i64)
@@ -1994,6 +2147,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let app2 = Arc::clone(&ctx.app);
             let batch2 = batch.clone();
             let mt2 = media_types.clone();
+            let match_job_name = format!("metadata-match:{batch}");
             let media_target = json!({"import_batch_id": batch, "media_types": media_types});
             let media_job = match ctx.app.jobs.submit(
                 &format!("metadata-media:{batch}"),
@@ -2001,6 +2155,20 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Some("metadata.media_auto"),
                 Some(&media_target),
                 move |jctx| {
+                    // RH-29: wait for the paired match job to finish writing
+                    // launchbox_db_id before querying targets for media downloads.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+                    loop {
+                        if jctx.is_cancelled() || std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        let snap = app2.jobs.snapshot(&match_job_name);
+                        let st_name = snap.get("state").and_then(Value::as_str).unwrap_or("");
+                        if !matches!(st_name, "queued" | "running" | "cancelling") {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     let mut summary = json!({"batch": batch2, "media_types": mt2});
                     let st = app2.load_state().map_err(|e| e.to_string())?;
                     let targets: Vec<Value> = st

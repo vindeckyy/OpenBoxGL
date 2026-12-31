@@ -195,8 +195,9 @@ pub fn is_excluded(game: &Value, blocked: &HashSet<Vec<String>>) -> bool {
         })
         .collect();
     blocked.contains(&normalized)
-        || (normalized.len() >= 2
-            && blocked.contains(&vec![normalized[0].clone(), normalized[1].clone()]))
+        || (normalized.len() == 3
+            && (blocked.contains(&vec![normalized[0].clone(), normalized[2].clone()])
+                || blocked.contains(&vec![normalized[1].clone(), normalized[2].clone()])))
 }
 
 pub fn filter_imported(imported: Vec<Value>, state: &Value) -> Vec<Value> {

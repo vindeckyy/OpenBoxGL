@@ -202,6 +202,24 @@ pub fn parse_launchbox_xml_bytes(data: &[u8], label: &str) -> Result<Value, ApiE
                     cur_text.push_str(&s);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if cur_field.is_some() {
+                    let content = r.as_ref();
+                    if content.starts_with('#') {
+                        if let Ok(Some(decoded)) =
+                            quick_xml::events::BytesRef::new(content).resolve_char_ref()
+                        {
+                            cur_text.push(decoded);
+                        } else {
+                            cur_text.push_str(&format!("&{content};"));
+                        }
+                    } else if let Some(decoded) = quick_xml::escape::resolve_xml_entity(content) {
+                        cur_text.push_str(decoded);
+                    } else {
+                        cur_text.push_str(&format!("&{content};"));
+                    }
+                }
+            }
             Ok(Event::CData(c)) => {
                 if cur_field.is_some() {
                     cur_text.push_str(c.as_ref());
@@ -1182,18 +1200,24 @@ pub fn apply_import_plan(
                 // explicitly targeted ``target_game_id``. A targeted game that is
                 // gone is a stale plan, never a licence to merge elsewhere.
                 let pos = if !target_id.is_empty() {
-                    result_games
-                        .iter()
-                        .position(|g| g.get("game_id").and_then(Value::as_str) == Some(target_id))
-                } else if !source_id.is_empty() {
                     result_games.iter().position(|g| {
-                        g.get("launchbox_source_id").and_then(Value::as_str) == Some(source_id)
+                        g.get("game_id").and_then(Value::as_str) == Some(target_id)
+                            || g.get("id").and_then(Value::as_str) == Some(target_id)
                     })
                 } else {
-                    op.get("target_index")
-                        .and_then(Value::as_u64)
-                        .map(|i| i as usize)
-                        .filter(|&i| i < result_games.len())
+                    let by_source = if !source_id.is_empty() {
+                        result_games.iter().position(|g| {
+                            g.get("launchbox_source_id").and_then(Value::as_str) == Some(source_id)
+                        })
+                    } else {
+                        None
+                    };
+                    by_source.or_else(|| {
+                        op.get("target_index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize)
+                            .filter(|&i| i < result_games.len())
+                    })
                 };
                 let Some(idx) = pos else {
                     return Err(ApiError::conflict(

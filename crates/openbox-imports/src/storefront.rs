@@ -67,9 +67,30 @@ pub fn heroic_library_records(base: &Path) -> Vec<(String, Map<String, Value>)> 
         };
         match payload {
             Value::Object(obj) => {
-                for (k, v) in obj {
-                    if let Some(m) = v.as_object() {
-                        records.push((k, m.clone()));
+                // RH-78: Heroic store_cache JSON wraps records under `library` or `games`.
+                let mut unwrapped = false;
+                for wrapper in ["library", "games"] {
+                    if let Some(Value::Array(arr)) = obj.get(wrapper) {
+                        unwrapped = true;
+                        for (i, v) in arr.iter().enumerate() {
+                            if let Some(m) = v.as_object() {
+                                let key = m
+                                    .get("app_name")
+                                    .or_else(|| m.get("appName"))
+                                    .or_else(|| m.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| i.to_string());
+                                records.push((key, m.clone()));
+                            }
+                        }
+                    }
+                }
+                if !unwrapped {
+                    for (k, v) in obj {
+                        if let Some(m) = v.as_object() {
+                            records.push((k, m.clone()));
+                        }
                     }
                 }
             }

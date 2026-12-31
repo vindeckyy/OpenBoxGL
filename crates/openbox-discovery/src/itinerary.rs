@@ -260,10 +260,24 @@ pub fn load_ra_progress_map(data_dir: Option<&Path>) -> HashMap<String, Value> {
 }
 
 fn igdb_cache_path(data_dir: &Path, game_id: &str) -> PathBuf {
-    data_dir
-        .join("cache")
-        .join("igdb")
-        .join(format!("{game_id}.json"))
+    let gid = game_id.trim();
+    let safe = if gid.is_empty()
+        || gid == "."
+        || gid == ".."
+        || !gid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        format!(
+            "hash-{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(gid.as_bytes())
+        )
+    } else {
+        gid.to_owned()
+    };
+    let base = data_dir.join("cache").join("igdb");
+    openbox_platform::contained_path(&base, &[&format!("{safe}.json")])
+        .unwrap_or_else(|_| base.join("_invalid.json"))
 }
 
 pub fn read_igdb_cached_hours(
@@ -864,9 +878,16 @@ pub fn replan_itinerary(
     let strategy = payload
         .get("strategy")
         .and_then(Value::as_str)
-        .or_else(|| existing.get("strategy").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing
+                .get("strategy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("quick-wins")
-        .trim()
         .to_owned();
     let platforms_val = if payload.contains_key("platforms") {
         payload.get("platforms")

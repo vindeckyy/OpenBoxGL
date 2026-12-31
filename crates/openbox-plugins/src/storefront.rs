@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::host::{
-    clean_plugin_game_fields, list_plugins, plugin_permission_grants, plugin_settings_values,
+    clean_plugin_game_fields, list_plugins, plugin_permission_grants,
     plugin_settings_values_public, run_plugin_hook,
 };
 
@@ -24,7 +24,9 @@ pub const MAX_SETTINGS_KEYS: usize = 128;
 const STORE_TEXT_FIELDS: &[&str] = &["path", "launch", "install_dir"];
 const LAUNCH_INTERPRETERS: &[&str] = &[
     "sh",
+    "sh.exe",
     "bash",
+    "bash.exe",
     "zsh",
     "dash",
     "fish",
@@ -32,6 +34,7 @@ const LAUNCH_INTERPRETERS: &[&str] = &[
     "csh",
     "tcsh",
     "pwsh",
+    "pwsh.exe",
     "powershell",
     "powershell.exe",
     "cmd",
@@ -42,8 +45,25 @@ const LAUNCH_INTERPRETERS: &[&str] = &[
     "perl",
     "ruby",
     "node",
+    "nodejs",
+    "env",
     "osascript",
     "busybox",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "mshta",
+    "mshta.exe",
+    "rundll32",
+    "rundll32.exe",
+    "regsvr32",
+    "regsvr32.exe",
+    "msiexec",
+    "msiexec.exe",
+];
+const INTERPRETER_PREFIXES: &[&str] = &[
+    "python", "perl", "ruby", "node", "bash", "zsh", "ksh", "pwsh", "lua", "php",
 ];
 const SYSTEM_LAUNCH_ALLOW: &[&str] = &[
     "open",
@@ -61,6 +81,12 @@ const SYSTEM_BIN_DIRS: &[&str] = &[
     "/usr/sbin",
     "/usr/local/bin",
     "/usr/local/sbin",
+    "/run/current-system/sw/bin",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "c:/windows/system32",
+    "c:/windows/syswow64",
+    "c:/windows",
 ];
 const NETWORK_ERROR: &str = "Grant network access to this plugin first.";
 
@@ -248,7 +274,108 @@ const ALLOWED_URI_PREFIXES: &[&str] = &[
     "lutris:",
     "heroic://",
 ];
-const SCRIPT_EXTENSIONS: &[&str] = &["sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command"];
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "command", "vbs", "js", "jse", "wsf", "hta",
+    "py", "pl", "rb",
+];
+
+fn is_interpreter_name(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    if LAUNCH_INTERPRETERS.contains(&low.as_str()) {
+        return true;
+    }
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    if LAUNCH_INTERPRETERS.contains(&stem) {
+        return true;
+    }
+    INTERPRETER_PREFIXES.iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty() || matches!(rest.as_bytes()[0], b'0'..=b'9' | b'.' | b'-')
+        })
+    })
+}
+
+fn is_valid_flatpak_app_id(app_id: &str) -> bool {
+    let parts: Vec<&str> = app_id.split('.').collect();
+    parts.len() >= 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+fn clean_flatpak_launch(parts: &[String]) -> Result<(), String> {
+    if parts.len() < 3 || parts[1] != "run" {
+        return Err(
+            "Plugin flatpak launch commands may only use `flatpak run <app-id>`.".to_owned(),
+        );
+    }
+    if parts[2].starts_with('-') || !is_valid_flatpak_app_id(&parts[2]) {
+        return Err("Plugin flatpak launch command requires a valid app id.".to_owned());
+    }
+    for extra in &parts[3..] {
+        let low = extra.to_ascii_lowercase();
+        for forbidden in [
+            "--command",
+            "--filesystem",
+            "--env",
+            "--socket",
+            "--talk-name",
+            "--own-name",
+            "--device",
+            "--share",
+            "--unshare",
+        ] {
+            if low.starts_with(forbidden) {
+                return Err(
+                    "Plugin flatpak launch commands may not override sandbox permissions."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject plugin-supplied game `path` values that point to a script, interpreter,
+/// or disallowed system binary (RH-04 / RH-05).
+pub(crate) fn clean_plugin_path(raw: &str, has_launch: bool) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let candidate = Path::new(text);
+    if let Some(ext) = candidate.extension().and_then(|e| e.to_str())
+        && SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return Err("Plugin game path cannot point to a script.".to_owned());
+    }
+    let resolved = openbox_platform::resolve_non_strict(candidate);
+    if let Some(ext) = resolved.extension().and_then(|e| e.to_str())
+        && SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return Err("Plugin game path cannot point to a script.".to_owned());
+    }
+    let cand_name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let res_name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_interpreter_name(cand_name) || is_interpreter_name(res_name) {
+        return Err("Plugin game path cannot point to a shell or interpreter.".to_owned());
+    }
+    if !has_launch && let Some(parent) = resolved.parent() {
+        let p = parent
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if SYSTEM_BIN_DIRS.contains(&p.as_str())
+            && !SYSTEM_LAUNCH_ALLOW.contains(&res_name.to_ascii_lowercase().as_str())
+        {
+            return Err("Plugin game path cannot point to a system binary.".to_owned());
+        }
+    }
+    Ok(text.to_owned())
+}
 
 /// Resolve the program a launch command starts: bare names through `PATH`, paths
 /// through the symlink-aware resolver, so the allowlist cannot be bypassed by
@@ -264,8 +391,13 @@ fn launch_program(first: &str) -> (String, Option<PathBuf>) {
             .to_lowercase();
         (name, Some(resolved))
     } else {
-        let name = first.to_lowercase();
         let resolved = which(first).map(|p| openbox_platform::resolve_non_strict(&p));
+        let name = resolved
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| first.to_lowercase());
         (name, resolved)
     }
 }
@@ -280,12 +412,15 @@ pub fn clean_launch(command: &str) -> Result<String, String> {
         return Ok(String::new());
     };
     let (name, resolved) = launch_program(first);
-    if LAUNCH_INTERPRETERS.contains(&name.as_str()) || name.starts_with("python") {
+    if is_interpreter_name(first) || is_interpreter_name(&name) {
         return Err("Plugin launch command cannot start a shell or interpreter.".to_owned());
     }
     if let Some(ref path) = resolved {
         if let Some(parent) = path.parent() {
-            let p = parent.to_string_lossy().replace('\\', "/");
+            let p = parent
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
             let in_system = SYSTEM_BIN_DIRS.contains(&p.as_str());
             let allowed = SYSTEM_LAUNCH_ALLOW.contains(&name.as_str()) || name == "flatpak";
             if in_system && !allowed {
@@ -298,14 +433,18 @@ pub fn clean_launch(command: &str) -> Result<String, String> {
             return Err("Plugin launch command cannot execute a script.".to_owned());
         }
     }
+    if name == "flatpak" {
+        clean_flatpak_launch(&parts)?;
+    }
     if URI_OPENERS.contains(&name.as_str()) {
-        let target = parts
-            .iter()
-            .skip(1)
-            .find(|argument| !argument.starts_with('-'))
-            .map(String::as_str)
-            .unwrap_or("");
-        let lower = target.to_ascii_lowercase();
+        // Require exactly one approved URI argument so `-a /bin/sh` or extra
+        // local file arguments cannot hitchhike on `open`/`xdg-open` (RH-05 / NEW-RHD-03).
+        if parts.len() != 2 || parts[1].starts_with('-') {
+            return Err(
+                "Plugin launch command may only open a single approved store URI.".to_owned(),
+            );
+        }
+        let lower = parts[1].to_ascii_lowercase();
         if !ALLOWED_URI_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
@@ -401,7 +540,11 @@ fn clean_entry(
     }
     let launch_str = entry.get("launch").and_then(Value::as_str).unwrap_or("");
     let cleaned_launch = clean_launch(launch_str).ok()?;
+    let has_launch = !cleaned_launch.is_empty();
     entry.insert("launch".to_owned(), Value::String(cleaned_launch));
+    let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("");
+    let cleaned_path = clean_plugin_path(path_str, has_launch).ok()?;
+    entry.insert("path".to_owned(), Value::String(cleaned_path));
     Some(entry)
 }
 
@@ -432,7 +575,7 @@ fn storefront_rows(
     let values = if settings.is_some_and(|s| !s.is_null()) {
         clean_settings_override(settings)?
     } else {
-        plugin_settings_values(plugins_dir, &manifest)
+        plugin_settings_values_public(plugins_dir, &manifest)
     };
     let id = manifest["id"].as_str().unwrap_or(plugin_id);
     let mut entries = Vec::new();

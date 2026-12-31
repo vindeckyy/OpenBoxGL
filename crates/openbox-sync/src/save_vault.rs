@@ -1211,17 +1211,36 @@ fn locate_snapshot(
     Ok((entry, snap_dir, manifest))
 }
 
+/// Strip Windows extended-length verbatim disk prefixes (`\\?\C:\...`) and apply
+/// platform path folding so `fs::canonicalize` paths stored in older snapshots
+/// match `resolve_non_strict` paths on Windows (NEW-RC-01).
+fn normalized_save_root_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if cfg!(windows) {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            raw.into_owned()
+        }
+    } else {
+        raw.into_owned()
+    };
+    path_identity_fold(&stripped)
+}
+
 fn current_allowed_save_roots(
     game: &Value,
     home: Option<&Path>,
-) -> Result<HashSet<PathBuf>, ApiError> {
+) -> Result<HashSet<String>, ApiError> {
     let mut allowed = HashSet::new();
     if let Some(configured) = game.get("save_paths").and_then(Value::as_array) {
         for raw in configured {
             if let Some(text) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 let expanded = expand_user_path(text);
                 reject_symlinks(&expanded)?;
-                allowed.insert(resolve_non_strict(&expanded));
+                allowed.insert(normalized_save_root_key(&resolve_non_strict(&expanded)));
             }
         }
     }
@@ -1236,7 +1255,7 @@ fn current_allowed_save_roots(
         {
             let expanded = expand_user_path(text);
             if reject_symlinks(&expanded).is_ok() {
-                allowed.insert(resolve_non_strict(&expanded));
+                allowed.insert(normalized_save_root_key(&resolve_non_strict(&expanded)));
             }
         }
     }
@@ -1268,7 +1287,7 @@ fn verify_manifest_roots_match_game(
         }
         let raw_path = expand_user_path(raw_str);
         reject_symlinks(&raw_path)?;
-        let resolved = resolve_non_strict(&raw_path);
+        let resolved = normalized_save_root_key(&resolve_non_strict(&raw_path));
         if !allowed.contains(&resolved) {
             return Err(ApiError::vault_path_escape(
                 "Snapshot save root no longer matches this game's current save locations.",

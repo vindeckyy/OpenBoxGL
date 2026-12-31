@@ -963,7 +963,30 @@ pub fn public_record(record: &VdfRecord) -> Value {
     })
 }
 
+const MAX_PUBLIC_VDF_DEPTH: usize = 16;
+const MAX_PUBLIC_VDF_RECORDS: usize = 50_000;
+
 fn record_from_public(val: &Value) -> Result<VdfRecord, SteamBridgeError> {
+    let mut count = 0usize;
+    record_from_public_bounded(val, 0, &mut count)
+}
+
+fn record_from_public_bounded(
+    val: &Value,
+    depth: usize,
+    count: &mut usize,
+) -> Result<VdfRecord, SteamBridgeError> {
+    if depth > MAX_PUBLIC_VDF_DEPTH {
+        return Err(SteamBridgeError::Invalid(
+            "VDF record nesting exceeds maximum depth.".to_owned(),
+        ));
+    }
+    *count += 1;
+    if *count > MAX_PUBLIC_VDF_RECORDS {
+        return Err(SteamBridgeError::Invalid(
+            "VDF record count exceeds maximum limit.".to_owned(),
+        ));
+    }
     let Some(obj) = val.as_object() else {
         return Err(SteamBridgeError::Invalid(
             "Invalid public VDF record descriptor.".to_owned(),
@@ -1009,7 +1032,7 @@ fn record_from_public(val: &Value) -> Result<VdfRecord, SteamBridgeError> {
             let mut children = Vec::new();
             if let Some(arr) = raw_val.and_then(Value::as_array) {
                 for item in arr {
-                    children.push(record_from_public(item)?);
+                    children.push(record_from_public_bounded(item, depth + 1, count)?);
                 }
             }
             Ok(VdfRecord::record(key, children))
@@ -1295,12 +1318,6 @@ fn record_matches_target(record: &VdfRecord, target: &Value) -> bool {
             {
                 return true;
             }
-            if let (Some(tn), Some(te)) = (
-                field_ci(obj, &["AppName", "name"]).and_then(Value::as_str),
-                field_ci(obj, &["Exe", "exe"]).and_then(Value::as_str),
-            ) {
-                return appid_for(te, tn).ok() == rec_id;
-            }
             if let Some(gid_val) = field_ci(
                 obj,
                 &[
@@ -1315,6 +1332,13 @@ fn record_matches_target(record: &VdfRecord, target: &Value) -> bool {
                 if !target_gid.is_empty() && record_openbox_game_id(record) == target_gid {
                     return true;
                 }
+            }
+            if let (Some(tn), Some(te)) = (
+                field_ci(obj, &["AppName", "name"]).and_then(Value::as_str),
+                field_ci(obj, &["Exe", "exe"]).and_then(Value::as_str),
+            ) && appid_for(te, tn).ok() == rec_id
+            {
+                return true;
             }
             false
         }

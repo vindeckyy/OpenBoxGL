@@ -1105,11 +1105,25 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn safe_ra_cache_path(data_dir: &Path, game_id: &str) -> Option<PathBuf> {
+    let gid = game_id.trim();
+    if gid.is_empty()
+        || gid == "."
+        || gid == ".."
+        || !gid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let base = data_dir.join("cache").join("retroachievements");
+    openbox_platform::contained_path(&base, &[&format!("{gid}.json")]).ok()
+}
+
 pub fn write_ra_game_cache(data_dir: &Path, game_id: &str, progress: &Value) {
-    let cache_path = data_dir
-        .join("cache")
-        .join("retroachievements")
-        .join(format!("{game_id}.json"));
+    let Some(cache_path) = safe_ra_cache_path(data_dir, game_id) else {
+        return;
+    };
     let ach: Vec<Value> = progress
         .get("achievements")
         .and_then(Value::as_array)

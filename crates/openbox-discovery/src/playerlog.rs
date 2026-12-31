@@ -14,7 +14,6 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::insights::compute_streak;
 use crate::radio::is_completed;
 
 pub const CAPSULE_TITLE_MAX: usize = 120;
@@ -644,47 +643,40 @@ fn fallback_date_for_game(game: &Value, today_val: Date) -> Date {
 
 fn compute_full_history_streak(
     all_counts: &[(Date, i64)],
-    today_val: Date,
+    _today_val: Date,
 ) -> (i64, HashMap<i64, Date>) {
     if all_counts.is_empty() {
         return (0, HashMap::new());
     }
     let mut by_day: BTreeMap<Date, i64> = BTreeMap::new();
     for &(day, count) in all_counts {
-        *by_day.entry(day).or_insert(0) += count;
-    }
-    let (Some(start_day), Some(max_day)) = (
-        by_day.keys().next().copied(),
-        by_day.keys().next_back().copied(),
-    ) else {
-        return (0, HashMap::new());
-    };
-    let end_day = max_day.max(today_val);
-    let span = start_day.until(end_day).map(|s| s.get_days()).unwrap_or(0) + 1;
-    let mut rows: Vec<Value> = Vec::with_capacity(span.max(0) as usize);
-    let mut running = 0i64;
-    let mut crossed: HashMap<i64, Date> = HashMap::new();
-    for offset in 0..span {
-        let cur = start_day.checked_add(offset.days()).unwrap_or(end_day);
-        let cnt = by_day.get(&cur).copied().unwrap_or(0);
-        let iso = cur.to_string();
-        rows.push(json!({"date": iso, "count": cnt}));
-        if cnt > 0 {
-            running += 1;
-            for &target in STREAK_MILESTONES {
-                if running >= target && !crossed.contains_key(&target) {
-                    crossed.insert(target, cur);
-                }
-            }
-        } else {
-            running = 0;
+        if count > 0 {
+            *by_day.entry(day).or_insert(0) += count;
         }
     }
-    let streak_info = compute_streak(&rows);
-    let longest = streak_info
-        .get("longest")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    // Walk only active days in sorted order: O(active_days), avoiding O(span)
+    // allocations when a single bogus date like 0001-01-01 is present (RH-94).
+    let mut prev: Option<Date> = None;
+    let mut running = 0i64;
+    let mut longest = 0i64;
+    let mut crossed: HashMap<i64, Date> = HashMap::new();
+    for (cur, cnt) in by_day {
+        if cnt <= 0 {
+            continue;
+        }
+        let consecutive =
+            prev.is_some_and(|p| p.checked_add(1.days()).is_ok_and(|next| next == cur));
+        running = if consecutive { running + 1 } else { 1 };
+        if running > longest {
+            longest = running;
+        }
+        for &target in STREAK_MILESTONES {
+            if running >= target && !crossed.contains_key(&target) {
+                crossed.insert(target, cur);
+            }
+        }
+        prev = Some(cur);
+    }
     (longest, crossed)
 }
 

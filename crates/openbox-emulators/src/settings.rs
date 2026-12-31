@@ -395,6 +395,18 @@ fn retroarch_config_lines(vals: &Map<String, Value>) -> Vec<String> {
         .unwrap_or(1)
         .clamp(1, 4);
     lines.push(format!("video_scale = \"{upscale}\""));
+    if let Some(effect) = vals
+        .get("screen_effect")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        if effect == "scanlines" || effect == "crt" {
+            lines.push("video_shader_enable = \"true\"".to_owned());
+        } else if effect == "smooth" {
+            lines.push("video_smooth = \"true\"".to_owned());
+        }
+    }
     lines
 }
 
@@ -425,8 +437,16 @@ pub fn apply_to_command(
             let mut flags = Vec::new();
             let monitor = vals.get("monitor").and_then(Value::as_i64).unwrap_or(1);
             if monitor > 1 {
-                flags.push("-screen".to_owned());
-                flags.push(format!("\\\\.\\DISPLAY{monitor}"));
+                #[cfg(windows)]
+                {
+                    flags.push("-screen".to_owned());
+                    flags.push(format!("\\\\.\\DISPLAY{monitor}"));
+                }
+                #[cfg(not(windows))]
+                {
+                    flags.push("-screen".to_owned());
+                    flags.push(format!("display{monitor}"));
+                }
             }
             if vals
                 .get("borderless")
@@ -434,7 +454,7 @@ pub fn apply_to_command(
                 .unwrap_or(false)
             {
                 flags.push("-window".to_owned());
-                flags.push("-nomaximize".to_owned());
+                flags.push("-maximize".to_owned());
             }
             if vals.get("screen_effect").and_then(Value::as_str) == Some("scanlines") {
                 flags.push("-effect".to_owned());
@@ -472,7 +492,7 @@ pub fn apply_to_command(
                 }
             ));
             match atomic_write_text(&cfg_path, &(lines.join("\n") + "\n"), 0o600) {
-                Ok(_) => (attach_appendconfig(argv, &cfg_path), warnings),
+                Ok(_) => (set_single_appendconfig(argv, &cfg_path), warnings),
                 Err(err) => {
                     warnings.push(format!("Could not write RetroArch config: {err}"));
                     (argv.to_vec(), warnings)
@@ -496,8 +516,11 @@ fn first_non_empty_line(text: &str) -> String {
 fn parse_remote_version(text: &str) -> String {
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("version:") {
-            return trimmed[8..].trim().chars().take(120).collect();
+        if let Some(prefix) = trimmed.get(..8)
+            && prefix.eq_ignore_ascii_case("version:")
+            && let Some(rest) = trimmed.get(8..)
+        {
+            return rest.trim().chars().take(120).collect();
         }
     }
     first_non_empty_line(text)

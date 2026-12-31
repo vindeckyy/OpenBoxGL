@@ -279,7 +279,14 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             // back to the existing plan's strategy). Rejecting them with
             // ITINERARY_INVALID_STRATEGY made a no-op body an error.
             if let Some(s) = payload.get("strategy").filter(|v| !v.is_null()) {
-                let st = s.as_str().map(str::trim).unwrap_or("");
+                let Some(raw) = s.as_str() else {
+                    return Some(api_error_response(
+                        &ApiError::itinerary_invalid_strategy("Strategy must be a string."),
+                        ctx.request_id,
+                        ctx.instance,
+                    ));
+                };
+                let st = raw.trim();
                 if !st.is_empty() && !VALID_STRATEGIES.contains(&st) {
                     return Some(api_error_response(
                         &ApiError::itinerary_invalid_strategy(format!(

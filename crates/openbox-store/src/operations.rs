@@ -560,11 +560,17 @@ impl OperationService {
                 SSE_EVENT_PROGRESS,
                 &json!({
                     "job_id": updated["job_id"],
+                    "type": updated["type"],
                     "state": updated["state"],
                     "phase": updated["phase"],
                     "current": updated["current"],
                     "total": updated["total"],
                     "message": updated["message"],
+                    "can_cancel": updated["can_cancel"],
+                    "can_retry": updated["can_retry"],
+                    "can_resume": updated["can_resume"],
+                    "started_at": updated["started_at"],
+                    "finished_at": updated["finished_at"],
                 }),
             );
         }
@@ -595,8 +601,14 @@ impl OperationService {
             SSE_EVENT_CANCELLING,
             &json!({
                 "job_id": updated["job_id"],
+                "type": updated["type"],
                 "state": updated["state"],
                 "message": updated["message"],
+                "can_cancel": updated["can_cancel"],
+                "can_retry": updated["can_retry"],
+                "can_resume": updated["can_resume"],
+                "started_at": updated["started_at"],
+                "finished_at": updated["finished_at"],
             }),
         );
         Ok(updated)
@@ -618,7 +630,9 @@ impl OperationService {
                 )));
             };
             let current = obj.get("state").and_then(Value::as_str).unwrap_or("");
-            if !MACHINES["operation"].allows("finish", Some(current), Some(terminal_state)) {
+            if MACHINES["operation"].terminal.contains(current)
+                || !MACHINES["operation"].allows("finish", Some(current), Some(terminal_state))
+            {
                 return Err(ApiError::job_state_conflict(format!(
                     "Operation {job_id} cannot finish with state {terminal_state}."
                 )));
@@ -652,10 +666,16 @@ impl OperationService {
             ev,
             &json!({
                 "job_id": updated["job_id"],
+                "type": updated["type"],
                 "state": updated["state"],
                 "result": updated["result"],
                 "error": updated["error"],
                 "message": updated["message"],
+                "can_cancel": updated["can_cancel"],
+                "can_retry": updated["can_retry"],
+                "can_resume": updated["can_resume"],
+                "started_at": updated["started_at"],
+                "finished_at": updated["finished_at"],
             }),
         );
         Ok(updated)

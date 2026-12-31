@@ -41,8 +41,9 @@ pub fn operation_type_for_name(name: &str) -> &'static str {
         "saves-scan" => "saves.scan",
         "saves-backup" | "save-vault-auto" => "saves.backup",
         "saves-restore" => "saves.restore",
-        "trail-refresh" => "metadata.apply",
-        "trail-rebuild" | "dna-index-rebuild" => "library.dna_rebuild",
+        "trail-refresh" | "trail-rebuild" => "metadata.apply",
+        "dna-index-rebuild" => "library.dna_rebuild",
+        "library-health-scan" => "library.health_scan",
         "deals-refresh" => "storefront.scan",
         "itinerary-plan" => "setup.scan",
         other => {

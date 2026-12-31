@@ -452,6 +452,16 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let locale = locale_for(&state);
             let (index_opt, degraded, building) = dna_index_for_search(&ctx.app, &state);
             let Some(index) = index_opt else {
+                let job_id = if building {
+                    ctx.app
+                        .jobs
+                        .snapshot("dna-index-rebuild")
+                        .get("job_id")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
                 return Some(json_response(
                     StatusCode::OK,
                     &json!({
@@ -461,6 +471,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         "anchor": Value::Null,
                         "degraded": true,
                         "building": building,
+                        "job_id": job_id,
                     }),
                     ctx.instance,
                 ));

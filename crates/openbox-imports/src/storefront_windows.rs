@@ -351,6 +351,24 @@ fn ea_content_ids(path: &Path) -> Vec<String> {
                     ids.push(v);
                 }
             }
+            Ok(Event::GeneralRef(r)) if in_content_id => {
+                let content = r.as_ref();
+                let resolved = if content.starts_with('#') {
+                    quick_xml::events::BytesRef::new(content)
+                        .resolve_char_ref()
+                        .ok()
+                        .flatten()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| format!("&{content};"))
+                } else {
+                    quick_xml::escape::resolve_xml_entity(content)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("&{content};"))
+                };
+                if let Some(last) = ids.last_mut() {
+                    last.push_str(&resolved);
+                }
+            }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }

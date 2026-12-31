@@ -482,9 +482,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         let mut downloaded: Map<String, Value> = Map::new();
                         for (kind, val) in media_urls {
                             if !replace_existing
-                                && original
-                                    .get(&kind)
-                                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                                && original.get(&kind).is_some_and(|v| match v {
+                                    Value::String(s) => !s.is_empty(),
+                                    Value::Array(a) => !a.is_empty(),
+                                    Value::Null => false,
+                                    _ => true,
+                                })
                             {
                                 continue;
                             }
@@ -552,6 +555,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             // The game was deleted while the media downloaded; the job
                             // applied nothing and must say so (RH-118).
                             return Err("Game not found.".to_owned());
+                        }
+                        if !dl_keys.is_empty() {
+                            app.bump_media_epoch();
                         }
                         Ok(json!({"applied": true, "game": game_name, "media": dl_keys}))
                     }) {

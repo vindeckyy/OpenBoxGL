@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 use jiff::Timestamp;
-use openbox_io::atomic_write_bytes;
-use openbox_platform::resolve_non_strict;
+use openbox_io::fsync_directory;
+use openbox_platform::user_symlink_component;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -278,6 +278,21 @@ fn write_export_file(
     fmt: &str,
     data: &[u8],
 ) -> Result<PathBuf, String> {
+    let mut temp = tempfile::Builder::new()
+        .prefix(".export-")
+        .suffix(".tmp")
+        .tempfile_in(export_dir)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = temp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    temp.write_all(data).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    let mut temp_path = temp.into_temp_path();
     let mut counter = 0usize;
     loop {
         let name = if counter == 0 {
@@ -286,25 +301,19 @@ fn write_export_file(
             format!("{EXPORT_PREFIX}{stamp}-{counter}.{fmt}")
         };
         let candidate = export_dir.join(&name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                drop(file);
-                // Re-create through the atomic writer so a crash never leaves a
-                // truncated export behind.
-                atomic_write_bytes(&candidate, data, 0o600).map_err(|e| e.to_string())?;
+        match temp_path.persist_noclobber(&candidate) {
+            Ok(()) => {
+                fsync_directory(export_dir);
                 return Ok(candidate);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temp_path = err.path;
                 counter += 1;
                 if counter > EXPORT_KEEP * 4 {
                     return Err("Could not find a free export file name.".to_owned());
                 }
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(err.error.to_string()),
         }
     }
 }
@@ -386,21 +395,25 @@ pub fn approved_export_file(data_dir: &Path, name: &str) -> Option<PathBuf> {
     }
     let dir = data_dir.join(EXPORT_DIR_NAME);
     let path = dir.join(candidate);
+    // Reject symlinks/junctions on `exports/` and on the file itself so a link
+    // cannot redirect downloads outside `data_dir` (RC-06).
+    if user_symlink_component(&dir).is_some() || user_symlink_component(&path).is_some() {
+        return None;
+    }
     let resolved_dir = fs::canonicalize(&dir).ok()?;
     let resolved_parent = fs::canonicalize(path.parent()?).ok()?;
     if resolved_parent != resolved_dir || !path.is_file() {
         return None;
     }
-    // `is_file()` follows symlinks, so a link planted inside `exports/` could serve
-    // arbitrary files outside `data_dir`. Require a regular file whose fully resolved
-    // path still lives directly in the exports directory.
+    // `is_file()` follows symlinks, so verify the target via symlink_metadata and
+    // compare canonical paths consistently (avoiding Windows `\\?\` mismatch).
     if fs::symlink_metadata(&path)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(true)
     {
         return None;
     }
-    let resolved = resolve_non_strict(&path);
+    let resolved = fs::canonicalize(&path).ok()?;
     if resolved.parent()? != resolved_dir {
         return None;
     }

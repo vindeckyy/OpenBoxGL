@@ -958,14 +958,23 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .get("game_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let domain_err: std::sync::Arc<parking_lot::Mutex<Option<ApiError>>> =
+                std::sync::Arc::new(parking_lot::Mutex::new(None));
+            let domain_err_tx = std::sync::Arc::clone(&domain_err);
             let (_, (saved, saved_game)) = match ctx.app.transact_state(move |st| {
                 let mut lookup = Map::new();
                 lookup.insert("moment_id".into(), Value::String(moment_id.clone()));
                 if let Some(ref g) = gid_opt {
                     lookup.insert("game_id".into(), Value::String(g.clone()));
                 }
-                let (idx, _, _) = find_moment(st, &lookup)
-                    .map_err(|e| openbox_store::StateError::Corrupt(e.message))?;
+                let (idx, _, _) = match find_moment(st, &lookup) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.message.clone();
+                        *domain_err_tx.lock() = Some(e);
+                        return Err(openbox_store::StateError::Corrupt(msg));
+                    }
+                };
                 let mut out_item = Value::Null;
                 let mut out_game = Value::Null;
                 if let Some(game_val) = st
@@ -992,7 +1001,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Ok((out_item, out_game))
             }) {
                 Ok(res) => res,
-                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+                Err(e) => {
+                    if let Some(api_err) = domain_err.lock().take() {
+                        return Some(api_error_response(&api_err, ctx.request_id, ctx.instance));
+                    }
+                    return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                }
             };
             Some(json_response(
                 StatusCode::OK,
@@ -1019,15 +1033,25 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .get("game_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let (_, (downgraded_pin, removed_moment, remaining_moments)) =
-                match ctx.app.transact_state(move |st| {
+            let domain_err: std::sync::Arc<parking_lot::Mutex<Option<ApiError>>> =
+                std::sync::Arc::new(parking_lot::Mutex::new(None));
+            let domain_err_tx = std::sync::Arc::clone(&domain_err);
+            let (_, (downgraded_pin, removed_moment, remaining_moments)) = match ctx
+                .app
+                .transact_state(move |st| {
                     let mut lookup = Map::new();
                     lookup.insert("moment_id".into(), Value::String(mid_c.clone()));
                     if let Some(ref g) = gid_opt {
                         lookup.insert("game_id".into(), Value::String(g.clone()));
                     }
-                    let (idx, found_game, found_item) = find_moment(st, &lookup)
-                        .map_err(|e| openbox_store::StateError::Corrupt(e.message))?;
+                    let (idx, found_game, found_item) = match find_moment(st, &lookup) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = e.message.clone();
+                            *domain_err_tx.lock() = Some(e);
+                            return Err(openbox_store::StateError::Corrupt(msg));
+                        }
+                    };
                     let found_gid = found_game
                         .get("game_id")
                         .and_then(Value::as_str)
@@ -1051,9 +1075,14 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     );
                     Ok((downgraded, found_item, remaining))
                 }) {
-                    Ok(res) => res,
-                    Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
-                };
+                Ok(res) => res,
+                Err(e) => {
+                    if let Some(api_err) = domain_err.lock().take() {
+                        return Some(api_error_response(&api_err, ctx.request_id, ctx.instance));
+                    }
+                    return Some(state_error_response(&e, ctx.request_id, ctx.instance));
+                }
+            };
             cleanup_owned_snapshot_file(
                 &ctx.app.data_dir,
                 &existing_game,

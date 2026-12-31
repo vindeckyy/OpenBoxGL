@@ -454,6 +454,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                             app.bump_media_epoch();
                         }
                         app.invalidate_caches();
+                        app.read_model.invalidate();
                         Ok(json!({"restored": restored, "files": res["files"]}))
                     }) {
                     Ok(j) => j,
@@ -707,6 +708,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
+            let mut sync_out: Result<Value, openbox_sync::library_sync::SyncError> =
+                Ok(Value::Null);
             let res = ctx.app.transact_state(|cur| {
                 if let Some(root) = cur.as_object_mut() {
                     let meta = root
@@ -716,8 +719,23 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         m.insert("_suppress_local_recording".into(), Value::Bool(true));
                     }
                 }
-                Ok(apply_sync(cur, plan, conflicts, None))
+                match apply_sync(cur, plan, conflicts, None) {
+                    Ok(out) => {
+                        sync_out = Ok(out);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        sync_out = Err(err);
+                        Err(openbox_store::StateError::Corrupt(msg))
+                    }
+                }
             });
+            let res = match (res, sync_out) {
+                (_, Err(err)) => Ok((std::sync::Arc::new(Value::Null), Err(err))),
+                (Ok((st, ())), Ok(out)) => Ok((st, Ok(out))),
+                (Err(err), Ok(_)) => Err(err),
+            };
             match res {
                 Ok((_, Ok(out))) => Some(json_response(
                     StatusCode::OK,

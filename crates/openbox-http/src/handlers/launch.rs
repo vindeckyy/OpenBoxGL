@@ -32,8 +32,14 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
             let report = audit::load_audit(&ctx.app.data_dir);
             let mut payload = audit::public_summary(report.as_ref(), game_count);
             let job = ctx.app.jobs.snapshot(AUDIT_JOB_NAME);
-            payload["job"] = if job.as_object().is_some_and(|o| !o.is_empty()) {
-                job
+            payload["job"] = if let Some(obj) = job.as_object().filter(|o| !o.is_empty()) {
+                let mut slim = Map::new();
+                for key in ["job_id", "state", "current", "total", "error"] {
+                    if let Some(val) = obj.get(key) {
+                        slim.insert(key.to_owned(), val.clone());
+                    }
+                }
+                Value::Object(slim)
             } else {
                 Value::Null
             };

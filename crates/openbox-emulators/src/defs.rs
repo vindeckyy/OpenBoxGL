@@ -1668,9 +1668,11 @@ pub fn scan_folder(
     }
     let declared: HashSet<String> = ext_map.keys().cloned().collect();
     let mut games = Vec::new();
-    collect_folder_games(&dir, recursive, &ext_map, &declared, &mut games);
+    collect_folder_games(&dir, recursive, &ext_map, &declared, &mut games, 0);
     Ok(games)
 }
+
+const MAX_FOLDER_SCAN_DEPTH: usize = 16;
 
 fn collect_folder_games(
     dir: &Path,
@@ -1678,19 +1680,30 @@ fn collect_folder_games(
     ext_map: &HashMap<String, &Adapter>,
     declared: &HashSet<String>,
     out: &mut Vec<Value>,
+    depth: usize,
 ) {
+    if depth > MAX_FOLDER_SCAN_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        // Never recurse into symlinked directories (RH-55 stack-overflow DoS).
+        if ft.is_symlink() {
+            continue;
+        }
         let path = ent.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             if recursive {
-                collect_folder_games(&path, true, ext_map, declared, out);
+                collect_folder_games(&path, true, ext_map, declared, out, depth + 1);
             }
             continue;
         }
-        if !path.is_file() {
+        if !ft.is_file() {
             continue;
         }
         let Some(rom_name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {

@@ -108,7 +108,17 @@ fn steam_get(url: &str) -> Result<Value, ApiError> {
         ],
         HttpRequestOpts::new(15, MAX_RESPONSE_BYTES),
     )
-    .map_err(ApiError::bad_request)?;
+    .map_err(|err| {
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("allowlist")
+            || lower.contains("redirect target")
+            || lower.contains("blocked")
+        {
+            ApiError::deals_host_blocked(err)
+        } else {
+            ApiError::bad_request(err)
+        }
+    })?;
     if resp.status >= 400 {
         return Err(ApiError::bad_request(format!(
             "Steam returned HTTP {}",
@@ -377,7 +387,7 @@ pub fn fetch_steam_appdetails(
     let query = urlencode(&[
         ("appids", aid.clone()),
         ("cc", store_cc.clone()),
-        ("filters", "name,price_overview,header_image".to_owned()),
+        ("filters", "basic,price_overview".to_owned()),
     ]);
     let url = format!("https://{ALLOWED_HOST}/api/appdetails?{query}");
     let payload = steam_get(&url)?;

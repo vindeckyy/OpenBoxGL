@@ -714,7 +714,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (router, app) = setup_router(dir.path());
 
-        // Full library returns default continue_shelf {revision: 0, pins: []}; paged stays unchanged
+        // Full and paginated library responses both return default continue_shelf {revision: 0, pins: []}.
         let (s, full) = call_json(&router, Method::GET, "/api/v2/library", None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(full["continue_shelf"], json!({"revision": 0, "pins": []}));
@@ -726,7 +726,7 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert!(paged.get("continue_shelf").is_none());
+        assert_eq!(paged["continue_shelf"], json!({"revision": 0, "pins": []}));
 
         // 400 malformed inputs
         for bad in [

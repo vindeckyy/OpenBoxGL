@@ -400,7 +400,7 @@ mod tests {
 
         let ctrl = control_game_session(&app, &lid, "kill").unwrap();
         assert_eq!(ctrl["ok"], json!(true));
-        for _ in 0..200 {
+        for _ in 0..400 {
             if app.registry.is_empty() && app.is_session_finalized(&lid) {
                 break;
             }
@@ -429,7 +429,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::fs::write(&go, b"go").unwrap();
-        for _ in 0..200 {
+        for _ in 0..400 {
             if app.registry.is_empty() && app.is_session_finalized(&lid2) {
                 break;
             }

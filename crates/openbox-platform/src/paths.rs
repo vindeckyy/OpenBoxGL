@@ -135,14 +135,14 @@ fn enqueue_components(
     }
 }
 
-/// Resolve a path lexically + through symlinks, matching Python's `Path.resolve(strict=False)`.
+/// Resolve a path lexically + through symlinks (and Windows NTFS directory junctions),
+/// matching Python's `Path.resolve(strict=False)`.
 ///
-/// The path is walked component-by-component: `.` is dropped, `..` pops the previous
-/// component *after* symlink resolution, and every symlinked component is dereferenced via
-/// `read_link` even when the link target does not exist, so a `..` behind a symlink can
-/// never smuggle a path outside its permitted directory. Dereferencing is bounded by
-/// [`MAX_SYMLINK_HOPS`]; beyond that the remainder is resolved lexically.
-pub fn resolve_non_strict(path: &Path) -> PathBuf {
+/// Fails closed with `Err(UnsafeIdentifier)` when symlink dereferencing exceeds
+/// [`MAX_SYMLINK_HOPS`] or `fs::read_link` fails on a link component, preventing a
+/// crafted chain of `hop -> .` symlinks from exhausting the hop cap and leaving a
+/// trailing escaping symlink unexpanded.
+fn resolve_non_strict_inner(path: &Path) -> Result<PathBuf, UnsafeIdentifier> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -163,30 +163,57 @@ pub fn resolve_non_strict(path: &Path) -> PathBuf {
             }
             PendingComponent::Normal(name) => {
                 let candidate = resolved.join(&name);
-                let is_symlink = fs::symlink_metadata(&candidate)
-                    .map(|meta| meta.file_type().is_symlink())
+                let is_link = fs::symlink_metadata(&candidate)
+                    .map(|meta| is_link_component(&candidate, &meta))
                     .unwrap_or(false);
-                if !is_symlink {
+                if !is_link {
                     resolved.push(&name);
                     continue;
                 }
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
-                    // Pathological symlink loop: stop dereferencing and keep walking
-                    // lexically so the result stays deterministic.
-                    resolved.push(&name);
-                } else if let Ok(target) = fs::read_link(&candidate) {
-                    if target.is_absolute() {
-                        resolved = PathBuf::new();
-                    }
-                    enqueue_components(&target, true, &mut queue);
-                } else {
-                    resolved.push(&name);
+                    return Err(UnsafeIdentifier(
+                        "too many symlink levels while resolving path".to_owned(),
+                    ));
                 }
+                let target = fs::read_link(&candidate).map_err(|_| {
+                    UnsafeIdentifier("unable to dereference link component".to_owned())
+                })?;
+                if target.is_absolute() {
+                    resolved = PathBuf::new();
+                }
+                enqueue_components(&target, true, &mut queue);
             }
         }
     }
-    resolved
+    Ok(resolved)
+}
+
+/// Resolve a path lexically + through symlinks, matching Python's `Path.resolve(strict=False)`.
+///
+/// The path is walked component-by-component: `.` is dropped, `..` pops the previous
+/// component *after* symlink resolution, and every symlink/junction component is
+/// dereferenced via `read_link` even when the link target does not exist, so a `..`
+/// behind a symlink can never smuggle a path outside its permitted directory.
+pub fn resolve_non_strict(path: &Path) -> PathBuf {
+    resolve_non_strict_inner(path).unwrap_or_else(|_| {
+        // Keep the deterministic non-fallible signature for non-security callers;
+        // security-sensitive containment checks call `resolve_non_strict_checked`.
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        normalize_lexical(&abs)
+    })
+}
+
+/// Fallible counterpart to [`resolve_non_strict`] that fails closed on symlink loops
+/// or unreadable link components.
+pub fn resolve_non_strict_checked(path: &Path) -> Result<PathBuf, UnsafeIdentifier> {
+    resolve_non_strict_inner(path)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -205,12 +232,12 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 /// Join `parts` onto `base` and assert the resolved path stays inside `base`.
 pub fn contained_path(base: &Path, parts: &[&str]) -> Result<PathBuf, UnsafeIdentifier> {
-    let base_resolved = resolve_non_strict(base);
+    let base_resolved = resolve_non_strict_checked(base)?;
     let mut candidate = base_resolved.clone();
     for part in parts {
         candidate.push(part);
     }
-    let resolved = resolve_non_strict(&candidate);
+    let resolved = resolve_non_strict_checked(&candidate)?;
     if resolved != base_resolved && !resolved.starts_with(&base_resolved) {
         return Err(UnsafeIdentifier(
             "resolved path escapes its permitted directory".to_owned(),

@@ -322,6 +322,16 @@ impl WebhookDispatcher {
         handle: &tokio::runtime::Handle,
         openbox_port: Option<u16>,
     ) -> Self {
+        Self::spawn_with_port_fn(on_result, handle, Arc::new(move || openbox_port))
+    }
+
+    /// Spawn a dispatcher that reads the current bound port dynamically on every
+    /// delivery so early startup events cannot freeze `openbox_port` to `0` (RC-25).
+    pub fn spawn_with_port_fn(
+        on_result: WebhookResultCallback,
+        handle: &tokio::runtime::Handle,
+        openbox_port_fn: Arc<dyn Fn() -> Option<u16> + Send + Sync>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<DeliveryItem>(DEFAULT_MAX_PENDING);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
@@ -334,9 +344,10 @@ impl WebhookDispatcher {
                     drained: Arc::clone(&loop_drained),
                 };
                 let cb = Arc::clone(&on_result);
+                let port = openbox_port_fn();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    deliver_item(item, cb, openbox_port).await;
+                    deliver_item(item, cb, port).await;
                 });
             }
         });

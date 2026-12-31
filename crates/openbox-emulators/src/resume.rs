@@ -3043,10 +3043,8 @@ fn approved_thumbnail_source(game: &Value, key: &str, data_parent: &Path) -> Opt
 
 fn select_thumbnail(state_dir: &Path, game: &Value, data_parent: &Path, picked: &Path) -> String {
     for cand_name in thumbnail_candidate_names(picked) {
-        if let Some(p) = safe_state_file(state_dir, &cand_name)
-            && let Some(fname) = p.file_name().and_then(|n| n.to_str())
-        {
-            return fname.to_owned();
+        if safe_state_file(state_dir, &cand_name).is_some() {
+            return cand_name;
         }
     }
     for key in ["screenshot", "cover", "background", "thumbnail"] {
@@ -4531,12 +4529,13 @@ mod tests {
 
         // Write state file, then write a NEWER .state.auto.png thumbnail!
         fs::write(armed.state_dir.join("zelda.state.auto"), b"REAL-STATE").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        fs::write(
-            armed.state_dir.join("zelda.state.auto.png"),
-            b"\x89PNG-NEWER",
-        )
-        .unwrap();
+        let png_path = armed.state_dir.join("zelda.state.auto.png");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&png_path, b"\x89PNG-NEWER").unwrap();
+        if let Ok(f) = fs::File::options().write(true).open(&png_path) {
+            let _ =
+                f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2));
+        }
 
         let outcome = collect_resume_capture(
             &armed,

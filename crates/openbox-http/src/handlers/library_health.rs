@@ -999,39 +999,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     fix_req.insert("game_ids".into(), Value::Array(gids.clone()));
                     fix_req.insert("fields".into(), fields);
                     fix_req.insert("limit".into(), json!(gids.len().max(1)));
-                    let sg_ctx = RequestCtx {
-                        app: Arc::clone(&ctx.app),
-                        path: "/api/v2/steamgrid/hygiene/fix",
-                        query: "",
-                        headers: ctx.headers,
-                        request_id: ctx.request_id,
-                        instance: ctx.instance,
-                    };
-                    let resp = crate::handlers::steamgrid::handle_post(&sg_ctx, &fix_req);
-                    let job_id = if let Some(r) = resp
-                        && r.status() == StatusCode::ACCEPTED
-                    {
-                        ctx.app
-                            .jobs
-                            .snapshots()
-                            .values()
-                            .filter(|j| {
-                                j.get("name")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|n| n.contains("hygiene"))
-                            })
-                            .filter_map(|j| {
-                                j.get("job_id").and_then(Value::as_str).map(str::to_owned)
-                            })
-                            .next()
-                            .unwrap_or_default()
-                    } else {
-                        return Some(api_error_response(
-                            &ApiError::bad_request("Artwork Doctor refused the fix."),
-                            ctx.request_id,
-                            ctx.instance,
-                        ));
-                    };
+                    let job_id =
+                        match crate::handlers::steamgrid::submit_hygiene_fix(&ctx.app, &fix_req) {
+                            Ok(job) => job
+                                .get("job_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            Err(err) => {
+                                return Some(api_error_response(
+                                    &err,
+                                    ctx.request_id,
+                                    ctx.instance,
+                                ));
+                            }
+                        };
                     (
                         json!({"kind": "artwork_doctor", "job_id": job_id}),
                         json!({"job_id": job_id, "games": gids.len()}),
@@ -1174,10 +1156,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 "inverse": inverse,
                 "summary": summary,
             });
-            let _ = ctx.app.transact_state(|cur| {
+            if let Err(err) = ctx.app.transact_state(|cur| {
                 record_fix(cur, entry);
                 Ok(())
-            });
+            }) {
+                return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+            }
             Some(json_response(
                 StatusCode::OK,
                 &json!({
@@ -1394,10 +1378,12 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let _ = ctx.app.transact_state(|cur| {
+            if let Err(err) = ctx.app.transact_state(|cur| {
                 mark_fix_undone(cur, fix_id);
                 Ok(())
-            });
+            }) {
+                return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+            }
             ctx.app.media_probe.clear_caches();
             Some(json_response(
                 StatusCode::OK,

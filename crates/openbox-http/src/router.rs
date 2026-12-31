@@ -58,22 +58,10 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .with_state(state)
 }
 
-pub(crate) fn sanitize_instance(path: &str, query: &str) -> String {
-    if query.is_empty() {
-        return path.to_owned();
-    }
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        if k != "token" {
-            ser.append_pair(&k, &v);
-        }
-    }
-    let clean_q = ser.finish();
-    if clean_q.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{path}?{clean_q}")
-    }
+pub(crate) fn sanitize_instance(path: &str, _query: &str) -> String {
+    // Strip the entire query string to match Python (`urlparse(self.path).path`),
+    // ensuring `?token=` or any other query parameter never leaks into problem JSON.
+    path.to_owned()
 }
 
 async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body>) -> Response {
@@ -211,10 +199,10 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
                 request_id: &request_id,
                 headers: &headers,
             };
-            if let Ok(Some(resp)) =
-                tokio::time::timeout(REQUEST_TIMEOUT, defs::handle_get(&ctx)).await
-            {
-                return resp;
+            match tokio::time::timeout(REQUEST_TIMEOUT, defs::handle_get(&ctx)).await {
+                Ok(Some(resp)) => return resp,
+                Ok(None) => {}
+                Err(_) => return timeout_or_join_error("timeout", &request_id, &instance),
             }
         }
         // Offload all synchronous domain GET handlers onto Tokio's blocking pool cleanly
@@ -273,10 +261,10 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
             request_id: &request_id,
             headers: &headers,
         };
-        if let Ok(Some(resp)) =
-            tokio::time::timeout(REQUEST_TIMEOUT, defs::handle_post(&ctx, &payload)).await
-        {
-            return resp;
+        match tokio::time::timeout(REQUEST_TIMEOUT, defs::handle_post(&ctx, &payload)).await {
+            Ok(Some(resp)) => return resp,
+            Ok(None) => {}
+            Err(_) => return timeout_or_join_error("timeout", &request_id, &instance),
         }
     }
 
@@ -290,10 +278,12 @@ async fn dispatch_request(State(state): State<Arc<HttpState>>, req: Request<Body
             request_id: &request_id,
             headers: &headers,
         };
-        if let Ok(Some(resp)) =
-            tokio::time::timeout(REQUEST_TIMEOUT, library::handle_post_async(&ctx, &payload)).await
+        match tokio::time::timeout(REQUEST_TIMEOUT, library::handle_post_async(&ctx, &payload))
+            .await
         {
-            return resp;
+            Ok(Some(resp)) => return resp,
+            Ok(None) => {}
+            Err(_) => return timeout_or_join_error("timeout", &request_id, &instance),
         }
     }
 

@@ -783,6 +783,29 @@ fn start_game_internal(
     // environment (PATH/HOME/DISPLAY/WAYLAND_DISPLAY/XDG_*/locale survive) instead
     // of an implicit copy of the launcher's.
     apply_scrubbed_env(&mut cmd);
+    // RH-66: apply vetted per-game launch_env overrides after scrubbing server secrets.
+    if let Some(env_map) = eff_game.get("launch_env").and_then(Value::as_object) {
+        for (raw_k, raw_v) in env_map {
+            let k = raw_k.trim();
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\0')
+                || openbox_platform::is_secret_env_name(k)
+            {
+                continue;
+            }
+            let up = k.to_ascii_uppercase();
+            if up.starts_with("LD_PRELOAD") || up.starts_with("LD_AUDIT") || up.starts_with("DYLD_")
+            {
+                continue;
+            }
+            if let Some(v) = raw_v.as_str()
+                && !v.contains('\0')
+            {
+                cmd.env(k, v);
+            }
+        }
+    }
     if !plan.cwd.is_empty() && Path::new(&plan.cwd).is_dir() {
         cmd.current_dir(&plan.cwd);
     }
@@ -809,7 +832,14 @@ fn start_game_internal(
     let pid = child.id() as i32;
     let pgid = process_group_id(pid);
     let start_tok = process_start_token(pid).unwrap_or_default();
-    let fp = cmd_fingerprint(&final_args);
+    // RH-72: capture the post-exec argv fingerprint when available so comparing
+    // against `/proc/<pid>/cmdline` later does not falsely flag a recycled PID.
+    let post_argv = process_command_argv(pid);
+    let fp = if post_argv.is_empty() {
+        cmd_fingerprint(&final_args)
+    } else {
+        cmd_fingerprint(&post_argv)
+    };
     let cmdline_fp = process_command_line(pid);
     let started_iso = jiff::Timestamp::now().to_string();
     let started_instant = Instant::now();
@@ -1834,14 +1864,18 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
     });
 
     // Send graceful stop to owned child process trees (verifying start token first).
+    let start_token_str = |info: &Value| -> String {
+        match info.get("proc_start_time") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        }
+    };
     for (_, info, _) in &handles {
         let pid = info.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
         let pgid = info.get("pgid").and_then(Value::as_i64).map(|x| x as i32);
-        let start_tok = info
-            .get("proc_start_time")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if owned_process_matches(pid, start_tok) {
+        let start_tok = start_token_str(info);
+        if owned_process_matches(pid, &start_tok) {
             if info.get("paused").and_then(Value::as_bool).unwrap_or(false) {
                 let _ = resume_process_tree(pid, pgid);
             }
@@ -1854,11 +1888,8 @@ pub fn reap_sessions_for_shutdown(app: &Arc<AppState>) {
     while Instant::now() < grace_deadline {
         let any_alive = handles.iter().any(|(_, info, _)| {
             let pid = info.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let start_tok = info
-                .get("proc_start_time")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            owned_process_matches(pid, start_tok)
+            let start_tok = start_token_str(info);
+            owned_process_matches(pid, &start_tok)
         });
         if !any_alive {
             break;

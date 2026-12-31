@@ -21,7 +21,7 @@ use openbox_platform::platform_features;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
-use crate::middleware::{api_error_response, json_response};
+use crate::middleware::{api_error_response, json_response, state_error_response};
 
 fn extract_import_options(
     payload: &Map<String, Value>,
@@ -163,11 +163,13 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
         }
         "/api/v2/storefront/catalog" => {
             let source = ctx.query_first("source").unwrap_or_default();
-            let settings = ctx
-                .app
-                .load_state_view()
-                .ok()
-                .and_then(|s| s.get("settings").cloned())
+            let state_view = match ctx.app.load_state_view() {
+                Ok(s) => s,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+            };
+            let settings = state_view
+                .get("settings")
+                .cloned()
                 .unwrap_or_else(|| json!({}));
             match storefront_catalog(&source, &settings) {
                 Ok(catalog) => Some(json_response(
@@ -197,7 +199,19 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
 pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option<Response> {
     match ctx.path {
         "/api/v2/storefront/scan" => {
-            let known: Vec<String> = STOREFRONT_SOURCES.iter().map(|s| (*s).to_owned()).collect();
+            let mut known: Vec<String> =
+                STOREFRONT_SOURCES.iter().map(|s| (*s).to_owned()).collect();
+            let plugins_dir = ctx.app.data_dir.join("plugins");
+            for p in openbox_plugins::storefront::list_storefront_plugins(&plugins_dir) {
+                if let Some(pid) = p.get("plugin_id").and_then(Value::as_str)
+                    && !pid.is_empty()
+                {
+                    let key = format!("plugin:{pid}");
+                    if !known.contains(&key) {
+                        known.push(key);
+                    }
+                }
+            }
             let sources: Vec<String> = match payload.get("sources") {
                 None | Some(Value::Null) => known.clone(),
                 Some(Value::Array(arr)) if arr.len() <= 20 => {
@@ -279,30 +293,125 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ));
             }
             let source_key = source.to_lowercase();
-            if !STOREFRONT_SOURCES.contains(&source_key.as_str()) {
+            let is_plugin_source = source_key.starts_with("plugin:");
+            if !is_plugin_source && !STOREFRONT_SOURCES.contains(&source_key.as_str()) {
                 return Some(api_error_response(
                     &ApiError::bad_request(
-                        "Storefront source must be steam, heroic, lutris, or gameyfin.",
+                        "Storefront source must be steam, heroic, lutris, gameyfin, or plugin:<id>.",
                     ),
                     ctx.request_id,
                     ctx.instance,
                 ));
             }
-            let settings = ctx
-                .app
-                .load_state_view()
-                .ok()
-                .and_then(|s| s.get("settings").cloned())
-                .unwrap_or_else(|| json!({}));
-            let catalog = match storefront_catalog(&source_key, &settings) {
-                Ok(c) => c,
-                Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            let state_view = match ctx.app.load_state_view() {
+                Ok(s) => s,
+                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
             };
-            let imported = catalog_entries_to_games(
-                &catalog,
-                bool_field(payload, "uninstalled_only"),
-                bool_field(payload, "installed_only"),
-            );
+            let settings = state_view
+                .get("settings")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut imported = if is_plugin_source {
+                let plugin_id = source_key.trim_start_matches("plugin:");
+                let plugins_dir = ctx.app.data_dir.join("plugins");
+                let db_path = ctx.app.data_dir.join("metadata.db");
+                match openbox_plugins::storefront::plugin_storefront_import(
+                    &plugins_dir,
+                    plugin_id,
+                    None,
+                    bool_field(payload, "installed_only"),
+                    bool_field(payload, "uninstalled_only"),
+                    30,
+                    Some(&state_view),
+                    db_path.is_file().then_some(db_path.as_path()),
+                    Some(&ctx.app.root_dir),
+                ) {
+                    Ok(games) => games,
+                    Err(err) => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(err),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                }
+            } else if source_key == "gameyfin" {
+                let empty = Map::new();
+                let smap = settings.as_object().unwrap_or(&empty);
+                match openbox_integrations::gameyfin::catalog_gameyfin(smap) {
+                    Ok((entries, _)) => catalog_entries_to_games(
+                        &entries,
+                        bool_field(payload, "uninstalled_only"),
+                        bool_field(payload, "installed_only"),
+                    ),
+                    Err(err) => {
+                        return Some(api_error_response(
+                            &ApiError::bad_request(err),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                }
+            } else {
+                let catalog = match storefront_catalog(&source_key, &settings) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                };
+                catalog_entries_to_games(
+                    &catalog,
+                    bool_field(payload, "uninstalled_only"),
+                    bool_field(payload, "installed_only"),
+                )
+            };
+            if bool_field(payload, "only_new")
+                && let Ok(state) = ctx.app.load_state_view()
+                && let Some(existing_games) = state.get("games").and_then(Value::as_array)
+            {
+                let mut existing_ids: HashSet<String> = HashSet::new();
+                for g in existing_games {
+                    for id_key in [
+                        "steam_app_id",
+                        "heroic_app_id",
+                        "lutris_id",
+                        "gameyfin_id",
+                        "source_identity",
+                    ] {
+                        if let Some(v) = g.get(id_key) {
+                            let s = match v {
+                                Value::String(s) => s.trim().to_owned(),
+                                Value::Number(n) => n.to_string(),
+                                _ => String::new(),
+                            };
+                            if !s.is_empty() {
+                                existing_ids.insert(format!("{id_key}:{s}"));
+                            }
+                        }
+                    }
+                }
+                imported.retain(|g| {
+                    for id_key in [
+                        "steam_app_id",
+                        "heroic_app_id",
+                        "lutris_id",
+                        "gameyfin_id",
+                        "source_identity",
+                    ] {
+                        if let Some(v) = g.get(id_key) {
+                            let s = match v {
+                                Value::String(s) => s.trim().to_owned(),
+                                Value::Number(n) => n.to_string(),
+                                _ => String::new(),
+                            };
+                            if !s.is_empty() && existing_ids.contains(&format!("{id_key}:{s}")) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+            }
             let imp_len = imported.len();
             let sk = source_key.clone();
             match merge_imported_games(&ctx.app, imported, |g| match sk.as_str() {
@@ -316,6 +425,11 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     id_text(g, "heroic_app_id"),
                 ],
                 "lutris" => vec!["lutris".into(), id_text(g, "lutris_id")],
+                s if s.starts_with("plugin:") => vec![
+                    "plugin".into(),
+                    s.trim_start_matches("plugin:").to_owned(),
+                    id_text(g, "plugin_store_id"),
+                ],
                 _ => vec!["gameyfin".into(), id_text(g, "gameyfin_id")],
             }) {
                 Ok((added, found)) => {
@@ -401,8 +515,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     installs.push(app_id.to_owned());
                 }
             }
-            if !profiles.is_empty() || !managed.is_empty() {
-                let _ = ctx.app.transact_state(|state| {
+            if (!profiles.is_empty() || !managed.is_empty())
+                && let Err(err) = ctx.app.transact_state(|state| {
                     if let Some(pm) = state.get_mut("profiles").and_then(Value::as_object_mut) {
                         for (k, v) in &profiles {
                             pm.entry(k.clone())
@@ -425,7 +539,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         }
                     }
                     Ok(())
-                });
+                })
+            {
+                return Some(state_error_response(&err, ctx.request_id, ctx.instance));
             }
             ctx.app.media_probe.clear_caches();
             Some(json_response(
@@ -678,7 +794,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 counts.insert(kind.to_owned(), json!(c));
             }
             let mut added = 0usize;
-            let _ = ctx.app.transact_state(|state| {
+            if let Err(err) = ctx.app.transact_state(|state| {
                 let existing: HashSet<(String, String)> = state
                     .get("games")
                     .and_then(Value::as_array)
@@ -736,7 +852,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }
                 }
                 Ok(())
-            });
+            }) {
+                return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+            }
             ctx.app.media_probe.clear_caches();
             let playlists = if make_playlists {
                 json!(["Vertical", "Requires CHD"])

@@ -1,14 +1,13 @@
 //! Faugus Launcher status, scan, and import HTTP handlers. Mirrors `handlers/faugus.py`.
 
-use std::collections::HashSet;
-
 use axum::http::StatusCode;
 use axum::response::Response;
 use openbox_emulators::faugus;
+use openbox_imports::state_imports::merge_imported_games;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::RequestCtx;
-use crate::middleware::{json_response, state_error_response};
+use crate::middleware::{api_error_response, json_response};
 
 pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
     match ctx.path {
@@ -60,42 +59,31 @@ pub fn handle_post(ctx: &RequestCtx<'_>, _payload: &Map<String, Value>) -> Optio
             })
         })
         .collect();
-    match ctx.app.transact_state(move |st| {
-        let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) else {
-            return Ok(Vec::new());
+    let incoming_names: Vec<String> = incoming
+        .iter()
+        .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    match merge_imported_games(&ctx.app, incoming, |g| {
+        let fid = match g.get("faugus_id") {
+            Some(Value::String(s)) => s.trim().to_owned(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
         };
-        let mut seen: HashSet<String> = games
-            .iter()
-            .filter_map(|g| {
-                g.get("faugus_id")
-                    .or_else(|| g.get("source_identity"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-        let mut added_names = Vec::new();
-        for g in incoming {
-            let key = g["faugus_id"].as_str().unwrap_or("").to_owned();
-            if seen.insert(key) {
-                added_names.push(g["name"].as_str().unwrap_or("").to_owned());
-                games.push(g);
-            }
-        }
-        Ok(added_names)
+        vec!["faugus".into(), fid]
     }) {
-        Ok((_, added_names)) => {
-            let added = added_names.len();
+        Ok((added, found_merged)) => {
+            ctx.app.media_probe.clear_caches();
             Some(json_response(
                 StatusCode::OK,
                 &json!({
                     "added": added,
-                    "found": found,
-                    "imported": added_names,
+                    "found": found_merged.max(found),
+                    "imported": incoming_names.into_iter().take(added).collect::<Vec<_>>(),
                     "count": added,
                 }),
                 ctx.instance,
             ))
         }
-        Err(e) => Some(state_error_response(&e, ctx.request_id, ctx.instance)),
+        Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
     }
 }

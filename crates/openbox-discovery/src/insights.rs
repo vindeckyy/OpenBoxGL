@@ -475,13 +475,17 @@ fn load_ra_cache(ra_cache_dir: Option<&Path>) -> HashMap<String, Value> {
         }
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(gid) = val
+        {
+            let gid = val
                 .get("game_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        {
-            by_game.insert(gid.to_owned(), val);
+                .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(str::trim))
+                .unwrap_or("");
+            if !gid.is_empty() {
+                by_game.insert(gid.to_owned(), val);
+            }
         }
     }
     by_game

@@ -527,268 +527,8 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 ctx.instance,
             ))
         }
-        "/api/v2/steamgrid/hygiene/fix" => {
-            let state = match ctx.app.load_state_view() {
-                Ok(s) => s,
-                Err(e) => return Some(state_error_response(&e, ctx.request_id, ctx.instance)),
-            };
-            let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
-            if let Err(e) = require_available(&settings) {
-                return Some(api_error_response(&e, ctx.request_id, ctx.instance));
-            }
-            let game_ids: Option<Vec<String>> = payload
-                .get("game_ids")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                });
-            let fields: Vec<String> = payload
-                .get("fields")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["cover".to_owned()]);
-            let issues: Option<Vec<String>> = payload
-                .get("issues")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                });
-            let limit: usize = match payload.get("limit") {
-                None | Some(Value::Null) => HYGIENE_BATCH_LIMIT,
-                Some(Value::Number(n)) => match n.as_i64() {
-                    Some(v) => v.clamp(1, HYGIENE_BATCH_LIMIT as i64) as usize,
-                    None => {
-                        return Some(api_error_response(
-                            &ApiError::bad_request("limit must be an integer."),
-                            ctx.request_id,
-                            ctx.instance,
-                        ));
-                    }
-                },
-                Some(Value::String(s)) => match s.trim().parse::<i64>() {
-                    Ok(v) => v.clamp(1, HYGIENE_BATCH_LIMIT as i64) as usize,
-                    Err(_) => {
-                        return Some(api_error_response(
-                            &ApiError::bad_request("limit must be an integer."),
-                            ctx.request_id,
-                            ctx.instance,
-                        ));
-                    }
-                },
-                _ => {
-                    return Some(api_error_response(
-                        &ApiError::bad_request("limit must be an integer."),
-                        ctx.request_id,
-                        ctx.instance,
-                    ));
-                }
-            };
-            let app = Arc::clone(&ctx.app);
-            let job =
-                match ctx
-                    .app
-                    .jobs
-                    .submit("steamgrid-hygiene-fix", false, None, None, move |jctx| {
-                        let st = app.load_state().map_err(|e| e.to_string())?;
-                        let games = st
-                            .get("games")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let mroot_base = app.data_dir.join("media");
-                        let cdir = app.data_dir.join("cache");
-                        let report = build_report(&games, Some(&mroot_base), 200, true);
-                        let mut targets = select_fixable(
-                            &report,
-                            issues.as_deref(),
-                            Some(&fields),
-                            game_ids.as_deref(),
-                        );
-                        targets.truncate(limit);
-                        let batch_id = Uuid::new_v4().simple().to_string();
-                        let mut records = Vec::new();
-                        let mut results = Vec::new();
-
-                        for target in &targets {
-                            if jctx.is_cancelled() {
-                                break;
-                            }
-                            let gid = target["game_id"].as_str().unwrap_or("").to_owned();
-                            let field = target["field"].as_str().unwrap_or("cover").to_owned();
-                            let mut entry = json!({
-                                "game_id": gid,
-                                "name": target["name"],
-                                "field": field,
-                            });
-                            let Some(game) = games
-                                .iter()
-                                .find(|g| g.get("game_id").and_then(Value::as_str) == Some(&gid))
-                            else {
-                                entry["status"] = Value::String("game_missing".to_owned());
-                                results.push(entry);
-                                continue;
-                            };
-                            let name = game
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            if name.is_empty() {
-                                entry["status"] = Value::String("error".to_owned());
-                                entry["error"] = Value::String(
-                                    "This game has no name to search with.".to_owned(),
-                                );
-                                results.push(entry);
-                                continue;
-                            }
-                            match search_games(name, 1, Some(&cdir)) {
-                                Ok(found) if !found.is_empty() => {
-                                    let sgd_id =
-                                        found[0].get("id").and_then(Value::as_i64).unwrap_or(0);
-                                    entry["steamgrid_id"] = json!(sgd_id);
-                                    match game_assets(sgd_id, Some(&cdir)) {
-                                        Ok(assets) => {
-                                            let urls = choose_media(
-                                                &json!({"media": assets}),
-                                                std::slice::from_ref(&field),
-                                            );
-                                            let murl = urls
-                                                .get(&field)
-                                                .map(|u| clean_media_url(u))
-                                                .unwrap_or_default();
-                                            if murl.is_empty() {
-                                                entry["status"] =
-                                                    Value::String("not_found".to_owned());
-                                            } else {
-                                                let prev = game
-                                                    .get(&field)
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("");
-                                                let mroot =
-                                                    media_root_for(&app.data_dir, game, &gid);
-                                                let mut rec = snapshot_for_replacement(
-                                                    &cdir,
-                                                    &batch_id,
-                                                    &gid,
-                                                    &field,
-                                                    prev,
-                                                    true,
-                                                    Some(&mroot_base),
-                                                )?;
-                                                let dest = mroot.join(format!(
-                                                    "{field}{}",
-                                                    ext_from_url(&murl, ".png")
-                                                ));
-                                                match download_bytes_sync(&murl, &dest) {
-                                                    Ok(dl_path) => {
-                                                        rec["new"] = Value::String(dl_path.clone());
-                                                        let gid_c = gid.clone();
-                                                        let field_c = field.clone();
-                                                        let dl_c = dl_path.clone();
-                                                        let _ = app.transact_state(|cur| {
-                                                            if let Some(gs) = cur
-                                                                .get_mut("games")
-                                                                .and_then(Value::as_array_mut)
-                                                                && let Some(t) =
-                                                                    gs.iter_mut().find(|x| {
-                                                                        x.get("game_id")
-                                                                            .and_then(Value::as_str)
-                                                                            == Some(&gid_c)
-                                                                    })
-                                                                && let Some(m) = t.as_object_mut()
-                                                            {
-                                                                m.insert(
-                                                                    field_c,
-                                                                    Value::String(dl_c),
-                                                                );
-                                                                m.insert(
-                                                                    "artwork_provider".into(),
-                                                                    Value::String(
-                                                                        PROVIDER_ATTRIBUTION
-                                                                            .to_owned(),
-                                                                    ),
-                                                                );
-                                                                m.insert(
-                                                                    "steamgrid_id".into(),
-                                                                    json!(sgd_id),
-                                                                );
-                                                            }
-                                                            Ok(())
-                                                        });
-                                                        records.push(rec);
-                                                        app.bump_media_epoch();
-                                                        entry["status"] =
-                                                            Value::String("applied".to_owned());
-                                                        entry["media"] = Value::String(dl_path);
-                                                    }
-                                                    Err(e) => {
-                                                        entry["status"] =
-                                                            Value::String("error".to_owned());
-                                                        entry["error"] = Value::String(e);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            entry["status"] = Value::String("error".to_owned());
-                                            entry["error"] = Value::String(e);
-                                        }
-                                    }
-                                }
-                                Ok(_) => {
-                                    entry["status"] = Value::String("not_found".to_owned());
-                                }
-                                Err(e) => {
-                                    entry["status"] = Value::String("error".to_owned());
-                                    entry["error"] = Value::String(e);
-                                }
-                            }
-                            results.push(entry);
-                        }
-                        if !records.is_empty() {
-                            let _ = write_undo_manifest(
-                                &cdir,
-                                &batch_id,
-                                &records,
-                                PROVIDER_ATTRIBUTION,
-                            );
-                        }
-                        let applied = results
-                            .iter()
-                            .filter(|e| e.get("status").and_then(Value::as_str) == Some("applied"))
-                            .count();
-                        let total_res = results.len();
-                        Ok(json!({
-                            "batch_id": batch_id,
-                            "provider": PROVIDER_ATTRIBUTION,
-                            "applied": applied,
-                            "failed": total_res.saturating_sub(applied),
-                            "total": targets.len(),
-                            "cancelled": jctx.is_cancelled(),
-                            "results": results,
-                        }))
-                    }) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        return Some(api_error_response(
-                            &ApiError::job_state_conflict(e),
-                            ctx.request_id,
-                            ctx.instance,
-                        ));
-                    }
-                };
-            Some(json_response(
+        "/api/v2/steamgrid/hygiene/fix" => match submit_hygiene_fix(&ctx.app, payload) {
+            Ok(job) => Some(json_response(
                 StatusCode::ACCEPTED,
                 &json!({
                     "state": "queued",
@@ -796,8 +536,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     "provider": PROVIDER_ATTRIBUTION,
                 }),
                 ctx.instance,
-            ))
-        }
+            )),
+            Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+        },
         "/api/v2/steamgrid/hygiene/undo" => {
             let batch_id = str_field(payload, "batch_id");
             if batch_id.is_empty() {
@@ -847,7 +588,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             }
             let mut removed_cnt = 0usize;
             let mut restored_cnt = 0usize;
-            let _ = ctx.app.transact_state(|st| {
+            if let Err(err) = ctx.app.transact_state(|st| {
                 if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut) {
                     for rec in &restored {
                         let gid = rec.get("game_id").and_then(Value::as_str).unwrap_or("");
@@ -877,7 +618,9 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     }
                 }
                 Ok(())
-            });
+            }) {
+                return Some(state_error_response(&err, ctx.request_id, ctx.instance));
+            }
             ctx.app.bump_media_epoch();
             Some(json_response(
                 StatusCode::OK,
@@ -891,4 +634,228 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
         }
         _ => None,
     }
+}
+
+pub(crate) fn submit_hygiene_fix(
+    app: &Arc<openbox_runtime::AppState>,
+    payload: &Map<String, Value>,
+) -> Result<Value, ApiError> {
+    let state = app
+        .load_state_view()
+        .map_err(|e| ApiError::state_unavailable(e.to_string()))?;
+    let settings = state.get("settings").cloned().unwrap_or_else(|| json!({}));
+    require_available(&settings)?;
+    let game_ids: Option<Vec<String>> = payload
+        .get("game_ids")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        });
+    let fields: Vec<String> = payload
+        .get("fields")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["cover".to_owned()]);
+    let issues: Option<Vec<String>> = payload
+        .get("issues")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        });
+    let limit: usize = match payload.get("limit") {
+        None | Some(Value::Null) => HYGIENE_BATCH_LIMIT,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) => v.clamp(1, HYGIENE_BATCH_LIMIT as i64) as usize,
+            None => return Err(ApiError::bad_request("limit must be an integer.")),
+        },
+        Some(Value::String(s)) => match s.trim().parse::<i64>() {
+            Ok(v) => v.clamp(1, HYGIENE_BATCH_LIMIT as i64) as usize,
+            Err(_) => return Err(ApiError::bad_request("limit must be an integer.")),
+        },
+        _ => return Err(ApiError::bad_request("limit must be an integer.")),
+    };
+    let app_job = Arc::clone(app);
+    app.jobs
+        .submit("steamgrid-hygiene-fix", false, None, None, move |jctx| {
+            let st = app_job.load_state().map_err(|e| e.to_string())?;
+            let games = st
+                .get("games")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mroot_base = app_job.data_dir.join("media");
+            let cdir = app_job.data_dir.join("cache");
+            let report = build_report(&games, Some(&mroot_base), 200, true);
+            let mut targets = select_fixable(
+                &report,
+                issues.as_deref(),
+                Some(&fields),
+                game_ids.as_deref(),
+            );
+            targets.truncate(limit);
+            let batch_id = Uuid::new_v4().simple().to_string();
+            let mut records = Vec::new();
+            let mut results = Vec::new();
+
+            for target in &targets {
+                if jctx.is_cancelled() {
+                    break;
+                }
+                let gid = target["game_id"].as_str().unwrap_or("").to_owned();
+                let field = target["field"].as_str().unwrap_or("cover").to_owned();
+                let mut entry = json!({
+                    "game_id": gid,
+                    "name": target["name"],
+                    "field": field,
+                });
+                let Some(game) = games
+                    .iter()
+                    .find(|g| g.get("game_id").and_then(Value::as_str) == Some(&gid))
+                else {
+                    entry["status"] = Value::String("game_missing".to_owned());
+                    results.push(entry);
+                    continue;
+                };
+                let name = game
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    entry["status"] = Value::String("error".to_owned());
+                    entry["error"] =
+                        Value::String("This game has no name to search with.".to_owned());
+                    results.push(entry);
+                    continue;
+                }
+                match search_games(name, 1, Some(&cdir)) {
+                    Ok(found) if !found.is_empty() => {
+                        let sgd_id = found[0].get("id").and_then(Value::as_i64).unwrap_or(0);
+                        entry["steamgrid_id"] = json!(sgd_id);
+                        match game_assets(sgd_id, Some(&cdir)) {
+                            Ok(assets) => {
+                                let urls = choose_media(
+                                    &json!({"media": assets}),
+                                    std::slice::from_ref(&field),
+                                );
+                                let murl = urls
+                                    .get(&field)
+                                    .map(|u| clean_media_url(u))
+                                    .unwrap_or_default();
+                                if murl.is_empty() {
+                                    entry["status"] = Value::String("not_found".to_owned());
+                                } else {
+                                    let prev =
+                                        game.get(&field).and_then(Value::as_str).unwrap_or("");
+                                    let mroot = media_root_for(&app_job.data_dir, game, &gid);
+                                    let mut rec = match snapshot_for_replacement(
+                                        &cdir,
+                                        &batch_id,
+                                        &gid,
+                                        &field,
+                                        prev,
+                                        true,
+                                        Some(&mroot_base),
+                                    ) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            entry["status"] = Value::String("error".to_owned());
+                                            entry["error"] = Value::String(e);
+                                            results.push(entry);
+                                            continue;
+                                        }
+                                    };
+                                    let dest = mroot
+                                        .join(format!("{field}{}", ext_from_url(&murl, ".png")));
+                                    match download_bytes_sync(&murl, &dest) {
+                                        Ok(dl_path) => {
+                                            rec["new"] = Value::String(dl_path.clone());
+                                            let gid_c = gid.clone();
+                                            let field_c = field.clone();
+                                            let dl_c = dl_path.clone();
+                                            if let Err(e) = app_job.transact_state(|cur| {
+                                                if let Some(gs) = cur
+                                                    .get_mut("games")
+                                                    .and_then(Value::as_array_mut)
+                                                    && let Some(t) = gs.iter_mut().find(|x| {
+                                                        x.get("game_id").and_then(Value::as_str)
+                                                            == Some(&gid_c)
+                                                    })
+                                                    && let Some(m) = t.as_object_mut()
+                                                {
+                                                    m.insert(field_c, Value::String(dl_c));
+                                                    m.insert(
+                                                        "artwork_provider".into(),
+                                                        Value::String(
+                                                            PROVIDER_ATTRIBUTION.to_owned(),
+                                                        ),
+                                                    );
+                                                    m.insert("steamgrid_id".into(), json!(sgd_id));
+                                                }
+                                                Ok(())
+                                            }) {
+                                                entry["status"] = Value::String("error".to_owned());
+                                                entry["error"] = Value::String(e.to_string());
+                                                results.push(entry);
+                                                continue;
+                                            }
+                                            records.push(rec);
+                                            app_job.bump_media_epoch();
+                                            entry["status"] = Value::String("applied".to_owned());
+                                            entry["media"] = Value::String(dl_path);
+                                        }
+                                        Err(e) => {
+                                            entry["status"] = Value::String("error".to_owned());
+                                            entry["error"] = Value::String(e);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                entry["status"] = Value::String("error".to_owned());
+                                entry["error"] = Value::String(e);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        entry["status"] = Value::String("not_found".to_owned());
+                    }
+                    Err(e) => {
+                        entry["status"] = Value::String("error".to_owned());
+                        entry["error"] = Value::String(e);
+                    }
+                }
+                results.push(entry);
+            }
+            if !records.is_empty() {
+                write_undo_manifest(&cdir, &batch_id, &records, PROVIDER_ATTRIBUTION)
+                    .map_err(|e| format!("Could not persist undo manifest: {e}"))?;
+            }
+            let applied = results
+                .iter()
+                .filter(|e| e.get("status").and_then(Value::as_str) == Some("applied"))
+                .count();
+            let total_res = results.len();
+            Ok(json!({
+                "batch_id": batch_id,
+                "provider": PROVIDER_ATTRIBUTION,
+                "applied": applied,
+                "failed": total_res.saturating_sub(applied),
+                "total": targets.len(),
+                "cancelled": jctx.is_cancelled(),
+                "results": results,
+            }))
+        })
+        .map_err(ApiError::job_state_conflict)
 }

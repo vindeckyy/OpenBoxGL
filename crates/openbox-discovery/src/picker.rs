@@ -463,6 +463,8 @@ where
             "" | "Unplayed"
         );
 
+        let play_count = play_count.max(0);
+        let rating = if rating.is_finite() { rating } else { 0.0 };
         let mut score = if play_count == 0 {
             12.0
         } else {
@@ -560,8 +562,17 @@ where
     let mut picks = Vec::new();
     let mut rng = rand::thread_rng();
     while !pool.is_empty() && picks.len() < limit {
-        let total: f64 = pool.iter().map(|i| i.score).sum();
-        let chosen_idx = if total <= 0.0 {
+        let total: f64 = pool
+            .iter()
+            .map(|i| {
+                if i.score.is_finite() && i.score > 0.0 {
+                    i.score
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        let chosen_idx = if !total.is_finite() || total <= 0.0 {
             rng.gen_range(0..pool.len())
         } else {
             let r: f64 = rng.gen_range(0.0..total);

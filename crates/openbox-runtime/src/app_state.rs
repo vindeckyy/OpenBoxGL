@@ -417,7 +417,10 @@ impl AppState {
 
     /// The runtime handle used to drive webhook deliveries, if one is known.
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-        self.rt_handle.lock().clone()
+        self.rt_handle
+            .lock()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
 
     pub fn set_sync_hooks(&self, capture_before: CaptureBeforeHook, post_commit: PostCommitHook) {
@@ -541,7 +544,11 @@ impl AppState {
                 // them only after this closure returns.
                 normalize_game_ids_in_place(current);
             }
-            if let (Some(h), Some(prev)) = (&hook, &before) {
+            if let Some(h) = &hook {
+                // Pass `Value::Null` when capture returned `None` so enabling
+                // sync/journal triggers bootstrap_local_catalog (RC-04).
+                let sentinel = Value::Null;
+                let prev = before.as_ref().unwrap_or(&sentinel);
                 h(prev, current);
             }
             out_slot = Some(out);
@@ -621,10 +628,10 @@ impl AppState {
             return event_id;
         };
         let mut guard = self.webhooks.lock();
-        let bound_port = self.port();
         let dispatcher = guard.get_or_insert_with(|| {
             let app = Arc::clone(self);
-            WebhookDispatcher::spawn(
+            let port_app = Arc::clone(self);
+            WebhookDispatcher::spawn_with_port_fn(
                 Arc::new(
                     move |webhook_id, _ev_id, status, error, sent_at, terminal| {
                         let app = Arc::clone(&app);
@@ -678,7 +685,10 @@ impl AppState {
                     },
                 ),
                 &handle,
-                Some(bound_port),
+                Arc::new(move || {
+                    let p = port_app.port();
+                    (p != 0).then_some(p)
+                }),
             )
         });
         dispatcher.enqueue(&configs, &envelope);

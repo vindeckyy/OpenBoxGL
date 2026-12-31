@@ -1292,6 +1292,12 @@ pub fn record_transaction_hook(before: &Value, after: &mut Value) {
     if !sync_enabled(after) && !journal_enabled(after) {
         return;
     }
+    if before.is_null() {
+        // Recording just transitioned from disabled to enabled (RC-04): baseline the
+        // existing catalog so Time Machine and Library Sync start from a valid head.
+        let _ = crate::library_sync::bootstrap_local_catalog(after, None, None);
+        return;
+    }
     let before_games: &[Value] = if let Some(arr) = before.as_array() {
         arr.as_slice()
     } else {

@@ -208,6 +208,24 @@ pub fn parse_gamelist_bytes(
                     cur_text.push_str(&s);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if cur_field.is_some() {
+                    let content = r.as_ref();
+                    if content.starts_with('#') {
+                        if let Ok(Some(decoded)) =
+                            quick_xml::events::BytesRef::new(content).resolve_char_ref()
+                        {
+                            cur_text.push(decoded);
+                        } else {
+                            cur_text.push_str(&format!("&{content};"));
+                        }
+                    } else if let Some(decoded) = quick_xml::escape::resolve_xml_entity(content) {
+                        cur_text.push_str(decoded);
+                    } else {
+                        cur_text.push_str(&format!("&{content};"));
+                    }
+                }
+            }
             Ok(Event::CData(c)) => {
                 if cur_field.is_some() {
                     cur_text.push_str(c.as_ref());

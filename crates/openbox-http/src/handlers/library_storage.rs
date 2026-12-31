@@ -9,7 +9,7 @@ use openbox_store::library_v7::{apply_move, check_library, plan_move};
 use serde_json::{Map, Value};
 
 use crate::handlers::shared::{RequestCtx, str_field};
-use crate::middleware::{api_error_response, json_response};
+use crate::middleware::{api_error_response, json_response, state_error_response};
 
 fn extract_roots(payload: &Map<String, Value>) -> Result<(String, String), ApiError> {
     let old_root = str_field(payload, "old_root").to_owned();
@@ -79,11 +79,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             });
             match (tx, move_res) {
                 (_, Err(err)) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
-                (Err(err), _) => Some(api_error_response(
-                    &ApiError::bad_request(err.to_string()),
-                    ctx.request_id,
-                    ctx.instance,
-                )),
+                (Err(err), _) => Some(state_error_response(&err, ctx.request_id, ctx.instance)),
                 (Ok(_), Ok(result)) => Some(json_response(StatusCode::OK, &result, ctx.instance)),
             }
         }

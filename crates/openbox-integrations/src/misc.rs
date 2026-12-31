@@ -149,13 +149,13 @@ pub fn import_highscores(
     if import_dir.as_os_str().is_empty() || import_dir.to_string_lossy().trim().is_empty() {
         return Err("An import folder is required.".to_owned());
     }
-    if !import_dir.is_absolute() {
+    let folder = expand_user(import_dir);
+    if !folder.is_absolute() {
         return Err("The import folder must be an absolute path.".to_owned());
     }
-    if user_symlink_component(import_dir).is_some() {
+    if user_symlink_component(&folder).is_some() {
         return Err("The import folder may not contain symlinks.".to_owned());
     }
-    let folder = expand_user(import_dir);
     if !folder.is_dir() {
         return Err("The import folder does not exist.".to_owned());
     }

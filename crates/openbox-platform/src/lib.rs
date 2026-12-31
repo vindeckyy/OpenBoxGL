@@ -20,9 +20,9 @@ pub use paths::{
     default_data_dir, display_name_for_file, ensure_macos_tool_path, env_file_roots, expand_user,
     file_is_private, home_dir, is_group_or_world_writable, libretro_core_filename,
     libretro_system_core_dir, macos_app_bundle_for, macos_app_executable, macos_screenshot_command,
-    owned_by_current_user, path_identity_fold, resolve_non_strict, resolved_data_dir,
-    safe_filename_component, safe_identifier, start_menu_programs_dir, user_symlink_component,
-    windows_install_dir,
+    owned_by_current_user, path_identity_fold, resolve_non_strict, resolve_non_strict_checked,
+    resolved_data_dir, safe_filename_component, safe_identifier, start_menu_programs_dir,
+    user_symlink_component, windows_install_dir,
 };
 pub use process::{
     ProcessIdentity, SECRET_ENV_MARKERS, apply_scrubbed_env, child_pids, find_identities_by_name,

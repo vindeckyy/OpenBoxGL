@@ -113,11 +113,13 @@ pub fn default_probe(path: &str, file_only: bool) -> bool {
 }
 
 fn media_fields_for_health() -> Vec<&'static str> {
-    MEDIA_TYPES_ALL
+    let mut fields: Vec<&'static str> = MEDIA_TYPES_ALL
         .iter()
         .copied()
         .filter(|f| *f != "cover" && !OPTIONAL_MEDIA_FIELDS.contains(f))
-        .collect()
+        .collect();
+    fields.sort_unstable();
+    fields
 }
 
 #[allow(clippy::too_many_arguments)]

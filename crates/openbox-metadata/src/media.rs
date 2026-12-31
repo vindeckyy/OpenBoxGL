@@ -833,6 +833,44 @@ fn download_media_for_item(
             }
             Err(format!("{source} has no {kind} media for this game."))
         }
+        s if s.starts_with("plugin:") => {
+            let plugin_id = s.strip_prefix("plugin:").unwrap_or("").trim();
+            if plugin_id.is_empty()
+                || plugin_id == "."
+                || plugin_id == ".."
+                || !plugin_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err("Invalid plugin media source.".to_owned());
+            }
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| format!("Plugin {plugin_id} media item is missing a URL."))?;
+            let ext = ext_from_url(url, ".jpg");
+            let variant = item
+                .get("variant")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| {
+                    !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                });
+            let filename = match variant {
+                Some(v) => format!("{kind}-{v}{ext}"),
+                None => format!("{kind}{ext}"),
+            };
+            let dest_root = openbox_platform::contained_path(
+                &media_root,
+                &["plugins", plugin_id, &media_slug(game)],
+            )
+            .map_err(|_| "Plugin media path escapes media root.".to_owned())?;
+            download_candidate_media(url, kind, &dest_root, Some(&filename))
+        }
         other => Err(format!("Unsupported media source: {other}")),
     }
 }
@@ -925,21 +963,28 @@ pub fn start_media_queue_worker(app: Arc<AppState>) {
         .ok();
 }
 
-/// Readable, filesystem-safe, length-capped directory slug.
-fn title_slug(name: &str, fallback: &str) -> String {
-    let slug: String = name
-        .chars()
+/// Readable, filesystem-safe, length-capped directory slug (NEW-RHD-06).
+fn sanitize_slug_part(raw: &str) -> String {
+    raw.chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
         .collect::<String>()
         .trim()
         .replace(' ', "-")
         .chars()
         .take(MEDIA_SLUG_MAX_LEN)
-        .collect();
-    if slug.is_empty() {
-        fallback.to_owned()
+        .collect()
+}
+
+fn title_slug(name: &str, fallback: &str) -> String {
+    let slug = sanitize_slug_part(name);
+    if !slug.is_empty() {
+        return slug;
+    }
+    let clean_fb = sanitize_slug_part(fallback);
+    if !clean_fb.is_empty() {
+        clean_fb
     } else {
-        slug
+        "game".to_owned()
     }
 }
 
@@ -982,6 +1027,7 @@ struct MediaRunLimits {
     per_group_limit: usize,
     completed_games: HashSet<String>,
     group_counts: HashMap<(String, String), usize>,
+    group_cap_hit: bool,
 }
 
 impl MediaRunLimits {
@@ -1098,9 +1144,54 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
         };
         let platform = game.get("platform").and_then(Value::as_str).unwrap_or("");
         if limits.group_cap_reached(platform, kind) {
-            // Group exhausted: keep the item queued and move on, matching the
-            // documented per-(platform, kind) cap.
+            // Group exhausted: keep the item queued, remember that a group cap
+            // fired so the outer worker loop parks instead of resetting limits (NEW-RHD-05).
+            limits.group_cap_hit = true;
             idx += 1;
+            continue;
+        }
+        // RH-89: skip network download when overwrite is false and target field is already set.
+        let item_variant = item
+            .get("variant")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let already_populated = if kind == "screenshots" {
+            item_variant.is_empty()
+                && game
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        } else {
+            game.get(kind)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        let same_item = |cand: &Value| {
+            if !item_id.is_empty() {
+                cand.get("id").and_then(Value::as_str) == Some(item_id.as_str())
+            } else {
+                cand.get("game_id").and_then(Value::as_str) == Some(gid)
+                    && cand.get("kind").and_then(Value::as_str) == Some(kind)
+                    && cand.get("source").and_then(Value::as_str)
+                        == item.get("source").and_then(Value::as_str)
+                    && cand.get("variant").and_then(Value::as_str).unwrap_or("")
+                        == item_variant.as_str()
+            }
+        };
+        if !overwrite && already_populated {
+            items.remove(idx);
+            processed += 1;
+            with_queue_lock(queue_path, || {
+                let mut fresh = load_normalized_media_queue(queue_path);
+                fresh.retain(|c| !same_item(c));
+                let _ = save_media_queue(queue_path, &fresh);
+            });
             continue;
         }
         match download_media_for_item(app, &game, kind, &item, &state) {
@@ -1109,6 +1200,7 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
                     let gid_s = gid.to_owned();
                     let kind_s = kind.to_owned();
                     let path_s = path.clone();
+                    let has_variant = !item_variant.is_empty();
                     let _ = app.transact_state(|st| {
                         if let Some(games) = st.get_mut("games").and_then(Value::as_array_mut)
                             && let Some(target) = games
@@ -1124,7 +1216,7 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
                                     *arr = Value::Array(Vec::new());
                                 }
                                 if let Some(list) = arr.as_array_mut() {
-                                    if overwrite {
+                                    if overwrite && !has_variant {
                                         *list = vec![Value::String(path_s)];
                                     } else if !list.iter().any(|v| v.as_str() == Some(&path_s)) {
                                         list.push(Value::String(path_s));
@@ -1147,40 +1239,61 @@ fn process_media_queue_once(app: &AppState, queue_path: &Path, w: &MediaQueueWor
                 items.remove(idx);
                 processed += 1;
                 with_queue_lock(queue_path, || {
-                    let _ = save_media_queue(queue_path, &items);
+                    // RH-89: reload under the queue lock so concurrent enqueues survive.
+                    let mut fresh = load_normalized_media_queue(queue_path);
+                    fresh.retain(|c| !same_item(c));
+                    let _ = save_media_queue(queue_path, &fresh);
                 });
             }
             Err(err) => {
                 let attempts =
                     (item.get("attempts").and_then(Value::as_u64).unwrap_or(0) + 1) as usize;
+                let err_trunc: String = err.chars().take(500).collect();
+                let next_at = if attempts >= MEDIA_QUEUE_MAX_ATTEMPTS {
+                    None
+                } else {
+                    let delay = MEDIA_QUEUE_BACKOFF_SECS
+                        [(attempts - 1).min(MEDIA_QUEUE_BACKOFF_SECS.len() - 1)]
+                        as f64;
+                    Some(now_secs + delay)
+                };
                 if let Some(m) = items[idx].as_object_mut() {
                     m.insert("attempts".into(), json!(attempts));
-                    m.insert(
-                        "last_error".into(),
-                        Value::String(err.chars().take(500).collect()),
-                    );
-                    if attempts >= MEDIA_QUEUE_MAX_ATTEMPTS {
+                    m.insert("last_error".into(), Value::String(err_trunc.clone()));
+                    if let Some(na) = next_at {
+                        m.insert("state".into(), Value::String("queued".to_owned()));
+                        m.insert("next_attempt_at".into(), json!(na));
+                    } else {
                         m.insert("state".into(), Value::String("failed".to_owned()));
                         w.failed.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        m.insert("state".into(), Value::String("queued".to_owned()));
-                        let delay = MEDIA_QUEUE_BACKOFF_SECS
-                            [(attempts - 1).min(MEDIA_QUEUE_BACKOFF_SECS.len() - 1)]
-                            as f64;
-                        m.insert("next_attempt_at".into(), json!(now_secs + delay));
                     }
                 }
                 with_queue_lock(queue_path, || {
-                    let _ = save_media_queue(queue_path, &items);
+                    let mut fresh = load_normalized_media_queue(queue_path);
+                    if let Some(m) = fresh
+                        .iter_mut()
+                        .find(|c| same_item(c))
+                        .and_then(Value::as_object_mut)
+                    {
+                        m.insert("attempts".into(), json!(attempts));
+                        m.insert("last_error".into(), Value::String(err_trunc.clone()));
+                        if let Some(na) = next_at {
+                            m.insert("state".into(), Value::String("queued".to_owned()));
+                            m.insert("next_attempt_at".into(), json!(na));
+                        } else {
+                            m.insert("state".into(), Value::String("failed".to_owned()));
+                        }
+                    }
+                    let _ = save_media_queue(queue_path, &fresh);
                 });
                 idx += 1;
             }
         }
     }
-    if limits.cap_exhausted() {
+    if limits.cap_exhausted() || limits.group_cap_hit {
         // A per-run cap that the daemon loop restarts every ~100 ms is no cap at
         // all: park the worker on its pause flag until resume clears it, exactly
-        // like the Python worker.
+        // like the Python worker (NEW-RHD-05).
         w.paused.store(true, Ordering::Release);
     }
     processed
@@ -1375,6 +1488,7 @@ pub fn download_steam_trailer(
 pub fn download_gog_media(game: &mut Map<String, Value>, media_root: &Path) -> Result<(), String> {
     let app_id = game
         .get("heroic_app_id")
+        .or_else(|| game.get("gog_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -1383,6 +1497,16 @@ pub fn download_gog_media(game: &mut Map<String, Value>, media_root: &Path) -> R
         return Err("Heroic/GOG app id required.".to_owned());
     }
     let slug = app_id.replace("gog_", "");
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.len() > 120
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("GOG app id is invalid.".to_owned());
+    }
     let url = format!(
         "https://embed.gog.com/games/ajax/filtered?mediaType=game&search={}",
         quote_path(&slug)
@@ -1411,7 +1535,12 @@ pub fn download_gog_media(game: &mut Map<String, Value>, media_root: &Path) -> R
             id_s == slug || pslug.contains(&slug)
         })
         .ok_or_else(|| "GOG metadata lookup returned no product.".to_owned())?;
-    let root = media_root.join("gog").join(&slug);
+    let gog_base = media_root.join("gog");
+    let root = openbox_platform::contained_path(&gog_base, &[&slug])
+        .map_err(|_| "GOG media path escapes the media root.".to_owned())?;
+    if root == openbox_platform::resolve_non_strict(&gog_base) {
+        return Err("GOG app id is invalid.".to_owned());
+    }
     if let Some(img) = product
         .get("img")
         .and_then(Value::as_str)
@@ -1616,11 +1745,10 @@ pub fn apply_media_pack(state: &mut Value, pack_id: &str) -> Result<Value, Strin
             "mapping_hint": "Cross Play · Circle Back · Square Favorite · Triangle Menu",
         }),
         json!({
-            "id": "controller-nintendo",
-            "name": "Nintendo Controller Prompts",
-            "description": "Nintendo-style button prompts for Big Box status hints.",
-            "kinds": ["controller_art"],
-            "mapping_hint": "A Play · B Back · Y Favorite · X Menu",
+            "id": "badges-core",
+            "name": "Core Status Badges",
+            "description": "Favorite, save, document, and progress badge styling pack.",
+            "kinds": ["badges"],
         }),
     ];
     let pack = packs

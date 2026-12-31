@@ -472,6 +472,10 @@ pub fn attach_preview_job_id(
     job_id: &str,
     pending_state: &str,
 ) -> Result<Value, ApiError> {
+    let lock_path = preview_path(preview_id, &app.data_dir)?.with_extension("lock");
+    let _guard =
+        openbox_platform::file_lock(&lock_path, true, openbox_platform::DEFAULT_LOCK_TIMEOUT)
+            .map_err(|e| ApiError::internal(format!("Could not lock preview record: {e}")))?;
     let mut preview = load_preview(app, preview_id, true)?;
     let Some(obj) = preview.as_object_mut() else {
         return Err(ApiError::preview_not_found("Preview not found."));
@@ -776,18 +780,27 @@ fn scan_sources(
                     if !p.is_file() {
                         continue;
                     }
-                    let ext = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| format!(".{}", e.to_lowercase()))
-                        .unwrap_or_default();
-                    let platform = plat_map
-                        .get(&ext)
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let declared: HashSet<String> = plat_map
+                        .keys()
+                        .map(|k| k.trim_start_matches('.').to_lowercase())
+                        .collect();
+                    let matched_ext = openbox_emulators::defs::match_extension(fname, &declared);
+                    let platform = matched_ext
+                        .as_deref()
+                        .and_then(|e| plat_map.get(&format!(".{e}")))
                         .cloned()
                         .unwrap_or_else(|| "Imported".to_owned());
-                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let name = match matched_ext.as_deref() {
+                        Some(e) => openbox_emulators::defs::stem_for_extension(fname, Some(e)),
+                        None => p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                    };
                     scanned.push(json!({
-                        "name": p.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+                        "name": name,
                         "platform": platform,
                         "genre": "",
                         "path": p.to_string_lossy(),
@@ -879,12 +892,23 @@ fn scan_sources(
                     .get("set_type")
                     .and_then(Value::as_str)
                     .unwrap_or("MAME");
+                let command = source.get("command").and_then(Value::as_str).unwrap_or("");
                 let adapter_id = source
                     .get("adapter_id")
                     .or_else(|| source.get("emulator_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let games = import_arcade(folder, dat, adapter_id, set_type, "any", false, &[])?;
+                let mut games = import_arcade(folder, dat, command, set_type, "any", false, &[])?;
+                if !adapter_id.is_empty() {
+                    for g in &mut games {
+                        if let Some(m) = g.as_object_mut() {
+                            m.insert(
+                                "emulator_adapter_id".into(),
+                                Value::String(adapter_id.to_owned()),
+                            );
+                        }
+                    }
+                }
                 let fp = folder_contents_fingerprint(folder, &games);
                 for mut g in games {
                     if let Some(m) = g.as_object_mut() {
@@ -957,11 +981,19 @@ fn classify_candidates(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let ext = Path::new(path_str)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_lowercase()))
-            .unwrap_or_default();
+        let fname = Path::new(path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let ext = if fname.to_ascii_lowercase().ends_with(".p8.png") {
+            ".p8.png".to_owned()
+        } else {
+            Path::new(path_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_lowercase()))
+                .unwrap_or_default()
+        };
         let mut options = platform_options_for_extension(&ext, &adapters);
         if !options.is_empty()
             && (platform.is_empty()
@@ -1112,7 +1144,6 @@ pub fn run_scan_job(app: &AppState, preview_id: &str) -> Result<Value, ApiError>
                 m.insert("counts".into(), counts.clone());
                 m.insert("library_signature".into(), Value::String(library_sig(app)));
                 m.insert("state".into(), json!("ready"));
-                m.remove("_request_sources");
             }
             save_preview(app, &preview)?;
             Ok(json!({"scanned_entries": scanned, "counts": counts}))
@@ -1288,6 +1319,10 @@ pub fn commit_preview(
     if preview.get("revision").and_then(Value::as_i64).unwrap_or(0) != revision {
         return Err(ApiError::preview_stale("Preview revision is stale."));
     }
+    let token = format!("{preview_id}:{revision}");
+    if let Some(existing) = preview.get("commit_tokens").and_then(|m| m.get(&token)) {
+        return Ok(existing.clone());
+    }
     revalidate_preview_record(app, preview_id)?;
     let mut preview = load_preview(app, preview_id, false)?;
     let unresolved = preview
@@ -1303,10 +1338,6 @@ pub fn commit_preview(
         return Err(ApiError::unresolved_candidates(
             "Unresolved candidates remain in preview.",
         ));
-    }
-    let token = format!("{preview_id}:{revision}");
-    if let Some(existing) = preview.get("commit_tokens").and_then(|m| m.get(&token)) {
-        return Ok(existing.clone());
     }
     let choices_by_id: HashMap<String, &Value> = emulator_choices
         .iter()
@@ -1396,7 +1427,7 @@ pub fn commit_preview(
                         m.insert("platform".into(), Value::String(plat.to_owned()));
                     }
                     match setup {
-                        Some("adapter" | "install_flatpak") => {
+                        Some("adapter" | "install_flatpak" | "installed") => {
                             if let Some(e) = sel_em {
                                 m.insert("emulator_id".into(), Value::String(e.to_owned()));
                             }
@@ -1598,7 +1629,7 @@ fn backup_rows(backups_dir: &Path) -> Vec<Value> {
 
 /// `true` when the plugin id is *not* in `plugins-state.json`'s `disabled` list.
 fn plugin_enabled_map(plugins_dir: &Path) -> HashSet<String> {
-    let state = read_json_obj(&plugins_dir.join("state.json"));
+    let state = read_json_obj(&plugins_dir.join("plugins-state.json"));
     state
         .get("disabled")
         .and_then(Value::as_array)

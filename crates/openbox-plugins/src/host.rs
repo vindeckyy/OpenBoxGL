@@ -562,14 +562,16 @@ pub fn sandboxed_command(
         "--dev".to_owned(),
         "/dev".to_owned(),
     ]);
-    if needs_data_dir_mask(&data_posix) {
+    if needs_data_dir_mask(&data_posix) && data_dir.is_dir() {
         command.push("--tmpfs".to_owned());
         command.push(data_posix);
     }
 
+    if Path::new("/opt").is_dir() {
+        command.push("--tmpfs".to_owned());
+        command.push("/opt".to_owned());
+    }
     command.extend([
-        "--tmpfs".to_owned(),
-        "/opt".to_owned(),
         "--dir".to_owned(),
         "/opt/openbox".to_owned(),
         "--dir".to_owned(),
@@ -1677,7 +1679,10 @@ fn walk_package_files(
         let entry = entry?;
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Plugin package may not contain symlinks.",
+            ));
         }
         if meta.is_dir() {
             walk_package_files(root, &entry.path(), out)?;
@@ -1697,8 +1702,36 @@ fn package_files(root: &Path) -> Result<Vec<(String, PathBuf)>, std::io::Error> 
     Ok(files)
 }
 
+fn contained_plugin_dir_only(directory: &Path, plugin_id: &str) -> Result<PathBuf, std::io::Error> {
+    if !is_valid_plugin_id(plugin_id) || RESERVED_PLUGIN_IDS.contains(&plugin_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid plugin id.",
+        ));
+    }
+    let candidate = directory.join(plugin_id);
+    if fs::symlink_metadata(&candidate)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Plugin directory is missing or a symlink.",
+        ));
+    }
+    let base = openbox_platform::resolve_non_strict(directory);
+    let resolved = openbox_platform::resolve_non_strict(&candidate);
+    if resolved.parent() != Some(base.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Plugin directory escapes the plugins root.",
+        ));
+    }
+    Ok(resolved)
+}
+
 pub fn legacy_plugin_checksum(directory: &Path, plugin_id: &str) -> Result<String, std::io::Error> {
-    let root = directory.join(plugin_id);
+    let root = contained_plugin_dir_only(directory, plugin_id)?;
     let mut digest = Sha256::new();
     let mut buf = [0u8; 65536];
     for (rel, path) in package_files(&root)? {
@@ -1717,7 +1750,7 @@ pub fn legacy_plugin_checksum(directory: &Path, plugin_id: &str) -> Result<Strin
 }
 
 pub fn plugin_checksum(directory: &Path, plugin_id: &str) -> Result<String, std::io::Error> {
-    let root = directory.join(plugin_id);
+    let root = contained_plugin_dir_only(directory, plugin_id)?;
     let mut digest = Sha256::new();
     let mut buf = [0u8; 65536];
     for (rel, path) in package_files(&root)? {
@@ -2528,7 +2561,10 @@ pub fn set_plugin_enabled(
 }
 
 pub fn remove_plugin(directory: &Path, plugin_id: &str) -> Result<String, PluginError> {
-    let (resolved, _manifest) = resolve_plugin_dir(directory, plugin_id)?;
+    // Allow uninstalling broken or retired v1 plugins whose plugin.json fails v2 validation (RH-61),
+    // while still enforcing plugin id validation, no-symlink, and directory containment.
+    let resolved = contained_plugin_dir_only(directory, plugin_id)
+        .map_err(|e| PluginError::Validation(e.to_string()))?;
     let id = plugin_id.to_owned();
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S-%6f").to_string();
     let trash = directory.join(".removed").join(format!("{id}-{stamp}"));
@@ -2646,8 +2682,12 @@ fn build_hook_payload(
         if let Some(override_values) = explicit {
             // A caller-supplied override (the storefront `settings` argument) used
             // to be replaced by the stored defaults, so the hook never saw it.
-            // Password-format keys keep coming from the redacted stored set only.
+            // Password-format keys keep coming from the redacted stored set only (NEW-RHD-02).
+            let secrets = secret_setting_names(manifest);
             for (key, value) in override_values {
+                if secrets.contains(&key) {
+                    continue;
+                }
                 values.insert(key, value);
             }
         }
@@ -2776,6 +2816,13 @@ fn invoke_hook_v2(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // RH-60: isolate the plugin in its own process group so timeout kills
+        // grandchildren that could otherwise keep stdout/stderr pipes open.
+        command.process_group(0);
+    }
 
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -2823,6 +2870,8 @@ fn invoke_hook_v2(
             Ok(Some(st)) => break Ok(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    let pid = child.id() as i32;
+                    let _ = openbox_platform::terminate_process_tree(pid, true, Some(pid));
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err("Plugin hook timed out.".to_owned());
@@ -2833,17 +2882,23 @@ fn invoke_hook_v2(
         }
     };
 
+    let status = match exit_status {
+        Ok(st) => st,
+        Err(msg) => {
+            // Do not hang joining pipe readers if a stubborn grandchild kept a
+            // descriptor open past the timeout; let them exit when pipes close.
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return (None, msg);
+        }
+    };
+
     let stdout_bytes = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-
-    let status = match exit_status {
-        Ok(st) => st,
-        Err(msg) => return (None, msg),
-    };
 
     if stdout_bytes.len() > MAX_PLUGIN_OUTPUT_V2 {
         return (None, "Plugin output exceeded the payload limit.".to_owned());
@@ -3415,6 +3470,18 @@ pub fn clean_plugin_game_fields(entry: &Map<String, Value>) -> Result<Map<String
             game.remove("launch");
         } else {
             game.insert("launch".to_owned(), Value::String(cleaned));
+        }
+    }
+    if let Some(path_val) = game.get("path").and_then(Value::as_str).map(str::to_owned) {
+        let has_launch = game
+            .get("launch")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let cleaned_path = crate::storefront::clean_plugin_path(&path_val, has_launch)?;
+        if cleaned_path.is_empty() {
+            game.remove("path");
+        } else {
+            game.insert("path".to_owned(), Value::String(cleaned_path));
         }
     }
     Ok(game)

@@ -57,14 +57,7 @@ use crate::middleware::{
 /// report 409 (`STATE_FUTURE_VERSION`, `STATE_SCHEMA_TOO_OLD`, `LIBRARY_FROZEN`) or
 /// 503 (`STATE_UNAVAILABLE`) instead of a blanket 400 (RH-99).
 fn tx_failure_response(err: &openbox_store::StateError, ctx: &RequestCtx<'_>) -> Response {
-    match err {
-        openbox_store::StateError::Corrupt(message) => api_error_response(
-            &ApiError::bad_request(message.clone()),
-            ctx.request_id,
-            ctx.instance,
-        ),
-        other => state_error_response(other, ctx.request_id, ctx.instance),
-    }
+    state_error_response(err, ctx.request_id, ctx.instance)
 }
 
 static ENV_KEY_RE: LazyLock<Regex> =

@@ -537,12 +537,13 @@ mod tests {
         assert_eq!(body["capture_id"], json!("capture-bbb222"));
 
         // Wait briefly for the tiny fake_emu child to exit so registry clears.
-        for _ in 0..100 {
+        for _ in 0..400 {
             if app.registry.is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        assert!(app.registry.is_empty(), "registry did not clear in time");
 
         // Legacy client WITHOUT expected_capture_id still works (200 OK).
         let (st, body) = req_json(
@@ -554,12 +555,13 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "body={body}");
-        for _ in 0..100 {
+        for _ in 0..400 {
             if app.registry.is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        assert!(app.registry.is_empty(), "registry did not clear in time");
 
         // Discard preserves moments/ while clearing rolling state.
         let mdir = sdir.join(MOMENTS_DIRNAME);

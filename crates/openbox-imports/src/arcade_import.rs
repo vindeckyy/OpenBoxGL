@@ -47,11 +47,25 @@ fn local_tag(raw: &str) -> &str {
     raw.rsplit(['}', ':']).next().unwrap_or(raw)
 }
 
+fn resolve_general_ref(content: &str) -> String {
+    if content.starts_with('#') {
+        if let Ok(Some(decoded)) = quick_xml::events::BytesRef::new(content).resolve_char_ref() {
+            return decoded.to_string();
+        }
+    } else if let Some(decoded) = quick_xml::escape::resolve_xml_entity(content) {
+        return decoded.to_owned();
+    }
+    format!("&{content};")
+}
+
 fn attr_map(e: &quick_xml::events::BytesStart<'_>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for attr in e.attributes().flatten() {
         let k = attr.key.as_ref().to_owned();
-        let v = attr.value.as_ref().to_owned();
+        let v = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| attr.value.as_ref().to_owned());
         map.insert(k, v);
     }
     map
@@ -215,6 +229,9 @@ pub fn parse_catalog_bytes(data: &[u8]) -> Result<HashMap<String, ArcadeRecord>,
                 let s = quick_xml::escape::unescape(t.as_ref())
                     .unwrap_or_else(|_| std::borrow::Cow::Borrowed(t.as_ref()));
                 desc_buf.push_str(&s);
+            }
+            Ok(Event::GeneralRef(r)) if in_desc => {
+                desc_buf.push_str(&resolve_general_ref(r.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let qname = e.name();

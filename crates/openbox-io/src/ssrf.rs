@@ -238,6 +238,7 @@ fn rejects_https_downgrade(previous: Option<&Url>, next: &Url) -> bool {
 fn validate_allowlisted_redirect(url: &Url, allowed_host: &str) -> Result<(), SsrfError> {
     if url.scheme() != "https"
         || url.host_str().map(str::to_ascii_lowercase).as_deref() != Some(allowed_host)
+        || !url.port().is_none_or(|p| p == 443)
         || !url.username().is_empty()
         || url.password().is_some()
     {

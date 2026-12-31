@@ -259,12 +259,17 @@ pub fn merge_imported_game(
             t.insert(field.to_owned(), sv.clone());
         }
     }
-    for flag in ["owned", "store_catalog", "store_installed"] {
+    for flag in ["owned", "store_catalog"] {
         if let Some(sv) = source.get(flag)
             && !sv.is_null()
         {
             t.insert(flag.to_owned(), sv.clone());
         }
+    }
+    if source.get("store_installed") == Some(&Value::Bool(false))
+        && t.get("store_installed").is_none()
+    {
+        t.insert("store_installed".into(), Value::Bool(false));
     }
     if let Some(sname) = source.get("name").and_then(Value::as_str).map(str::trim)
         && !sname.is_empty()
@@ -443,12 +448,6 @@ where
         .transact_state(|state| {
             let filtered = filter_imported(imported.clone(), state);
             found = filtered.len();
-            let default_progress = state
-                .get("settings")
-                .and_then(|s| s.get("progress_on_first_play"))
-                .and_then(Value::as_str)
-                .unwrap_or("Playing")
-                .to_owned();
             let Some(Value::Array(games)) = state.get_mut("games") else {
                 return Ok(());
             };
@@ -493,13 +492,6 @@ where
                 }
                 if let Some(m) = game.as_object_mut() {
                     m.insert("added_at".into(), Value::String(timestamp.clone()));
-                    if !default_progress.is_empty()
-                        && m.get("progress")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                    {
-                        m.insert("progress".into(), Value::String(default_progress.clone()));
-                    }
                 }
                 let new_idx = games.len();
                 legacy_existing.insert(lid);

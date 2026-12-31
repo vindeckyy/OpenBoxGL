@@ -836,9 +836,25 @@ pub fn refresh_trail_progress(
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             break;
         }
-        let gid = game.get("game_id").and_then(Value::as_str).unwrap_or("");
+        let gid = game
+            .get("game_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if gid.is_empty()
+            || gid == "."
+            || gid == ".."
+            || !gid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
         let name = game.get("name").and_then(Value::as_str).unwrap_or(gid);
-        let cache_path = ra_dir.join(format!("{gid}.json"));
+        let Ok(cache_path) = openbox_platform::contained_path(&ra_dir, &[&format!("{gid}.json")])
+        else {
+            continue;
+        };
         let res: Result<(), String> = (|| {
             let ra_id = match game.get("ra_game_id").and_then(|v| match v {
                 Value::Number(n) => n.as_i64(),

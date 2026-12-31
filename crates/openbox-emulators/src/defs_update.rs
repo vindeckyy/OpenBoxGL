@@ -66,18 +66,28 @@ pub fn local_defs_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn read_state(data_dir: &Path) -> Value {
-    let path = data_dir.join(STATE_FILE);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+    // Store the ownership ledger inside `emulator_defs/` to match Python
+    // (`pkg/parity/parity_emulator_defs_update.py`), reading the legacy root
+    // path as a fallback during upgrade (RH-56).
+    let primary = local_defs_dir(data_dir).join(STATE_FILE);
+    let legacy = data_dir.join(STATE_FILE);
+    for path in [&primary, &legacy] {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && val.is_object()
+        {
+            return val;
+        }
+    }
+    json!({})
 }
 
 fn write_state(data_dir: &Path, payload: &Value) -> Result<(), DefsUpdateError> {
+    let dir = local_defs_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
     let text = serde_json::to_string_pretty(payload)
         .map_err(|e| DefsUpdateError::Definition(e.to_string()))?;
-    atomic_write_text(&data_dir.join(STATE_FILE), &text, 0o600)
+    atomic_write_text(&dir.join(STATE_FILE), &text, 0o600)
         .map(|_| ())
         .map_err(|e| DefsUpdateError::Definition(e.to_string()))
 }
@@ -337,7 +347,7 @@ async fn fetch_index(client: &reqwest::Client) -> Result<Value, String> {
         )
         .send()
         .await
-        .map_err(|e| format!("Could not reach the definition index: {e}"))?;
+        .map_err(|e| format!("Could not reach the definition index: {}", e.without_url()))?;
     if !resp.status().is_success() {
         // The reason phrase travels with the code so a 404 stays recognizable
         // as "nothing published yet" rather than a failed check.
@@ -347,10 +357,13 @@ async fn fetch_index(client: &reqwest::Client) -> Result<Value, String> {
             resp.status().canonical_reason().unwrap_or("")
         ));
     }
-    match resp.json::<Value>().await {
+    let bytes = read_bounded_body(resp, 512 * 1024)
+        .await
+        .map_err(|e| format!("Could not read the definition index: {e}"))?;
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(doc) if doc.is_object() => Ok(doc),
         Ok(_) => Err("The definition index is not an object.".to_owned()),
-        Err(e) => Err(format!("Could not reach the definition index: {e}")),
+        Err(e) => Err(format!("Could not parse the definition index: {e}")),
     }
 }
 
@@ -469,7 +482,11 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
     let mut installed = Vec::new();
     let mut updated = Vec::new();
     let mut kept_local = Vec::new();
+    // RH-56: snapshot previous contents so a mid-install I/O error rolls back cleanly.
+    let mut rollback: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut current_pack: HashSet<String> = HashSet::new();
     for (fname, text) in &defs {
+        current_pack.insert(fname.clone());
         let dst = target_dir.join(fname);
         let existed = dst.exists();
         if existed && !prev_owned.contains(fname) {
@@ -477,8 +494,21 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
             kept_local.push(fname.clone());
             continue;
         }
-        atomic_write_text(&dst, text, 0o644)
-            .map_err(|e| DefsUpdateError::Definition(e.to_string()))?;
+        let backup = if existed { fs::read(&dst).ok() } else { None };
+        if let Err(e) = atomic_write_text(&dst, text, 0o644) {
+            for (path, prev_bytes) in rollback.into_iter().rev() {
+                match prev_bytes {
+                    Some(bytes) => {
+                        let _ = openbox_io::atomic_write_bytes(&path, &bytes, 0o644);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            return Err(DefsUpdateError::Definition(e.to_string()));
+        }
+        rollback.push((dst, backup));
         // The two lists are what the UI reports as new versus refreshed.
         if existed {
             updated.push(fname.clone());
@@ -486,15 +516,28 @@ pub async fn install(root_dir: &Path, data_dir: &Path) -> Result<Value, DefsUpda
             installed.push(fname.clone());
         }
     }
+    let mut removed = Vec::new();
+    for old_name in &prev_owned {
+        if current_pack.contains(old_name) {
+            continue;
+        }
+        let old_path = target_dir.join(old_name);
+        if old_path.is_file() {
+            let _ = fs::remove_file(&old_path);
+            removed.push(old_name.clone());
+        }
+    }
     installed.sort();
     updated.sort();
     kept_local.sort();
+    removed.sort();
     let mut channel_owned: Vec<String> = installed.iter().chain(updated.iter()).cloned().collect();
     channel_owned.sort();
     let state_payload = json!({
         "version": version,
         "installed": channel_owned,
         "kept_local": kept_local,
+        "removed": removed,
         "previous_version": previous_version,
         "installed_at": jiff::Timestamp::now().to_string(),
     });

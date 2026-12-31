@@ -92,11 +92,7 @@ pub fn recent_games(state: &Value, limit: usize) -> Vec<(String, String)> {
             let Some(sobj) = session.as_object() else {
                 continue;
             };
-            let gid = sobj
-                .get("game_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let gid = game_id_of(sobj);
             if gid.is_empty() || !seen.insert(gid.clone()) {
                 continue;
             }

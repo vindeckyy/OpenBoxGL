@@ -180,15 +180,16 @@ impl WaitControl {
         self.state.lock().shutdown_requested
     }
 
-    /// Sleep up to `dur`, waking immediately if stop or shutdown is requested.
-    /// Returns `true` if interrupted by stop/shutdown.
+    /// Sleep up to `dur`, waking immediately on shutdown.
+    /// Does not busy-spin once `stop_requested` has been set while waiting for
+    /// an already-signalled process to exit (RH-59).
     pub fn sleep_interruptible(&self, dur: Duration) -> bool {
         if dur.is_zero() {
             let st = self.state.lock();
             return st.shutdown_requested || st.stop_requested;
         }
         let mut st = self.state.lock();
-        if st.shutdown_requested || st.stop_requested {
+        if st.shutdown_requested {
             return true;
         }
         let _ = self.cv.wait_for(&mut st, dur);
@@ -619,7 +620,6 @@ pub fn wait_for_session_exit(
     control: &WaitControl,
 ) -> SessionExitOutcome {
     let poll_interval = baseline.policy.poll_interval(&baseline.config);
-    let initial_delay = baseline.policy.initial_delay(&baseline.config);
     let child_pid = child.id() as i32;
     let child_identity = if !child_start_token.is_empty() && child_start_token != "0" {
         Some(ProcessIdentity {
@@ -632,13 +632,10 @@ pub fn wait_for_session_exit(
 
     match &baseline.effective_mode {
         EffectiveTrackingMode::DirectChild => {
-            if !initial_delay.is_zero() {
-                let _ = control.sleep_interruptible(initial_delay);
-            }
-            // Blocking `child.wait()` ignored shutdown: a child that resisted
-            // SIGTERM, or was detached from the signalled process group, held the
-            // supervisor thread past the shutdown deadline. Poll it instead and
-            // reap before returning (RH-134).
+            // `child.try_wait()` is a cheap direct-child poll, not a `/proc` scan;
+            // capping at 50ms avoids leaving a fast-exiting child reaped 2s late
+            // (which inflated short-session playtime_seconds to 2).
+            let wait_step = poll_interval.min(Duration::from_millis(50));
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -655,7 +652,7 @@ pub fn wait_for_session_exit(
                                 "Session ended during server shutdown.",
                             );
                         }
-                        let _ = control.sleep_interruptible(poll_interval);
+                        let _ = control.sleep_interruptible(wait_step);
                     }
                     Err(err) => {
                         return SessionExitOutcome::ambiguous(format!(
@@ -666,9 +663,9 @@ pub fn wait_for_session_exit(
             }
         }
         EffectiveTrackingMode::OriginalProcess => {
-            if !initial_delay.is_zero() {
-                let _ = control.sleep_interruptible(initial_delay);
-            }
+            // Only polls the spawned child itself; cap at 50ms for crisp reaping
+            // and accurate short-session playtime.
+            let wait_step = poll_interval.min(Duration::from_millis(50));
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -687,7 +684,7 @@ pub fn wait_for_session_exit(
                                 "Session ended during server shutdown.",
                             );
                         }
-                        let _ = control.sleep_interruptible(poll_interval);
+                        let _ = control.sleep_interruptible(wait_step);
                     }
                     Err(err) => {
                         return SessionExitOutcome::ambiguous(format!(

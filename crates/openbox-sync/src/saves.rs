@@ -1154,8 +1154,12 @@ fn validate_save_archive_entries(
         let p = Path::new(&name);
         // Mirror `openbox_io::safe_zip_extract`: reject absolute paths, `..`, and
         // Windows prefixes (a `C:` drive or UNC share) before anything else.
+        let has_windows_drive = name.len() >= 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':';
         if name.is_empty()
             || name.contains('\0')
+            || has_windows_drive
             || p.is_absolute()
             || p.components().any(|c| {
                 matches!(
