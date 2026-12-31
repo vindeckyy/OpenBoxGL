@@ -785,6 +785,29 @@ mod macos_impl {
         record_pid == pid && buf[28] == 5
     }
 
+    #[cfg(test)]
+    pub fn zombie_debug(pid: i32) -> String {
+        let bsd = bsd_info(pid).map(|b| (b.pbi_status, b.pbi_xstatus, b.pbi_pid));
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = [0u8; 1024];
+        let mut size = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        format!(
+            "bsd={bsd:?} sysctl rc={rc} size={size} err={err} head={:02x?}",
+            &buf[..48.min(size)]
+        )
+    }
+
     pub fn start_token(pid: i32) -> Option<String> {
         let b = bsd_info(pid)?;
         Some(format!("{}.{:06}", b.pbi_start_tvsec, b.pbi_start_tvusec))
@@ -1057,6 +1080,13 @@ mod windows_impl {
     }
 }
 
+#[cfg(all(test, unix, not(target_os = "macos")))]
+fn zombie_debug(_pid: i32) -> String {
+    String::new()
+}
+#[cfg(all(test, target_os = "macos"))]
+use macos_impl::zombie_debug;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1094,7 +1124,8 @@ mod tests {
         while !process_is_zombie(pid) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "an exited, unreaped child was never reported as a zombie"
+                "an exited, unreaped child was never reported as a zombie: {}",
+                zombie_debug(pid)
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
