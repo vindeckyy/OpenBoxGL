@@ -93,8 +93,9 @@ function Test-PythonInterpreter {
 function Resolve-Python {
     if ($env:OPENBOX_PYTHON) { return $env:OPENBOX_PYTHON }
     foreach ($name in @('python.exe', 'python3.exe', 'py.exe')) {
-        $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
+        foreach ($found in @(Get-Command $name -All -ErrorAction SilentlyContinue)) {
+            if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
+        }
     }
     Die 'No Python 3.11+ interpreter found. Install Python 3.11+ or set OPENBOX_PYTHON.'
 }

@@ -274,7 +274,10 @@ def test_fe26_pause_actions_refresh_the_session_list():
     stop = handler.index("if (action === 'stop' || action === 'kill')")
     assert handler.index("refreshRunningGames()", stop) > stop
     refresh = _between(bigbox, "async function refreshRunningGames()", "\n    }")
-    assert "/api/running" in refresh, "the panel must read the server's session list"
+    assert "pollSessions()" in refresh, "the panel must refresh via pollSessions()"
+    sessions = _src("sessions.js")
+    poll = _between(sessions, "async function pollSessions()", "\n    }")
+    assert "/api/running" in poll, "pollSessions must read the server's session list"
 
 
 def test_fe27_osk_survives_number_and_date_inputs():
@@ -773,11 +776,11 @@ def test_fe114_household_challenge_cards_use_the_title():
     src = _src("household.js")
     assert "challenge.title || challenge.challenge_id" in src
     publish = _braced_body(src, src.index("async function publishHousehold("))
-    assert "statusText(error.message || t('household.sync_failed'));" in publish, (
+    assert "statusText(error.message || t('household.sync_failed', { message: String(error || t('common.error')) }));" in publish, (
         "a failed publish left the status line on Publishing"
     )
     pull = _braced_body(src, src.index("async function pullHousehold("))
-    assert "statusText(error.message || t('household.sync_failed'));" in pull
+    assert "statusText(error.message || t('household.sync_failed', { message: String(error || t('common.error')) }));" in pull
     py = (ROOT / "pkg" / "parity" / "parity_household.py").read_text(encoding="utf-8")
     progress = py[py.index("def challenge_progress("):]
     assert '"title": title,' in progress.split("def challenge_winner(")[0]
@@ -1135,7 +1138,7 @@ def test_fe138_labels_dialogs_and_help_tabs():
     assert html.count('class="field-label" for="pathField-') >= 27
     assert '<div class="field wide settings-field settings-panel" data-settings-panel="bigbox" data-setting="hide platforms categories playlists big box">' in html
     for field_id in ("bigBoxHiddenPlatforms", "bigBoxHiddenCategories", "bigBoxHiddenPlaylists"):
-        assert 'aria-labelledby="bigBoxHiddenLabel"' in html
+        assert 'aria-describedby="bigBoxHiddenLabel"' in html
         assert f'for="{field_id}"' in html
     assert '<dialog id="netplayDialog" class="netplay-dialog"' in html
     assert '<div class="netplay-body">' in html

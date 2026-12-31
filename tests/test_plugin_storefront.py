@@ -177,7 +177,7 @@ def test_import_filters_and_namespaces():
                     {"id": "installed", "name": "Installed Game", "installed": True,
                      "platform": "PC", "path": "/usr/bin/store", "launch": "store run"},
                     {"id": "missing", "name": "Missing Game", "installed": False,
-                     "platform": "PC", "path": "/usr/bin/store",
+                     "platform": "PC", "path": "/opt/vendor-store/missing",
                      "install_uri": "https://store.example/install/missing"},
                 ],
                 "next_cursor": "",
@@ -218,7 +218,7 @@ def test_import_accepts_games_collection():
             "": {
                 "games": [
                     {"game_id": "imported", "name": "Imported Game", "platform": "PC",
-                     "path": "/usr/bin/store"},
+                     "path": "/opt/vendor-store/game"},
                 ],
                 "next_cursor": "",
             },

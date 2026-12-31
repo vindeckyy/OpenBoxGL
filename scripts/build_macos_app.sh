@@ -141,7 +141,7 @@ fi
 # launched the GUI instead of writing an archive.
 for arg in "$@"; do
   case "$arg" in
-    --help|-h|--game-mode|--backup|--restore-backup|--launcher|--dump-contracts)
+    --help|-h|--game-mode|--bigbox|--backup|--restore-backup|--launcher|--dump-contracts)
       exec "$server" "$@" ;;
     --check-library|--repair-library|--migrate-library|--rollback-library)
       exec "$server" "$@" ;;

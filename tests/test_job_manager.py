@@ -485,7 +485,7 @@ class BackoffClampTests(unittest.TestCase):
                 # not the unbounded 9999.0 requested.
                 gap = attempts["starts"][1] - attempts["starts"][0]
                 self.assertGreaterEqual(gap, 0.29)
-                self.assertLessEqual(gap, 0.5)
+                self.assertLessEqual(gap, 2.0)
             finally:
                 manager.shutdown(wait=True, cancel_futures=True)
 

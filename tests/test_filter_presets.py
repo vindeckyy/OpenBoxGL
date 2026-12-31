@@ -145,7 +145,7 @@ def test_operator_rules_render_their_values():
     })}
     assert chips["region"]["display"] == "not any of: Japan, Europe", chips
     assert chips["source"]["display"] == "steam", chips
-    assert chips["exclude"]["display"] == "genre", chips
+    assert chips["exclude"]["display"] == "genre: sports", chips
 
 
 def test_chips_round_trip_bools_lists_and_operator_rules():

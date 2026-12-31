@@ -65,8 +65,12 @@ class SseTests(unittest.TestCase):
     def test_events_streams_broadcast(self):
         import webapp_state
 
+        before = len(webapp_state.EVENT_SUBSCRIBERS)
+
         def emit():
-            time.sleep(0.3)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and len(webapp_state.EVENT_SUBSCRIBERS) <= before:
+                time.sleep(0.01)
             webapp_state.broadcast_event("session.started", {"id": 1, "game": "Quake"})
 
         threading.Thread(target=emit, daemon=True).start()

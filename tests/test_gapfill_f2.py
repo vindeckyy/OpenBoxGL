@@ -1108,10 +1108,9 @@ class SteamgridHygieneGapTests(unittest.TestCase):
         self.assertEqual(payload["counts"], {"removed": 1, "restored": 0})
         self.assertEqual(self.state["games"][0]["cover"], "")
 
-    def test_undo_with_deleted_game_raises_indexerror(self):
-        """Documents a suspected bug: the mutate guard catches BadRequest,
-        but game_from_payload raises IndexError for a deleted game, so the
-        whole undo aborts instead of skipping that record."""
+    def test_undo_with_deleted_game_skips_missing_record(self):
+        """PC-29: game_from_payload raises IndexError for a deleted game;
+        undo must skip that record cleanly instead of aborting the batch."""
         self._write_manifest(
             "batch-g",
             [
@@ -1129,8 +1128,10 @@ class SteamgridHygieneGapTests(unittest.TestCase):
             ),
             mock.patch.object(steamgrid, "bump_media_epoch"),
         ):
-            with self.assertRaises(IndexError):
-                steamgrid.steamgrid_hygiene_undo(handler, {"batch_id": "batch-g"})
+            steamgrid.steamgrid_hygiene_undo(handler, {"batch_id": "batch-g"})
+        status, payload = handler.responses[-1]
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["counts"], {"removed": 0, "restored": 0})
 
 
 # ── pkg/parity/parity_screenscraper.py: hash_lookup ─────────────────────────

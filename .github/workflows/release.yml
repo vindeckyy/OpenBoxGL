@@ -567,9 +567,10 @@ jobs:
         if: ${{ env.MACOS_CODESIGN_IDENTITY != '' }}
         run: |
           set -euo pipefail
-          sed -i.bak 's/^NOTARIZED_BUILD=0$/NOTARIZED_BUILD=1/' scripts/install-macos.sh
-          rm -f scripts/install-macos.sh.bak
-          grep -q '^NOTARIZED_BUILD=1$' scripts/install-macos.sh
+          cp scripts/install-macos.sh OpenBox-macos-install.sh
+          sed -i.bak 's/^NOTARIZED_BUILD=0$/NOTARIZED_BUILD=1/' OpenBox-macos-install.sh
+          rm -f OpenBox-macos-install.sh.bak
+          grep -q '^NOTARIZED_BUILD=1$' OpenBox-macos-install.sh
 
       - name: Upload build outputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
@@ -577,16 +578,13 @@ jobs:
           name: openbox-release-assets-macos
           if-no-files-found: error
           retention-days: 7
-          # The installer travels with the bundle: "Mark the installer as
-          # notarized" rewrites the NOTARIZED_BUILD marker, and a fresh
-          # checkout in the publish job still has the unmodified file. Listing
-          # a root-level path beside scripts/install-macos.sh keeps the
-          # "scripts/" prefix in the artifact.
+          # The notarized installer travels under a distinct artifact name so
+          # publish can distinguish it from the checkout's scripts/install-macos.sh.
           path: |
             OpenBox-macos.zip
             OpenBox-macos.zip.sha256
             OpenBox-*-macos-sbom.json
-            scripts/install-macos.sh
+            OpenBox-macos-install.sh
 
   attest-macos:
     if: startsWith(github.ref, 'refs/tags/')
@@ -866,11 +864,10 @@ jobs:
           # produced, not from this checkout: only the artifact copy carries
           # NOTARIZED_BUILD=1 for a signed bundle. The checkout's copy is the
           # fallback for an unsigned build, which leaves the marker at 0.
-          macos_installer="scripts/install-macos.sh"
+          macos_installer="OpenBox-macos-install.sh"
           if [ ! -f "$macos_installer" ]; then
             echo "missing macOS installer in the build artifact; using the checkout" >&2
-            macos_installer="$(mktemp)"
-            cp scripts/install-macos.sh "$macos_installer"
+            macos_installer="scripts/install-macos.sh"
           fi
           cp "$macos_installer" install-macos.sh
           cp scripts/verify_release.py verify_release.py

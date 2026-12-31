@@ -1116,7 +1116,7 @@ class ArtworkHygieneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             jpeg = Path(tmp) / "cover.jpg"
             jpeg.write_bytes(
-                b"\xff\xd8" + b"\x00" * 62 + b"\xff\xd8" + b"\xff\xc0"
+                b"\xff\xd8" + b"\xff\xc0"
                 + struct.pack(">H", 11) + b"\x08"
                 + struct.pack(">HH", 240, 320) + b"\x01\x11\x00"
             )

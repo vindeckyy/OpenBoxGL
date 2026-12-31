@@ -74,8 +74,9 @@ function Test-PythonInterpreter {
 function Resolve-Python {
     if ($env:OPENBOX_PYTHON) { return $env:OPENBOX_PYTHON }
     foreach ($name in @('python.exe', 'python3.exe', 'py.exe')) {
-        $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
+        foreach ($found in @(Get-Command $name -All -ErrorAction SilentlyContinue)) {
+            if ($found -and (Test-PythonInterpreter $found.Source)) { return $found.Source }
+        }
     }
     throw 'Neither openbox-server.exe nor a Python 3.11+ interpreter was found. Install Python 3.11+ or set OPENBOX_SERVER_BIN.'
 }
@@ -129,17 +130,17 @@ $env:OPENBOX_SHARE = $script:ShareDir
 # ``--version`` is deliberately absent: no backend implements it yet.
 $headlessFlags = @(
     '--help', '-h', '--dump-contracts', '--backup', '--restore-backup',
-    '--launcher', '--game-mode',
+    '--launcher', '--game-mode', '--bigbox',
     '--check-library', '--repair-library', '--migrate-library', '--rollback-library'
 )
-if (@($Arguments | Where-Object { $headlessFlags -contains $_ }).Count -gt 0) {
-    Invoke-WebApp -Forwarded $Arguments
-    exit $LASTEXITCODE
-}
 if ($Arguments.Count -gt 0 -and $Arguments[0] -eq '--web') {
     $forwarded = @()
     if ($Arguments.Count -gt 1) { $forwarded = $Arguments[1..($Arguments.Count - 1)] }
     Invoke-WebApp -Forwarded $forwarded
+}
+if (@($Arguments | Where-Object { $headlessFlags -contains $_ }).Count -gt 0) {
+    Invoke-WebApp -Forwarded $Arguments
+    exit $LASTEXITCODE
 }
 
 $nativeHost = Find-NativeHost

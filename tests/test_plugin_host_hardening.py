@@ -58,12 +58,13 @@ class SandboxProbeTests(unittest.TestCase):
                 mock.patch.object(plugins.subprocess, "run", side_effect=fake_run):
             self.assertTrue(plugins._sandbox_available())
         self.assertTrue(calls)
-        self.assertIn(sys.executable, calls[0], calls[0])
+        self.assertIn(Path(sys.executable).resolve().as_posix(), calls[0], calls[0])
         self.assertNotIn("/usr/bin/true", calls[0], "probing /usr/bin/true misses NixOS hosts")
 
     def test_an_interpreter_under_a_masked_path_is_bound_back(self):
         with tempfile.TemporaryDirectory() as directory:
             interpreter = Path(directory) / "home" / "user" / ".pyenv" / "bin" / "python3"
+            interpreter.parent.mkdir(parents=True, exist_ok=True)
             with mock.patch.dict(os.environ, {"OPENBOX_DATA_DIR": str(Path(directory) / "data")}, clear=False), \
                     mock.patch.object(plugins.shutil, "which", return_value="/usr/bin/bwrap"), \
                     mock.patch.object(plugins.sys, "executable", str(interpreter)):

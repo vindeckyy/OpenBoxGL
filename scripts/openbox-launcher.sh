@@ -62,7 +62,7 @@ case "$id" in
     # same rule pkg/parity/parity_deeplinks.py applies.
     payload="$(python3 -c 'import json,sys
 value = sys.argv[1]
-print(json.dumps({"id": int(value)} if value.isdigit() else {"game_id": value}))' "$game_id")"
+print(json.dumps({"id": int(value)} if (value.isascii() and value.isdigit()) else {"game_id": value}))' "$game_id")"
     curl -fsS -X POST -H "Content-Type: application/json" -H "X-OpenBox-Token: $token" \
       -d "$payload" "http://127.0.0.1:${port}/api/v2/launch" >/dev/null
     ;;

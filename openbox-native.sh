@@ -54,29 +54,13 @@ fi
 is_headless_flag()
 {
   case "$1" in
-    --help|-h|--dump-contracts|--backup|--restore-backup|--launcher|--game-mode)
+    --help|-h|--dump-contracts|--backup|--restore-backup|--launcher|--game-mode|--bigbox)
       return 0 ;;
     --check-library|--repair-library|--migrate-library|--rollback-library)
       return 0 ;;
   esac
   return 1
 }
-
-for arg in "$@"; do
-  if is_headless_flag "$arg"; then
-    if [ -n "$SERVER_BIN" ]; then
-      OPENBOX_ROOT="$SHARE" exec "$SERVER_BIN" "$@"
-    fi
-    exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@"
-  fi
-done
-if [ "${1:-}" = "--web" ]; then
-  shift
-  if [ -n "$SERVER_BIN" ]; then
-    OPENBOX_ROOT="$SHARE" exec "$SERVER_BIN" "$@"
-  fi
-  exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@"
-fi
 
 HOST_BIN="${OPENBOX_NATIVE_HOST:-$SHARE/native_host}"
 
@@ -99,6 +83,16 @@ run_web_app()
     exec "${OPENBOX_PYTHON:-python3}" -B "$SHARE/web_app.py" "$@"
   fi
 }
+
+if [ "${1:-}" = "--web" ]; then
+  shift
+  run_web_app "$@"
+fi
+for arg in "$@"; do
+  if is_headless_flag "$arg"; then
+    run_web_app "$@"
+  fi
+done
 
 if [ ! -x "$HOST_BIN" ]; then
   echo "native_host is missing at $HOST_BIN; falling back to the system-browser app window." >&2

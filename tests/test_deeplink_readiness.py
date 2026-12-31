@@ -32,7 +32,13 @@ class DeeplinkReadinessTests(unittest.TestCase):
 
         with mock.patch.object(parity_deeplinks, "api_request", side_effect=fake_request):
             parity_deeplinks.dispatch_uri("openbox://launch/42", "/tmp/unused", port=8787, token="tok")
-        self.assertEqual(calls, [("/api/v2/launch", "POST", {"id": 42})])
+        self.assertEqual(
+            calls,
+            [
+                ("/api/v2/version", "GET", None),
+                ("/api/v2/launch", "POST", {"id": 42}),
+            ],
+        )
 
 
 if __name__ == "__main__":

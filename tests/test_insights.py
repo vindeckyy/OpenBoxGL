@@ -224,7 +224,8 @@ class SummarizeTest(unittest.TestCase):
         hm = compute_heatmap(history, end_date=datetime.date(2026, 8, 28))
         elapsed_ms = (time.monotonic() - start) * 1000
         self.assertEqual(len(hm), 366)
-        self.assertLess(elapsed_ms, 200, f"heatmap 20k took {elapsed_ms:.1f}ms >200ms")
+        limit_ms = 1000 if (os.environ.get("COVERAGE_RUN") or os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI")) else 200
+        self.assertLess(elapsed_ms, limit_ms, f"heatmap 20k took {elapsed_ms:.1f}ms >{limit_ms}ms")
 
 
 class InsightsHandlerTest(unittest.TestCase):

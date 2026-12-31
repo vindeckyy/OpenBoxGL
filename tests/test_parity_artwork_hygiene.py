@@ -232,15 +232,15 @@ class ArtworkHygieneCoverageTests(unittest.TestCase):
 
         from pkg.parity.parity_artwork_hygiene import _jpeg_size
 
-        # image_dimensions hands the post-64-byte tail to the JPEG parser, so a
-        # file whose tail starts with a fresh SOI exercises that branch.
+        # Real JPEGs start with SOI at byte 0 (PP-95 fixed image_dimensions
+        # dropping the first 64 bytes before calling _jpeg_size).
         tail = (
             b"\xff\xd8"
             + b"\xff\xc0" + struct.pack(">H", 8) + b"\x08"
             + struct.pack(">HH", 10, 20) + b"\x01\x11\x00"
         )
         path = self.root / "photo.jpg"
-        path.write_bytes(b"\xff\xd8" + b"\x00" * 62 + tail)
+        path.write_bytes(tail)
         self.assertEqual(_jpeg_size(tail), (20, 10))
         self.assertEqual(image_dimensions(path), (20, 10))
         self.assertIsNone(image_dimensions(self.root / "nope.jpg"))

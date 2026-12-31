@@ -104,12 +104,14 @@ class DeeplinkTests(unittest.TestCase):
         from pkg.parity.parity_deeplinks import dispatch_uri
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
-            code = dispatch_uri("openbox://showgame/42", data_dir)
+            with mock.patch("pkg.parity.parity_deeplinks._start_server_and_wait", return_value=(0, "")):
+                code = dispatch_uri("openbox://showgame/42", data_dir)
             self.assertEqual(code, 1)
             # A real port makes it through to the API call.
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}):
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}):
                 code = dispatch_uri("openbox://showgame/42", data_dir, token="tok")
             self.assertEqual(code, 0)
 
@@ -120,7 +122,8 @@ class DeeplinkTests(unittest.TestCase):
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}) as api_request:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}) as api_request:
                 code = dispatch_uri(
                     "openbox://launch/game-0123456789abcdef01234567-1",
                     data_dir,
@@ -143,7 +146,8 @@ class DeeplinkTests(unittest.TestCase):
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}) as api_request:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("pkg.parity.parity_deeplinks.api_request", return_value={}) as api_request:
                 code = dispatch_uri("openbox://launch/3", data_dir, token="tok")
             self.assertEqual(code, 0)
             api_request.assert_called_once_with(
@@ -162,7 +166,8 @@ class DeeplinkTests(unittest.TestCase):
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
             (data_dir / "server.token").write_text("tok", encoding="utf-8")
-            with mock.patch("webbrowser.open") as open_browser:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("webbrowser.open") as open_browser:
                 code = dispatch_uri(
                     "openbox://showgame/game-stable-id",
                     data_dir,
@@ -171,7 +176,7 @@ class DeeplinkTests(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             open_browser.assert_called_once_with(
-                "http://127.0.0.1:12345/?deeplink=showgame&id=game-stable-id"
+                "http://127.0.0.1:12345/?deeplink=showgame&id=game-stable-id&token=tok"
             )
 
     def test_dispatch_launch_requires_game_id(self):
@@ -180,7 +185,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            code = dispatch_uri("openbox://launch/", data_dir, token="tok")
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True):
+                code = dispatch_uri("openbox://launch/", data_dir, token="tok")
             self.assertEqual(code, 1)
 
     def test_dispatch_search_builds_url(self):
@@ -189,7 +195,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            with mock.patch("webbrowser.open") as open_browser:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("webbrowser.open") as open_browser:
                 code = dispatch_uri(
                     "openbox://search/half%20life",
                     data_dir,
@@ -205,7 +212,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            with mock.patch("webbrowser.open") as open_browser:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("webbrowser.open") as open_browser:
                 self.assertEqual(dispatch_uri("openbox://bigbox", data_dir, open_browser=True), 0)
                 self.assertEqual(dispatch_uri("openbox://settings/general", data_dir, open_browser=True), 0)
             urls = [call.args[0] for call in open_browser.call_args_list]
@@ -225,7 +233,9 @@ class DeeplinkTests(unittest.TestCase):
         response = mock.Mock()
         response.__enter__ = mock.Mock(return_value=response)
         response.__exit__ = mock.Mock(return_value=False)
-        with mock.patch("pkg.parity.parity_deeplinks.urllib.request.urlopen", return_value=response), \
+        opener = mock.Mock()
+        opener.open.return_value = response
+        with mock.patch("pkg.parity.parity_deeplinks.urllib.request.build_opener", return_value=opener), \
              mock.patch("pkg.parity.parity_deeplinks.read_limited", return_value=b'{"ok": true}'):
             payload = api_request("127.0.0.1", 8787, "tok", "/api/v2/launch", "POST", {"game_id": "g1"})
         self.assertTrue(payload["ok"])
@@ -285,7 +295,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            code = dispatch_uri("openbox://unknown/action", data_dir)
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True):
+                code = dispatch_uri("openbox://unknown/action", data_dir)
             self.assertEqual(code, 1)
 
     def test_run_keyboard_launcher_without_picker(self):
@@ -334,7 +345,8 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            with mock.patch("builtins.print") as printer:
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch("builtins.print") as printer:
                 code = dispatch_uri("openbox://showgame/42", data_dir, open_browser=False)
             self.assertEqual(code, 0)
             self.assertIn("showgame", printer.call_args[0][0])
@@ -393,10 +405,11 @@ class DeeplinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             data_dir = Path(temporary)
             (data_dir / "server.port").write_text("12345", encoding="utf-8")
-            with mock.patch(
-                "pkg.parity.parity_deeplinks.api_request",
-                side_effect=urllib.error.URLError("down"),
-            ):
+            with mock.patch("pkg.parity.parity_deeplinks._server_responds", return_value=True), \
+                 mock.patch(
+                     "pkg.parity.parity_deeplinks.api_request",
+                     side_effect=urllib.error.URLError("down"),
+                 ):
                 code = dispatch_uri("openbox://launch/1", data_dir, token="tok")
             self.assertEqual(code, 1)
 

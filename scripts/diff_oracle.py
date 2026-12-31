@@ -47,6 +47,7 @@ VOLATILE_KEYS = frozenset({
     "event_id",
     "written_at",
     "created_at",
+    "computed_at",
     "updated_at",
     "started_at",
     "finished_at",
@@ -631,9 +632,9 @@ def _compare_responses(
             elif name == "theme_asset_404" and isinstance(j1, dict) and isinstance(j2, dict):
                 j1.pop("request_id", None)
                 j2.pop("request_id", None)
-            elif name in ("discovery_get", "library_full_continue_shelf") and isinstance(j1, dict) and isinstance(j2, dict):
+            elif name in ("discovery_get", "library_full_continue_shelf", "library_page") and isinstance(j1, dict) and isinstance(j2, dict):
                 for container in (j1, j2):
-                    disc = container.get("discovery") if name == "library_full_continue_shelf" else container
+                    disc = container.get("discovery") if name in ("library_full_continue_shelf", "library_page") else container
                     if isinstance(disc, dict) and isinstance(disc.get("random_picks"), list):
                         disc["random_picks"] = sorted(disc["random_picks"])
             elif name == "lifecycle_launch" and isinstance(j1, dict) and isinstance(j2, dict):
@@ -658,7 +659,7 @@ def _compare_responses(
                             [_normalize_vault_entry(s, ddir) for s in container["snapshots"]],
                             key=lambda item: json.dumps(item, sort_keys=True),
                         )
-            elif name == "jobs_list_after_lifecycle" and isinstance(j1, dict) and isinstance(j2, dict):
+            elif name in ("jobs_list", "jobs_list_after_lifecycle") and isinstance(j1, dict) and isinstance(j2, dict):
                 for container, ddir in ((j1, str(py_srv.data_dir)), (j2, str(cand_srv.data_dir))):
                     if isinstance(container.get("jobs"), list):
                         cleaned_jobs = []

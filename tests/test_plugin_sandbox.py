@@ -102,10 +102,16 @@ class SandboxMasksDataDirTests(unittest.TestCase):
     def test_masks_a_data_dir_outside_the_default_five(self):
         # The configuration that used to leak: a data dir not under $HOME.
         outside = "/srv/openbox-data"
-        command = _build(outside)
         expected = self._expected_mask(outside)
         if not plugins._needs_data_dir_mask(expected):
             self.skipTest("this host's resolution placed the data dir under a masked prefix")
+        orig_is_dir = Path.is_dir
+        with mock.patch.object(
+            Path,
+            "is_dir",
+            lambda self: True if self.as_posix() == expected else orig_is_dir(self),
+        ):
+            command = _build(outside)
         self.assertIn(expected, _masked_paths(command), command)
 
     def test_does_not_double_mask_a_dir_already_under_a_masked_prefix(self):

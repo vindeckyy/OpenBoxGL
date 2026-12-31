@@ -141,8 +141,6 @@ def test_makefile_install():
 
 
 @_posix_only
-@_linux_only
-@_posix_only
 def test_shell_launchers_route_headless_flags_past_the_native_host():
     """IN-26: ``openbox --help``/``--backup`` must not open the native window.
 
@@ -287,6 +285,8 @@ def test_windows_launchers_reject_the_store_python_alias():
     print("  Windows Store Python alias: ok")
 
 
+@_posix_only
+@_linux_only
 def test_staged_install_locale_endpoints():
     """A staged Makefile install must serve every public locale endpoint."""
     locales = sorted((ROOT / "locales").glob("*.json"))

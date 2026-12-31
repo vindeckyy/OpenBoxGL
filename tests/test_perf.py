@@ -97,19 +97,19 @@ class PerfShouldApplyTest(unittest.TestCase):
 
 class RunRyzenadjTest(unittest.TestCase):
     def test_missing_binary_reports_not_installed(self):
-        ok, message = parity_perf._run_ryzenadj(["-stapm-limit=12000"], which=lambda _: None)
+        ok, message = parity_perf._run_ryzenadj(["--stapm-limit=12000"], which=lambda _: None)
         self.assertFalse(ok)
         self.assertIn("not installed", message)
 
     def test_invokes_correct_flag(self):
         runner = RecordingRun()
-        ok, _ = parity_perf._run_ryzenadj(["-stapm-limit=12000"], which=fake_which, run=runner)
+        ok, _ = parity_perf._run_ryzenadj(["--stapm-limit=12000"], which=fake_which, run=runner)
         self.assertTrue(ok)
-        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "-stapm-limit=12000"]])
+        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "--stapm-limit=12000"]])
 
     def test_nonzero_exit_reports_stderr(self):
         runner = RecordingRun(returncode=1, stderr="permission denied")
-        ok, message = parity_perf._run_ryzenadj(["-stapm-limit=12000"], which=fake_which, run=runner)
+        ok, message = parity_perf._run_ryzenadj(["--stapm-limit=12000"], which=fake_which, run=runner)
         self.assertFalse(ok)
         self.assertEqual(message, "permission denied")
 
@@ -143,7 +143,7 @@ class ApplyRestorePerfTest(unittest.TestCase):
         ):
             result = parity_perf.apply_perf_profile("Linux", state)
         self.assertTrue(result.applied)
-        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "-stapm-limit=12000"]])
+        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "--stapm-limit=12000"]])
 
     def test_apply_disabled_or_missing_profile_is_noop(self):
         runner = RecordingRun()
@@ -188,7 +188,7 @@ class ApplyRestorePerfTest(unittest.TestCase):
         with mock.patch.object(parity_perf, "_run_ryzenadj", side_effect=self.fake_run_ryzenadj(runner)):
             result = parity_perf.restore_perf_profile("Linux", state)
         self.assertTrue(result["applied"])
-        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "-stapm-limit=15000"]])
+        self.assertEqual(runner.calls, [["/fake/bin/ryzenadj", "--stapm-limit=15000"]])
         state2 = self.state({"Linux": {"enabled": True, "tdp_w": 12}})
         result2 = parity_perf.restore_perf_profile("Linux", state2)
         self.assertFalse(result2["applied"])

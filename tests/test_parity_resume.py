@@ -1683,7 +1683,8 @@ class DeeplinkTests(unittest.TestCase):
         calls = []
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "server.token").write_text("tok", encoding="utf-8")
-            with patch.object(parity_deeplinks, "api_request", side_effect=lambda *a, **k: calls.append(a) or {"ok": True}):
+            with patch.object(parity_deeplinks, "_server_responds", return_value=True), \
+                 patch.object(parity_deeplinks, "api_request", side_effect=lambda *a, **k: calls.append(a) or {"ok": True}):
                 rc = parity_deeplinks.dispatch_uri("openbox://resume/g1", tmp, port=8080)
         self.assertEqual(rc, 0)
         self.assertEqual(calls[0][3], "/api/v2/resume")
@@ -1695,7 +1696,8 @@ class DeeplinkTests(unittest.TestCase):
         calls = []
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "server.token").write_text("tok", encoding="utf-8")
-            with patch.object(parity_deeplinks, "api_request", side_effect=lambda *a, **k: calls.append(a) or {"ok": True}):
+            with patch.object(parity_deeplinks, "_server_responds", return_value=True), \
+                 patch.object(parity_deeplinks, "api_request", side_effect=lambda *a, **k: calls.append(a) or {"ok": True}):
                 rc = parity_deeplinks.dispatch_uri("openbox://resume/7", tmp, port=8080)
         self.assertEqual(rc, 0)
         self.assertEqual(calls[0][5], {"id": 7})
@@ -1704,7 +1706,8 @@ class DeeplinkTests(unittest.TestCase):
         from pkg.parity import parity_deeplinks
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "server.token").write_text("tok", encoding="utf-8")
-            with patch("webbrowser.open") as opened:
+            with patch.object(parity_deeplinks, "_server_responds", return_value=True), \
+                 patch("webbrowser.open") as opened:
                 rc = parity_deeplinks.dispatch_uri("openbox://moment/g9", tmp, port=8080, open_browser=True)
         self.assertEqual(rc, 0)
         url = opened.call_args.args[0]
@@ -2131,7 +2134,7 @@ class ResumePp265Tests(unittest.TestCase):
         picked = sdir / "pacman" / "auto.sta"
         self.assertEqual(
             parity_resume._select_thumbnail(sdir, game, self.data_parent, picked),
-            "auto.sta.png",
+            "pacman/auto.sta.png",
         )
 
     def test_thumbnail_fallbacks_stay_inside_the_library(self):

@@ -586,7 +586,6 @@ class WriteCoalesceTests(unittest.TestCase):
             with mock.patch("state_store.os.fsync") as m_fsync, mock.patch("state_store.fsync_directory") as m_fdir:
                 store.coalesced_update(lambda s: s["games"].append({"game_id": "g1", "name": "A"}))
                 store.coalesced_update(lambda s: s["games"].append({"game_id": "g2", "name": "B"}))
-                time.sleep(0.07)
                 store.flush_coalesced()
                 # One committed write flushes the primary temp file and the
                 # backup copy it is about to publish (the backup used to be

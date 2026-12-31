@@ -181,18 +181,18 @@ def test_the_notarized_macos_installer_reaches_publish():
     # The upload is the last step of build-macos, so its text runs to the end
     # of the job block: every path listed there is uploaded.
     upload_paths = build[upload:]
-    assert "scripts/install-macos.sh" in upload_paths, \
+    assert "OpenBox-macos-install.sh" in upload_paths, \
         "build-macos must upload the installer it just marked"
     assert "NOTARIZED_BUILD=1" in build[:upload], \
         "the upload must follow the rewrite that sets NOTARIZED_BUILD=1"
 
-    # publish must take the artifact copy (prefix preserved) and only fall back
-    # to the checkout when the artifact did not carry it.
-    assert 'macos_installer="scripts/install-macos.sh"' in publish
+    # publish must prefer the distinct artifact copy and fall back to the
+    # checkout only when the artifact did not carry it.
+    assert 'macos_installer="OpenBox-macos-install.sh"' in publish
     assert 'cp "$macos_installer" install-macos.sh' in publish
     assert "cp scripts/install-macos.sh install-macos.sh" not in publish, \
         "publishing the checkout's copy loses the notarized marker"
-    assert publish.index("Download build outputs") < publish.index('macos_installer="scripts/install-macos.sh"')
+    assert publish.index("Download build outputs") < publish.index('macos_installer="OpenBox-macos-install.sh"')
     print("  notarized macOS installer reaches publish: ok")
 
 

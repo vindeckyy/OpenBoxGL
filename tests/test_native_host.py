@@ -591,7 +591,7 @@ class TestNativeHostWindowsSecurity(unittest.TestCase):
         ('file:////attacker.example/share/x.exe', 0, 1, 0),
         (r'file:///\\attacker.example\share\x.txt', 0, 1, 0),
         ('file:///C:/tmp/cover.png', 1, 1, 1),
-        ('file:///local/path', 1, 1, 1),
+        ('file:///local/path', 0, 1, 0),
         ('file:///C:/tmp/payload.exe', 0, 1, 0),
         ('file:///C:/tmp/payload.EXE', 0, 1, 0),
         ('file:///C:/tmp/payload.exe.', 0, 1, 0),
@@ -636,7 +636,7 @@ class TestNativeHostWindowsSecurity(unittest.TestCase):
         self.assertIn('memchr(authority, \'@\'', authority)
         self.assertIn("memchr(authority, '\\\\'", authority)
         path = _win_function(source, 'path_is_local_target(const wchar_t *path)')
-        self.assertIn("path[1] == L'\\\\'", path, 'UNC and \\\\?\\ device paths must be rejected')
+        self.assertIn("!iswalpha(path[0]) || path[1] != L':'", path, 'UNC, device, and drive-relative paths must be rejected')
         extensions = _win_function(source, 'path_has_launchable_extension(const wchar_t *path)')
         for name in ('exe', 'com', 'bat', 'cmd', 'ps1', 'vbs', 'js', 'msi', 'scr', 'hta', 'lnk', 'pif'):
             self.assertIn(f'L"{name}"', extensions)

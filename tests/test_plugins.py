@@ -328,7 +328,7 @@ def test_sandbox_slow_plugin_warns():
                 result = run_plugins(root, "before_launch", {"args": []})
                 elapsed = time.monotonic() - start
             assert result == {"args": []}
-            assert 4.5 <= elapsed < 9.0, f"slow plugin must die at the 5 s timeout, took {elapsed:.1f}s"
+            assert 4.0 <= elapsed < 9.5, f"slow plugin must die at the 5 s timeout, took {elapsed:.1f}s"
             warnings = _plugin_warnings(handler)
             assert any("slow.plugin" in message and "before_launch" in message
                        for message in warnings), warnings

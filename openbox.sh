@@ -74,7 +74,7 @@ run_backend()
 is_headless_flag()
 {
   case "$1" in
-    --help|-h|--dump-contracts|--backup|--restore-backup|--launcher|--game-mode)
+    --help|-h|--dump-contracts|--backup|--restore-backup|--launcher|--game-mode|--bigbox)
       return 0 ;;
     --check-library|--repair-library|--migrate-library|--rollback-library)
       return 0 ;;
@@ -82,15 +82,15 @@ is_headless_flag()
   return 1
 }
 
+if [ "${1:-}" = "--web" ]; then
+  shift
+  run_backend "$@"
+fi
 for arg in "$@"; do
   if is_headless_flag "$arg"; then
     run_backend "$@"
   fi
 done
-if [ "${1:-}" = "--web" ]; then
-  shift
-  run_backend "$@"
-fi
 
 if [ -n "$SERVER_BIN" ]; then
   export OPENBOX_SERVER_BIN="$SERVER_BIN"
