@@ -760,11 +760,11 @@ mod macos_impl {
         }
         // proc_pidinfo does not reliably report a zombie child on macOS
         // (the task port is gone), so ask sysctl for the kinfo_proc, the
-        // same record `ps` reads. Layout (64-bit <sys/sysctl.h>):
-        // extern_proc starts with three pointers and p_flag, so p_stat is
-        // at byte 28 and p_pid at byte 32; verify the pid matches before
-        // trusting the state byte. No waitid: probing child state must
-        // not disturb a stopped (paused) game process.
+        // same record `ps` reads. Layout (64-bit <sys/sysctl.h>, verified
+        // against a live zombie record): p_stat is at byte 36 and p_pid at
+        // byte 40; verify the pid matches before trusting the state byte.
+        // No waitid: probing child state must not disturb a stopped
+        // (paused) game process.
         let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         let mut buf = [0u8; 1024];
         let mut size = buf.len();
@@ -778,11 +778,11 @@ mod macos_impl {
                 0,
             )
         };
-        if rc != 0 || size < 36 {
+        if rc != 0 || size < 44 {
             return false;
         }
-        let record_pid = i32::from_ne_bytes(buf[32..36].try_into().unwrap());
-        record_pid == pid && buf[28] == 5
+        let record_pid = i32::from_ne_bytes(buf[40..44].try_into().unwrap());
+        record_pid == pid && buf[36] == 5
     }
 
     #[cfg(test)]
