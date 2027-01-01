@@ -452,7 +452,10 @@ class MalformedStateTest(unittest.TestCase):
         from pkg.parity import parity_insights as insights
 
         today = datetime.date.today()
-        days = [(today - datetime.timedelta(days=offset)).isoformat() for offset in (1, 2, 3)]
+        # Keep all three timestamps in the same calendar year and within
+        # timeline_groups(state, days=90) on Jan 1-2 as well as Dec 31.
+        anchor = today if (today.month, today.day) >= (1, 3) else datetime.date(today.year - 1, 12, 31)
+        days = [(anchor - datetime.timedelta(days=offset)).isoformat() for offset in (0, 1, 2)]
         state = {
             "games": [{"game_id": "g1", "name": "Game", "platform": "PC"}],
             "history": [
@@ -461,7 +464,7 @@ class MalformedStateTest(unittest.TestCase):
                 {"game_id": "g1", "started": f"{days[2]}T10:00:00", "seconds": None},
             ],
         }
-        wrapped = insights.wrapped_summary(state, year=today.year)
+        wrapped = insights.wrapped_summary(state, year=anchor.year)
         self.assertEqual(wrapped["totals"]["sessions"], 3)
         groups = insights.timeline_groups(state, days=90)
         self.assertEqual(sum(group["entries"] and len(group["entries"]) for group in groups["groups"]), 3)
