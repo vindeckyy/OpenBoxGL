@@ -480,6 +480,47 @@ fn trash_entry_public(entry: &Value) -> Value {
     })
 }
 
+fn remove_all_cached_media(media_root: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(media_root) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(canon_root) = fs::canonicalize(media_root) else {
+        return 0;
+    };
+    let mut stack = vec![canon_root.clone()];
+    let mut removed = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(emeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if emeta.file_type().is_symlink() {
+                continue;
+            }
+            if emeta.is_dir() {
+                stack.push(path);
+            } else if emeta.is_file() {
+                let Ok(canon_parent) = path.parent().map(fs::canonicalize).transpose() else {
+                    continue;
+                };
+                if canon_parent.is_some_and(|p| p.starts_with(&canon_root))
+                    && fs::remove_file(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 fn remove_media_files(
     ctx: &RequestCtx<'_>,
     media_paths: &[String],
@@ -2810,6 +2851,123 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ctx.app.media_probe.clear_caches();
                     Some(json_response(StatusCode::OK, &val, ctx.instance))
                 }
+            }
+        }
+        "/api/v2/library/reset" => {
+            if payload.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Some(api_error_response(
+                    &ApiError::bad_request("confirmation required"),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            }
+            let create_backup_flag = payload
+                .get("create_backup")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let delete_media = payload
+                .get("delete_media")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let redo_imports = payload
+                .get("redo_imports")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let backup_path: Option<String> = if create_backup_flag {
+                let state_before = match ctx.app.load_state() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Some(api_error_response(
+                            &ApiError::state_unavailable(e.to_string()),
+                            ctx.request_id,
+                            ctx.instance,
+                        ));
+                    }
+                };
+                let items = vec!["library".to_owned(), "settings".to_owned()];
+                match openbox_sync::backup::create_backup(
+                    &ctx.app.data_dir,
+                    &state_before,
+                    Some(&items),
+                    0,
+                    false,
+                    2,
+                ) {
+                    Ok(archive) => Some(archive.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut removed = 0usize;
+            if let Err(err) = ctx.app.transact_state(|state| {
+                removed = state
+                    .get("games")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if let Some(obj) = state.as_object_mut() {
+                    obj.insert("games".into(), Value::Array(Vec::new()));
+                }
+                if let Some(playlists) = state.get_mut("playlists").and_then(Value::as_array_mut) {
+                    for pl in playlists {
+                        if let Some(pm) = pl.as_object_mut()
+                            && pm.get("type").and_then(Value::as_str) == Some("manual")
+                            && pm.get("members").is_some_and(Value::is_array)
+                        {
+                            pm.insert("members".into(), Value::Array(Vec::new()));
+                        }
+                    }
+                }
+                Ok(())
+            }) {
+                return Some(tx_failure_response(&err, ctx));
+            }
+
+            if delete_media {
+                let _ = remove_all_cached_media(&ctx.app.data_dir.join("media"));
+                ctx.app.bump_media_epoch();
+            }
+            ctx.app.media_probe.clear_caches();
+
+            if redo_imports {
+                match crate::handlers::imports::queue_import_job(
+                    Arc::clone(&ctx.app),
+                    "redo_all",
+                    None,
+                    None,
+                    None,
+                ) {
+                    Ok(queued) => Some(json_response(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "removed": removed,
+                            "backup_path": backup_path,
+                            "redo_started": true,
+                            "job_id": queued.get("job_id").cloned().unwrap_or(Value::Null),
+                            "sources_queued": queued.get("sources").cloned().unwrap_or_else(|| json!([])),
+                        }),
+                        ctx.instance,
+                    )),
+                    Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+                }
+            } else {
+                Some(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "removed": removed,
+                        "backup_path": backup_path,
+                        "redo_started": false,
+                        "job_id": Value::Null,
+                        "sources_queued": [],
+                    }),
+                    ctx.instance,
+                ))
             }
         }
         "/api/v2/library/trash/purge" => {

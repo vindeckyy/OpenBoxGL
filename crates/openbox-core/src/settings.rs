@@ -1,9 +1,30 @@
-//! Settings key registry: exact 161-key destructive allowlist matching `settings_schema.py`
+//! Settings key registry: exact 163-key destructive allowlist matching `settings_schema.py`
 //! and ratcheted by `scripts/contracts/settings.json` (ADR 0060).
 
 use serde_json::{Map, Value};
 
-/// Sorted canonical list of all 161 `KNOWN_SETTINGS` keys.
+/// Allowed values for `relink_moved_on_import`.
+pub const RELINK_MODES: &[&str] = &["auto", "ask", "off"];
+
+/// Default value for `inspect_archives_on_import`.
+pub const DEFAULT_INSPECT_ARCHIVES_ON_IMPORT: bool = true;
+
+/// Default value for `relink_moved_on_import`.
+pub const DEFAULT_RELINK_MOVED_ON_IMPORT: &str = "auto";
+
+/// Normalize a `relink_moved_on_import` setting value, falling back to `"auto"`.
+pub fn normalize_relink_mode(value: Option<&Value>) -> &'static str {
+    let raw = value
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match raw.as_deref() {
+        Some("ask") => "ask",
+        Some("off") => "off",
+        _ => "auto",
+    }
+}
+
+/// Sorted canonical list of all 163 `KNOWN_SETTINGS` keys.
 pub const KNOWN_SETTINGS: &[&str] = &[
     "active_media_packs",
     "apply_perf",
@@ -68,6 +89,7 @@ pub const KNOWN_SETTINGS: &[&str] = &[
     "image_group_by_platform",
     "image_group_by_playlist",
     "import_exclusions",
+    "inspect_archives_on_import",
     "integration_tokens",
     "keyboard_map",
     "last_auto_backup",
@@ -127,6 +149,7 @@ pub const KNOWN_SETTINGS: &[&str] = &[
     "reader_spread",
     "reader_theme",
     "region_priority",
+    "relink_moved_on_import",
     "retroachievements_enabled",
     "save_backup_limit",
     "save_management_enabled",

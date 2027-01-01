@@ -11,6 +11,8 @@ KNOWN_SETTINGS = {
     "emulator_update_checks",
     "emulator_scan_configs",
     "import_exclusions",
+    "inspect_archives_on_import",
+    "relink_moved_on_import",
     "memories_import_enabled",
     "memories_import_roots",
     "steamgrid_enabled",
@@ -183,6 +185,20 @@ KNOWN_SETTINGS = {
     "museum_kiosk_enabled",
     "museum_kiosk_pin_hash",
 }
+
+
+RELINK_MODES = ("auto", "ask", "off")
+DEFAULT_INSPECT_ARCHIVES_ON_IMPORT = True
+DEFAULT_RELINK_MOVED_ON_IMPORT = "auto"
+
+
+def normalize_relink_mode(value):
+    """Normalize relink_moved_on_import values, defaulting unknown values to 'auto'."""
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in RELINK_MODES:
+            return normalized
+    return DEFAULT_RELINK_MOVED_ON_IMPORT
 
 
 def sanitize_settings(settings):

@@ -269,7 +269,13 @@ pub fn plan_repair(
 ) -> Value {
     // Exact basenames and stems are indexed separately: folding both into one
     // map turned an unambiguous `game.sfc` into "ambiguous" as soon as the
-    // folder also held `game.srm` (same stem, different file).
+    // folder also held `game.srm` (same stem, different file). Non-ROM sidecar
+    // suffixes are excluded from `by_stem` to match `pkg/parity/parity_repair.py`.
+    const NON_ROM_SUFFIXES: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".srm", ".sav", ".state", ".sta",
+        ".nv", ".hi", ".mem", ".txt", ".nfo", ".md", ".pdf", ".json", ".xml", ".cfg", ".ini",
+        ".log",
+    ];
     let mut by_name: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut by_stem: HashMap<String, Vec<&Value>> = HashMap::new();
     for cand in candidates {
@@ -281,13 +287,18 @@ pub fn plan_repair(
             continue;
         };
         let name = name_raw.to_lowercase();
+        let suffix = Path::new(&name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_lowercase()))
+            .unwrap_or_default();
         let stem = Path::new(&name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
         by_name.entry(name).or_default().push(cand);
-        if !stem.is_empty() {
+        if !stem.is_empty() && !NON_ROM_SUFFIXES.contains(&suffix.as_str()) {
             by_stem.entry(stem).or_default().push(cand);
         }
     }
@@ -602,5 +613,29 @@ mod tests {
         let plan = plan_repair(&items, &candidates, None);
         assert_eq!(plan["counts"]["matched"], 1, "plan={plan}");
         assert_eq!(plan["matches"][0]["path"].as_str(), Some("/roms/quake.iso"));
+    }
+
+    #[test]
+    fn non_rom_sidecars_are_excluded_from_stem_fallback() {
+        let candidates = vec![
+            json!({"path": "/roms/zelda.png", "name": "zelda.png", "size": 4, "relative": "zelda.png"}),
+            json!({"path": "/roms/zelda.srm", "name": "zelda.srm", "size": 4, "relative": "zelda.srm"}),
+            json!({"path": "/roms/zelda.sav", "name": "zelda.sav", "size": 4, "relative": "zelda.sav"}),
+            json!({"path": "/roms/zelda.state", "name": "zelda.state", "size": 4, "relative": "zelda.state"}),
+            json!({"path": "/roms/zelda.txt", "name": "zelda.txt", "size": 4, "relative": "zelda.txt"}),
+            json!({"path": "/roms/zelda.json", "name": "zelda.json", "size": 4, "relative": "zelda.json"}),
+        ];
+        let items = vec![json!({
+            "id": 0,
+            "game_id": "g1",
+            "name": "Zelda",
+            "platform": "SNES",
+            "field": "path",
+            "path": "/old/zelda.sfc",
+            "kind": KIND_GAME,
+        })];
+        let plan = plan_repair(&items, &candidates, None);
+        assert_eq!(plan["counts"]["matched"], 0, "plan={plan}");
+        assert_eq!(plan["counts"]["unmatched"], 1, "plan={plan}");
     }
 }

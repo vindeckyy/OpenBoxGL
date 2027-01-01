@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use openbox_core::ApiError;
 use openbox_emulators::load_adapters;
@@ -357,12 +358,455 @@ pub fn consolidate_existing_games(games: &mut Vec<Value>, data_dir: &Path) -> Ve
     removed
 }
 
-pub fn import_folder_path(
+#[derive(Debug, Clone, Default)]
+pub struct FolderImportResult {
+    pub added: usize,
+    pub found: usize,
+    pub skipped: usize,
+    pub relinked: usize,
+    pub recommendations: crate::folder_import::RecommendationsMap,
+    pub relinked_items: Vec<Value>,
+    pub pending_relinks: Vec<Value>,
+    pub ambiguous_relinks: Vec<Value>,
+}
+
+impl FolderImportResult {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "added": self.added,
+            "found": self.found,
+            "skipped": self.skipped,
+            "relinked": self.relinked,
+            "recommendations": self.recommendations,
+            "relinked_items": self.relinked_items,
+            "pending_relinks": self.pending_relinks,
+            "ambiguous_relinks": self.ambiguous_relinks,
+        })
+    }
+}
+
+/// Callback receiving live progress patches during folder imports.
+pub type ImportProgressCallback<'a> = &'a (dyn Fn(&Value) + Send + Sync);
+
+fn progress_now_iso() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+/// Normalize a `relink_moved_on_import` value to `"auto"`, `"ask"`, or `"off"`.
+pub fn normalize_relink_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ask") => "ask",
+        Some("off") => "off",
+        _ => "auto",
+    }
+}
+
+fn relink_mode_from_state(state: &Value, override_mode: Option<&str>) -> &'static str {
+    if override_mode.is_some() {
+        return normalize_relink_mode(override_mode);
+    }
+    let stored = state
+        .get("settings")
+        .and_then(|s| s.get("relink_moved_on_import"))
+        .and_then(Value::as_str);
+    normalize_relink_mode(stored)
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("://")
+}
+
+fn normalize_local_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if has_uri_scheme(trimmed) {
+        return trimmed.to_owned();
+    }
+    let expanded = expand_user(Path::new(trimmed));
+    let resolved = fs::canonicalize(&expanded).unwrap_or(expanded);
+    let mut s = resolved.to_string_lossy().into_owned();
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        s.pop();
+    }
+    s
+}
+
+fn basename_casefolded(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    base.to_lowercase()
+}
+
+fn is_generic_platform(lower_plat: &str) -> bool {
+    lower_plat.is_empty() || lower_plat == "disc image" || lower_plat == "arcade"
+}
+
+fn is_generic_filename(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "eboot.bin"
+            | "default.xex"
+            | "boot.bin"
+            | "game.iso"
+            | "game.bin"
+            | "game.cue"
+            | "game.chd"
+            | "rom.bin"
+            | "disc1.iso"
+            | "disc 1.iso"
+            | "disk1.iso"
+            | "disk 1.iso"
+            | "index.html"
+            | "main.exe"
+            | "setup.exe"
+            | "data.bin"
+    )
+}
+
+fn game_title(game: &Value) -> String {
+    game.get("name")
+        .or_else(|| game.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn game_id_str(game: &Value) -> String {
+    match game.get("game_id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => match game.get("id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        },
+    }
+}
+
+fn game_public_id(game: &Value) -> Value {
+    game.get("id")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| game.get("game_id").filter(|v| !v.is_null()).cloned())
+        .unwrap_or_else(|| Value::String(String::new()))
+}
+
+#[derive(Clone)]
+struct MissingGameEntry {
+    index: usize,
+    id: Value,
+    game_id: String,
+    title: String,
+    old_path: String,
+    platform: String,
+}
+
+struct PendingRelinkUpdate {
+    index: usize,
+    new_path: String,
+    new_platform: Option<String>,
+    archive_member: Option<Value>,
+    extract_archive: Option<Value>,
+}
+
+static IMPORT_PROGRESS_STORE: OnceLock<Mutex<HashMap<PathBuf, Value>>> = OnceLock::new();
+
+fn progress_store() -> &'static Mutex<HashMap<PathBuf, Value>> {
+    IMPORT_PROGRESS_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn progress_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+pub fn empty_import_progress() -> Value {
+    json!({
+        "active": false,
+        "job_id": "",
+        "mode": "",
+        "state": "idle",
+        "phase": "done",
+        "source_path": "",
+        "current_path": "",
+        "current_title": "",
+        "current": 0,
+        "total": 0,
+        "added": 0,
+        "relinked": 0,
+        "skipped": 0,
+        "ambiguous": 0,
+        "errors": 0,
+        "sources": [],
+        "relinked_items": [],
+        "pending_relinks": [],
+        "ambiguous_relinks": [],
+        "updated_at": progress_now_iso(),
+    })
+}
+
+pub fn get_import_progress(data_dir: &Path) -> Value {
+    let key = progress_key(data_dir);
+    let guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(empty_import_progress)
+}
+
+pub fn set_import_progress(data_dir: &Path, mut snapshot: Value) -> Value {
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("updated_at".into(), Value::String(progress_now_iso()));
+    }
+    let key = progress_key(data_dir);
+    let mut guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, snapshot.clone());
+    snapshot
+}
+
+pub fn update_import_progress(data_dir: &Path, patch: &Map<String, Value>) -> Value {
+    let key = progress_key(data_dir);
+    let mut guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(key).or_insert_with(empty_import_progress);
+    if let Some(obj) = entry.as_object_mut() {
+        for (k, v) in patch {
+            obj.insert(k.clone(), v.clone());
+        }
+        obj.insert("updated_at".into(), Value::String(progress_now_iso()));
+    }
+    entry.clone()
+}
+
+pub fn remove_resolved_relinks_from_progress(
+    data_dir: &Path,
+    resolved_game_ids: &HashSet<String>,
+    resolved_new_paths: &HashSet<String>,
+) {
+    if resolved_game_ids.is_empty() && resolved_new_paths.is_empty() {
+        return;
+    }
+    let key = progress_key(data_dir);
+    let mut guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(obj) = guard.get_mut(&key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(pending) = obj.get_mut("pending_relinks").and_then(Value::as_array_mut) {
+        pending.retain(|item| {
+            let gid = item.get("game_id").and_then(Value::as_str).unwrap_or("");
+            let np = item.get("new_path").and_then(Value::as_str).unwrap_or("");
+            !(resolved_game_ids.contains(gid) || resolved_new_paths.contains(np))
+        });
+    }
+    if let Some(amb) = obj
+        .get_mut("ambiguous_relinks")
+        .and_then(Value::as_array_mut)
+    {
+        amb.retain(|item| {
+            let np = item.get("new_path").and_then(Value::as_str).unwrap_or("");
+            if resolved_new_paths.contains(np) {
+                return false;
+            }
+            if let Some(matches) = item.get("matches").and_then(Value::as_array)
+                && matches.iter().any(|m| {
+                    let gid = m.get("game_id").and_then(Value::as_str).unwrap_or("");
+                    resolved_game_ids.contains(gid)
+                })
+            {
+                return false;
+            }
+            true
+        });
+    }
+    obj.insert("updated_at".into(), Value::String(progress_now_iso()));
+}
+
+/// Collect unique existing directories from `settings.watch_folders` and
+/// `settings.emulator_scan_configs[*].folder`.
+pub fn collect_import_sources(state: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let settings = state.get("settings");
+    let mut push_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = expand_user(Path::new(trimmed));
+        if !expanded.is_dir() {
+            return;
+        }
+        let norm = normalize_local_path(trimmed);
+        if seen.insert(norm) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    if let Some(folders) = settings
+        .and_then(|s| s.get("watch_folders"))
+        .and_then(Value::as_array)
+    {
+        for v in folders {
+            if let Some(s) = v.as_str() {
+                push_dir(s);
+            }
+        }
+    }
+    if let Some(configs) = settings
+        .and_then(|s| s.get("emulator_scan_configs"))
+        .and_then(Value::as_array)
+    {
+        for cfg in configs {
+            if let Some(s) = cfg.get("folder").and_then(Value::as_str) {
+                push_dir(s);
+            }
+        }
+    }
+    out
+}
+
+/// Apply user-selected manual relinks from `POST /api/v2/import/relink`.
+pub fn apply_relink_selections(app: &AppState, selections: &[Value]) -> Result<Value, ApiError> {
+    let mut relinked = 0usize;
+    let mut skipped = 0usize;
+    let mut results = Vec::new();
+    let mut resolved_ids = HashSet::new();
+    let mut resolved_paths = HashSet::new();
+
+    app.transact_state(|state| {
+        let Some(Value::Array(games)) = state.get_mut("games") else {
+            return Ok(());
+        };
+        let mut path_owners: HashMap<String, usize> = HashMap::new();
+        for (idx, g) in games.iter().enumerate() {
+            if let Some(p) = g.get("path").and_then(Value::as_str) {
+                let norm = normalize_local_path(p);
+                if !norm.is_empty() {
+                    path_owners.insert(norm, idx);
+                }
+            }
+        }
+        for sel in selections {
+            let gid = sel
+                .get("game_id")
+                .map(|v| match v {
+                    Value::String(s) => s.trim().to_owned(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            let new_path = sel
+                .get("new_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let new_platform = sel
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if gid.is_empty() || new_path.is_empty() {
+                skipped += 1;
+                results.push(json!({
+                    "game_id": gid,
+                    "new_path": new_path,
+                    "ok": false,
+                    "reason": "invalid_selection",
+                }));
+                continue;
+            }
+            let expanded = expand_user(Path::new(&new_path));
+            if !expanded.exists() {
+                skipped += 1;
+                results.push(json!({
+                    "game_id": gid,
+                    "new_path": new_path,
+                    "ok": false,
+                    "reason": "missing_target",
+                }));
+                continue;
+            }
+            let Some(idx) = games.iter().position(|g| game_id_str(g) == gid) else {
+                skipped += 1;
+                results.push(json!({
+                    "game_id": gid,
+                    "new_path": new_path,
+                    "ok": false,
+                    "reason": "game_not_found",
+                }));
+                continue;
+            };
+            let norm_new = normalize_local_path(&new_path);
+            if let Some(&owner) = path_owners.get(&norm_new)
+                && owner != idx
+            {
+                skipped += 1;
+                results.push(json!({
+                    "game_id": gid,
+                    "new_path": new_path,
+                    "ok": false,
+                    "reason": "path_already_owned",
+                }));
+                continue;
+            }
+            let old_path = games[idx]
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let old_norm = normalize_local_path(&old_path);
+            if !old_norm.is_empty() {
+                path_owners.remove(&old_norm);
+            }
+            if let Some(obj) = games[idx].as_object_mut() {
+                obj.insert("path".into(), Value::String(new_path.clone()));
+                if let Some(plat) = new_platform {
+                    let old_plat = obj
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if old_plat.is_empty() || old_plat == "disc image" {
+                        obj.insert("platform".into(), Value::String(plat));
+                    }
+                }
+            }
+            path_owners.insert(norm_new, idx);
+            relinked += 1;
+            resolved_ids.insert(gid.clone());
+            resolved_paths.insert(new_path.clone());
+            results.push(json!({
+                "game_id": gid,
+                "old_path": old_path,
+                "new_path": new_path,
+                "ok": true,
+            }));
+        }
+        Ok(())
+    })
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    remove_resolved_relinks_from_progress(&app.data_dir, &resolved_ids, &resolved_paths);
+    Ok(json!({
+        "ok": true,
+        "relinked": relinked,
+        "skipped": skipped,
+        "results": results,
+    }))
+}
+
+pub fn import_folder_path_detailed(
     app: &AppState,
     folder: &str,
     recommend: bool,
     chosen_emulators: Option<&Map<String, Value>>,
-) -> Result<(usize, usize, crate::folder_import::RecommendationsMap), ApiError> {
+    relink_mode: Option<&str>,
+    _inspect_archives: Option<bool>,
+    progress_cb: Option<ImportProgressCallback<'_>>,
+) -> Result<FolderImportResult, ApiError> {
     let expanded = expand_user(Path::new(folder));
     if !expanded.is_dir() {
         return Err(ApiError::bad_request(format!(
@@ -370,12 +814,23 @@ pub fn import_folder_path(
             expanded.display()
         )));
     }
+    if let Some(cb) = progress_cb {
+        cb(&json!({
+            "phase": "scanning",
+            "source_path": folder,
+            "current_path": folder,
+            "current_title": basename_casefolded(folder),
+            "current": 0,
+            "total": 0,
+        }));
+    }
     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
     let (candidates, mut recommendations) = if let Some(chosen) = chosen_emulators
         && !chosen.is_empty()
     {
         import_with_emulator_choice(folder, &adapters, chosen, &app.data_dir)?
     } else {
+        // TODO(integrate): pass inspect_archives & progress_cb into import_multi_platform_with_options
         let cands = import_multi_platform(folder, &adapters, true, None, &app.data_dir, true)?;
         let mut recs = BTreeMap::new();
         for item in &cands {
@@ -394,35 +849,228 @@ pub fn import_folder_path(
         if !recommend {
             recommendations.clear();
         }
-        return Ok((0, 0, recommendations));
+        return Ok(FolderImportResult {
+            recommendations,
+            ..Default::default()
+        });
     }
-    let mut added_count = 0usize;
+    let mut result = FolderImportResult {
+        found,
+        ..Default::default()
+    };
+    let progress_step = if found <= 200 { 1 } else { 20 };
     let _ = app
         .transact_state(|state| {
-            let existing: HashSet<String> = state
-                .get("games")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|g| {
-                            g.get("path").and_then(Value::as_str).map(ToOwned::to_owned)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut additions = Vec::new();
-            for item in &candidates {
-                let p = item.get("path").and_then(Value::as_str).unwrap_or("");
-                if existing.contains(p) {
-                    continue;
+            let mode = relink_mode_from_state(state, relink_mode);
+            let mut existing: HashSet<String> = HashSet::new();
+            let mut missing_by_filename: HashMap<String, Vec<MissingGameEntry>> = HashMap::new();
+            if let Some(arr) = state.get("games").and_then(Value::as_array) {
+                for (idx, g) in arr.iter().enumerate() {
+                    let Some(raw_path) = g.get("path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let trimmed = raw_path.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    existing.insert(trimmed.to_owned());
+                    let norm = normalize_local_path(trimmed);
+                    if !norm.is_empty() {
+                        existing.insert(norm);
+                    }
+                    if has_uri_scheme(trimmed) {
+                        continue;
+                    }
+                    let exp = expand_user(Path::new(trimmed));
+                    if !exp.exists() {
+                        let fname = basename_casefolded(trimmed);
+                        if !fname.is_empty() {
+                            missing_by_filename
+                                .entry(fname)
+                                .or_default()
+                                .push(MissingGameEntry {
+                                    index: idx,
+                                    id: game_public_id(g),
+                                    game_id: game_id_str(g),
+                                    title: game_title(g),
+                                    old_path: trimmed.to_owned(),
+                                    platform: g
+                                        .get("platform")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                });
+                        }
+                    }
                 }
-                additions.push(item.clone());
             }
-            added_count = additions.len();
-            if !additions.is_empty()
-                && let Some(Value::Array(games)) = state.get_mut("games")
-            {
-                games.extend(additions);
+            let mut additions = Vec::new();
+            let mut pending_updates: Vec<PendingRelinkUpdate> = Vec::new();
+            for (i, item) in candidates.iter().enumerate() {
+                let p = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let norm_p = normalize_local_path(p);
+                let cand_title = {
+                    let t = game_title(item);
+                    if t.is_empty() {
+                        p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned()
+                    } else {
+                        t
+                    }
+                };
+                if existing.contains(p) || (!norm_p.is_empty() && existing.contains(&norm_p)) {
+                    result.skipped += 1;
+                } else {
+                    let fname = basename_casefolded(p);
+                    let cand_plat = item
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let cand_plat_lower = cand_plat.to_ascii_lowercase();
+                    let matched_len = if mode == "off" || fname.is_empty() {
+                        0
+                    } else {
+                        missing_by_filename.get(&fname).map_or(0, Vec::len)
+                    };
+                    if matched_len == 1 {
+                        let entry = missing_by_filename
+                            .get(&fname)
+                            .and_then(|v| v.first())
+                            .cloned();
+                        if let Some(m) = entry {
+                            let old_plat_lower = m.platform.trim().to_ascii_lowercase();
+                            let compat = is_generic_platform(&old_plat_lower)
+                                || old_plat_lower == cand_plat_lower
+                                || cand_plat_lower.is_empty()
+                                || !is_generic_filename(&fname);
+                            if compat {
+                                if mode == "auto" {
+                                    let new_plat_upgrade = ((old_plat_lower.is_empty()
+                                        || old_plat_lower == "disc image")
+                                        && !cand_plat_lower.is_empty()
+                                        && cand_plat_lower != "disc image")
+                                        .then(|| cand_plat.to_owned());
+                                    let final_plat = new_plat_upgrade
+                                        .clone()
+                                        .unwrap_or_else(|| m.platform.clone());
+                                    let arch_member = item.get("archive_member").cloned();
+                                    let extract_arch = item.get("extract_archive").cloned();
+                                    pending_updates.push(PendingRelinkUpdate {
+                                        index: m.index,
+                                        new_path: p.to_owned(),
+                                        new_platform: new_plat_upgrade,
+                                        archive_member: arch_member,
+                                        extract_archive: extract_arch,
+                                    });
+                                    missing_by_filename.remove(&fname);
+                                    existing.insert(p.to_owned());
+                                    if !norm_p.is_empty() {
+                                        existing.insert(norm_p);
+                                    }
+                                    result.relinked += 1;
+                                    result.relinked_items.push(json!({
+                                        "id": m.id,
+                                        "game_id": m.game_id,
+                                        "title": m.title,
+                                        "old_path": m.old_path,
+                                        "new_path": p,
+                                        "platform": final_plat,
+                                    }));
+                                } else {
+                                    result.pending_relinks.push(json!({
+                                        "game_id": m.game_id,
+                                        "title": m.title,
+                                        "old_path": m.old_path,
+                                        "new_path": p,
+                                        "platform": cand_plat,
+                                        "filename": fname,
+                                        "candidates": [{
+                                            "id": m.id,
+                                            "game_id": m.game_id,
+                                            "title": m.title,
+                                            "old_path": m.old_path,
+                                            "platform": m.platform,
+                                        }],
+                                    }));
+                                }
+                            } else {
+                                existing.insert(p.to_owned());
+                                if !norm_p.is_empty() {
+                                    existing.insert(norm_p);
+                                }
+                                additions.push(item.clone());
+                            }
+                        }
+                    } else if matched_len > 1 {
+                        let matches: Vec<Value> = missing_by_filename
+                            .get(&fname)
+                            .into_iter()
+                            .flatten()
+                            .map(|m| {
+                                json!({
+                                    "id": m.id,
+                                    "game_id": m.game_id,
+                                    "title": m.title,
+                                    "old_path": m.old_path,
+                                    "platform": m.platform,
+                                })
+                            })
+                            .collect();
+                        result.ambiguous_relinks.push(json!({
+                            "new_path": p,
+                            "filename": fname,
+                            "platform": cand_plat,
+                            "matches": matches,
+                        }));
+                    } else {
+                        existing.insert(p.to_owned());
+                        if !norm_p.is_empty() {
+                            existing.insert(norm_p);
+                        }
+                        additions.push(item.clone());
+                    }
+                }
+                if let Some(cb) = progress_cb
+                    && (i % progress_step == 0 || i + 1 == found)
+                {
+                    cb(&json!({
+                        "phase": "importing",
+                        "source_path": folder,
+                        "current_path": p,
+                        "current_title": cand_title,
+                        "current": i + 1,
+                        "total": found,
+                        "added": additions.len(),
+                        "relinked": result.relinked,
+                        "skipped": result.skipped,
+                        "ambiguous": result.ambiguous_relinks.len(),
+                        "errors": 0,
+                    }));
+                }
+            }
+            result.added = additions.len();
+            if let Some(Value::Array(games)) = state.get_mut("games") {
+                for upd in pending_updates {
+                    if let Some(obj) = games.get_mut(upd.index).and_then(Value::as_object_mut) {
+                        obj.insert("path".into(), Value::String(upd.new_path));
+                        if let Some(plat) = upd.new_platform {
+                            obj.insert("platform".into(), Value::String(plat));
+                        }
+                        if let Some(am) = upd.archive_member {
+                            obj.insert("archive_member".into(), am);
+                        }
+                        if let Some(ea) = upd.extract_archive {
+                            obj.insert("extract_archive".into(), ea);
+                        }
+                    }
+                }
+                if !additions.is_empty() {
+                    games.extend(additions);
+                }
             }
             Ok(())
         })
@@ -430,7 +1078,19 @@ pub fn import_folder_path(
     if !recommend {
         recommendations.clear();
     }
-    Ok((added_count, found, recommendations))
+    result.recommendations = recommendations;
+    Ok(result)
+}
+
+pub fn import_folder_path(
+    app: &AppState,
+    folder: &str,
+    recommend: bool,
+    chosen_emulators: Option<&Map<String, Value>>,
+) -> Result<(usize, usize, crate::folder_import::RecommendationsMap), ApiError> {
+    let res =
+        import_folder_path_detailed(app, folder, recommend, chosen_emulators, None, None, None)?;
+    Ok((res.added, res.found, res.recommendations))
 }
 
 pub fn merge_imported_games<F>(
@@ -966,6 +1626,202 @@ mod storefront_key_tests {
         assert_eq!(
             storefront_match_key("gameyfin", &json!({"gameyfin_id": ""})),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue101_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_app(dir: &Path) -> std::sync::Arc<AppState> {
+        let app = AppState::new(
+            Some(dir.join("data")),
+            dir.to_path_buf(),
+            Some("tok".to_owned()),
+        );
+        app.store.save(&openbox_core::default_state()).unwrap();
+        app
+    }
+
+    #[test]
+    fn relink_mode_normalizes_and_defaults_to_auto() {
+        assert_eq!(normalize_relink_mode(Some("auto")), "auto");
+        assert_eq!(normalize_relink_mode(Some(" ASK ")), "ask");
+        assert_eq!(normalize_relink_mode(Some("Off")), "off");
+        assert_eq!(normalize_relink_mode(Some("weird")), "auto");
+        assert_eq!(normalize_relink_mode(None), "auto");
+    }
+
+    #[test]
+    fn collect_import_sources_unions_unique_existing_dirs() {
+        let tmp = tempdir().unwrap();
+        let d1 = tmp.path().join("r1");
+        let d2 = tmp.path().join("r2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let state = json!({
+            "settings": {
+                "watch_folders": [d1.to_string_lossy(), tmp.path().join("gone").to_string_lossy()],
+                "emulator_scan_configs": [
+                    {"folder": d1.to_string_lossy()},
+                    {"folder": d2.to_string_lossy()},
+                    {"folder": tmp.path().join("gone2").to_string_lossy()}
+                ]
+            }
+        });
+        let sources = collect_import_sources(&state);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0], d1.to_string_lossy());
+        assert_eq!(sources[1], d2.to_string_lossy());
+    }
+
+    #[test]
+    fn auto_relink_ask_off_and_ambiguity_work() {
+        let tmp = tempdir().unwrap();
+        let app = test_app(tmp.path());
+        let moved = tmp.path().join("moved");
+        fs::create_dir_all(&moved).unwrap();
+        let rom = moved.join("Chrono Trigger.sfc");
+        fs::write(&rom, b"rom").unwrap();
+        let old_path = tmp.path().join("old").join("Chrono Trigger.sfc");
+
+        // Auto relink preserves metadata and upgrades generic platform
+        app.transact_state(|st| {
+            st["games"] = json!([{
+                "game_id": "g-chrono",
+                "id": 7,
+                "name": "Chrono Custom",
+                "platform": "Disc image",
+                "path": old_path.to_string_lossy(),
+                "playtime_seconds": 1200,
+                "favorite": true
+            }]);
+            Ok(())
+        })
+        .unwrap();
+        let res = import_folder_path_detailed(
+            &app,
+            &moved.to_string_lossy(),
+            false,
+            None,
+            Some("auto"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.added, 0);
+        assert_eq!(res.relinked, 1);
+        assert_eq!(res.relinked_items.len(), 1);
+        let st = app.load_state_view().unwrap();
+        assert_eq!(st["games"].as_array().unwrap().len(), 1);
+        assert_eq!(st["games"][0]["path"], json!(rom.to_string_lossy()));
+        assert_eq!(st["games"][0]["game_id"], json!("g-chrono"));
+        assert_eq!(st["games"][0]["name"], json!("Chrono Custom"));
+        assert_eq!(st["games"][0]["playtime_seconds"], json!(1200));
+        assert_eq!(st["games"][0]["favorite"], json!(true));
+        assert_ne!(st["games"][0]["platform"], json!("Disc image"));
+
+        // Ask mode does not mutate or duplicate
+        app.transact_state(|st| {
+            st["games"] = json!([{
+                "game_id": "g-chrono",
+                "name": "Chrono Custom",
+                "platform": "SNES",
+                "path": old_path.to_string_lossy()
+            }]);
+            Ok(())
+        })
+        .unwrap();
+        let res_ask = import_folder_path_detailed(
+            &app,
+            &moved.to_string_lossy(),
+            false,
+            None,
+            Some("ask"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_ask.added, 0);
+        assert_eq!(res_ask.relinked, 0);
+        assert_eq!(res_ask.pending_relinks.len(), 1);
+        assert_eq!(
+            app.load_state_view().unwrap()["games"][0]["path"],
+            json!(old_path.to_string_lossy())
+        );
+
+        // Off mode creates a new entry
+        let res_off = import_folder_path_detailed(
+            &app,
+            &moved.to_string_lossy(),
+            false,
+            None,
+            Some("off"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_off.added, 1);
+        assert_eq!(res_off.relinked, 0);
+        assert_eq!(
+            app.load_state_view().unwrap()["games"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Ambiguous match (2 missing with same filename + URL skipped)
+        let old2 = tmp.path().join("old2").join("Chrono Trigger.sfc");
+        app.transact_state(|st| {
+            st["games"] = json!([
+                {"game_id": "g1", "name": "C1", "platform": "SNES", "path": old_path.to_string_lossy()},
+                {"game_id": "g2", "name": "C2", "platform": "SNES", "path": old2.to_string_lossy()},
+                {"game_id": "g3", "name": "Steam", "platform": "PC", "path": "steam://rungameid/1"}
+            ]);
+            Ok(())
+        })
+        .unwrap();
+        let res_amb = import_folder_path_detailed(
+            &app,
+            &moved.to_string_lossy(),
+            false,
+            None,
+            Some("auto"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_amb.added, 0);
+        assert_eq!(res_amb.relinked, 0);
+        assert_eq!(res_amb.ambiguous_relinks.len(), 1);
+
+        // Manual relink applies valid selection, skips duplicate ownership & missing target, and clears progress
+        set_import_progress(
+            &app.data_dir,
+            json!({
+                "active": false,
+                "state": "succeeded",
+                "ambiguous_relinks": res_amb.ambiguous_relinks,
+                "pending_relinks": []
+            }),
+        );
+        let relink_res = apply_relink_selections(
+            &app,
+            &[
+                json!({"game_id": "g1", "new_path": rom.to_string_lossy()}),
+                json!({"game_id": "g2", "new_path": rom.to_string_lossy()}),
+                json!({"game_id": "g3", "new_path": tmp.path().join("missing.sfc").to_string_lossy()}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(relink_res["relinked"], json!(1));
+        assert_eq!(relink_res["skipped"], json!(2));
+        assert_eq!(
+            get_import_progress(&app.data_dir)["ambiguous_relinks"],
+            json!([])
         );
     }
 }

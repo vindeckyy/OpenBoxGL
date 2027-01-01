@@ -190,13 +190,41 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 .to_owned();
             let app = Arc::clone(&ctx.app);
             let pid_clone = pid.clone();
+            let total_sources = sources.len();
+            let source_labels: Vec<String> = sources
+                .iter()
+                .filter_map(|s| {
+                    s.as_str()
+                        .or_else(|| s.get("path").and_then(Value::as_str))
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
             let target = json!({"preview_id": pid});
             let job = match ctx.app.jobs.submit(
                 &format!("setup-scan:{pid}"),
                 true,
                 Some("setup.scan"),
                 Some(&target),
-                move |_ctx| run_scan_job(&app, &pid_clone).map_err(|e| e.message),
+                move |jctx| {
+                    jctx.progress(json!({
+                        "phase": "scanning",
+                        "current": 0,
+                        "total": total_sources,
+                        "message": if source_labels.is_empty() {
+                            format!("Scanning {total_sources} source(s)...")
+                        } else {
+                            format!("Scanning {}...", source_labels[0])
+                        },
+                    }));
+                    let res = run_scan_job(&app, &pid_clone).map_err(|e| e.message)?;
+                    jctx.progress(json!({
+                        "phase": "done",
+                        "current": total_sources,
+                        "total": total_sources,
+                        "message": "Setup scan complete",
+                    }));
+                    Ok(res)
+                },
             ) {
                 Ok(j) => j,
                 Err(e) => {
@@ -355,15 +383,29 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let app = Arc::clone(&ctx.app);
             let pid = preview_id.clone();
             let batch_clone = import_batch_id.clone();
+            let total_steps = choices_arr.len().max(1);
             let target = json!({"preview_id": preview_id, "revision": revision});
             let job = match ctx.app.jobs.submit(
                 &format!("setup-commit:{preview_id}"),
                 true,
                 Some("setup.commit"),
                 Some(&target),
-                move |_ctx| {
-                    commit_preview(&app, &pid, revision, &choices_arr, &batch_clone)
-                        .map_err(|e| e.message)
+                move |jctx| {
+                    jctx.progress(json!({
+                        "phase": "committing",
+                        "current": 0,
+                        "total": total_steps,
+                        "message": "Committing setup preview...",
+                    }));
+                    let res = commit_preview(&app, &pid, revision, &choices_arr, &batch_clone)
+                        .map_err(|e| e.message)?;
+                    jctx.progress(json!({
+                        "phase": "done",
+                        "current": total_steps,
+                        "total": total_steps,
+                        "message": "Setup commit complete",
+                    }));
+                    Ok(res)
                 },
             ) {
                 Ok(j) => j,

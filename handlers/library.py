@@ -418,6 +418,39 @@ def _free_game_id(used, base):
     return candidate
 
 
+def _remove_all_cached_media(media_root):
+    """Safely remove regular files strictly under media_root without following symlinks."""
+    root = Path(media_root)
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return 0
+    try:
+        canon_root = Path(os.path.realpath(str(root)))
+    except OSError:
+        return 0
+    removed = 0
+    stack = [canon_root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    parent_real = Path(os.path.realpath(str(Path(entry.path).parent)))
+                    if parent_real == canon_root or canon_root in parent_real.parents:
+                        os.unlink(entry.path)
+                        removed += 1
+            except OSError:
+                continue
+    return removed
+
+
 def _remove_media_files(media_paths, referenced_media):
     """Delete media files no remaining game references; mirrors v1 delete semantics."""
     deleted_media = []
@@ -1505,6 +1538,68 @@ class LibraryHandlers:
         _, result = transact_state(mutate)
         clear_file_probe_cache()
         self.send_json(200, {"ok": True, "restored": True, **result})
+
+    @route("POST", "/api/v2/library/reset")
+    def _api_post_api_v2_library_reset(self, payload):
+        """Clear library games (with optional backup, media wipe, and redo-all import)."""
+        payload = payload or {}
+        if payload.get("confirm") is not True:
+            raise BadRequest("confirmation required")
+        create_backup_flag = payload.get("create_backup", True)
+        if not isinstance(create_backup_flag, bool):
+            create_backup_flag = bool(create_backup_flag)
+        delete_media = bool(payload.get("delete_media", False))
+        redo_imports = bool(payload.get("redo_imports", False))
+
+        from openbox import DATA
+        backup_path = None
+        if create_backup_flag:
+            from pkg.parity.parity_backup import create_backup
+
+            state_before = load_state()
+            archive = create_backup(DATA.parent, state_before, ["library", "settings"])
+            backup_path = str(archive)
+
+        def mutate(state):
+            removed_count = len(state.get("games") or [])
+            state["games"] = []
+            for playlist in state.get("playlists") or []:
+                if (
+                    isinstance(playlist, dict)
+                    and playlist.get("type") == "manual"
+                    and isinstance(playlist.get("members"), list)
+                ):
+                    playlist["members"] = []
+            return removed_count
+
+        _, removed = transact_state(mutate)
+        if delete_media:
+            _remove_all_cached_media(DATA.parent / "media")
+            bump_media_epoch()
+        clear_file_probe_cache()
+
+        if redo_imports:
+            from handlers.imports import queue_import_job
+
+            queued = queue_import_job("redo_all")
+            self.send_json(200, {
+                "ok": True,
+                "removed": removed,
+                "backup_path": backup_path,
+                "redo_started": True,
+                "job_id": queued["job_id"],
+                "sources_queued": queued["sources"],
+            })
+            return
+
+        self.send_json(200, {
+            "ok": True,
+            "removed": removed,
+            "backup_path": backup_path,
+            "redo_started": False,
+            "job_id": None,
+            "sources_queued": [],
+        })
 
     @route("POST", "/api/v2/library/trash/purge")
     def _api_post_api_v2_library_trash_purge(self, payload):

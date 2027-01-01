@@ -39,7 +39,23 @@ SSE_EVENT_INTERRUPTED = "job.interrupted"
 
 SSE_PAYLOAD_KEYS = {
     SSE_EVENT_QUEUED: ("job_id", "type", "title", "state"),
-    SSE_EVENT_PROGRESS: ("job_id", "state", "phase", "current", "total", "message"),
+    SSE_EVENT_PROGRESS: (
+        "job_id",
+        "type",
+        "state",
+        "phase",
+        "current",
+        "total",
+        "message",
+        "source_path",
+        "current_path",
+        "current_title",
+        "added",
+        "relinked",
+        "skipped",
+        "ambiguous",
+        "errors",
+    ),
     SSE_EVENT_CANCELLING: ("job_id", "state", "message"),
     SSE_EVENT_FINISHED: ("job_id", "state", "result", "error"),
     SSE_EVENT_INTERRUPTED: ("job_id", "state", "message"),
@@ -95,6 +111,7 @@ OPERATION_POLICIES: dict[str, dict] = {
     "steamgrid.match": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "steamgrid.apply": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "storefront.auto_import": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
+    "import.scan": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": False},
     "clips.reel": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "cloud.sync": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
     "updater.install": {"resume": "retry_only", "retry": True, "refuse_cancel_promote": True},
@@ -576,6 +593,14 @@ class OperationService:
         message: str | None = None,
         checkpoint: dict | None = None,
         persist: bool = True,
+        source_path: str | None = None,
+        current_path: str | None = None,
+        current_title: str | None = None,
+        added: int | None = None,
+        relinked: int | None = None,
+        skipped: int | None = None,
+        ambiguous: int | None = None,
+        errors: int | None = None,
     ) -> dict:
         phase_changed = phase is not None
         with self._lock:
@@ -605,11 +630,20 @@ class OperationService:
                 SSE_EVENT_PROGRESS,
                 {
                     "job_id": snapshot["job_id"],
+                    "type": snapshot["type"],
                     "state": snapshot["state"],
                     "phase": snapshot["phase"],
                     "current": snapshot["current"],
                     "total": snapshot["total"],
                     "message": snapshot["message"],
+                    "source_path": source_path,
+                    "current_path": current_path,
+                    "current_title": current_title,
+                    "added": added,
+                    "relinked": relinked,
+                    "skipped": skipped,
+                    "ambiguous": ambiguous,
+                    "errors": errors,
                 },
             )
         return dict(snapshot)

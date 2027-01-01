@@ -116,8 +116,35 @@ class SetupHandlers:
         preview["state"] = "queued"
         save_preview(preview)
 
+        total_sources = len(sources)
+        first_label = ""
+        if sources:
+            first = sources[0]
+            first_label = str(first.get("path") if isinstance(first, dict) else first or "")
+
         def worker(cancel_event):
-            return run_scan_job(preview["preview_id"], cancel_event=cancel_event)
+            if hasattr(cancel_event, "progress"):
+                try:
+                    cancel_event.progress(
+                        phase="scanning",
+                        current=0,
+                        total=total_sources,
+                        message=f"Scanning {first_label}..." if first_label else f"Scanning {total_sources} source(s)...",
+                    )
+                except Exception:
+                    pass
+            res = run_scan_job(preview["preview_id"], cancel_event=cancel_event)
+            if hasattr(cancel_event, "progress"):
+                try:
+                    cancel_event.progress(
+                        phase="done",
+                        current=total_sources,
+                        total=total_sources,
+                        message="Setup scan complete",
+                    )
+                except Exception:
+                    pass
+            return res
 
         job = JOB_MANAGER.submit(
             f"setup-scan:{preview['preview_id']}",
@@ -232,14 +259,37 @@ class SetupHandlers:
         load_preview(preview_id)
         import_batch_id = __import__("uuid").uuid4().hex
 
+        total_steps = max(1, len(emulator_choices))
+
         def worker(cancel_event):
-            return commit_preview(
+            if hasattr(cancel_event, "progress"):
+                try:
+                    cancel_event.progress(
+                        phase="committing",
+                        current=0,
+                        total=total_steps,
+                        message="Committing setup preview...",
+                    )
+                except Exception:
+                    pass
+            res = commit_preview(
                 preview_id,
                 revision=revision,
                 options=options,
                 emulator_choices=emulator_choices,
                 import_batch_id=import_batch_id,
             )
+            if hasattr(cancel_event, "progress"):
+                try:
+                    cancel_event.progress(
+                        phase="done",
+                        current=total_steps,
+                        total=total_steps,
+                        message="Setup commit complete",
+                    )
+                except Exception:
+                    pass
+            return res
 
         job = JOB_MANAGER.submit(
             f"setup-commit:{preview_id}",

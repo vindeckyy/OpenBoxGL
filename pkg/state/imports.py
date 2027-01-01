@@ -4,10 +4,11 @@ Extracted from webapp_state.py to keep that module a thin re-export shim.
 """
 
 import copy
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 import multiprocessing
+import os
 import queue
 import shutil
 import subprocess
@@ -35,10 +36,282 @@ from pkg.parity.parity_media import (
 )
 from pkg.parity.parity_premium import import_with_emulator_choice
 from pkg.parity.parity_storefront import catalog_entries_to_games, storefront_catalog
+from settings_schema import normalize_relink_mode
 
 LOGGER = logging.getLogger("openbox")
 
 WATCH_STOP = threading.Event()
+
+_GENERIC_FILENAMES = frozenset({
+    "eboot.bin",
+    "default.xex",
+    "boot.bin",
+    "game.iso",
+    "game.bin",
+    "game.cue",
+    "game.chd",
+    "rom.bin",
+    "disc1.iso",
+    "disc 1.iso",
+    "disk1.iso",
+    "disk 1.iso",
+    "index.html",
+    "main.exe",
+    "setup.exe",
+    "data.bin",
+})
+
+_IMPORT_PROGRESS_LOCK = threading.Lock()
+_IMPORT_PROGRESS_BY_DATA: dict[str, dict] = {}
+
+
+def _progress_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _progress_store_key(data_dir=None) -> str:
+    base = Path(data_dir) if data_dir is not None else DATA.parent
+    try:
+        return os.path.realpath(str(base))
+    except OSError:
+        return str(base)
+
+
+def empty_import_progress() -> dict:
+    return {
+        "active": False,
+        "job_id": "",
+        "mode": "",
+        "state": "idle",
+        "phase": "done",
+        "source_path": "",
+        "current_path": "",
+        "current_title": "",
+        "current": 0,
+        "total": 0,
+        "added": 0,
+        "relinked": 0,
+        "skipped": 0,
+        "ambiguous": 0,
+        "errors": 0,
+        "sources": [],
+        "relinked_items": [],
+        "pending_relinks": [],
+        "ambiguous_relinks": [],
+        "updated_at": _progress_now_iso(),
+    }
+
+
+def get_import_progress(data_dir=None) -> dict:
+    key = _progress_store_key(data_dir)
+    with _IMPORT_PROGRESS_LOCK:
+        snap = _IMPORT_PROGRESS_BY_DATA.get(key)
+        return copy.deepcopy(snap) if snap is not None else empty_import_progress()
+
+
+def set_import_progress(snapshot: dict, data_dir=None) -> dict:
+    key = _progress_store_key(data_dir)
+    stored = copy.deepcopy(snapshot)
+    stored["updated_at"] = _progress_now_iso()
+    with _IMPORT_PROGRESS_LOCK:
+        _IMPORT_PROGRESS_BY_DATA[key] = stored
+        return copy.deepcopy(stored)
+
+
+def update_import_progress(patch: dict, data_dir=None) -> dict:
+    key = _progress_store_key(data_dir)
+    with _IMPORT_PROGRESS_LOCK:
+        current = _IMPORT_PROGRESS_BY_DATA.get(key)
+        if current is None:
+            current = empty_import_progress()
+            _IMPORT_PROGRESS_BY_DATA[key] = current
+        current.update(copy.deepcopy(patch))
+        current["updated_at"] = _progress_now_iso()
+        return copy.deepcopy(current)
+
+
+def remove_resolved_relinks_from_progress(resolved_game_ids, resolved_new_paths, data_dir=None) -> None:
+    if not resolved_game_ids and not resolved_new_paths:
+        return
+    key = _progress_store_key(data_dir)
+    with _IMPORT_PROGRESS_LOCK:
+        current = _IMPORT_PROGRESS_BY_DATA.get(key)
+        if not current:
+            return
+        pending = current.get("pending_relinks")
+        if isinstance(pending, list):
+            current["pending_relinks"] = [
+                item for item in pending
+                if str(item.get("game_id") or "") not in resolved_game_ids
+                and str(item.get("new_path") or "") not in resolved_new_paths
+            ]
+        ambiguous = current.get("ambiguous_relinks")
+        if isinstance(ambiguous, list):
+            kept = []
+            for item in ambiguous:
+                if str(item.get("new_path") or "") in resolved_new_paths:
+                    continue
+                matches = item.get("matches") or []
+                if any(str(m.get("game_id") or "") in resolved_game_ids for m in matches if isinstance(m, dict)):
+                    continue
+                kept.append(item)
+            current["ambiguous_relinks"] = kept
+        current["updated_at"] = _progress_now_iso()
+
+
+def _has_uri_scheme(raw: str) -> bool:
+    return "://" in str(raw or "").strip()
+
+
+def _normalize_local_path(raw: str) -> str:
+    trimmed = str(raw or "").strip()
+    if not trimmed:
+        return ""
+    if _has_uri_scheme(trimmed):
+        return trimmed
+    try:
+        expanded = Path(trimmed).expanduser()
+        resolved = os.path.realpath(str(expanded)) if expanded.exists() else str(expanded)
+    except OSError:
+        resolved = trimmed
+    while len(resolved) > 1 and resolved.endswith(("/", "\\")):
+        resolved = resolved[:-1]
+    return resolved
+
+
+def _basename_casefolded(raw: str) -> str:
+    trimmed = str(raw or "").strip().rstrip("/\\")
+    base = trimmed.replace("\\", "/").rsplit("/", 1)[-1]
+    return base.casefold()
+
+
+def _is_generic_platform(lower_plat: str) -> bool:
+    return not lower_plat or lower_plat in ("disc image", "arcade")
+
+
+def _game_id_str(game: dict) -> str:
+    val = game.get("game_id")
+    if val is None or val == "":
+        val = game.get("id")
+    return "" if val is None else str(val)
+
+
+def _game_public_id(game: dict):
+    if game.get("id") is not None:
+        return game.get("id")
+    if game.get("game_id") is not None:
+        return game.get("game_id")
+    return ""
+
+
+def _game_title(game: dict) -> str:
+    return str(game.get("name") or game.get("title") or "")
+
+
+def collect_import_sources(state: dict) -> list[str]:
+    """Collect unique existing directories from watch_folders and emulator_scan_configs."""
+    settings = state.get("settings") if isinstance(state, dict) else {}
+    if not isinstance(settings, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push_dir(raw):
+        trimmed = str(raw or "").strip()
+        if not trimmed:
+            return
+        try:
+            if not Path(trimmed).expanduser().is_dir():
+                return
+        except OSError:
+            return
+        norm = _normalize_local_path(trimmed)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(trimmed)
+
+    for folder in settings.get("watch_folders") or []:
+        push_dir(folder)
+    for cfg in settings.get("emulator_scan_configs") or []:
+        if isinstance(cfg, dict):
+            push_dir(cfg.get("folder"))
+    return out
+
+
+def apply_relink_selections(selections: list[dict]) -> dict:
+    """Apply user-selected manual relinks inside a state transaction."""
+    from webapp_state import transact_state
+
+    relinked = 0
+    skipped = 0
+    results: list[dict] = []
+    resolved_ids: set[str] = set()
+    resolved_paths: set[str] = set()
+
+    def mutate(state):
+        nonlocal relinked, skipped
+        games = state.get("games")
+        if not isinstance(games, list):
+            return
+        path_owners: dict[str, int] = {}
+        for idx, g in enumerate(games):
+            if not isinstance(g, dict):
+                continue
+            norm = _normalize_local_path(g.get("path") or "")
+            if norm:
+                path_owners[norm] = idx
+        for sel in selections:
+            if not isinstance(sel, dict):
+                skipped += 1
+                results.append({"game_id": "", "new_path": "", "ok": False, "reason": "invalid_selection"})
+                continue
+            gid = str(sel.get("game_id") if sel.get("game_id") is not None else "").strip()
+            new_path = str(sel.get("new_path") or "").strip()
+            new_platform = str(sel.get("platform") or "").strip()
+            if not gid or not new_path:
+                skipped += 1
+                results.append({"game_id": gid, "new_path": new_path, "ok": False, "reason": "invalid_selection"})
+                continue
+            try:
+                exists = Path(new_path).expanduser().exists()
+            except OSError:
+                exists = False
+            if not exists:
+                skipped += 1
+                results.append({"game_id": gid, "new_path": new_path, "ok": False, "reason": "missing_target"})
+                continue
+            idx = next(
+                (i for i, g in enumerate(games) if isinstance(g, dict) and _game_id_str(g) == gid),
+                None,
+            )
+            if idx is None:
+                skipped += 1
+                results.append({"game_id": gid, "new_path": new_path, "ok": False, "reason": "game_not_found"})
+                continue
+            norm_new = _normalize_local_path(new_path)
+            owner = path_owners.get(norm_new)
+            if owner is not None and owner != idx:
+                skipped += 1
+                results.append({"game_id": gid, "new_path": new_path, "ok": False, "reason": "path_already_owned"})
+                continue
+            old_path = str(games[idx].get("path") or "")
+            old_norm = _normalize_local_path(old_path)
+            if old_norm:
+                path_owners.pop(old_norm, None)
+            games[idx]["path"] = new_path
+            if new_platform:
+                old_plat = str(games[idx].get("platform") or "").strip().casefold()
+                if not old_plat or old_plat == "disc image":
+                    games[idx]["platform"] = new_platform
+            path_owners[norm_new] = idx
+            relinked += 1
+            resolved_ids.add(gid)
+            resolved_paths.add(new_path)
+            results.append({"game_id": gid, "old_path": old_path, "new_path": new_path, "ok": True})
+
+    transact_state(mutate)
+    remove_resolved_relinks_from_progress(resolved_ids, resolved_paths)
+    return {"ok": True, "relinked": relinked, "skipped": skipped, "results": results}
 
 
 def game_identity(game):
@@ -227,39 +500,255 @@ def consolidate_existing_games(games):
     return removed
 
 
-def import_folder_path(folder, recommend=True, chosen_emulators=None):
-
+def import_folder_path(
+    folder,
+    recommend=True,
+    chosen_emulators=None,
+    *,
+    relink_mode=None,
+    inspect_archives=None,
+    progress_cb=None,
+    return_details=False,
+):
+    folder_str = str(folder)
     folder = Path(folder).expanduser()
     if not folder.is_dir():
         raise ValueError(f"Folder does not exist: {folder}")
+    if progress_cb is not None:
+        try:
+            progress_cb({
+                "phase": "scanning",
+                "source_path": folder_str,
+                "current_path": folder_str,
+                "current_title": folder.name or folder_str,
+                "current": 0,
+                "total": 0,
+            })
+        except Exception:
+            pass
+
+    def _scan_progress(**kwargs):
+        if progress_cb is None:
+            return
+        try:
+            processed = kwargs.get("processed_count")
+            total = kwargs.get("total_count")
+            found_count = kwargs.get("found_count")
+            patch = {"phase": "scanning", "source_path": folder_str}
+            if processed is not None:
+                patch["current"] = int(processed)
+            if total is not None:
+                patch["total"] = int(total)
+            elif found_count is not None:
+                patch["total"] = int(found_count)
+            progress_cb(patch)
+        except Exception:
+            pass
+
+    # TODO(integrate): forward inspect_archives into import_multi_platform once author-detect-py adds the parameter.
+    _ = inspect_archives
     if chosen_emulators:
         candidates, recommendations = import_with_emulator_choice(
             folder, EXTENSIONS, PLATFORM_BY_EXTENSION, chosen_emulators
         )
     else:
-        candidates = import_multi_platform(folder, EXTENSIONS, PLATFORM_BY_EXTENSION)
+        if progress_cb is not None:
+            candidates = import_multi_platform(
+                folder,
+                EXTENSIONS,
+                PLATFORM_BY_EXTENSION,
+                progress_callback=_scan_progress,
+            )
+        else:
+            candidates = import_multi_platform(folder, EXTENSIONS, PLATFORM_BY_EXTENSION)
         recommendations = {}
         for item in candidates:
             platform = item.get("platform", "")
             recommendations.setdefault(platform, recommend_emulators(platform))
-    result = {"additions": [], "settings": {}, "recommendations": recommendations}
+
+    result = {
+        "additions": [],
+        "settings": {},
+        "recommendations": recommendations,
+        "relinked": 0,
+        "relinked_items": [],
+        "pending_relinks": [],
+        "ambiguous_relinks": [],
+        "skipped": 0,
+    }
+    found = len(candidates)
+    progress_step = 1 if found <= 200 else 20
 
     def mutate(state):
-        existing = {game.get("path") for game in state["games"]}
         settings = state.get("settings", {})
-        additions = []
-        selected_recommendations = recommendations if recommend else {}
-        for item in candidates:
-            if item["path"] in existing:
+        mode = (
+            normalize_relink_mode(relink_mode)
+            if relink_mode is not None
+            else normalize_relink_mode(settings.get("relink_moved_on_import"))
+        )
+        existing: set[str] = set()
+        missing_by_filename: dict[str, list[dict]] = {}
+        for game in state["games"]:
+            if not isinstance(game, dict):
                 continue
-            normalize_video_fields(item)
-            additions.append(item)
-            if recommend:
-                platform = item.get("platform", "")
-                selected_recommendations.setdefault(platform, recommend_emulators(platform))
+            raw_path = str(game.get("path") or "").strip()
+            if not raw_path:
+                continue
+            existing.add(raw_path)
+            norm = _normalize_local_path(raw_path)
+            if norm:
+                existing.add(norm)
+            if _has_uri_scheme(raw_path):
+                continue
+            try:
+                exists = Path(raw_path).expanduser().exists()
+            except OSError:
+                exists = False
+            if not exists:
+                fname = _basename_casefolded(raw_path)
+                if fname:
+                    missing_by_filename.setdefault(fname, []).append({
+                        "game": game,
+                        "id": _game_public_id(game),
+                        "game_id": _game_id_str(game),
+                        "title": _game_title(game),
+                        "old_path": raw_path,
+                        "platform": str(game.get("platform") or ""),
+                    })
+
+        additions = []
+        relinked_items = []
+        pending_relinks = []
+        ambiguous_relinks = []
+        skipped = 0
+        selected_recommendations = recommendations if recommend else {}
+
+        for i, item in enumerate(candidates):
+            p = str(item.get("path") or "").strip()
+            norm_p = _normalize_local_path(p)
+            cand_title = _game_title(item) or p.replace("\\", "/").rsplit("/", 1)[-1]
+            if p in existing or (norm_p and norm_p in existing):
+                skipped += 1
+            else:
+                fname = _basename_casefolded(p)
+                cand_plat = str(item.get("platform") or "").strip()
+                cand_plat_lower = cand_plat.casefold()
+                matches = [] if (mode == "off" or not fname) else missing_by_filename.get(fname, [])
+                if len(matches) == 1:
+                    m = matches[0]
+                    old_plat_lower = m["platform"].strip().casefold()
+                    compat = (
+                        _is_generic_platform(old_plat_lower)
+                        or old_plat_lower == cand_plat_lower
+                        or not cand_plat_lower
+                        or fname not in _GENERIC_FILENAMES
+                    )
+                    if compat:
+                        if mode == "auto":
+                            target = m["game"]
+                            target["path"] = p
+                            final_plat = m["platform"]
+                            if (
+                                (not old_plat_lower or old_plat_lower == "disc image")
+                                and cand_plat_lower
+                                and cand_plat_lower != "disc image"
+                            ):
+                                target["platform"] = cand_plat
+                                final_plat = cand_plat
+                            for extra_key in ("archive_member", "extract_archive"):
+                                if extra_key in item:
+                                    target[extra_key] = item[extra_key]
+                            missing_by_filename.pop(fname, None)
+                            existing.add(p)
+                            if norm_p:
+                                existing.add(norm_p)
+                            relinked_items.append({
+                                "id": m["id"],
+                                "game_id": m["game_id"],
+                                "title": m["title"],
+                                "old_path": m["old_path"],
+                                "new_path": p,
+                                "platform": final_plat,
+                            })
+                        else:
+                            pending_relinks.append({
+                                "game_id": m["game_id"],
+                                "title": m["title"],
+                                "old_path": m["old_path"],
+                                "new_path": p,
+                                "platform": cand_plat,
+                                "filename": fname,
+                                "candidates": [{
+                                    "id": m["id"],
+                                    "game_id": m["game_id"],
+                                    "title": m["title"],
+                                    "old_path": m["old_path"],
+                                    "platform": m["platform"],
+                                }],
+                            })
+                    else:
+                        normalize_video_fields(item)
+                        existing.add(p)
+                        if norm_p:
+                            existing.add(norm_p)
+                        additions.append(item)
+                        if recommend:
+                            selected_recommendations.setdefault(cand_plat, recommend_emulators(cand_plat))
+                elif len(matches) > 1:
+                    ambiguous_relinks.append({
+                        "new_path": p,
+                        "filename": fname,
+                        "platform": cand_plat,
+                        "matches": [
+                            {
+                                "id": m["id"],
+                                "game_id": m["game_id"],
+                                "title": m["title"],
+                                "old_path": m["old_path"],
+                                "platform": m["platform"],
+                            }
+                            for m in matches
+                        ],
+                    })
+                else:
+                    normalize_video_fields(item)
+                    existing.add(p)
+                    if norm_p:
+                        existing.add(norm_p)
+                    additions.append(item)
+                    if recommend:
+                        selected_recommendations.setdefault(cand_plat, recommend_emulators(cand_plat))
+
+            if progress_cb is not None and (i % progress_step == 0 or i + 1 == found):
+                try:
+                    progress_cb({
+                        "phase": "importing",
+                        "source_path": folder_str,
+                        "current_path": p,
+                        "current_title": cand_title,
+                        "current": i + 1,
+                        "total": found,
+                        "added": len(additions),
+                        "relinked": len(relinked_items),
+                        "skipped": skipped,
+                        "ambiguous": len(ambiguous_relinks),
+                        "errors": 0,
+                    })
+                except Exception:
+                    pass
+
         if additions:
             state["games"].extend(additions)
-        result.update({"additions": additions, "settings": dict(settings), "recommendations": selected_recommendations})
+        result.update({
+            "additions": additions,
+            "settings": dict(settings),
+            "recommendations": selected_recommendations,
+            "relinked": len(relinked_items),
+            "relinked_items": relinked_items,
+            "pending_relinks": pending_relinks,
+            "ambiguous_relinks": ambiguous_relinks,
+            "skipped": skipped,
+        })
 
     committed = update_state(mutate)
     added_paths = {str(game.get("path")) for game in result["additions"]}
@@ -276,8 +765,40 @@ def import_folder_path(folder, recommend=True, chosen_emulators=None):
         "folder": str(folder),
         "added": len(result["additions"]),
         "scanned": len(candidates),
+        "relinked": result["relinked"],
     })
+    if return_details:
+        return {
+            "added": len(result["additions"]),
+            "found": found,
+            "skipped": result["skipped"],
+            "relinked": result["relinked"],
+            "recommendations": result["recommendations"],
+            "relinked_items": result["relinked_items"],
+            "pending_relinks": result["pending_relinks"],
+            "ambiguous_relinks": result["ambiguous_relinks"],
+        }
     return len(result["additions"]), len(candidates), result["recommendations"]
+
+
+def import_folder_path_detailed(
+    folder,
+    recommend=True,
+    chosen_emulators=None,
+    *,
+    relink_mode=None,
+    inspect_archives=None,
+    progress_cb=None,
+):
+    return import_folder_path(
+        folder,
+        recommend=recommend,
+        chosen_emulators=chosen_emulators,
+        relink_mode=relink_mode,
+        inspect_archives=inspect_archives,
+        progress_cb=progress_cb,
+        return_details=True,
+    )
 
 
 def merge_imported_games(imported, identity_fn):

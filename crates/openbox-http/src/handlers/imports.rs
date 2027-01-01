@@ -9,19 +9,310 @@ use axum::response::Response;
 use openbox_core::ApiError;
 use openbox_emulators::emulators::install_emulator;
 use openbox_emulators::load_adapters;
+use openbox_imports::state_imports::{
+    apply_relink_selections, collect_import_sources, get_import_progress,
+    import_folder_path_detailed, normalize_relink_mode, set_import_progress,
+    update_import_progress,
+};
 use openbox_imports::{
     STOREFRONT_SOURCES, add_exclusion, catalog_entries_to_games, esde_import, import_arcade,
-    import_ea, import_epic, import_folder_path, import_gog, import_heroic, import_loose_arcade,
-    import_lutris, import_msu1, import_pico8, import_rpcs3_hdd, import_scummvm, import_steam,
-    import_ubisoft, import_vita3k, import_whdload, import_xbox360_folder, launchbox_import,
-    list_exclusions, merge_imported_games, read_storefront_status, remove_exclusion,
-    storefront_catalog, storefront_scan_worker,
+    import_ea, import_epic, import_gog, import_heroic, import_loose_arcade, import_lutris,
+    import_msu1, import_pico8, import_rpcs3_hdd, import_scummvm, import_steam, import_ubisoft,
+    import_vita3k, import_whdload, import_xbox360_folder, launchbox_import, list_exclusions,
+    merge_imported_games, read_storefront_status, remove_exclusion, storefront_catalog,
+    storefront_scan_worker,
 };
-use openbox_platform::platform_features;
+use openbox_platform::{expand_user, platform_features};
+use openbox_runtime::AppState;
 use serde_json::{Map, Value, json};
 
 use crate::handlers::shared::{RequestCtx, bool_field, str_field};
 use crate::middleware::{api_error_response, json_response, state_error_response};
+
+fn emit_import_progress(app: &AppState, snapshot: &Value) {
+    app.sse.broadcast_event("job.progress", snapshot);
+}
+
+fn initial_import_snapshot(job_id: &str, mode: &str, sources: &[String]) -> Value {
+    let first_source = sources.first().cloned().unwrap_or_default();
+    json!({
+        "active": true,
+        "job_id": job_id,
+        "mode": mode,
+        "state": "queued",
+        "phase": "scanning",
+        "source_path": first_source,
+        "current_path": "",
+        "current_title": "",
+        "current": 0,
+        "total": sources.len(),
+        "added": 0,
+        "relinked": 0,
+        "skipped": 0,
+        "ambiguous": 0,
+        "errors": 0,
+        "sources": sources,
+        "relinked_items": [],
+        "pending_relinks": [],
+        "ambiguous_relinks": [],
+    })
+}
+
+/// Queue an async folder, watch-folder, or redo-all import job backed by `JobManager`.
+pub(crate) fn queue_import_job(
+    app: Arc<AppState>,
+    mode: &str,
+    folder: Option<String>,
+    relink_mode: Option<String>,
+    inspect_archives: Option<bool>,
+) -> Result<Value, ApiError> {
+    let clean_mode = mode.trim().to_ascii_lowercase();
+    let (job_name, sources) = match clean_mode.as_str() {
+        "folder" => {
+            let raw = folder
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("Folder path is required."))?;
+            let expanded = expand_user(Path::new(&raw));
+            if !expanded.is_dir() {
+                return Err(ApiError::bad_request(format!(
+                    "Folder does not exist: {}",
+                    expanded.display()
+                )));
+            }
+            ("import-folder", vec![raw])
+        }
+        "watch" | "redo_all" => {
+            let state = app
+                .load_state_view()
+                .map_err(|e| ApiError::state_unavailable(e.to_string()))?;
+            let dirs = collect_import_sources(&state);
+            let name = if clean_mode == "watch" {
+                "import-watch"
+            } else {
+                "import-redo"
+            };
+            (name, dirs)
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "mode must be 'folder', 'watch', or 'redo_all'.",
+            ));
+        }
+    };
+
+    let mode_for_worker = clean_mode.clone();
+    let sources_for_worker = sources.clone();
+    let app_for_worker = Arc::clone(&app);
+    let input_meta = json!({"mode": clean_mode, "sources": sources});
+    let relink_override = relink_mode.map(|m| normalize_relink_mode(Some(&m)).to_owned());
+
+    let job = app
+        .jobs
+        .submit(
+            job_name,
+            true,
+            Some("import.scan"),
+            Some(&input_meta),
+            move |jctx| {
+                let job_id = jctx.job_id.clone();
+                let mut total_added = 0usize;
+                let mut total_found = 0usize;
+                let mut total_relinked = 0usize;
+                let mut total_skipped = 0usize;
+                let mut total_ambiguous = 0usize;
+                let mut total_errors = 0usize;
+                let mut all_relinked_items = Vec::new();
+                let mut all_pending_relinks = Vec::new();
+                let mut all_ambiguous_relinks = Vec::new();
+                let mut error_messages = Vec::new();
+                let total_sources = sources_for_worker.len();
+
+                let mut running_snap =
+                    initial_import_snapshot(&job_id, &mode_for_worker, &sources_for_worker);
+                running_snap["state"] = json!("running");
+                running_snap["phase"] = json!("scanning");
+                let snap = set_import_progress(&app_for_worker.data_dir, running_snap);
+                emit_import_progress(&app_for_worker, &snap);
+                jctx.progress(json!({
+                    "phase": "scanning",
+                    "current": 0,
+                    "total": total_sources,
+                    "message": format!("Scanning {total_sources} source folder(s)..."),
+                }));
+
+                for (src_idx, src) in sources_for_worker.iter().enumerate() {
+                    if jctx.is_cancelled() {
+                        let mut cancel_patch = Map::new();
+                        cancel_patch.insert("active".into(), json!(false));
+                        cancel_patch.insert("state".into(), json!("cancelled"));
+                        cancel_patch.insert("phase".into(), json!("done"));
+                        cancel_patch.insert("added".into(), json!(total_added));
+                        cancel_patch.insert("relinked".into(), json!(total_relinked));
+                        cancel_patch.insert("skipped".into(), json!(total_skipped));
+                        cancel_patch.insert("ambiguous".into(), json!(total_ambiguous));
+                        cancel_patch.insert("errors".into(), json!(total_errors));
+                        let cancelled_snap =
+                            update_import_progress(&app_for_worker.data_dir, &cancel_patch);
+                        emit_import_progress(&app_for_worker, &cancelled_snap);
+                        return Ok(json!({
+                            "cancelled": true,
+                            "added": total_added,
+                            "found": total_found,
+                            "relinked": total_relinked,
+                            "skipped": total_skipped,
+                            "ambiguous": total_ambiguous,
+                            "errors": error_messages,
+                        }));
+                    }
+
+                    let app_cb = Arc::clone(&app_for_worker);
+                    let jctx_cb = jctx.clone();
+                    let base_added = total_added;
+                    let base_relinked = total_relinked;
+                    let base_skipped = total_skipped;
+                    let base_ambiguous = total_ambiguous;
+                    let base_errors = total_errors;
+                    let src_label = src.clone();
+                    let progress_cb = move |ev: &Value| {
+                        let mut patch = Map::new();
+                        patch.insert("active".into(), json!(true));
+                        patch.insert("state".into(), json!("running"));
+                        if let Some(obj) = ev.as_object() {
+                            for k in ["phase", "source_path", "current_path", "current_title", "current", "total"] {
+                                if let Some(v) = obj.get(k) {
+                                    patch.insert(k.to_owned(), v.clone());
+                                }
+                            }
+                            let a = obj.get("added").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let r = obj.get("relinked").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let s = obj.get("skipped").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let amb = obj.get("ambiguous").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            patch.insert("added".into(), json!(base_added + a));
+                            patch.insert("relinked".into(), json!(base_relinked + r));
+                            patch.insert("skipped".into(), json!(base_skipped + s));
+                            patch.insert("ambiguous".into(), json!(base_ambiguous + amb));
+                            patch.insert("errors".into(), json!(base_errors));
+                        }
+                        let snap = update_import_progress(&app_cb.data_dir, &patch);
+                        emit_import_progress(&app_cb, &snap);
+                        let phase = ev.get("phase").and_then(Value::as_str).unwrap_or("importing");
+                        let cur = ev.get("current").and_then(Value::as_i64).unwrap_or(0);
+                        let tot = ev.get("total").and_then(Value::as_i64).unwrap_or(0);
+                        let title = ev.get("current_title").and_then(Value::as_str).unwrap_or(&src_label);
+                        jctx_cb.progress(json!({
+                            "phase": phase,
+                            "current": cur,
+                            "total": tot,
+                            "message": format!("Importing {title}"),
+                        }));
+                    };
+
+                    match import_folder_path_detailed(
+                        &app_for_worker,
+                        src,
+                        false,
+                        None,
+                        relink_override.as_deref(),
+                        inspect_archives,
+                        Some(&progress_cb),
+                    ) {
+                        Ok(res) => {
+                            total_added += res.added;
+                            total_found += res.found;
+                            total_relinked += res.relinked;
+                            total_skipped += res.skipped;
+                            total_ambiguous += res.ambiguous_relinks.len();
+                            all_relinked_items.extend(res.relinked_items);
+                            all_pending_relinks.extend(res.pending_relinks);
+                            all_ambiguous_relinks.extend(res.ambiguous_relinks);
+                        }
+                        Err(err) => {
+                            total_errors += 1;
+                            error_messages.push(format!("{src}: {}", err.message));
+                        }
+                    }
+
+                    let mut step_patch = Map::new();
+                    step_patch.insert("source_path".into(), json!(src));
+                    step_patch.insert("current".into(), json!(src_idx + 1));
+                    step_patch.insert("total".into(), json!(total_sources));
+                    step_patch.insert("added".into(), json!(total_added));
+                    step_patch.insert("relinked".into(), json!(total_relinked));
+                    step_patch.insert("skipped".into(), json!(total_skipped));
+                    step_patch.insert("ambiguous".into(), json!(total_ambiguous));
+                    step_patch.insert("errors".into(), json!(total_errors));
+                    step_patch.insert("relinked_items".into(), Value::Array(all_relinked_items.clone()));
+                    step_patch.insert("pending_relinks".into(), Value::Array(all_pending_relinks.clone()));
+                    step_patch.insert("ambiguous_relinks".into(), Value::Array(all_ambiguous_relinks.clone()));
+                    let step_snap = update_import_progress(&app_for_worker.data_dir, &step_patch);
+                    emit_import_progress(&app_for_worker, &step_snap);
+                }
+
+                if total_added > 0 || total_relinked > 0 {
+                    app_for_worker.media_probe.clear_caches();
+                }
+                let final_state = if jctx.is_cancelled() {
+                    "cancelled"
+                } else if total_errors > 0 && total_added == 0 && total_relinked == 0 && total_sources > 0 {
+                    "failed"
+                } else {
+                    "succeeded"
+                };
+                let mut done_patch = Map::new();
+                done_patch.insert("active".into(), json!(false));
+                done_patch.insert("state".into(), json!(final_state));
+                done_patch.insert("phase".into(), json!("done"));
+                done_patch.insert("current".into(), json!(total_sources));
+                done_patch.insert("total".into(), json!(total_sources));
+                done_patch.insert("added".into(), json!(total_added));
+                done_patch.insert("relinked".into(), json!(total_relinked));
+                done_patch.insert("skipped".into(), json!(total_skipped));
+                done_patch.insert("ambiguous".into(), json!(total_ambiguous));
+                done_patch.insert("errors".into(), json!(total_errors));
+                done_patch.insert("relinked_items".into(), Value::Array(all_relinked_items.clone()));
+                done_patch.insert("pending_relinks".into(), Value::Array(all_pending_relinks.clone()));
+                done_patch.insert("ambiguous_relinks".into(), Value::Array(all_ambiguous_relinks.clone()));
+                let done_snap = update_import_progress(&app_for_worker.data_dir, &done_patch);
+                emit_import_progress(&app_for_worker, &done_snap);
+                jctx.progress(json!({
+                    "phase": "done",
+                    "current": total_sources,
+                    "total": total_sources,
+                    "message": format!("Import complete: {total_added} added, {total_relinked} relinked"),
+                }));
+
+                Ok(json!({
+                    "added": total_added,
+                    "found": total_found,
+                    "relinked": total_relinked,
+                    "skipped": total_skipped,
+                    "ambiguous": total_ambiguous,
+                    "errors": error_messages,
+                }))
+            },
+        )
+        .map_err(ApiError::job_state_conflict)?;
+
+    let job_id = job
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let queued_snap = set_import_progress(
+        &app.data_dir,
+        initial_import_snapshot(&job_id, &clean_mode, &sources),
+    );
+    emit_import_progress(&app, &queued_snap);
+
+    Ok(json!({
+        "ok": true,
+        "job_id": job_id,
+        "status": "queued",
+        "mode": clean_mode,
+        "sources": sources,
+    }))
+}
 
 fn extract_import_options(
     payload: &Map<String, Value>,
@@ -192,6 +483,10 @@ pub fn handle_get(ctx: &RequestCtx<'_>) -> Option<Response> {
                 ctx.instance,
             )),
         },
+        "/api/v2/import/progress" => {
+            let snap = get_import_progress(&ctx.app.data_dir);
+            Some(json_response(StatusCode::OK, &snap, ctx.instance))
+        }
         _ => None,
     }
 }
@@ -449,22 +744,119 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                 Err(err) => return Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             };
             let chosen = payload.get("chosen_emulators").and_then(Value::as_object);
-            ctx.app.sse.broadcast_event(
-                "job.progress",
-                &json!({"job": "import", "folder": folder, "state": "running"}),
+            let relink_mode = payload
+                .get("relink_mode")
+                .and_then(Value::as_str)
+                .map(|s| normalize_relink_mode(Some(s)));
+            let inspect_archives = payload.get("inspect_archives").and_then(Value::as_bool);
+            let start_snap = set_import_progress(
+                &ctx.app.data_dir,
+                json!({
+                    "active": true,
+                    "job_id": "",
+                    "mode": "folder",
+                    "state": "running",
+                    "phase": "scanning",
+                    "source_path": folder,
+                    "current_path": folder,
+                    "current_title": folder.rsplit(['/', '\\']).next().unwrap_or(&folder),
+                    "current": 0,
+                    "total": 0,
+                    "added": 0,
+                    "relinked": 0,
+                    "skipped": 0,
+                    "ambiguous": 0,
+                    "errors": 0,
+                    "sources": [folder],
+                    "relinked_items": [],
+                    "pending_relinks": [],
+                    "ambiguous_relinks": [],
+                }),
             );
-            match import_folder_path(&ctx.app, &folder, true, chosen) {
-                Ok((added, found, recommendations)) => {
+            emit_import_progress(&ctx.app, &start_snap);
+            let app_cb = Arc::clone(&ctx.app);
+            let progress_cb = move |ev: &Value| {
+                if let Some(patch) = ev.as_object() {
+                    let snap = update_import_progress(&app_cb.data_dir, patch);
+                    emit_import_progress(&app_cb, &snap);
+                }
+            };
+            match import_folder_path_detailed(
+                &ctx.app,
+                &folder,
+                true,
+                chosen,
+                relink_mode,
+                inspect_archives,
+                Some(&progress_cb),
+            ) {
+                Ok(res) => {
                     ctx.app.media_probe.clear_caches();
-                    ctx.app.sse.broadcast_event(
-                        "job.progress",
-                        &json!({"job": "import", "folder": folder, "added": added, "found": found, "state": "done"}),
-                    );
-                    Some(json_response(
-                        StatusCode::OK,
-                        &json!({"added": added, "found": found, "recommendations": recommendations}),
-                        ctx.instance,
-                    ))
+                    let mut done_patch = Map::new();
+                    done_patch.insert("active".into(), json!(false));
+                    done_patch.insert("state".into(), json!("succeeded"));
+                    done_patch.insert("phase".into(), json!("done"));
+                    done_patch.insert("current".into(), json!(res.found));
+                    done_patch.insert("total".into(), json!(res.found));
+                    done_patch.insert("added".into(), json!(res.added));
+                    done_patch.insert("relinked".into(), json!(res.relinked));
+                    done_patch.insert("skipped".into(), json!(res.skipped));
+                    done_patch.insert("ambiguous".into(), json!(res.ambiguous_relinks.len()));
+                    done_patch.insert("relinked_items".into(), json!(res.relinked_items));
+                    done_patch.insert("pending_relinks".into(), json!(res.pending_relinks));
+                    done_patch.insert("ambiguous_relinks".into(), json!(res.ambiguous_relinks));
+                    let done_snap = update_import_progress(&ctx.app.data_dir, &done_patch);
+                    emit_import_progress(&ctx.app, &done_snap);
+                    Some(json_response(StatusCode::OK, &res.to_json(), ctx.instance))
+                }
+                Err(err) => {
+                    let mut fail_patch = Map::new();
+                    fail_patch.insert("active".into(), json!(false));
+                    fail_patch.insert("state".into(), json!("failed"));
+                    fail_patch.insert("phase".into(), json!("done"));
+                    fail_patch.insert("errors".into(), json!(1));
+                    let fail_snap = update_import_progress(&ctx.app.data_dir, &fail_patch);
+                    emit_import_progress(&ctx.app, &fail_snap);
+                    Some(api_error_response(&err, ctx.request_id, ctx.instance))
+                }
+            }
+        }
+        "/api/v2/import/run" => {
+            let mode = str_field(payload, "mode");
+            let folder = payload
+                .get("folder")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let relink_mode = payload
+                .get("relink_mode")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let inspect_archives = payload.get("inspect_archives").and_then(Value::as_bool);
+            match queue_import_job(
+                Arc::clone(&ctx.app),
+                mode,
+                folder,
+                relink_mode,
+                inspect_archives,
+            ) {
+                Ok(body) => Some(json_response(StatusCode::ACCEPTED, &body, ctx.instance)),
+                Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
+            }
+        }
+        "/api/v2/import/relink" => {
+            let Some(selections) = payload.get("selections").and_then(Value::as_array) else {
+                return Some(api_error_response(
+                    &ApiError::bad_request("selections must be an array."),
+                    ctx.request_id,
+                    ctx.instance,
+                ));
+            };
+            match apply_relink_selections(&ctx.app, selections) {
+                Ok(body) => {
+                    if body.get("relinked").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                        ctx.app.media_probe.clear_caches();
+                    }
+                    Some(json_response(StatusCode::OK, &body, ctx.instance))
                 }
                 Err(err) => Some(api_error_response(&err, ctx.request_id, ctx.instance)),
             }
@@ -485,13 +877,21 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                     ));
                 }
             };
-            let (added, found, recommendations) =
-                match import_folder_path(&ctx.app, &folder, true, Some(&chosen)) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        return Some(api_error_response(&err, ctx.request_id, ctx.instance));
-                    }
-                };
+            let res = match import_folder_path_detailed(
+                &ctx.app,
+                &folder,
+                true,
+                Some(&chosen),
+                None,
+                None,
+                None,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    return Some(api_error_response(&err, ctx.request_id, ctx.instance));
+                }
+            };
+            let (added, found, recommendations) = (res.added, res.found, res.recommendations);
             let mut installs = Vec::new();
             let mut profiles: BTreeMap<String, String> = BTreeMap::new();
             let mut managed = HashSet::new();
@@ -626,21 +1026,138 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
                         })
                 })
                 .unwrap_or_default();
+            let relink_mode = payload
+                .get("relink_mode")
+                .and_then(Value::as_str)
+                .map(|s| normalize_relink_mode(Some(s)));
             let mut added = 0usize;
             let mut found = 0usize;
+            let mut relinked = 0usize;
+            let mut skipped = 0usize;
             let mut errors = Vec::new();
-            for folder in folders {
-                match import_folder_path(&ctx.app, &folder, false, None) {
-                    Ok((a, f, _)) => {
-                        added += a;
-                        found += f;
+            let mut relinked_items = Vec::new();
+            let mut pending_relinks = Vec::new();
+            let mut ambiguous_relinks = Vec::new();
+            let start_snap = set_import_progress(
+                &ctx.app.data_dir,
+                initial_import_snapshot("", "watch", &folders),
+            );
+            emit_import_progress(&ctx.app, &start_snap);
+            for (idx, folder) in folders.iter().enumerate() {
+                let app_cb = Arc::clone(&ctx.app);
+                let base_a = added;
+                let base_r = relinked;
+                let base_s = skipped;
+                let base_amb = ambiguous_relinks.len();
+                let base_e = errors.len();
+                let progress_cb = move |ev: &Value| {
+                    if let Some(obj) = ev.as_object() {
+                        let mut patch = Map::new();
+                        patch.insert("active".into(), json!(true));
+                        patch.insert("state".into(), json!("running"));
+                        for k in [
+                            "phase",
+                            "source_path",
+                            "current_path",
+                            "current_title",
+                            "current",
+                            "total",
+                        ] {
+                            if let Some(v) = obj.get(k) {
+                                patch.insert(k.to_owned(), v.clone());
+                            }
+                        }
+                        patch.insert(
+                            "added".into(),
+                            json!(
+                                base_a
+                                    + obj.get("added").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize
+                            ),
+                        );
+                        patch.insert(
+                            "relinked".into(),
+                            json!(
+                                base_r
+                                    + obj.get("relinked").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize
+                            ),
+                        );
+                        patch.insert(
+                            "skipped".into(),
+                            json!(
+                                base_s
+                                    + obj.get("skipped").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize
+                            ),
+                        );
+                        patch.insert(
+                            "ambiguous".into(),
+                            json!(
+                                base_amb
+                                    + obj.get("ambiguous").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize
+                            ),
+                        );
+                        patch.insert("errors".into(), json!(base_e));
+                        let snap = update_import_progress(&app_cb.data_dir, &patch);
+                        emit_import_progress(&app_cb, &snap);
+                    }
+                };
+                match import_folder_path_detailed(
+                    &ctx.app,
+                    folder,
+                    false,
+                    None,
+                    relink_mode,
+                    None,
+                    Some(&progress_cb),
+                ) {
+                    Ok(res) => {
+                        added += res.added;
+                        found += res.found;
+                        relinked += res.relinked;
+                        skipped += res.skipped;
+                        relinked_items.extend(res.relinked_items);
+                        pending_relinks.extend(res.pending_relinks);
+                        ambiguous_relinks.extend(res.ambiguous_relinks);
                     }
                     Err(err) => errors.push(err.message),
                 }
+                let mut step_patch = Map::new();
+                step_patch.insert("current".into(), json!(idx + 1));
+                step_patch.insert("total".into(), json!(folders.len()));
+                let _ = update_import_progress(&ctx.app.data_dir, &step_patch);
             }
+            if added > 0 || relinked > 0 {
+                ctx.app.media_probe.clear_caches();
+            }
+            let mut done_patch = Map::new();
+            done_patch.insert("active".into(), json!(false));
+            done_patch.insert("state".into(), json!("succeeded"));
+            done_patch.insert("phase".into(), json!("done"));
+            done_patch.insert("added".into(), json!(added));
+            done_patch.insert("relinked".into(), json!(relinked));
+            done_patch.insert("skipped".into(), json!(skipped));
+            done_patch.insert("ambiguous".into(), json!(ambiguous_relinks.len()));
+            done_patch.insert("errors".into(), json!(errors.len()));
+            done_patch.insert("relinked_items".into(), json!(relinked_items));
+            done_patch.insert("pending_relinks".into(), json!(pending_relinks));
+            done_patch.insert("ambiguous_relinks".into(), json!(ambiguous_relinks));
+            let done_snap = update_import_progress(&ctx.app.data_dir, &done_patch);
+            emit_import_progress(&ctx.app, &done_snap);
             Some(json_response(
                 StatusCode::OK,
-                &json!({"added": added, "found": found, "errors": errors}),
+                &json!({
+                    "added": added,
+                    "found": found,
+                    "errors": errors,
+                    "relinked": relinked,
+                    "relinked_items": relinked_items,
+                    "pending_relinks": pending_relinks,
+                    "ambiguous_relinks": ambiguous_relinks,
+                    "skipped": skipped,
+                }),
                 ctx.instance,
             ))
         }
@@ -1509,5 +2026,147 @@ mod tests {
         assert_eq!(id_text(&text, "steam_app_id"), "367520");
         assert_eq!(id_text(&text, "gog_id"), "");
         assert_eq!(id_text(&json!({"gog_id": null}), "gog_id"), "");
+    }
+
+    #[tokio::test]
+    async fn import_run_progress_relink_and_reset_end_to_end() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rom_dir = dir.path().join("roms");
+        std::fs::create_dir_all(&rom_dir).unwrap();
+        let rom = rom_dir.join("F-Zero.sfc");
+        std::fs::write(&rom, b"snes").unwrap();
+
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            dir.path().to_path_buf(),
+            Some("tok-101".to_owned()),
+        );
+        let mut init = openbox_core::default_state();
+        init["settings"]["watch_folders"] = json!([rom_dir.to_string_lossy()]);
+        init["games"] = json!([{
+            "game_id": "g-old",
+            "name": "Old Game",
+            "platform": "SNES",
+            "path": dir.path().join("gone.sfc").to_string_lossy(),
+        }]);
+        init["playlists"] = json!([{
+            "name": "Favs",
+            "type": "manual",
+            "members": ["g-old"],
+        }]);
+        app.store.save(&init).unwrap();
+
+        let media_dir = app.data_dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let cover = media_dir.join("cover.png");
+        std::fs::write(&cover, b"png").unwrap();
+
+        let router = crate::build_router(crate::HttpState::new(Arc::clone(&app), None));
+
+        // Reset without confirm=true -> 400
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/library/reset")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", "tok-101")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"confirm":"true"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Reset with backup + delete_media + redo_imports -> 200
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/library/reset")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", "tok-101")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"confirm":true,"create_backup":true,"delete_media":true,"redo_imports":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["removed"], json!(1));
+        assert!(Path::new(body["backup_path"].as_str().unwrap()).is_file());
+        assert_eq!(body["redo_started"], json!(true));
+        assert_eq!(body["sources_queued"], json!([rom_dir.to_string_lossy()]));
+        assert!(!cover.exists());
+
+        // Poll /api/v2/import/progress until done
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let final_prog = loop {
+            let p = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/v2/import/progress")
+                        .header("Host", "127.0.0.1:8080")
+                        .header("X-OpenBox-Token", "tok-101")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(p.status(), StatusCode::OK);
+            let pb = p.into_body().collect().await.unwrap().to_bytes();
+            let pv: Value = serde_json::from_slice(&pb).unwrap();
+            if pv["active"] == json!(false) && pv["state"] == json!("succeeded") {
+                break pv;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import did not finish: {pv}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_prog["added"], json!(1));
+        let st = app.load_state_view().unwrap();
+        assert_eq!(st["games"][0]["path"], json!(rom.to_string_lossy()));
+        assert_eq!(st["playlists"][0]["members"], json!([]));
+
+        // POST /api/v2/import/run returns 202
+        let run_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/import/run")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-OpenBox-Token", "tok-101")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({"mode": "folder", "folder": rom_dir.to_string_lossy()}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+        let rb = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let rv: Value = serde_json::from_slice(&rb).unwrap();
+        assert_eq!(rv["ok"], json!(true));
+        assert_eq!(rv["status"], json!("queued"));
+        assert_eq!(rv["mode"], json!("folder"));
     }
 }

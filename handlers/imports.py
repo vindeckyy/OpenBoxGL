@@ -33,15 +33,245 @@ from webapp_state import (
     transact_state,
 )
 from pkg.state.imports import (
+    apply_relink_selections,
+    collect_import_sources,
+    get_import_progress,
+    import_folder_path_detailed,
     read_storefront_status,
+    set_import_progress,
     storefront_scan_worker,
     storefront_source_ids,
+    update_import_progress,
 )
 from pkg.platform_compat import platform_features
+from settings_schema import normalize_relink_mode
 
 LOGGER = logging.getLogger("openbox")
 
 SUPPORTED_STOREFRONT_IMPORT_SOURCES = {"steam", "heroic", "lutris", "gameyfin"}
+
+
+def _initial_import_snapshot(job_id: str, mode: str, sources: list[str]) -> dict:
+    return {
+        "active": True,
+        "job_id": job_id,
+        "mode": mode,
+        "state": "queued",
+        "phase": "scanning",
+        "source_path": sources[0] if sources else "",
+        "current_path": "",
+        "current_title": "",
+        "current": 0,
+        "total": len(sources),
+        "added": 0,
+        "relinked": 0,
+        "skipped": 0,
+        "ambiguous": 0,
+        "errors": 0,
+        "sources": list(sources),
+        "relinked_items": [],
+        "pending_relinks": [],
+        "ambiguous_relinks": [],
+    }
+
+
+def _emit_import_progress(snapshot: dict) -> None:
+    broadcast_event("job.progress", snapshot)
+
+
+def queue_import_job(mode: str, folder: str | None = None, relink_mode: str | None = None, inspect_archives=None) -> dict:
+    """Queue an async folder, watch-folder, or redo-all import job."""
+    clean_mode = str(mode or "").strip().casefold()
+    if clean_mode == "folder":
+        raw_folder = str(folder or "").strip()
+        if not raw_folder:
+            raise BadRequest("Folder path is required.")
+        expanded = Path(raw_folder).expanduser()
+        if not expanded.is_dir():
+            raise BadRequest(f"Folder does not exist: {expanded}")
+        job_name = "import-folder"
+        sources = [raw_folder]
+    elif clean_mode in ("watch", "redo_all"):
+        state = load_state_view()
+        sources = collect_import_sources(state)
+        job_name = "import-watch" if clean_mode == "watch" else "import-redo"
+    else:
+        raise BadRequest("mode must be 'folder', 'watch', or 'redo_all'.")
+
+    relink_override = normalize_relink_mode(relink_mode) if relink_mode is not None else None
+
+    def _report_ctx(ctx, **kwargs):
+        if hasattr(ctx, "progress"):
+            try:
+                ctx.progress(**kwargs)
+            except Exception:
+                pass
+
+    def worker(ctx):
+        job_id = str(getattr(ctx, "job_id", "") or "")
+        total_added = 0
+        total_found = 0
+        total_relinked = 0
+        total_skipped = 0
+        total_ambiguous = 0
+        total_errors = 0
+        all_relinked_items = []
+        all_pending_relinks = []
+        all_ambiguous_relinks = []
+        error_messages = []
+        total_sources = len(sources)
+
+        running = _initial_import_snapshot(job_id, clean_mode, sources)
+        running["state"] = "running"
+        running["phase"] = "scanning"
+        _emit_import_progress(set_import_progress(running))
+        _report_ctx(ctx, phase="scanning", current=0, total=total_sources, message=f"Scanning {total_sources} source folder(s)...")
+
+        for src_idx, src in enumerate(sources):
+            if ctx is not None and hasattr(ctx, "is_set") and ctx.is_set():
+                cancelled_snap = update_import_progress({
+                    "active": False,
+                    "state": "cancelled",
+                    "phase": "done",
+                    "added": total_added,
+                    "relinked": total_relinked,
+                    "skipped": total_skipped,
+                    "ambiguous": total_ambiguous,
+                    "errors": total_errors,
+                })
+                _emit_import_progress(cancelled_snap)
+                return {
+                    "cancelled": True,
+                    "added": total_added,
+                    "found": total_found,
+                    "relinked": total_relinked,
+                    "skipped": total_skipped,
+                    "ambiguous": total_ambiguous,
+                    "errors": error_messages,
+                }
+
+            base_a, base_r, base_s, base_amb, base_e = (
+                total_added,
+                total_relinked,
+                total_skipped,
+                total_ambiguous,
+                total_errors,
+            )
+
+            def progress_cb(ev, _src=src, _ba=base_a, _br=base_r, _bs=base_s, _bamb=base_amb, _be=base_e):
+                if not isinstance(ev, dict):
+                    return
+                patch = {"active": True, "state": "running"}
+                for k in ("phase", "source_path", "current_path", "current_title", "current", "total"):
+                    if k in ev:
+                        patch[k] = ev[k]
+                patch["added"] = _ba + int(ev.get("added") or 0)
+                patch["relinked"] = _br + int(ev.get("relinked") or 0)
+                patch["skipped"] = _bs + int(ev.get("skipped") or 0)
+                patch["ambiguous"] = _bamb + int(ev.get("ambiguous") or 0)
+                patch["errors"] = _be
+                snap = update_import_progress(patch)
+                _emit_import_progress(snap)
+                _report_ctx(
+                    ctx,
+                    phase=ev.get("phase") or "importing",
+                    current=int(ev.get("current") or 0),
+                    total=int(ev.get("total") or 0),
+                    message=f"Importing {ev.get('current_title') or _src}",
+                )
+
+            try:
+                res = import_folder_path_detailed(
+                    src,
+                    recommend=False,
+                    relink_mode=relink_override,
+                    inspect_archives=inspect_archives,
+                    progress_cb=progress_cb,
+                )
+                total_added += int(res.get("added") or 0)
+                total_found += int(res.get("found") or 0)
+                total_relinked += int(res.get("relinked") or 0)
+                total_skipped += int(res.get("skipped") or 0)
+                total_ambiguous += len(res.get("ambiguous_relinks") or [])
+                all_relinked_items.extend(res.get("relinked_items") or [])
+                all_pending_relinks.extend(res.get("pending_relinks") or [])
+                all_ambiguous_relinks.extend(res.get("ambiguous_relinks") or [])
+            except (OSError, ValueError) as error:
+                total_errors += 1
+                error_messages.append(f"{src}: {error}")
+
+            step_snap = update_import_progress({
+                "source_path": src,
+                "current": src_idx + 1,
+                "total": total_sources,
+                "added": total_added,
+                "relinked": total_relinked,
+                "skipped": total_skipped,
+                "ambiguous": total_ambiguous,
+                "errors": total_errors,
+                "relinked_items": all_relinked_items,
+                "pending_relinks": all_pending_relinks,
+                "ambiguous_relinks": all_ambiguous_relinks,
+            })
+            _emit_import_progress(step_snap)
+
+        if total_added > 0 or total_relinked > 0:
+            clear_file_probe_cache()
+        if ctx is not None and hasattr(ctx, "is_set") and ctx.is_set():
+            final_state = "cancelled"
+        elif total_errors > 0 and total_added == 0 and total_relinked == 0 and total_sources > 0:
+            final_state = "failed"
+        else:
+            final_state = "succeeded"
+        done_snap = update_import_progress({
+            "active": False,
+            "state": final_state,
+            "phase": "done",
+            "current": total_sources,
+            "total": total_sources,
+            "added": total_added,
+            "relinked": total_relinked,
+            "skipped": total_skipped,
+            "ambiguous": total_ambiguous,
+            "errors": total_errors,
+            "relinked_items": all_relinked_items,
+            "pending_relinks": all_pending_relinks,
+            "ambiguous_relinks": all_ambiguous_relinks,
+        })
+        _emit_import_progress(done_snap)
+        _report_ctx(
+            ctx,
+            phase="done",
+            current=total_sources,
+            total=total_sources,
+            message=f"Import complete: {total_added} added, {total_relinked} relinked",
+        )
+        return {
+            "added": total_added,
+            "found": total_found,
+            "relinked": total_relinked,
+            "skipped": total_skipped,
+            "ambiguous": total_ambiguous,
+            "errors": error_messages,
+        }
+
+    job = JOB_MANAGER.submit(
+        job_name,
+        worker,
+        replace=True,
+        operation_type="import.scan",
+        input_data={"mode": clean_mode, "sources": sources},
+    )
+    job_id = str(job.get("job_id") or "")
+    queued_snap = set_import_progress(_initial_import_snapshot(job_id, clean_mode, sources))
+    _emit_import_progress(queued_snap)
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": "queued",
+        "mode": clean_mode,
+        "sources": sources,
+    }
 
 def _require_native_storefronts(source):
     # GOG, EA, and Ubisoft importers read Windows registry/PATH state (ADR 0086).
@@ -198,6 +428,39 @@ class ImportsHandlers:
         self.send_json(200, {"exclusions": list_exclusions(load_state_view())})
         return
 
+    @route("GET", "/api/v2/import/progress")
+    def _api_get_api_v2_import_progress(self, parsed):
+        self.send_json(200, get_import_progress())
+        return
+
+    @route("POST", "/api/v2/import/run")
+    def _api_post_api_v2_import_run(self, payload):
+        mode = str(payload.get("mode") or "").strip()
+        folder = payload.get("folder")
+        relink_mode = payload.get("relink_mode")
+        inspect_archives = payload.get("inspect_archives")
+        if relink_mode is not None and not isinstance(relink_mode, str):
+            relink_mode = None
+        if inspect_archives is not None and not isinstance(inspect_archives, bool):
+            inspect_archives = None
+        result = queue_import_job(
+            mode,
+            folder=str(folder) if isinstance(folder, str) else None,
+            relink_mode=relink_mode,
+            inspect_archives=inspect_archives,
+        )
+        self.send_json(202, result)
+
+    @route("POST", "/api/v2/import/relink")
+    def _api_post_api_v2_import_relink(self, payload):
+        selections = payload.get("selections")
+        if not isinstance(selections, list):
+            raise BadRequest("selections must be an array.")
+        result = apply_relink_selections(selections)
+        if result.get("relinked"):
+            clear_file_probe_cache()
+        self.send_json(200, result)
+
     @route("POST", "/api/import")
     def _api_post_api_import(self, payload):
         self.import_folder(payload)
@@ -216,7 +479,7 @@ class ImportsHandlers:
 
     @route("POST", "/api/import/watch")
     def _api_post_api_import_watch(self, payload):
-        self.scan_watch_folders()
+        self.scan_watch_folders(payload)
 
     @route("POST", "/api/import/steam")
     def _api_post_api_import_steam(self, payload):
@@ -544,13 +807,79 @@ class ImportsHandlers:
 
     def import_folder(self, payload):
         folder = _required_folder_path(payload)
-        broadcast_event("job.progress", {"job": "import", "folder": folder, "state": "running"})
-        added, found, recommendations = import_folder_path(
-            folder,
-            chosen_emulators=payload.get("chosen_emulators"),
+        raw_relink = payload.get("relink_mode")
+        relink_mode = normalize_relink_mode(raw_relink) if isinstance(raw_relink, str) else None
+        raw_inspect = payload.get("inspect_archives")
+        inspect_archives = raw_inspect if isinstance(raw_inspect, bool) else None
+        start_snap = set_import_progress({
+            "active": True,
+            "job_id": "",
+            "mode": "folder",
+            "state": "running",
+            "phase": "scanning",
+            "source_path": folder,
+            "current_path": folder,
+            "current_title": folder.replace("\\", "/").rsplit("/", 1)[-1],
+            "current": 0,
+            "total": 0,
+            "added": 0,
+            "relinked": 0,
+            "skipped": 0,
+            "ambiguous": 0,
+            "errors": 0,
+            "sources": [folder],
+            "relinked_items": [],
+            "pending_relinks": [],
+            "ambiguous_relinks": [],
+        })
+        _emit_import_progress(start_snap)
+
+        def progress_cb(ev):
+            if isinstance(ev, dict):
+                _emit_import_progress(update_import_progress(ev))
+
+        try:
+            res = import_folder_path_detailed(
+                folder,
+                chosen_emulators=payload.get("chosen_emulators"),
+                relink_mode=relink_mode,
+                inspect_archives=inspect_archives,
+                progress_cb=progress_cb,
+            )
+        except Exception:
+            _emit_import_progress(update_import_progress({
+                "active": False,
+                "state": "failed",
+                "phase": "done",
+                "errors": 1,
+            }))
+            raise
+        done_snap = update_import_progress({
+            "active": False,
+            "state": "succeeded",
+            "phase": "done",
+            "current": res["found"],
+            "total": res["found"],
+            "added": res["added"],
+            "relinked": res["relinked"],
+            "skipped": res["skipped"],
+            "ambiguous": len(res["ambiguous_relinks"]),
+            "relinked_items": res["relinked_items"],
+            "pending_relinks": res["pending_relinks"],
+            "ambiguous_relinks": res["ambiguous_relinks"],
+        })
+        _emit_import_progress(done_snap)
+        _send_import_result(
+            self,
+            res["added"],
+            res["found"],
+            recommendations=res["recommendations"],
+            relinked=res["relinked"],
+            relinked_items=res["relinked_items"],
+            pending_relinks=res["pending_relinks"],
+            ambiguous_relinks=res["ambiguous_relinks"],
+            skipped=res["skipped"],
         )
-        broadcast_event("job.progress", {"job": "import", "folder": folder, "added": added, "found": found, "state": "done"})
-        _send_import_result(self, added, found, recommendations=recommendations)
 
     def import_wizard(self, payload):
         folder = _required_folder_path(payload)
@@ -594,20 +923,75 @@ class ImportsHandlers:
         imported = import_loose_arcade(folder, str(payload.get("command", "")))
         added, found = merge_imported_games(imported, lambda game: ("path", game.get("path", "")))
         _send_import_result(self, added, found)
-    def scan_watch_folders(self):
+    def scan_watch_folders(self, payload=None):
         folders = load_state().get("settings", {}).get("watch_folders", [])
-        added = found = 0
+        raw_relink = payload.get("relink_mode") if isinstance(payload, dict) else None
+        relink_mode = normalize_relink_mode(raw_relink) if isinstance(raw_relink, str) else None
+        added = found = relinked = skipped = 0
         errors = []
-        for folder in folders:
+        relinked_items = []
+        pending_relinks = []
+        ambiguous_relinks = []
+        _emit_import_progress(set_import_progress(_initial_import_snapshot("", "watch", list(folders))))
+        for idx, folder in enumerate(folders):
+            base_a, base_r, base_s, base_amb, base_e = added, relinked, skipped, len(ambiguous_relinks), len(errors)
+
+            def progress_cb(ev, _ba=base_a, _br=base_r, _bs=base_s, _bamb=base_amb, _be=base_e):
+                if isinstance(ev, dict):
+                    patch = {"active": True, "state": "running"}
+                    for k in ("phase", "source_path", "current_path", "current_title", "current", "total"):
+                        if k in ev:
+                            patch[k] = ev[k]
+                    patch["added"] = _ba + int(ev.get("added") or 0)
+                    patch["relinked"] = _br + int(ev.get("relinked") or 0)
+                    patch["skipped"] = _bs + int(ev.get("skipped") or 0)
+                    patch["ambiguous"] = _bamb + int(ev.get("ambiguous") or 0)
+                    patch["errors"] = _be
+                    _emit_import_progress(update_import_progress(patch))
+
             try:
-                folder_added, folder_found, _ = import_folder_path(folder)
-                added += folder_added
-                found += folder_found
+                res = import_folder_path_detailed(
+                    folder,
+                    recommend=False,
+                    relink_mode=relink_mode,
+                    progress_cb=progress_cb,
+                )
+                added += res["added"]
+                found += res["found"]
+                relinked += res["relinked"]
+                skipped += res["skipped"]
+                relinked_items.extend(res["relinked_items"])
+                pending_relinks.extend(res["pending_relinks"])
+                ambiguous_relinks.extend(res["ambiguous_relinks"])
             except (OSError, ValueError) as error:
                 errors.append(str(error))
-        if added:
+            update_import_progress({"current": idx + 1, "total": len(folders)})
+        if added or relinked:
             clear_file_probe_cache()
-        self.send_json(200, {"added": added, "found": found, "errors": errors})
+        done_snap = update_import_progress({
+            "active": False,
+            "state": "succeeded",
+            "phase": "done",
+            "added": added,
+            "relinked": relinked,
+            "skipped": skipped,
+            "ambiguous": len(ambiguous_relinks),
+            "errors": len(errors),
+            "relinked_items": relinked_items,
+            "pending_relinks": pending_relinks,
+            "ambiguous_relinks": ambiguous_relinks,
+        })
+        _emit_import_progress(done_snap)
+        self.send_json(200, {
+            "added": added,
+            "found": found,
+            "errors": errors,
+            "relinked": relinked,
+            "relinked_items": relinked_items,
+            "pending_relinks": pending_relinks,
+            "ambiguous_relinks": ambiguous_relinks,
+            "skipped": skipped,
+        })
 
     def import_steam_games(self):
         errors = []
