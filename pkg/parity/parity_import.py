@@ -10,8 +10,7 @@ import struct
 import threading
 from collections.abc import Callable, Iterable
 from datetime import datetime
-from pathlib import Path
-
+from pathlib import Path, PurePosixPath
 from backend_io import atomic_write_text
 from pkg.platform_compat import IS_MACOS, display_name_for_file, join_command
 
@@ -37,6 +36,7 @@ PLATFORM_BY_EXTENSION_EXTRA = {
 from pkg.parity.parity_emulator_defs import PLATFORM_EMULATORS as _PLATFORM_EMULATORS  # noqa: E402
 from pkg.parity.parity_emulator_defs import _parse_yaml  # noqa: E402
 from pkg.parity.parity_emulator_defs import match_extension  # noqa: E402
+from pkg.parity import parity_rom_detect as _rom_detect  # noqa: E402
 
 PLATFORM_EMULATORS = _PLATFORM_EMULATORS
 
@@ -492,6 +492,15 @@ def _sheet_platform(
     """
     pending = [(sheet, targets)]
     seen: set[Path] = set()
+    # Header, folder and filename detection first (issue #101): a cue naming a
+    # .bin used to inherit whatever the alphabetically first definition
+    # claimed for .bin, so every PS2/Saturn/Sega CD cue landed on PlayStation.
+    try:
+        detected = _rom_detect.detect_rom_platform(sheet, platform_map, inspect_archives=False)["platform"]
+    except (OSError, ValueError):
+        detected = ""
+    if detected:
+        return detected
     while pending:
         current, current_targets = pending.pop(0)
         if current in seen:
@@ -513,6 +522,47 @@ def _sheet_platform(
     return fallback
 
 
+def _emit_progress(progress_callback: Callable | None, **event) -> None:
+    if not progress_callback:
+        return
+    try:
+        progress_callback(**event)
+    except Exception:
+        pass
+
+
+def detect_import_platform(
+    path: Path,
+    platform_map: dict[str, str],
+    fallback: str,
+    *,
+    inspect_archives: bool = True,
+) -> tuple[str, dict]:
+    """``(platform, archive_fields)`` for one scanned file (issue #101).
+
+    Only a shared disc extension or an archive is detected; every other file
+    keeps *fallback*, its extension's platform. An unresolved disc keeps the
+    fallback too ("Disc image", or the map's own guess). A console ROM found
+    inside an archive reports ``archive_member`` + ``extract_archive``.
+    """
+    name = path.name
+    if not (_rom_detect.is_ambiguous_suffix(name) or _rom_detect.is_archive_suffix(name)):
+        return fallback, {}
+    try:
+        found = _rom_detect.detect_rom_platform(path, platform_map, inspect_archives=inspect_archives)
+    except (OSError, ValueError):
+        return fallback, {}
+    platform = found.get("platform") or ""
+    member = found.get("archive_member") or ""
+    fields = {}
+    if found.get("extract_archive") and member:
+        fields = {"archive_member": member, "extract_archive": True}
+        if not platform:
+            matched = match_extension(PurePosixPath(member).name, platform_map)
+            platform = platform_map.get(matched or "", "") or "Disc image"
+    return platform or fallback, fields
+
+
 def import_multi_platform(
     folder: Path | str,
     extensions_set: Iterable[str],
@@ -522,12 +572,35 @@ def import_multi_platform(
     write_m3u: bool = True,
     m3u_dir: Path | None = None,
     recursive: bool = True,
+    inspect_archives: bool = True,
 ) -> list[dict]:
+    """Scan *folder* into library rows, one per game.
+
+    ``progress_callback`` receives keyword events. The legacy keys
+    (``found_count`` while scanning, ``processed_count``/``total_count`` while
+    importing) are kept, and every event also carries ``phase``
+    (``"scanning"``/``"importing"``), ``source_path``, ``current_path``,
+    ``current_title``, ``current`` and ``total``.
+    """
     folder = Path(folder).expanduser()
     if not folder.is_dir():
         raise ValueError(f"Folder does not exist: {folder}")
+    source_path = str(folder)
+
+    def scan_progress(found_count=0, **_ignored):
+        _emit_progress(
+            progress_callback,
+            found_count=found_count,
+            phase="scanning",
+            source_path=source_path,
+            current_path="",
+            current_title="",
+            current=found_count,
+            total=0,
+        )
+
     found = _parallel_scandir(
-        folder, extensions_set, progress_callback=progress_callback, recursive=recursive
+        folder, extensions_set, progress_callback=scan_progress if progress_callback else None, recursive=recursive
     )
 
     # A .m3u or a .cue sheet points at the files it describes, so those
@@ -586,6 +659,7 @@ def import_multi_platform(
             stem = path.name[: len(path.name) - len(matched)] if matched else path.stem
             name = display_name_for_file(stem)
         platform = platform_map.get(match_extension(path.name, platform_map) or "", "Imported")
+        archive_fields: dict = {}
         # A sheet names a disc, but the emulator that matters is the one for
         # a file it points at: "Disc image" recommends nothing, so a sheet left
         # on it offers the user no suggestion. The group cannot be trusted for
@@ -593,6 +667,10 @@ def import_multi_platform(
         # shipped playlist that was not written here is a group of one.
         if path.suffix.lower() in (".cue", ".m3u"):
             platform = _sheet_platform(path, platform_map, platform, sheet_targets.get(path))
+        else:
+            platform, archive_fields = detect_import_platform(
+                path, platform_map, platform, inspect_archives=inspect_archives
+            )
         additions.append({
             "name": name,
             "platform": platform,
@@ -600,12 +678,20 @@ def import_multi_platform(
             "path": str(path),
             "added_at": now,
             "discs": [str(item) for item in group] if len(group) > 1 else [],
+            **archive_fields,
         })
-        if progress_callback and (index % 100 == 0 or index == total_groups - 1):
-            try:
-                progress_callback(processed_count=index + 1, total_count=total_groups)
-            except Exception:
-                pass
+        if progress_callback and (index % 10 == 0 or index == total_groups - 1):
+            _emit_progress(
+                progress_callback,
+                processed_count=index + 1,
+                total_count=total_groups,
+                phase="importing",
+                source_path=source_path,
+                current_path=str(path),
+                current_title=name,
+                current=index + 1,
+                total=total_groups,
+            )
     return dedupe_ranked_imports(additions)
 
 

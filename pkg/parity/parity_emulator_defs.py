@@ -1071,10 +1071,24 @@ def stem_for_extension(name, extension=None):
     return Path(text).stem
 
 
+def _adapter_rank(adapter):
+    """Registry order: recommended first, then the lowest ``priority``, then id."""
+    return (
+        not _as_bool(adapter.get("recommended"), default=True),
+        _as_int(adapter.get("priority"), default=100),
+        str(adapter.get("adapter_id") or ""),
+    )
+
+
 def build_platform_by_extension(adapters=None):
+    """Extension -> platform, the highest-ranked adapter claiming it winning.
+
+    Filename order used to decide (``dolphin-iso.yaml`` sorted first and
+    claimed every ``.iso`` for GameCube despite ``priority: 30``).
+    """
     adapters = adapters or _registry()["adapters"]
     mapping = {}
-    for adapter in adapters:
+    for adapter in sorted(adapters, key=_adapter_rank):
         for extension in adapter["extensions"]:
             dotted = f".{extension}"
             if dotted not in mapping:
@@ -1328,7 +1342,7 @@ def candidates_for_extension(extension, definitions=None):
 
 # Disc and image extensions several systems share. Guessing one imported a PlayStation
 # image as a Sega CD game, so these ask the user instead (ADR 0061 addendum).
-AMBIGUOUS_DISC_EXTENSIONS = (".bin", ".cue", ".iso")
+AMBIGUOUS_DISC_EXTENSIONS = (".bin", ".cue", ".iso", ".chd", ".ciso", ".pbp", ".wad")
 
 
 def platform_options_for_extension(extension, adapters=None) -> list:
@@ -1571,9 +1585,15 @@ def scan_folder(folder, definitions=None, emulator_id=None, recursive=True):
             if item.get("emulator_id") == emulator_id or item.get("adapter_id") == emulator_id
         ]
     extension_map = {}
-    for adapter in adapters:
+    for adapter in (adapters if definitions is not None else sorted(adapters, key=_adapter_rank)):
         for extension in adapter.get("extensions", []):
             extension_map.setdefault(extension, adapter)
+    # Without an explicit emulator the platform of a shared disc extension or
+    # an archive is detected (header, folder, filename), never guessed from
+    # whichever definition claims the extension first (issue #101).
+    detect = None
+    if not emulator_id:
+        from pkg.parity import parity_rom_detect as detect
     games = []
     iterator = folder.rglob("*") if recursive else folder.iterdir()
     for path in iterator:
@@ -1588,6 +1608,20 @@ def scan_folder(folder, definitions=None, emulator_id=None, recursive=True):
         if not adapter:
             continue
         platform = adapter.get("platform") or "ROM"
+        archive_fields = {}
+        if detect is not None and (detect.is_ambiguous_suffix(path.name) or detect.is_archive_suffix(path.name)):
+            found = detect.detect_rom_platform(path)
+            detected = found.get("platform") or ""
+            member = found.get("archive_member") or ""
+            if found.get("extract_archive") and member:
+                archive_fields = {"archive_member": member, "extract_archive": True}
+                if not detected:
+                    member_adapter = extension_map.get(detect._suffix(member).lstrip(".")) or {}
+                    detected = member_adapter.get("platform") or ""
+            if detected and detected != platform:
+                platform = detected
+                claim = (detect._suffix(member) if member else matched).lstrip(".")
+                adapter = _adapter_for_platform(adapters, detected, claim) or adapter
         games.append({
             # Strip the matched suffix, so "game.p8.png" is named "game" and not
             # "game.p8" (stem only drops the last component).
@@ -1598,8 +1632,18 @@ def scan_folder(folder, definitions=None, emulator_id=None, recursive=True):
             "source": adapter.get("label", adapter.get("adapter_id", "Emulator")),
             "emulator_def": adapter.get("adapter_id"),
             "emulator_id": adapter.get("emulator_id"),
+            **archive_fields,
         })
     return games
+
+
+def _adapter_for_platform(adapters, platform, extension):
+    """The best adapter for a detected platform, preferring one that claims *extension*."""
+    ranked = sorted((item for item in adapters if item.get("platform") == platform), key=_adapter_rank)
+    for adapter in ranked:
+        if extension in adapter.get("extensions", []):
+            return adapter
+    return ranked[0] if ranked else None
 
 
 def merge_profiles_from_definitions(existing_profiles, defs_dir=None):

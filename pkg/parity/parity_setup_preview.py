@@ -37,6 +37,7 @@ from pkg.parity.parity_identity import (
     source_identities,
 )
 from pkg.parity.parity_import import generated_m3u_dir, import_multi_platform
+from pkg.parity import parity_rom_detect as _rom_detect
 from pkg.parity.parity_import_policy import add_exclusion, exclusion_set, is_excluded
 from pkg.platform_compat import contained_path, resolve_native_executable, safe_identifier
 from pkg.state.imports import _index_existing_games, _merge_imported_game
@@ -518,15 +519,18 @@ def _public_item(item: dict) -> dict:
     }
 
 
-def _scan_folder_source(source: dict) -> tuple[list[dict], str]:
+def _scan_folder_source(source: dict, options: dict | None = None) -> tuple[list[dict], str]:
+    options = options or {}
     folder = str(source.get("path") or "").strip()
     if not folder:
         raise BadRequest("Folder path is required for folder sources.")
+    inspect_archives = bool(source.get("inspect_archives", options.get("inspect_archives", True)))
     # `static/setup.js` asks "Scan subfolders recursively? Yes / Top level only"
     # and sends the answer; ignoring it scanned recursively either way.
     games = import_multi_platform(
         folder, EXTENSIONS, PLATFORM_BY_EXTENSION, write_m3u=False,
         recursive=bool(source.get("recursive", True)),
+        inspect_archives=inspect_archives,
     )
     fingerprint = folder_contents_fingerprint(folder, games)
     label = source.get("id") or Path(folder).name
@@ -543,10 +547,12 @@ def _scan_folder_source(source: dict) -> tuple[list[dict], str]:
     return wrapped, fingerprint
 
 
-def _scan_files_source(source: dict) -> tuple[list[dict], str]:
+def _scan_files_source(source: dict, options: dict | None = None) -> tuple[list[dict], str]:
+    options = options or {}
     paths = source.get("paths") or []
     if not isinstance(paths, list) or not paths:
         raise BadRequest("paths are required for files sources.")
+    inspect_archives = bool(source.get("inspect_archives", options.get("inspect_archives", True)))
     games = []
     digest = hashlib.sha256()
     for raw in paths:
@@ -558,6 +564,19 @@ def _scan_files_source(source: dict) -> tuple[list[dict], str]:
 
         matched_ext = match_extension(path.name, PLATFORM_BY_EXTENSION)
         platform = PLATFORM_BY_EXTENSION.get(matched_ext, "Imported") if matched_ext else "Imported"
+        extra = {}
+        if _rom_detect.is_ambiguous_suffix(path.name) or _rom_detect.is_archive_suffix(path.name):
+            found = _rom_detect.detect_rom_platform(
+                path, PLATFORM_BY_EXTENSION, inspect_archives=inspect_archives
+            )
+            if found.get("platform"):
+                platform = found["platform"]
+            if found.get("extract_archive") and found.get("archive_member"):
+                extra["archive_member"] = found["archive_member"]
+                extra["extract_archive"] = True
+                if not found.get("platform"):
+                    member_ext = match_extension(found["archive_member"], PLATFORM_BY_EXTENSION)
+                    platform = PLATFORM_BY_EXTENSION.get(member_ext, "Disc image") if member_ext else "Disc image"
         games.append(
             {
                 "name": stem_for_extension(path.name, matched_ext) if matched_ext else path.stem,
@@ -565,6 +584,7 @@ def _scan_files_source(source: dict) -> tuple[list[dict], str]:
                 "genre": "",
                 "path": str(path),
                 "discs": [],
+                **extra,
                 "_source": {
                     "type": "files",
                     "id": str(source.get("id") or path.name),
@@ -603,9 +623,9 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
         source_type = str(source.get("type") or "").strip()
         key = f"{index}:{source_type}:{source.get('id') or source.get('path') or ''}"
         if source_type == "folder":
-            games, fingerprint = _scan_folder_source(source)
+            games, fingerprint = _scan_folder_source(source, options)
         elif source_type == "files":
-            games, fingerprint = _scan_files_source(source)
+            games, fingerprint = _scan_files_source(source, options)
         elif source_type == "steam":
             from importers import import_steam
 
@@ -737,13 +757,34 @@ def scan_sources(sources: list[dict], options: dict | None = None) -> tuple[list
 _GUESSED_DISC_PLATFORMS = {"Disc image", "Imported"}
 
 
+def _missing_by_basename(games: list[dict]) -> dict[str, list[dict]]:
+    """Existing library games whose local path is missing on disk, keyed by casefolded basename."""
+    missing: dict[str, list[dict]] = {}
+    for existing in games:
+        raw_path = str(existing.get("path") or "").strip()
+        if not raw_path or "://" in raw_path:
+            continue
+        try:
+            exists = Path(raw_path).exists()
+        except OSError:
+            exists = False
+        if exists:
+            continue
+        name = Path(raw_path).name.casefold()
+        if name:
+            missing.setdefault(name, []).append(existing)
+    return missing
+
+
 def classify_candidates(raw_games: list[dict], *, state: dict | None = None) -> list[dict]:
     state = state or load_state()
     # The candidates are *not* pre-filtered with `filter_imported`: that removed the
     # blocked games before the `"exclusions"` branch below could see them, so the group
     # and its count were always empty. `commit_preview` still skips
     # `intended_action == "exclude"`.
-    exact, cross = _index_existing_games(state.get("games", []))
+    existing_games = state.get("games", [])
+    exact, cross = _index_existing_games(existing_games)
+    missing_by_name = _missing_by_basename(existing_games)
     blocked = exclusion_set(state)
     items = []
     for game in raw_games:
@@ -756,11 +797,30 @@ def classify_candidates(raw_games: list[dict], *, state: dict | None = None) -> 
         identity = _identity_for_game(game)
         candidate_id = _candidate_id(source.get("type", ""), str(source.get("id") or ""), identity, game.get("path"))
         platform = game.get("platform")
+        raw_path = str(game.get("path") or "")
+        archive_member = str(game.get("archive_member") or "")
+        ext_target = archive_member or raw_path
         # A disc extension several systems share is never guessed: the user picks the platform.
-        # Only a guessed or missing platform is replaced; one a source named is kept.
-        options = platform_options_for_extension(Path(str(game.get("path") or "")).suffix)
+        # Only a guessed or missing platform is replaced; one resolved by header/folder/serial
+        # detection (issue #101) or named by a source is kept.
+        options = platform_options_for_extension(Path(ext_target).suffix)
         if options and (not platform or platform in _GUESSED_DISC_PLATFORMS or platform in options):
-            platform = ""
+            detected = ""
+            if raw_path and "://" not in raw_path:
+                try:
+                    found = _rom_detect.detect_rom_platform(
+                        raw_path,
+                        PLATFORM_BY_EXTENSION,
+                        inspect_archives=bool(archive_member),
+                    )
+                    detected = found.get("platform") or ""
+                except (OSError, ValueError):
+                    detected = ""
+            if detected:
+                platform = detected
+                options = []
+            else:
+                platform = ""
         else:
             options = []
         choices = emulator_choices_for_platform(platform)
@@ -780,6 +840,17 @@ def classify_candidates(raw_games: list[dict], *, state: dict | None = None) -> 
             candidate_target = cross[title_identity]
             if source_family(candidate_target) != source_family(game):
                 target = candidate_target
+        if (
+            target is None
+            and raw_path
+            and "://" not in raw_path
+            and source.get("type", "") in {"", "folder", "files"}
+        ):
+            # A new path whose basename uniquely matches a missing library game
+            # is a moved file to relink, not a brand-new addition (issue #101).
+            matches = missing_by_name.get(Path(raw_path).name.casefold(), [])
+            if len(matches) == 1:
+                target = matches[0]
         # The same predicate `filter_imported` uses: comparing a raw key against the
         # case-folded exclusion set meant a Heroic exclusion with an upper-case store
         # label never matched.
@@ -892,7 +963,7 @@ def create_preview_record(
                 "path": source.get("path"),
                 **{
                     k: source[k]
-                    for k in ("recursive", "paths", "dat_path", "set_type", "adapter_id", "emulator_id", "include_uninstalled")
+                    for k in ("recursive", "inspect_archives", "paths", "dat_path", "set_type", "adapter_id", "emulator_id", "include_uninstalled")
                     if k in source
                 },
             }

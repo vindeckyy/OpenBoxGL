@@ -317,6 +317,93 @@ def validate_7z_paths(extractor, archive):
             raise ValueError("Archive expands beyond the allowed size.")
 
 
+def find_archive_lister():
+    """``("7z", path)`` for the first 7-Zip binary on PATH, else ``("bsdtar", path)``, else ``None``."""
+    for name in ("7z", "7zz", "7za"):
+        found = shutil.which(name)
+        if found:
+            return "7z", found
+    found = shutil.which("bsdtar")
+    if found:
+        return "bsdtar", found
+    return None
+
+
+def _normalize_member_name(name):
+    """A forward-slash relative member path, or ``""`` for a directory or unsafe entry."""
+    text = str(name or "").replace("\\", "/")
+    if not text or text.endswith("/") or "\x00" in text:
+        return ""
+    parts = [part for part in text.split("/") if part not in {"", "."}]
+    if not parts or ".." in parts or PureWindowsPath(text).drive:
+        return ""
+    return "/".join(parts)
+
+
+def _read_bsdtar_listing(extractor, archive):
+    result = subprocess.run(
+        [extractor, "-tf", str(archive)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError("bsdtar could not inspect the archive.")
+    if len(result.stdout) > MAX_ARCHIVE_LISTING_BYTES:
+        raise ValueError("Archive listing is too large.")
+    return result.stdout.decode("utf-8", errors="replace").splitlines()
+
+
+def list_archive_members(path):
+    """Relative file paths inside a ``.zip``, ``.7z`` or ``.rar``, without extracting.
+
+    Directory entries are skipped and separators are normalized to ``/``. A
+    corrupt archive, a missing lister, or a listing that breaks the safety
+    limits returns ``[]`` rather than raising: callers use the listing only as
+    a detection hint.
+    """
+    archive = Path(path)
+    suffix = archive.suffix.casefold()
+    members = []
+    try:
+        if suffix == ".zip":
+            with zipfile.ZipFile(archive) as package:
+                infos = package.infolist()
+                if len(infos) > MAX_ARCHIVE_MEMBERS:
+                    return []
+                for info in infos:
+                    if _zip_entry_is_dir(info):
+                        continue
+                    name = _normalize_member_name(info.filename)
+                    if name:
+                        members.append(name)
+            return members
+        if suffix not in {".7z", ".rar"}:
+            return []
+        lister = find_archive_lister()
+        if lister is None:
+            return []
+        kind, extractor = lister
+        if kind == "7z":
+            for record in _parse_7z_records(_read_7z_listing(extractor, archive)):
+                attributes = str(record.get("Attributes", "")).casefold().split()
+                folder = str(record.get("Folder", "")).strip() in {"+", "1", "true", "True"}
+                if folder or any(token.startswith("d") for token in attributes):
+                    continue
+                name = _normalize_member_name(record.get("Path", ""))
+                if name:
+                    members.append(name)
+        else:
+            for line in _read_bsdtar_listing(extractor, archive):
+                name = _normalize_member_name(line.strip("\r"))
+                if name:
+                    members.append(name)
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError, RuntimeError, EOFError):
+        return []
+    return members[:MAX_ARCHIVE_MEMBERS]
+
+
 def choose_game_file(destination, member=""):
     if member:
         raw = destination / member
