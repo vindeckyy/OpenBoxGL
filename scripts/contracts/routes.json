@@ -695,9 +695,27 @@
     },
     {
       "methods": [
+        "GET"
+      ],
+      "path": "/api/v2/import/progress"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/v2/import/relink"
+    },
+    {
+      "methods": [
         "POST"
       ],
       "path": "/api/v2/import/rpcs3"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/v2/import/run"
     },
     {
       "methods": [
@@ -1198,6 +1216,12 @@
         "POST"
       ],
       "path": "/api/v2/library/repair/preview"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/v2/library/reset"
     },
     {
       "methods": [

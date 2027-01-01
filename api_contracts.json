@@ -164,6 +164,10 @@
     },
     {
       "method": "GET",
+      "path": "/api/v2/import/progress"
+    },
+    {
+      "method": "GET",
       "path": "/api/v2/insights/heatmap"
     },
     {
@@ -948,7 +952,15 @@
     },
     {
       "method": "POST",
+      "path": "/api/v2/import/relink"
+    },
+    {
+      "method": "POST",
       "path": "/api/v2/import/rpcs3"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v2/import/run"
     },
     {
       "method": "POST",
@@ -1173,6 +1185,10 @@
     {
       "method": "POST",
       "path": "/api/v2/library/repair/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v2/library/reset"
     },
     {
       "method": "POST",

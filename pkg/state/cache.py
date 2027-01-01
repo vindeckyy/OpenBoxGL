@@ -591,6 +591,8 @@ def _public_settings_uncached(state):
         "welcome_completed": settings.get("welcome_completed", False),
         "auto_import_media_types": sorted(media_types_from_settings(settings)),
         "media_manifest_enabled": bool(settings.get("media_manifest_enabled", True)),
+        "inspect_archives_on_import": bool(settings.get("inspect_archives_on_import", True)),
+        "relink_moved_on_import": settings.get("relink_moved_on_import", "auto"),
         "media_download_limit": settings.get("media_download_limit", 0),
         "media_download_limit_per_group": settings.get("media_download_limit_per_group", 0),
         "metadata_provider_priority": settings.get("metadata_provider_priority", []),

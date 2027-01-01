@@ -306,6 +306,8 @@ pub fn public_settings(app: &AppState, state: &Value) -> Value {
         "welcome_completed": get_or(settings, "welcome_completed", json!(false)),
         "auto_import_media_types": media_types_from_settings(&settings_val),
         "media_manifest_enabled": get_or(settings, "media_manifest_enabled", json!(true)),
+        "inspect_archives_on_import": settings.get("inspect_archives_on_import").and_then(Value::as_bool).unwrap_or(true),
+        "relink_moved_on_import": get_or(settings, "relink_moved_on_import", json!("auto")),
         "media_download_limit": get_or(settings, "media_download_limit", json!(0)),
         "media_download_limit_per_group": get_or(settings, "media_download_limit_per_group", json!(0)),
         "metadata_provider_priority": get_or(settings, "metadata_provider_priority", json!([])),

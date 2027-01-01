@@ -128,7 +128,10 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | POST | `/api/v2/import/lutris` | `_api_post_api_import_lutris` |
 | POST | `/api/v2/import/msu1` | `_api_post_api_v2_import_msu1` |
 | POST | `/api/v2/import/pico8` | `_api_post_api_v2_import_pico8` |
+| GET | `/api/v2/import/progress` | `_api_get_api_v2_import_progress` |
+| POST | `/api/v2/import/relink` | `_api_post_api_v2_import_relink` |
 | POST | `/api/v2/import/rpcs3` | `_api_post_api_import_rpcs3` |
+| POST | `/api/v2/import/run` | `_api_post_api_v2_import_run` |
 | POST | `/api/v2/import/scummvm` | `_api_post_api_import_scummvm` |
 | POST | `/api/v2/import/steam` | `_api_post_api_import_steam` |
 | POST | `/api/v2/import/ubisoft` | `_api_post_api_v2_import_ubisoft` |
@@ -214,6 +217,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | GET | `/api/v2/library/repair` | `_api_get_api_v2_library_repair` |
 | POST | `/api/v2/library/repair/apply` | `_api_post_api_v2_library_repair_apply` |
 | POST | `/api/v2/library/repair/preview` | `_api_post_api_v2_library_repair_preview` |
+| POST | `/api/v2/library/reset` | `_api_post_api_v2_library_reset` |
 | GET | `/api/v2/library/search` | `_api_get_api_v2_library_search` |
 | POST | `/api/v2/library/sync/apply` | `_api_post_api_v2_library_sync_apply` |
 | POST | `/api/v2/library/sync/preview` | `_api_post_api_v2_library_sync_preview` |
@@ -428,7 +432,7 @@ The public API since 2.0 (ADR 0091). New work targets `/api/v2/*`; the surface i
 | GET | `/api/v2/wine/prefixes` | `_api_get_api_wine_prefixes` |
 | GET | `/api/v2/wine/protons` | `_api_get_api_wine_protons` |
 
-_415 routes._
+_419 routes._
 
 ## API host channel
 

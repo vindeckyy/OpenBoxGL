@@ -118,7 +118,7 @@ mod tests {
         let raw = std::fs::read_to_string(&fixture_path).expect("settings_and_errors.json");
         let doc: Value = serde_json::from_str(&raw).expect("valid json");
 
-        // All 161 KNOWN_SETTINGS must match Python sorted set 1:1
+        // All 163 KNOWN_SETTINGS must match Python sorted set 1:1
         let py_settings: Vec<&str> = doc["known_settings"]
             .as_array()
             .expect("known_settings")
@@ -126,7 +126,7 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(KNOWN_SETTINGS, py_settings.as_slice());
-        assert_eq!(KNOWN_SETTINGS.len(), 161);
+        assert_eq!(KNOWN_SETTINGS.len(), 163);
 
         // Sanitizer parity
         for row in doc["sanitized"].as_array().expect("sanitized") {

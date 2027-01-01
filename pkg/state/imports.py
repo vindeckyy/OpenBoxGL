@@ -531,12 +531,22 @@ def import_folder_path(
         if progress_cb is None:
             return
         try:
-            processed = kwargs.get("processed_count")
-            total = kwargs.get("total_count")
+            current = kwargs.get("current")
+            if current is None:
+                current = kwargs.get("processed_count")
+            total = kwargs.get("total")
+            if total is None:
+                total = kwargs.get("total_count")
             found_count = kwargs.get("found_count")
-            patch = {"phase": "scanning", "source_path": folder_str}
-            if processed is not None:
-                patch["current"] = int(processed)
+            patch = {
+                "phase": kwargs.get("phase") or "scanning",
+                "source_path": kwargs.get("source_path") or folder_str,
+            }
+            for key in ("current_path", "current_title"):
+                if key in kwargs and kwargs[key] is not None:
+                    patch[key] = str(kwargs[key])
+            if current is not None:
+                patch["current"] = int(current)
             if total is not None:
                 patch["total"] = int(total)
             elif found_count is not None:
@@ -545,8 +555,16 @@ def import_folder_path(
         except Exception:
             pass
 
-    # TODO(integrate): forward inspect_archives into import_multi_platform once author-detect-py adds the parameter.
-    _ = inspect_archives
+    if inspect_archives is None:
+        try:
+            stored_inspect = (
+                load_state().get("settings", {}).get("inspect_archives_on_import", True)
+            )
+        except (OSError, ValueError):
+            stored_inspect = True
+        eff_inspect = True if stored_inspect is None else bool(stored_inspect)
+    else:
+        eff_inspect = bool(inspect_archives)
     if chosen_emulators:
         candidates, recommendations = import_with_emulator_choice(
             folder, EXTENSIONS, PLATFORM_BY_EXTENSION, chosen_emulators
@@ -558,9 +576,15 @@ def import_folder_path(
                 EXTENSIONS,
                 PLATFORM_BY_EXTENSION,
                 progress_callback=_scan_progress,
+                inspect_archives=eff_inspect,
             )
         else:
-            candidates = import_multi_platform(folder, EXTENSIONS, PLATFORM_BY_EXTENSION)
+            candidates = import_multi_platform(
+                folder,
+                EXTENSIONS,
+                PLATFORM_BY_EXTENSION,
+                inspect_archives=eff_inspect,
+            )
         recommendations = {}
         for item in candidates:
             platform = item.get("platform", "")
@@ -753,7 +777,7 @@ def import_folder_path(
     committed = update_state(mutate)
     added_paths = {str(game.get("path")) for game in result["additions"]}
     result["additions"] = [
-        game for game in committed["games"] if str(game.get("path")) in added_paths
+        game for game in committed["games"] if isinstance(game, dict) and str(game.get("path")) in added_paths
     ]
     try:
         enqueue_import_media(result["additions"], result["settings"])

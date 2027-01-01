@@ -1,7 +1,7 @@
 //! Differential & golden parity integration test crate for OpenBoxGL.
 //!
-//! Verifies 100% native route coverage across all 419 registered HTTP routes
-//! (415 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
+//! Verifies 100% native route coverage across all 423 registered HTTP routes
+//! (419 public `/api/v2/*` + 4 native host `/api/host/*`) with `strangler: None`.
 
 #[cfg(test)]
 mod tests {
@@ -25,11 +25,11 @@ mod tests {
             .to_path_buf()
     }
 
-    /// Every single one of the 419 routes in `api_contracts.json` (415 public `/api/v2/*`
+    /// Every single one of the 423 routes in `api_contracts.json` (419 public `/api/v2/*`
     /// plus 4 `/api/host/*`) MUST be handled natively in Rust with `strangler: None`
     /// (zero routes may fall through to `ROUTE_NOT_FOUND`).
     #[tokio::test]
-    async fn all_419_routes_are_natively_routed_without_strangler() {
+    async fn all_423_routes_are_natively_routed_without_strangler() {
         let tmp = TempDir::new().unwrap();
         let app = AppState::new(Some(tmp.path().to_path_buf()), repo_root(), None);
         let token = app.token.clone();
@@ -52,8 +52,8 @@ mod tests {
         }
         assert_eq!(
             routes.len(),
-            419,
-            "expected exactly 419 registered routes (415 public + 4 host)"
+            423,
+            "expected exactly 423 registered routes (419 public + 4 host)"
         );
 
         let mut missing = Vec::new();

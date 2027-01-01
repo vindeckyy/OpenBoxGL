@@ -1345,6 +1345,13 @@ pub fn clean_settings(merged: &Map<String, Value>) -> Result<Map<String, Value>,
         )));
     }
     let media_manifest_enabled = clean_bool(merged, "media_manifest_enabled", true)?;
+    let inspect_archives_on_import = clean_bool(merged, "inspect_archives_on_import", true)?;
+    let relink_moved_on_import = clean_enum(
+        merged,
+        "relink_moved_on_import",
+        &["auto", "ask", "off"],
+        "auto",
+    )?;
     let ra_hardcore = clean_bool(merged, "ra_hardcore", false)?;
 
     let obs_ws_timeout = safe_float(
@@ -1443,6 +1450,8 @@ pub fn clean_settings(merged: &Map<String, Value>) -> Result<Map<String, Value>,
         "path_mode": path_mode,
         "library_root": library_root,
         "media_manifest_enabled": media_manifest_enabled,
+        "inspect_archives_on_import": inspect_archives_on_import,
+        "relink_moved_on_import": relink_moved_on_import,
         "obs_auto_attach": merged.get("obs_auto_attach").and_then(Value::as_bool).unwrap_or(true),
         "obs_recording_path": obs_recording_path,
         "obs_replay_enabled": merged.get("obs_replay_enabled").and_then(Value::as_bool).unwrap_or(false),

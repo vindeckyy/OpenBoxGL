@@ -4952,10 +4952,100 @@
         "x-openbox-schema": "untyped"
       }
     },
+    "/api/v2/import/progress": {
+      "get": {
+        "operationId": "get_api_v2_import_progress",
+        "summary": "GET /api/v2/import/progress",
+        "tags": [
+          "import"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
+    "/api/v2/import/relink": {
+      "post": {
+        "operationId": "post_api_v2_import_relink",
+        "summary": "POST /api/v2/import/relink",
+        "tags": [
+          "import"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
     "/api/v2/import/rpcs3": {
       "post": {
         "operationId": "post_api_v2_import_rpcs3",
         "summary": "POST /api/v2/import/rpcs3",
+        "tags": [
+          "import"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
+    "/api/v2/import/run": {
+      "post": {
+        "operationId": "post_api_v2_import_run",
+        "summary": "POST /api/v2/import/run",
         "tags": [
           "import"
         ],
@@ -7496,6 +7586,36 @@
       "post": {
         "operationId": "post_api_v2_library_repair_preview",
         "summary": "POST /api/v2/library/repair/preview",
+        "tags": [
+          "library"
+        ],
+        "security": [
+          {
+            "openboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response. The schema is not pinned for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "x-openbox-schema": "untyped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "x-openbox-schema": "untyped"
+      }
+    },
+    "/api/v2/library/reset": {
+      "post": {
+        "operationId": "post_api_v2_library_reset",
+        "summary": "POST /api/v2/library/reset",
         "tags": [
           "library"
         ],

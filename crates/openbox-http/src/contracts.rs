@@ -1,4 +1,4 @@
-//! Declarative HTTP route contract registry (415 public `/api/v2/*` + 4 `/api/host/*` + public shell routes).
+//! Declarative HTTP route contract registry (419 public `/api/v2/*` + 4 `/api/host/*` + public shell routes).
 //! Mirrors `api_contracts.json` and `scripts/contracts/routes.json` (ADR 0060, ADR 0091, ADR 0103).
 
 use std::collections::BTreeMap;
@@ -53,6 +53,7 @@ pub const PUBLIC_API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v2/household"),
     ("GET", "/api/v2/household/leaderboard"),
     ("GET", "/api/v2/import/exclusions"),
+    ("GET", "/api/v2/import/progress"),
     ("GET", "/api/v2/insights/heatmap"),
     ("GET", "/api/v2/insights/mastery"),
     ("GET", "/api/v2/insights/milestones"),
@@ -249,7 +250,9 @@ pub const PUBLIC_API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v2/import/lutris"),
     ("POST", "/api/v2/import/msu1"),
     ("POST", "/api/v2/import/pico8"),
+    ("POST", "/api/v2/import/relink"),
     ("POST", "/api/v2/import/rpcs3"),
+    ("POST", "/api/v2/import/run"),
     ("POST", "/api/v2/import/scummvm"),
     ("POST", "/api/v2/import/steam"),
     ("POST", "/api/v2/import/ubisoft"),
@@ -306,6 +309,7 @@ pub const PUBLIC_API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v2/library/rating/set"),
     ("POST", "/api/v2/library/repair/apply"),
     ("POST", "/api/v2/library/repair/preview"),
+    ("POST", "/api/v2/library/reset"),
     ("POST", "/api/v2/library/sync/apply"),
     ("POST", "/api/v2/library/sync/preview"),
     ("POST", "/api/v2/library/sync/publish"),

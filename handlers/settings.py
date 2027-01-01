@@ -994,6 +994,10 @@ def clean_settings(merged):
     if library_root and not Path(library_root).is_dir():
         raise ValueError(f"Library root folder does not exist: {library_root}")
     media_manifest_enabled = _clean_bool(merged, "media_manifest_enabled", True)
+    inspect_archives_on_import = _clean_bool(merged, "inspect_archives_on_import", True)
+    relink_moved_on_import = _clean_enum(
+        merged, "relink_moved_on_import", {"auto", "ask", "off"}, "auto"
+    )
     return {
             "watch_folders": clean_folders,
             "screensaver_seconds": seconds,
@@ -1054,6 +1058,8 @@ def clean_settings(merged):
             "path_mode": path_mode,
             "library_root": library_root,
             "media_manifest_enabled": media_manifest_enabled,
+            "inspect_archives_on_import": inspect_archives_on_import,
+            "relink_moved_on_import": relink_moved_on_import,
             "obs_auto_attach": obs_auto_attach,
             "obs_recording_path": obs_recording_path,
             "obs_replay_enabled": bool(merged.get("obs_replay_enabled", False)),

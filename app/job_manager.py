@@ -53,6 +53,9 @@ OPERATION_TYPE_BY_NAME = {
     "itinerary-plan": "setup.scan",
     "dna-index-rebuild": "library.dna_rebuild",
     "library-health-scan": "library.health_scan",
+    "import-folder": "import.scan",
+    "import-watch": "import.scan",
+    "import-redo": "import.scan",
 }
 
 

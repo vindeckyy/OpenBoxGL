@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::exclusions::filter_imported;
 use crate::folder_import::{
-    import_multi_platform, import_with_emulator_choice, recommend_emulators,
+    FolderImportProgress, import_multi_platform_with_options, import_with_emulator_choice,
+    recommend_emulators,
 };
 use crate::identity::{cross_source_identity, source_family, source_identities};
 use crate::importers::{heroic_bases, steam_roots};
@@ -804,7 +805,7 @@ pub fn import_folder_path_detailed(
     recommend: bool,
     chosen_emulators: Option<&Map<String, Value>>,
     relink_mode: Option<&str>,
-    _inspect_archives: Option<bool>,
+    inspect_archives: Option<bool>,
     progress_cb: Option<ImportProgressCallback<'_>>,
 ) -> Result<FolderImportResult, ApiError> {
     let expanded = expand_user(Path::new(folder));
@@ -830,8 +831,42 @@ pub fn import_folder_path_detailed(
     {
         import_with_emulator_choice(folder, &adapters, chosen, &app.data_dir)?
     } else {
-        // TODO(integrate): pass inspect_archives & progress_cb into import_multi_platform_with_options
-        let cands = import_multi_platform(folder, &adapters, true, None, &app.data_dir, true)?;
+        let eff_inspect_archives = match inspect_archives {
+            Some(v) => v,
+            None => app
+                .load_state_view()
+                .ok()
+                .and_then(|st| {
+                    st.get("settings")
+                        .and_then(|s| s.get("inspect_archives_on_import"))
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(true),
+        };
+        let scan_cb = |ev: FolderImportProgress| {
+            if let Some(cb) = progress_cb {
+                cb(&json!({
+                    "phase": ev.phase,
+                    "source_path": ev.source_path,
+                    "current_path": ev.current_path,
+                    "current_title": ev.current_title,
+                    "current": ev.current,
+                    "total": ev.total,
+                }));
+            }
+        };
+        let scan_cb_opt: Option<&(dyn Fn(FolderImportProgress) + Sync)> =
+            progress_cb.map(|_| &scan_cb as &(dyn Fn(FolderImportProgress) + Sync));
+        let cands = import_multi_platform_with_options(
+            folder,
+            &adapters,
+            true,
+            None,
+            &app.data_dir,
+            true,
+            eff_inspect_archives,
+            scan_cb_opt,
+        )?;
         let mut recs = BTreeMap::new();
         for item in &cands {
             let plat = item

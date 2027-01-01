@@ -27,6 +27,7 @@ pkg/parity/parity_discovery.py
 pkg/parity/parity_dna.py
 pkg/parity/parity_flatpak_grant.py
 pkg/parity/parity_import.py
+pkg/parity/parity_rom_detect.py
 pkg/parity/parity_legacy_import.py
 pkg/parity/parity_launchbox_import.py
 pkg/parity/parity_library_sync.py

@@ -51,12 +51,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contracts_match_419_api_routes() {
-        assert_eq!(PUBLIC_API_ROUTES.len(), 415);
+    async fn contracts_match_423_api_routes() {
+        assert_eq!(PUBLIC_API_ROUTES.len(), 419);
         assert_eq!(HOST_API_ROUTES.len(), 4);
         let dump = dump_contracts_json();
         assert_eq!(dump["app_version"], json!("3.2.1"));
-        assert_eq!(dump["known_settings"].as_array().unwrap().len(), 161);
+        assert_eq!(dump["known_settings"].as_array().unwrap().len(), 163);
     }
 
     #[tokio::test]

@@ -391,57 +391,72 @@ fn main() {
 
         // Background auto-import job (matching web_app.py JOB_MANAGER.submit("auto-import", ...))
         let auto_app = Arc::clone(&app);
-        let _ = app
-            .jobs
-            .submit("auto-import", false, None, None, move |ctx| {
-                let mut delay_secs: u64 = 10;
-                let mut idle_delay: u64 = 10;
-                while !ctx.is_cancelled() {
-                    let steps = (delay_secs * 5).max(1);
-                    for _ in 0..steps {
+        let _ =
+            app.jobs
+                .submit("auto-import", false, None, None, move |ctx| {
+                    let mut delay_secs: u64 = 10;
+                    let mut idle_delay: u64 = 10;
+                    while !ctx.is_cancelled() {
+                        let steps = (delay_secs * 5).max(1);
+                        for _ in 0..steps {
+                            if ctx.is_cancelled() {
+                                return Ok(serde_json::json!({}));
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
                         if ctx.is_cancelled() {
-                            return Ok(serde_json::json!({}));
+                            break;
                         }
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                    if ctx.is_cancelled() {
-                        break;
-                    }
-                    let Ok(state) = auto_app.load_state_view() else {
-                        delay_secs = (delay_secs * 2).min(300);
-                        continue;
-                    };
-                    let folders: Vec<String> = state
-                        .get("settings")
-                        .and_then(|s| s.get("watch_folders"))
-                        .and_then(serde_json::Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut found = 0usize;
-                    for folder in folders {
-                        if ctx.is_cancelled() {
-                            return Ok(serde_json::json!({}));
+                        let Ok(state) = auto_app.load_state_view() else {
+                            delay_secs = (delay_secs * 2).min(300);
+                            continue;
+                        };
+                        let settings = state.get("settings");
+                        let folders: Vec<String> = settings
+                            .and_then(|s| s.get("watch_folders"))
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let inspect_archives = settings
+                            .and_then(|s| s.get("inspect_archives_on_import"))
+                            .and_then(serde_json::Value::as_bool);
+                        let relink_mode = settings
+                            .and_then(|s| s.get("relink_moved_on_import"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        let mut found = 0usize;
+                        for folder in folders {
+                            if ctx.is_cancelled() {
+                                return Ok(serde_json::json!({}));
+                            }
+                            if let Ok(res) =
+                                openbox_imports::state_imports::import_folder_path_detailed(
+                                    &auto_app,
+                                    &folder,
+                                    false,
+                                    None,
+                                    relink_mode.as_deref(),
+                                    inspect_archives,
+                                    None,
+                                )
+                            {
+                                found += res.added;
+                            }
                         }
-                        if let Ok((added, _, _)) =
-                            openbox_imports::import_folder_path(&auto_app, &folder, false, None)
-                        {
-                            found += added;
+                        if found > 0 {
+                            idle_delay = 10;
+                            delay_secs = 10;
+                        } else {
+                            idle_delay = (idle_delay * 2).min(300);
+                            delay_secs = idle_delay;
                         }
                     }
-                    if found > 0 {
-                        idle_delay = 10;
-                        delay_secs = 10;
-                    } else {
-                        idle_delay = (idle_delay * 2).min(300);
-                        delay_secs = idle_delay;
-                    }
-                }
-                Ok(serde_json::json!({}))
-            });
+                    Ok(serde_json::json!({}))
+                });
 
         emit_plugin_event(
             &app.data_dir.join("plugins"),
