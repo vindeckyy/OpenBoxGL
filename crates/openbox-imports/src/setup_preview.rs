@@ -30,13 +30,14 @@ use crate::arcade_import::import_arcade;
 use crate::bulk_edit::import_xbox360_folder;
 use crate::exclusions::exclusion_set;
 use crate::folder_import::{
-    disc_base, import_multi_platform, import_rpcs3_hdd, import_scummvm, import_vita3k,
+    disc_base, import_multi_platform_with_options, import_rpcs3_hdd, import_scummvm, import_vita3k,
     platform_by_extension, write_unique_m3u,
 };
 use crate::identity::{
     cross_source_identity, normalize_path_identity, source_family, source_identities,
 };
 use crate::importers::{import_heroic, import_lutris, import_steam};
+use crate::rom_detect::{DetectOptions, detect_rom_platform, effective_options_extension};
 use crate::state_imports::merge_imported_game;
 
 /// Cap on the `manifest.json` read out of one backup ZIP.
@@ -731,7 +732,11 @@ fn scan_sources(
                         "Folder path is required for folder sources.",
                     ));
                 }
-                let games = import_multi_platform(
+                let inspect_archives = source
+                    .get("inspect_archives")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let games = import_multi_platform_with_options(
                     folder,
                     &adapters,
                     false,
@@ -741,6 +746,8 @@ fn scan_sources(
                         .get("recursive")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    inspect_archives,
+                    None,
                 )?;
                 let fp = folder_contents_fingerprint(folder, &games);
                 let label = source
@@ -773,6 +780,15 @@ fn scan_sources(
                     .ok_or_else(|| {
                         ApiError::bad_request("paths are required for files sources.")
                     })?;
+                let inspect_archives = source
+                    .get("inspect_archives")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let detect_opts = DetectOptions { inspect_archives };
+                let declared: HashSet<String> = plat_map
+                    .keys()
+                    .map(|k| k.trim_start_matches('.').to_lowercase())
+                    .collect();
                 let mut hasher = Sha256::new();
                 for raw in paths {
                     let p = expand_user(Path::new(raw.as_str().unwrap_or("")));
@@ -781,16 +797,25 @@ fn scan_sources(
                         continue;
                     }
                     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    let declared: HashSet<String> = plat_map
-                        .keys()
-                        .map(|k| k.trim_start_matches('.').to_lowercase())
-                        .collect();
                     let matched_ext = openbox_emulators::defs::match_extension(fname, &declared);
-                    let platform = matched_ext
+                    let fallback = matched_ext
                         .as_deref()
                         .and_then(|e| plat_map.get(&format!(".{e}")))
                         .cloned()
                         .unwrap_or_else(|| "Imported".to_owned());
+                    let detected = detect_rom_platform(&p, &plat_map, detect_opts);
+                    let platform = if !detected.platform.is_empty() {
+                        detected.platform.clone()
+                    } else if let Some(ref member) = detected.archive_member {
+                        let mext =
+                            openbox_emulators::defs::rom_detect::longest_or_last_extension(member);
+                        plat_map
+                            .get(&format!(".{mext}"))
+                            .cloned()
+                            .unwrap_or(fallback)
+                    } else {
+                        fallback
+                    };
                     let name = match matched_ext.as_deref() {
                         Some(e) => openbox_emulators::defs::stem_for_extension(fname, Some(e)),
                         None => p
@@ -799,7 +824,7 @@ fn scan_sources(
                             .unwrap_or("")
                             .to_owned(),
                     };
-                    scanned.push(json!({
+                    let mut entry = json!({
                         "name": name,
                         "platform": platform,
                         "genre": "",
@@ -811,7 +836,15 @@ fn scan_sources(
                             "label": fname,
                             "path": p.to_string_lossy(),
                         },
-                    }));
+                    });
+                    if detected.extract_archive
+                        && let Some(member) = detected.archive_member
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("archive_member".into(), Value::String(member));
+                        obj.insert("extract_archive".into(), Value::Bool(true));
+                    }
+                    scanned.push(entry);
                 }
                 fingerprints.insert(key, Value::String(hex::encode(hasher.finalize())));
             }
@@ -948,12 +981,25 @@ fn classify_candidates(
         .unwrap_or(&[]);
     let mut exact: HashMap<String, &Value> = HashMap::new();
     let mut cross: HashMap<String, &Value> = HashMap::new();
+    let mut missing_by_basename: HashMap<String, Vec<&Value>> = HashMap::new();
     for g in existing_games {
         for k in source_identities(g) {
             exact.entry(k).or_insert(g);
         }
         if let Some(ti) = cross_source_identity(g) {
             cross.entry(ti).or_insert(g);
+        }
+        let gpath = g.get("path").and_then(Value::as_str).unwrap_or("");
+        if !gpath.is_empty()
+            && !gpath.contains("://")
+            && !Path::new(gpath).exists()
+            && let Some(base) = Path::new(gpath)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_lowercase)
+                .filter(|s| !s.is_empty())
+        {
+            missing_by_basename.entry(base).or_default().push(g);
         }
     }
     let blocked = exclusion_set(state);
@@ -981,24 +1027,11 @@ fn classify_candidates(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let fname = Path::new(path_str)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        let ext = if fname.to_ascii_lowercase().ends_with(".p8.png") {
-            ".p8.png".to_owned()
-        } else {
-            Path::new(path_str)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_lowercase()))
-                .unwrap_or_default()
-        };
+        let archive_member = game.get("archive_member").and_then(Value::as_str);
+        let ext = effective_options_extension(Path::new(path_str), archive_member);
         let mut options = platform_options_for_extension(&ext, &adapters);
         if !options.is_empty()
-            && (platform.is_empty()
-                || matches!(platform.as_str(), "Disc image" | "Imported")
-                || options.contains(&platform))
+            && (platform.is_empty() || matches!(platform.as_str(), "Disc image" | "Imported"))
         {
             platform.clear();
         } else {
@@ -1023,6 +1056,18 @@ fn classify_candidates(
                 cross_source_identity(&game)
                     .and_then(|ti| cross.get(&ti).copied())
                     .filter(|t| source_family(t) != source_family(&game))
+            })
+            .or_else(|| {
+                if path_str.is_empty() || path_str.contains("://") {
+                    return None;
+                }
+                let base = Path::new(path_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_lowercase)
+                    .filter(|s| !s.is_empty())?;
+                let matches = missing_by_basename.get(&base)?;
+                (matches.len() == 1).then(|| matches[0])
             });
         let is_blocked = crate::exclusions::is_excluded(&game, &blocked);
         if is_blocked {
@@ -2145,5 +2190,69 @@ mod tests {
         let attached = attach_preview_job_id(&app, &preview_id, "job-789", "running").unwrap();
         assert_eq!(attached["state"], json!("error"));
         assert_eq!(attached["job_id"], json!("job-789"));
+    }
+
+    #[test]
+    fn classify_resolves_detected_psp_iso_keeps_unknown_ambiguous_and_relinks_missing() {
+        use super::{classify_candidates, fs, scan_sources};
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let app = AppState::new(
+            Some(dir.path().join("data")),
+            repo_root,
+            Some("token".to_owned()),
+        );
+        app.store.save(&default_state()).unwrap();
+        let psp_dir = dir.path().join("psp");
+        fs::create_dir_all(&psp_dir).unwrap();
+        let psp_iso = psp_dir.join("Lumines.iso");
+        fs::write(&psp_iso, vec![0u8; 4096]).unwrap();
+        let unknown_iso = dir.path().join("mystery.iso");
+        fs::write(&unknown_iso, vec![0u8; 4096]).unwrap();
+        let moved_rom = dir.path().join("new_dir").join("Chrono Trigger.sfc");
+        fs::create_dir_all(moved_rom.parent().unwrap()).unwrap();
+        fs::write(&moved_rom, b"snes").unwrap();
+        let (raw, _) = scan_sources(
+            &app,
+            &[json!({
+                "type": "files",
+                "paths": [
+                    psp_iso.to_string_lossy(),
+                    unknown_iso.to_string_lossy(),
+                    moved_rom.to_string_lossy(),
+                ]
+            })],
+        )
+        .unwrap();
+        let state = json!({
+            "games": [{
+                "game_id": "g-chrono",
+                "name": "Chrono Trigger",
+                "platform": "SNES",
+                "path": dir.path().join("old_dir").join("Chrono Trigger.sfc").to_string_lossy(),
+            }]
+        });
+        let items = classify_candidates(&app, raw, &state).unwrap();
+        let by_title = |t: &str| {
+            items
+                .iter()
+                .find(|i| i["detected_title"].as_str() == Some(t))
+                .unwrap()
+        };
+        assert_eq!(by_title("Lumines")["group"], json!("additions"));
+        assert_eq!(by_title("Lumines")["detected_platform"], json!("PSP"));
+        assert_eq!(by_title("mystery")["group"], json!("ambiguities"));
+        assert!(
+            by_title("mystery")["platform_options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "PSP")
+        );
+        assert_eq!(by_title("Chrono Trigger")["group"], json!("merges"));
+        assert_eq!(
+            by_title("Chrono Trigger")["existing_game_target"]["game_id"],
+            json!("g-chrono")
+        );
     }
 }

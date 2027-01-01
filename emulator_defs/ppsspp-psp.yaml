@@ -7,6 +7,7 @@ extensions:
   - pbp
   - iso
   - cso
+  - chd
 native_exe: ppsspp
 native_exe_windows: PPSSPPSDL.exe
 native_exe_macos: PPSSPPSDL.app

@@ -24,7 +24,8 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const RETROARCH_CORE_CHOICE_KEY: &str = "retroarch_core";
 pub const RETROARCH_CORE_TOKEN: &str = "{retroarch_core}";
 pub const RETROARCH_FLATPAK_APP_ID: &str = "org.libretro.RetroArch";
-pub const AMBIGUOUS_DISC_EXTENSIONS: &[&str] = &[".bin", ".cue", ".iso"];
+pub const AMBIGUOUS_DISC_EXTENSIONS: &[&str] =
+    &[".bin", ".cue", ".iso", ".chd", ".ciso", ".pbp", ".wad"];
 
 static CORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*_libretro\.(?:so|dylib|dll)$").unwrap()
@@ -918,9 +919,20 @@ pub fn build_platform_emulators(adapters: &[Adapter]) -> BTreeMap<String, Vec<(S
     out
 }
 
+fn sort_adapters_by_priority(adapters: &[Adapter]) -> Vec<&Adapter> {
+    let mut sorted: Vec<&Adapter> = adapters.iter().collect();
+    sorted.sort_by(|a, b| {
+        (!a.recommended)
+            .cmp(&!b.recommended)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.adapter_id.cmp(&b.adapter_id))
+    });
+    sorted
+}
+
 pub fn build_platform_by_extension(adapters: &[Adapter]) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for a in adapters {
+    for a in sort_adapters_by_priority(adapters) {
         for ext in &a.extensions {
             out.entry(format!(".{ext}"))
                 .or_insert_with(|| a.platform.clone());
@@ -1657,8 +1669,9 @@ pub fn scan_folder(
         return Err("Scan folder does not exist.".to_owned());
     }
     let eid = emulator_id.unwrap_or("").trim();
-    let filtered: Vec<&Adapter> = if eid.is_empty() {
-        adapters.iter().collect()
+    let explicit_emulator = !eid.is_empty();
+    let filtered: Vec<&Adapter> = if !explicit_emulator {
+        sort_adapters_by_priority(adapters)
     } else {
         adapters
             .iter()
@@ -1666,23 +1679,39 @@ pub fn scan_folder(
             .collect()
     };
     let mut ext_map: HashMap<String, &Adapter> = HashMap::new();
-    for a in filtered {
+    for a in &filtered {
         for ext in &a.extensions {
-            ext_map.entry(ext.clone()).or_insert(a);
+            ext_map.entry(ext.clone()).or_insert(*a);
         }
+    }
+    let mut by_platform: HashMap<&str, &Adapter> = HashMap::new();
+    for a in &filtered {
+        by_platform.entry(a.platform.as_str()).or_insert(*a);
     }
     let declared: HashSet<String> = ext_map.keys().cloned().collect();
     let mut games = Vec::new();
-    collect_folder_games(&dir, recursive, &ext_map, &declared, &mut games, 0);
+    collect_folder_games(
+        &dir,
+        recursive,
+        explicit_emulator,
+        &ext_map,
+        &by_platform,
+        &declared,
+        &mut games,
+        0,
+    );
     Ok(games)
 }
 
 const MAX_FOLDER_SCAN_DEPTH: usize = 16;
 
+#[allow(clippy::too_many_arguments)]
 fn collect_folder_games(
     dir: &Path,
     recursive: bool,
+    explicit_emulator: bool,
     ext_map: &HashMap<String, &Adapter>,
+    by_platform: &HashMap<&str, &Adapter>,
     declared: &HashSet<String>,
     out: &mut Vec<Value>,
     depth: usize,
@@ -1704,7 +1733,16 @@ fn collect_folder_games(
         let path = ent.path();
         if ft.is_dir() {
             if recursive {
-                collect_folder_games(&path, true, ext_map, declared, out, depth + 1);
+                collect_folder_games(
+                    &path,
+                    true,
+                    explicit_emulator,
+                    ext_map,
+                    by_platform,
+                    declared,
+                    out,
+                    depth + 1,
+                );
             }
             continue;
         }
@@ -1717,13 +1755,24 @@ fn collect_folder_games(
         let Some(ext) = match_extension(&rom_name, declared) else {
             continue;
         };
-        let Some(adapter) = ext_map.get(&ext) else {
+        let Some(default_adapter) = ext_map.get(&ext) else {
             continue;
         };
+        let mut adapter = *default_adapter;
+        let mut platform = adapter.platform.clone();
+        if !explicit_emulator
+            && rom_detect::is_cascade_extension(&ext)
+            && let Some(detected) = rom_detect::detect_disc_platform(&path)
+        {
+            platform = detected.platform;
+            if let Some(matched) = by_platform.get(platform.as_str()) {
+                adapter = *matched;
+            }
+        }
         let name = stem_for_extension(&rom_name, Some(&ext));
         out.push(json!({
             "name": name,
-            "platform": adapter.platform,
+            "platform": platform,
             "path": path.to_string_lossy(),
             "rom_name": rom_name,
             "source": adapter.label,
@@ -1807,6 +1856,1047 @@ pub fn platform_options_for_extension(extension: &str, adapters: &[Adapter]) -> 
     plats.sort();
     plats.dedup();
     if plats.len() > 1 { plats } else { Vec::new() }
+}
+
+/// Layered disc/ROM platform detection shared by `scan_folder` and `openbox-imports::rom_detect`.
+///
+/// Mirrors `pkg/parity/parity_rom_detect.py` tables and cascade rules (issue #101):
+/// Header sniffing -> closest-parent folder name -> filename tag / PSP title ID.
+pub mod rom_detect {
+    use std::fs::File;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+
+    use flate2::read::DeflateDecoder;
+    use regex::Regex;
+
+    pub const PSP: &str = "PSP";
+    pub const PS1: &str = "PlayStation";
+    pub const PS2: &str = "PlayStation 2";
+    pub const PS3: &str = "PlayStation 3";
+    pub const PS_VITA: &str = "PlayStation Vita";
+    pub const GAMECUBE: &str = "GameCube";
+    pub const WII: &str = "Wii";
+    pub const WIIWARE: &str = "WiiWare";
+    pub const WII_U: &str = "Wii U";
+    pub const XBOX: &str = "Xbox";
+    pub const XBOX_360: &str = "Xbox 360";
+    pub const DREAMCAST: &str = "Sega Dreamcast";
+    pub const SATURN: &str = "Sega Saturn";
+    pub const SEGA_CD: &str = "Sega CD";
+    pub const GENESIS: &str = "Sega Genesis";
+    pub const PC_ENGINE: &str = "PC Engine";
+    pub const THREE_DO: &str = "3DO";
+    pub const ATARI_2600: &str = "Atari 2600";
+    pub const ATARI_7800: &str = "Atari 7800";
+    pub const ARCADE: &str = "Arcade";
+
+    /// Extensions the layered cascade may decide (undotted, lowercase).
+    pub const CASCADE_EXTENSIONS: &[&str] = &[
+        "iso", "bin", "img", "cue", "chd", "ciso", "cso", "pbp", "wad", "m3u",
+    ];
+
+    /// Console ROM extensions recognized inside archives (dotted, lowercase).
+    /// Empty platform means ambiguous disc: platform comes from the cascade.
+    pub const CONSOLE_ROM_PLATFORMS: &[(&str, &str)] = &[
+        (".nes", "NES"),
+        (".sfc", "SNES"),
+        (".smc", "SNES"),
+        (".gba", "Game Boy Advance"),
+        (".gb", "Game Boy"),
+        (".gbc", "Game Boy Color"),
+        (".n64", "Nintendo 64"),
+        (".z64", "Nintendo 64"),
+        (".v64", "Nintendo 64"),
+        (".nds", "Nintendo DS"),
+        (".3ds", "Nintendo 3DS"),
+        (".3dsx", "Nintendo 3DS"),
+        (".cia", "Nintendo 3DS"),
+        (".cci", "Nintendo 3DS"),
+        (".cxi", "Nintendo 3DS"),
+        (".md", GENESIS),
+        (".gen", GENESIS),
+        (".smd", GENESIS),
+        (".sms", "Sega Master System"),
+        (".sg", "Sega Master System"),
+        (".gg", "Sega Game Gear"),
+        (".pce", PC_ENGINE),
+        (".sgx", PC_ENGINE),
+        (".a26", ATARI_2600),
+        (".a78", ATARI_7800),
+        (".j64", "Atari Jaguar"),
+        (".jag", "Atari Jaguar"),
+        (".lnx", "Atari Lynx"),
+        (".ngp", "Neo Geo Pocket"),
+        (".ngc", "Neo Geo Pocket"),
+        (".vb", "Virtual Boy"),
+        (".vboy", "Virtual Boy"),
+        (".ws", "WonderSwan"),
+        (".wsc", "WonderSwan"),
+        (".d64", "Commodore 64"),
+        (".g64", "Commodore 64"),
+        (".t64", "Commodore 64"),
+        (".adf", "Amiga"),
+        (".ipf", "Amiga"),
+        (".mx1", "MSX"),
+        (".mx2", "MSX"),
+        (".rom", "MSX"),
+        (".gcm", GAMECUBE),
+        (".gcz", GAMECUBE),
+        (".rvz", GAMECUBE),
+        (".wbfs", WII),
+        (".wia", WII),
+        (".wua", WII_U),
+        (".wud", WII_U),
+        (".wux", WII_U),
+        (".nsp", "Nintendo Switch"),
+        (".xci", "Nintendo Switch"),
+        (".vpk", PS_VITA),
+        (".p8", "PICO-8"),
+        (".p8.png", "PICO-8"),
+        (".gdi", DREAMCAST),
+        (".cdi", DREAMCAST),
+        (".xiso", XBOX),
+        (".xex", XBOX_360),
+        (".iso", ""),
+        (".bin", ""),
+        (".img", ""),
+        (".cue", ""),
+        (".chd", ""),
+        (".ciso", ""),
+        (".cso", ""),
+        (".pbp", ""),
+        (".wad", ""),
+        (".m3u", ""),
+    ];
+
+    const MAX_SNIFF_READ: usize = 64 * 1024;
+    const MAX_SYSTEM_CNF: usize = 4 * 1024;
+    const PS2_SIZE_THRESHOLD: u64 = 800 * 1024 * 1024;
+    const MAX_FOLDER_LEVELS: usize = 4;
+    const MAX_SHEET_DEPTH: usize = 3;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DiscDetection {
+        pub platform: String,
+        pub reason: String,
+    }
+
+    impl DiscDetection {
+        fn new(platform: &str, reason: impl Into<String>) -> Self {
+            Self {
+                platform: platform.to_owned(),
+                reason: reason.into(),
+            }
+        }
+    }
+
+    pub fn is_cascade_extension(ext: &str) -> bool {
+        let bare = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        CASCADE_EXTENSIONS.contains(&bare.as_str())
+    }
+
+    /// The longest known ROM/archive suffix of `name` (`.p8.png` beats `.png`), else its last suffix (undotted).
+    pub fn longest_or_last_extension(name: &str) -> String {
+        let base = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase();
+        for (idx, ch) in base.char_indices() {
+            if ch != '.' {
+                continue;
+            }
+            let suffix = &base[idx..];
+            if matches!(suffix, ".zip" | ".7z" | ".rar")
+                || CONSOLE_ROM_PLATFORMS.iter().any(|(k, _)| *k == suffix)
+            {
+                return suffix.trim_start_matches('.').to_owned();
+            }
+        }
+        Path::new(&base)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    pub fn console_rom_platform(ext: &str) -> Option<&'static str> {
+        let dotted = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
+        CONSOLE_ROM_PLATFORMS
+            .iter()
+            .find(|(k, _)| *k == dotted)
+            .map(|(_, v)| *v)
+    }
+
+    /// Can `platform` plausibly own a file with extension `ext`?
+    /// Matches Python `COMPATIBLE_PLATFORMS` exactly.
+    pub fn platform_fits_extension(platform: &str, ext: &str) -> bool {
+        let bare = ext.trim_start_matches('.').to_ascii_lowercase();
+        let disc = [
+            PSP, PS1, PS2, PS3, GAMECUBE, WII, XBOX, XBOX_360, DREAMCAST, SATURN, SEGA_CD,
+            THREE_DO, PC_ENGINE,
+        ];
+        match bare.as_str() {
+            "iso" => [
+                PSP, PS1, PS2, PS3, GAMECUBE, WII, XBOX, XBOX_360, DREAMCAST, SATURN, SEGA_CD,
+                THREE_DO,
+            ]
+            .contains(&platform),
+            "bin" => [
+                PS1, PS2, SATURN, SEGA_CD, DREAMCAST, GENESIS, ATARI_2600, ATARI_7800, THREE_DO,
+            ]
+            .contains(&platform),
+            "img" => [PS1, PS2, SATURN, SEGA_CD, DREAMCAST].contains(&platform),
+            "cue" => {
+                [PS1, PS2, SATURN, SEGA_CD, DREAMCAST, PC_ENGINE, THREE_DO].contains(&platform)
+            }
+            "chd" => [
+                PS1, PS2, PSP, SATURN, SEGA_CD, DREAMCAST, PC_ENGINE, THREE_DO,
+            ]
+            .contains(&platform),
+            "ciso" => [GAMECUBE, WII, PS2, PSP].contains(&platform),
+            "cso" => [PSP, PS2].contains(&platform),
+            "pbp" => [PSP, PS1].contains(&platform),
+            "wad" => [WII, WIIWARE].contains(&platform),
+            "m3u" => disc.contains(&platform),
+            _ => false,
+        }
+    }
+
+    fn slug_platform(slug: &str) -> Option<&'static str> {
+        Some(match slug {
+            "arcade" | "mame" | "fbneo" | "fba" | "finalburn" | "finalburnneo" | "neogeo"
+            | "cps" | "cps1" | "cps2" | "cps3" => ARCADE,
+            "psp" | "playstationportable" | "pspminis" | "sonyplaystationportable" | "sonypsp" => {
+                PSP
+            }
+            "psx" | "ps1" | "psone" | "playstation" | "playstation1" | "sonyplaystation"
+            | "sonyplaystation1" | "sonypsx" => PS1,
+            "ps2" | "playstation2" | "sonyplaystation2" | "sonyps2" => PS2,
+            "ps3" | "playstation3" | "sonyplaystation3" => PS3,
+            "psvita" | "vita" | "playstationvita" | "sonyplaystationvita" => PS_VITA,
+            "gc" | "gamecube" | "ngc" | "nintendogamecube" => GAMECUBE,
+            "wii" | "nintendowii" => WII,
+            "wiiware" | "nintendowiiware" => WIIWARE,
+            "wiiu" | "nintendowiiu" => WII_U,
+            "dreamcast" | "dc" | "segadreamcast" => DREAMCAST,
+            "saturn" | "segasaturn" => SATURN,
+            "segacd" | "megacd" | "segamegacd" => SEGA_CD,
+            "genesis" | "megadrive" | "md" | "segagenesis" | "segamegadrive" => GENESIS,
+            "xbox" | "microsoftxbox" => XBOX,
+            "xbox360" | "microsoftxbox360" | "x360" => XBOX_360,
+            "gba" | "gameboyadvance" => "Game Boy Advance",
+            "gbc" | "gameboycolor" => "Game Boy Color",
+            "gb" | "gameboy" => "Game Boy",
+            "snes" | "sfc" | "superfamicom" | "supernintendo" => "SNES",
+            "nes" | "famicom" => "NES",
+            "n64" | "nintendo64" => "Nintendo 64",
+            "nds" | "nintendods" => "Nintendo DS",
+            "3ds" | "n3ds" | "nintendo3ds" => "Nintendo 3DS",
+            "switch" | "nintendoswitch" => "Nintendo Switch",
+            "atari2600" => ATARI_2600,
+            "atari7800" => ATARI_7800,
+            "atarijaguar" | "jaguar" => "Atari Jaguar",
+            "atarilynx" | "lynx" => "Atari Lynx",
+            "mastersystem" | "sms" | "segamastersystem" => "Sega Master System",
+            "gamegear" | "gg" | "segagamegear" => "Sega Game Gear",
+            "pcengine" | "pce" | "tg16" | "turbografx16" | "pcenginecd" | "tgcd" => PC_ENGINE,
+            "ngp" | "ngpc" | "neogeopocket" => "Neo Geo Pocket",
+            "virtualboy" | "vb" => "Virtual Boy",
+            "wonderswan" | "wswan" | "wonderswancolor" | "wswanc" => "WonderSwan",
+            "c64" | "commodore64" => "Commodore 64",
+            "amiga" => "Amiga",
+            "msx" | "msx2" => "MSX",
+            "pico8" => "PICO-8",
+            "3do" => THREE_DO,
+            _ => return None,
+        })
+    }
+
+    /// Match a single folder name to a platform.
+    ///
+    /// Matches the whole normalized name (lowercase alnum) first, then the longest
+    /// contiguous run of tokens split on `[\s\-.,()\[\]{}&+]+`. Underscores are
+    /// never split because temporary directories and slugs contain them.
+    pub fn folder_name_platform(name: &str) -> Option<&'static str> {
+        let lower = name.to_ascii_lowercase();
+        let whole: String = lower
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !whole.is_empty()
+            && let Some(platform) = slug_platform(&whole)
+        {
+            return Some(platform);
+        }
+        let tokens: Vec<String> = lower
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '-' | '.' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '&' | '+'
+                    )
+            })
+            .map(|tok| {
+                tok.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+            })
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        for n in (1..=tokens.len().min(4)).rev() {
+            for window in tokens.windows(n) {
+                if let Some(platform) = slug_platform(&window.concat()) {
+                    return Some(platform);
+                }
+            }
+        }
+        None
+    }
+
+    /// Closest-first ancestor folder hint for `path` (or `parent` dir), up to 4 levels.
+    pub fn folder_hint(path: &Path, ext: &str) -> Option<DiscDetection> {
+        let mut current = path.parent();
+        for _ in 0..MAX_FOLDER_LEVELS {
+            let Some(dir) = current else {
+                break;
+            };
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str())
+                && let Some(platform) = folder_name_platform(name)
+                && platform_fits_extension(platform, ext)
+            {
+                return Some(DiscDetection::new(platform, "folder"));
+            }
+            current = dir.parent();
+        }
+        None
+    }
+
+    /// True when the closest recognized ancestor folder (≤4 levels) is an arcade slug.
+    pub fn in_arcade_folder(path: &Path) -> bool {
+        let mut current = path.parent();
+        for _ in 0..MAX_FOLDER_LEVELS {
+            let Some(dir) = current else {
+                return false;
+            };
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                match folder_name_platform(name) {
+                    Some(ARCADE) => return true,
+                    Some(_) => return false,
+                    None => {}
+                }
+            }
+            current = dir.parent();
+        }
+        false
+    }
+
+    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)[\[(]\s*(psp|ps2|ps1|psx|gc|gamecube|wii|dc|dreamcast|saturn|sega\s*cd)\s*[\])]",
+        )
+        .expect("valid tag regex")
+    });
+    static PSP_SERIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^a-z0-9])(?:ULUS|ULES|ULJM|ULJS|UCUS|UCES|UCJM|UCJS|ULAS|UCAS|NPUH|NPEH|NPJH|NPUG|NPEG|NPJG|NPUZ|NPEZ|NPJZ)[-_ ]?\d{5}(?:[^0-9]|$)",
+        )
+        .expect("valid psp serial regex")
+    });
+
+    pub fn serial_hint(name: &str) -> Option<DiscDetection> {
+        if let Some(caps) = TAG_RE.captures(name) {
+            let tag: String = caps[1]
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let platform = match tag.as_str() {
+                "psp" => PSP,
+                "ps2" => PS2,
+                "ps1" | "psx" => PS1,
+                "gc" | "gamecube" => GAMECUBE,
+                "wii" => WII,
+                "dc" | "dreamcast" => DREAMCAST,
+                "saturn" => SATURN,
+                _ => SEGA_CD,
+            };
+            return Some(DiscDetection::new(platform, "tag"));
+        }
+        if PSP_SERIAL_RE.is_match(name) {
+            return Some(DiscDetection::new(PSP, "serial"));
+        }
+        None
+    }
+
+    fn read_at<R: Read + Seek>(r: &mut R, offset: u64, len: usize) -> Option<Vec<u8>> {
+        r.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn read_up_to<R: Read + Seek>(r: &mut R, offset: u64, len: usize) -> Vec<u8> {
+        if r.seek(SeekFrom::Start(offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::with_capacity(len);
+        let _ = r.by_ref().take(len as u64).read_to_end(&mut buf);
+        buf
+    }
+
+    fn be32(b: &[u8], at: usize) -> Option<u32> {
+        b.get(at..at + 4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn le32(b: &[u8], at: usize) -> Option<u32> {
+        b.get(at..at + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn le64(b: &[u8], at: usize) -> Option<u64> {
+        b.get(at..at + 8).map(|s| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(s);
+            u64::from_le_bytes(a)
+        })
+    }
+
+    fn be64(b: &[u8], at: usize) -> Option<u64> {
+        b.get(at..at + 8).map(|s| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(s);
+            u64::from_be_bytes(a)
+        })
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[derive(Clone, Copy)]
+    struct IsoLayout {
+        sector: u64,
+        data_offset: u64,
+    }
+
+    fn iso_layout<R: Read + Seek>(r: &mut R) -> Option<IsoLayout> {
+        for (sector, data_offset) in [(2048u64, 0u64), (2352, 24), (2352, 16)] {
+            let pos = 16 * sector + data_offset + 1;
+            if read_at(r, pos, 5).as_deref() == Some(b"CD001") {
+                return Some(IsoLayout {
+                    sector,
+                    data_offset,
+                });
+            }
+        }
+        None
+    }
+
+    fn read_logical<R: Read + Seek>(r: &mut R, layout: IsoLayout, lba: u64, len: usize) -> Vec<u8> {
+        let len = len.min(MAX_SNIFF_READ);
+        if layout.sector == 2048 {
+            return read_up_to(r, lba.saturating_mul(2048), len);
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut n = 0u64;
+        while out.len() < len {
+            let pos = (lba + n)
+                .saturating_mul(layout.sector)
+                .saturating_add(layout.data_offset);
+            let chunk = read_up_to(r, pos, (len - out.len()).min(2048));
+            if chunk.is_empty() {
+                break;
+            }
+            let short = chunk.len() < 2048;
+            out.extend_from_slice(&chunk);
+            if short {
+                break;
+            }
+            n += 1;
+        }
+        out
+    }
+
+    struct DirEntry {
+        name: String,
+        extent: u64,
+        size: usize,
+    }
+
+    fn parse_directory(data: &[u8]) -> Vec<DirEntry> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < data.len() {
+            let len = data[i] as usize;
+            if len == 0 {
+                i = (i / 2048 + 1) * 2048;
+                continue;
+            }
+            if len < 34 || i + len > data.len() {
+                break;
+            }
+            let rec = &data[i..i + len];
+            let name_len = rec[32] as usize;
+            if 33 + name_len <= rec.len() {
+                let raw = &rec[33..33 + name_len];
+                if raw != [0] && raw != [1] {
+                    let mut name = String::from_utf8_lossy(raw).to_ascii_uppercase();
+                    if let Some(cut) = name.find(';') {
+                        name.truncate(cut);
+                    }
+                    let name = name.trim_end_matches('.').to_owned();
+                    out.push(DirEntry {
+                        name,
+                        extent: u64::from(le32(rec, 2).unwrap_or(0)),
+                        size: le32(rec, 10).unwrap_or(0) as usize,
+                    });
+                }
+            }
+            i += len;
+        }
+        out
+    }
+
+    /// Outcome of sniffing one header: decided platform, magic-present-but-undecided
+    /// (`.pbp`/`.cso` fall back to PSP after folder/serial hints), or no signal.
+    pub enum SniffOutcome {
+        Platform(String),
+        DefaultPsp,
+        Unknown,
+    }
+
+    fn sniff_iso9660<R: Read + Seek>(r: &mut R, size: u64) -> Option<String> {
+        let layout = iso_layout(r)?;
+        let pvd = read_logical(r, layout, 16, 2048);
+        if pvd.len() < 190 {
+            return None;
+        }
+        let system_id = String::from_utf8_lossy(&pvd[8..40]).to_ascii_uppercase();
+        if system_id.contains("PSP GAME") {
+            return Some(PSP.to_owned());
+        }
+        let root = &pvd[156..190];
+        let root_extent = u64::from(le32(root, 2).unwrap_or(0));
+        let root_size = le32(root, 10).unwrap_or(0) as usize;
+        let entries = if root_extent > 0 && root_size > 0 {
+            parse_directory(&read_logical(r, layout, root_extent, root_size))
+        } else {
+            Vec::new()
+        };
+        let has = |n: &str| entries.iter().any(|e| e.name == n);
+        if has("PSP_GAME") || has("UMD_DATA.BIN") {
+            return Some(PSP.to_owned());
+        }
+        if has("PS3_GAME") || has("PS3_DISC.SFB") {
+            return Some(PS3.to_owned());
+        }
+        if has("DEFAULT.XEX") {
+            return Some(XBOX_360.to_owned());
+        }
+        if has("DEFAULT.XBE") {
+            return Some(XBOX.to_owned());
+        }
+        if let Some(cnf) = entries.iter().find(|e| e.name == "SYSTEM.CNF") {
+            let text = read_logical(r, layout, cnf.extent, cnf.size.min(MAX_SYSTEM_CNF));
+            let upper = String::from_utf8_lossy(&text).to_ascii_uppercase();
+            if upper.contains("BOOT2") {
+                return Some(PS2.to_owned());
+            }
+            if upper.contains("BOOT") {
+                return Some(PS1.to_owned());
+            }
+        }
+        if system_id.contains("PLAYSTATION") {
+            return Some(if size > PS2_SIZE_THRESHOLD {
+                PS2.to_owned()
+            } else {
+                PS1.to_owned()
+            });
+        }
+        None
+    }
+
+    fn sniff_raw_image<R: Read + Seek>(r: &mut R, ext: &str, size: u64) -> SniffOutcome {
+        let head = read_up_to(r, 0, 0x200);
+        if head.starts_with(b"WBFS") {
+            return SniffOutcome::Platform(WII.to_owned());
+        }
+        if be32(&head, 0x1C) == Some(0xC233_9F3D) {
+            return SniffOutcome::Platform(GAMECUBE.to_owned());
+        }
+        if be32(&head, 0x18) == Some(0x5D1C_9EA3) {
+            return SniffOutcome::Platform(WII.to_owned());
+        }
+        let first = &head[..head.len().min(64)];
+        if contains(first, b"SEGA SEGAKATANA") {
+            return SniffOutcome::Platform(DREAMCAST.to_owned());
+        }
+        if contains(first, b"SEGA SEGASATURN") {
+            return SniffOutcome::Platform(SATURN.to_owned());
+        }
+        if contains(first, b"SEGADISCSYSTEM") {
+            return SniffOutcome::Platform(SEGA_CD.to_owned());
+        }
+        let three_do = b"\x01\x5a\x5a\x5a\x5a\x5a\x01";
+        if head.starts_with(three_do) || head.get(0x10..0x17) == Some(&three_do[..]) {
+            return SniffOutcome::Platform(THREE_DO.to_owned());
+        }
+        if matches!(ext, "bin" | "img")
+            && let Some(sig) = head.get(0x100..0x110)
+            && (sig.starts_with(b"SEGA MEGA DRIVE")
+                || sig.starts_with(b"SEGA GENESIS")
+                || sig.starts_with(b"SEGA 32X"))
+        {
+            return SniffOutcome::Platform(GENESIS.to_owned());
+        }
+        for (offset, platform) in [
+            (0x1_0000u64, XBOX),
+            (0x18_310_000, XBOX),
+            (0xFDA_0000, XBOX_360),
+            (0x209_0000, XBOX_360),
+        ] {
+            if offset + 20 <= size
+                && read_at(r, offset, 20).as_deref() == Some(b"MICROSOFT*XBOX*MEDIA")
+            {
+                return SniffOutcome::Platform(platform.to_owned());
+            }
+        }
+        match sniff_iso9660(r, size) {
+            Some(p) => SniffOutcome::Platform(p),
+            None => SniffOutcome::Unknown,
+        }
+    }
+
+    struct CsoReader<R> {
+        inner: R,
+        total: u64,
+        block_size: u64,
+        align: u32,
+        pos: u64,
+        cache: Option<(u64, Vec<u8>)>,
+    }
+
+    impl<R: Read + Seek> CsoReader<R> {
+        fn open(mut inner: R) -> Option<Self> {
+            let hdr = read_at(&mut inner, 0, 24)?;
+            if &hdr[0..4] != b"CISO" {
+                return None;
+            }
+            let header_size = le32(&hdr, 4)?;
+            if header_size != 0 && header_size != 0x18 {
+                return None;
+            }
+            let total = le64(&hdr, 8)?;
+            let block_size = u64::from(le32(&hdr, 16)?);
+            let align = u32::from(hdr[21]);
+            if !(2048..=1 << 20).contains(&block_size)
+                || !block_size.is_power_of_two()
+                || total == 0
+                || total > 64 * 1024 * 1024 * 1024
+                || align > 16
+            {
+                return None;
+            }
+            Some(Self {
+                inner,
+                total,
+                block_size,
+                align,
+                pos: 0,
+                cache: None,
+            })
+        }
+
+        fn block(&mut self, index: u64) -> io::Result<&[u8]> {
+            if self.cache.as_ref().is_none_or(|(i, _)| *i != index) {
+                let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad CSO block");
+                let idx = read_at(&mut self.inner, 24 + index * 4, 8).ok_or_else(bad)?;
+                let i0 = le32(&idx, 0).ok_or_else(bad)?;
+                let i1 = le32(&idx, 4).ok_or_else(bad)?;
+                let plain = i0 & 0x8000_0000 != 0;
+                let start = u64::from(i0 & 0x7FFF_FFFF) << self.align;
+                let end = u64::from(i1 & 0x7FFF_FFFF) << self.align;
+                if end < start || end - start > self.block_size * 2 + 64 {
+                    return Err(bad());
+                }
+                let raw =
+                    read_at(&mut self.inner, start, (end - start) as usize).ok_or_else(bad)?;
+                let mut data = Vec::with_capacity(self.block_size as usize);
+                if plain {
+                    data.extend_from_slice(&raw[..raw.len().min(self.block_size as usize)]);
+                } else {
+                    DeflateDecoder::new(&raw[..])
+                        .take(self.block_size)
+                        .read_to_end(&mut data)?;
+                }
+                self.cache = Some((index, data));
+            }
+            Ok(self
+                .cache
+                .as_ref()
+                .map(|(_, d)| d.as_slice())
+                .unwrap_or(&[]))
+        }
+    }
+
+    impl<R: Read + Seek> Read for CsoReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.total || buf.is_empty() {
+                return Ok(0);
+            }
+            let bs = self.block_size;
+            let index = self.pos / bs;
+            let within = (self.pos % bs) as usize;
+            let remaining_total = self.total - self.pos;
+            let block = self.block(index)?;
+            if within >= block.len() {
+                return Ok(0);
+            }
+            let n = (block.len() - within)
+                .min(buf.len())
+                .min(remaining_total.min(usize::MAX as u64) as usize);
+            buf[..n].copy_from_slice(&block[within..within + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: Read + Seek> Seek for CsoReader<R> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            let next = match to {
+                SeekFrom::Start(p) => Some(p),
+                SeekFrom::End(d) => self.total.checked_add_signed(d),
+                SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            };
+            self.pos =
+                next.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad seek"))?;
+            Ok(self.pos)
+        }
+    }
+
+    fn sniff_ciso<R: Read + Seek>(r: &mut R, ext: &str) -> SniffOutcome {
+        let Some(hdr) = read_at(r, 0, 8) else {
+            return SniffOutcome::Unknown;
+        };
+        if &hdr[0..4] != b"CISO" {
+            return SniffOutcome::Unknown;
+        }
+        let field = le32(&hdr, 4).unwrap_or(0);
+        if field != 0 && field != 0x18 {
+            // Dolphin CISO: block size >= 0x8000, disc header at 0x8000.
+            if field >= 0x8000
+                && let Some(disc) = read_at(r, 0x8000, 0x20)
+            {
+                if be32(&disc, 0x1C) == Some(0xC233_9F3D) {
+                    return SniffOutcome::Platform(GAMECUBE.to_owned());
+                }
+                if be32(&disc, 0x18) == Some(0x5D1C_9EA3) {
+                    return SniffOutcome::Platform(WII.to_owned());
+                }
+            }
+            return SniffOutcome::Unknown;
+        }
+        if let Some(mut cso) = CsoReader::open(r) {
+            let total = cso.total;
+            if let Some(found) = sniff_iso9660(&mut cso, total) {
+                return SniffOutcome::Platform(found);
+            }
+        }
+        if ext == "cso" {
+            SniffOutcome::DefaultPsp
+        } else {
+            SniffOutcome::Unknown
+        }
+    }
+
+    pub fn parse_sfo_strings(data: &[u8]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if data.len() < 20 || &data[0..4] != b"\x00PSF" {
+            return out;
+        }
+        let key_table = le32(data, 8).unwrap_or(0) as usize;
+        let data_table = le32(data, 12).unwrap_or(0) as usize;
+        let count = (le32(data, 16).unwrap_or(0) as usize).min(256);
+        for i in 0..count {
+            let off = 20 + i * 16;
+            let Some(entry) = data.get(off..off + 16) else {
+                break;
+            };
+            let key_offset = u16::from_le_bytes([entry[0], entry[1]]) as usize;
+            let fmt = u16::from_le_bytes([entry[2], entry[3]]);
+            let len = le32(entry, 4).unwrap_or(0) as usize;
+            let value_offset = le32(entry, 12).unwrap_or(0) as usize;
+            if !matches!(fmt, 0x0204 | 0x0004) {
+                continue;
+            }
+            let kstart = key_table.saturating_add(key_offset);
+            let Some(kslice) = data.get(kstart..) else {
+                continue;
+            };
+            let kend = kslice.iter().position(|&b| b == 0).unwrap_or(kslice.len());
+            let key = String::from_utf8_lossy(&kslice[..kend]).into_owned();
+            let vstart = data_table.saturating_add(value_offset);
+            let vend = vstart.saturating_add(len).min(data.len());
+            if vstart >= vend {
+                continue;
+            }
+            let raw = &data[vstart..vend];
+            let vlen = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            out.push((key, String::from_utf8_lossy(&raw[..vlen]).trim().to_owned()));
+        }
+        out
+    }
+
+    const PS1_SERIAL_PREFIXES: &[&str] = &[
+        "SLUS", "SCUS", "SLES", "SCES", "SLPS", "SCPS", "SLPM", "SCED", "SIPS", "PAPX", "PCPX",
+    ];
+
+    fn is_psp_disc_id(id: &str) -> bool {
+        let up = id.to_ascii_uppercase();
+        let b = up.as_bytes();
+        if b.len() < 4 || !b[2].is_ascii_alphabetic() || !b[3].is_ascii_alphabetic() {
+            return false;
+        }
+        match &up[..2] {
+            "UL" | "UC" => true,
+            "NP" => matches!(b[3], b'H' | b'G' | b'Z' | b'X'),
+            _ => false,
+        }
+    }
+
+    fn sniff_pbp<R: Read + Seek>(r: &mut R) -> SniffOutcome {
+        let Some(hdr) = read_at(r, 0, 0x28) else {
+            return SniffOutcome::Unknown;
+        };
+        if &hdr[0..4] != b"\x00PBP" {
+            return SniffOutcome::Unknown;
+        }
+        let sfo_off = u64::from(le32(&hdr, 0x08).unwrap_or(0));
+        let icon_off = u64::from(le32(&hdr, 0x0C).unwrap_or(0));
+        if icon_off <= sfo_off {
+            return SniffOutcome::DefaultPsp;
+        }
+        let len = ((icon_off - sfo_off) as usize).min(MAX_SNIFF_READ);
+        let sfo = read_up_to(r, sfo_off, len);
+        let values = parse_sfo_strings(&sfo);
+        let get = |k: &str| {
+            values
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        let category = get("CATEGORY").to_ascii_uppercase();
+        let disc_id = get("DISC_ID").to_ascii_uppercase();
+        if category == "ME" || PS1_SERIAL_PREFIXES.iter().any(|p| disc_id.starts_with(p)) {
+            return SniffOutcome::Platform(PS1.to_owned());
+        }
+        if matches!(category.as_str(), "UG" | "MG" | "EG" | "HG") || is_psp_disc_id(&disc_id) {
+            return SniffOutcome::Platform(PSP.to_owned());
+        }
+        SniffOutcome::DefaultPsp
+    }
+
+    fn sniff_wad<R: Read + Seek>(r: &mut R) -> SniffOutcome {
+        let Some(hdr) = read_at(r, 0, 8) else {
+            return SniffOutcome::Unknown;
+        };
+        if be32(&hdr, 0) == Some(0x20) && matches!(&hdr[4..6], b"Is" | b"ib") {
+            return SniffOutcome::Platform(WIIWARE.to_owned());
+        }
+        SniffOutcome::Unknown
+    }
+
+    fn sniff_chd<R: Read + Seek>(r: &mut R, size: u64) -> SniffOutcome {
+        let Some(hdr) = read_at(r, 0, 0x40) else {
+            return SniffOutcome::Unknown;
+        };
+        if &hdr[0..8] != b"MComprHD" {
+            return SniffOutcome::Unknown;
+        }
+        let version = be32(&hdr, 12).unwrap_or(0);
+        let mut meta = match version {
+            5.. => be64(&hdr, 0x30).unwrap_or(0),
+            3 | 4 => be64(&hdr, 0x24).unwrap_or(0),
+            _ => return SniffOutcome::Unknown,
+        };
+        for _ in 0..64 {
+            if meta == 0 || meta >= size {
+                break;
+            }
+            let Some(entry) = read_at(r, meta, 16) else {
+                break;
+            };
+            if &entry[0..4] == b"CHGD" {
+                return SniffOutcome::Platform(DREAMCAST.to_owned());
+            }
+            meta = be64(&entry, 8).unwrap_or(0);
+        }
+        SniffOutcome::Unknown
+    }
+
+    static CUE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?im)^\s*FILE\s+(?:"([^"]+)"|(\S+))\s+\w+"#).expect("valid cue file regex")
+    });
+
+    fn read_small_text(path: &Path) -> Option<String> {
+        let file = File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_SNIFF_READ as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    pub fn cue_targets_from_text(text: &str) -> Vec<String> {
+        CUE_FILE_RE
+            .captures_iter(text)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str().trim().replace('\\', "/"))
+            .collect()
+    }
+
+    pub fn m3u_targets_from_text(text: &str) -> Vec<String> {
+        text.lines()
+            .map(|l| l.trim().trim_start_matches('\u{feff}'))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.replace('\\', "/"))
+            .collect()
+    }
+
+    pub fn cue_targets(cue: &Path) -> Vec<PathBuf> {
+        let Some(text) = read_small_text(cue) else {
+            return Vec::new();
+        };
+        let parent = cue.parent().unwrap_or(Path::new(""));
+        cue_targets_from_text(&text)
+            .into_iter()
+            .map(|rel| parent.join(rel))
+            .collect()
+    }
+
+    pub fn m3u_targets(m3u: &Path) -> Vec<PathBuf> {
+        let Some(text) = read_small_text(m3u) else {
+            return Vec::new();
+        };
+        let parent = m3u.parent().unwrap_or(Path::new(""));
+        m3u_targets_from_text(&text)
+            .into_iter()
+            .map(|rel| {
+                let p = Path::new(&rel);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    parent.join(rel)
+                }
+            })
+            .collect()
+    }
+
+    pub fn sniff_reader<R: Read + Seek>(r: &mut R, ext: &str, size: u64) -> SniffOutcome {
+        match ext {
+            "iso" | "bin" | "img" => sniff_raw_image(r, ext, size),
+            "cso" | "ciso" => sniff_ciso(r, ext),
+            "pbp" => sniff_pbp(r),
+            "wad" => sniff_wad(r),
+            "chd" => sniff_chd(r, size),
+            _ => SniffOutcome::Unknown,
+        }
+    }
+
+    pub fn sniff_bytes(prefix: &[u8], ext: &str, size: u64) -> SniffOutcome {
+        sniff_reader(&mut Cursor::new(prefix), ext, size)
+    }
+
+    fn sniff_file_sheet(path: &Path, ext: &str, depth: usize) -> Option<String> {
+        if depth > MAX_SHEET_DEPTH {
+            return None;
+        }
+        let targets = if ext == "cue" {
+            cue_targets(path)
+        } else {
+            m3u_targets(path)
+        };
+        for target in targets.into_iter().take(4) {
+            let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let inner = longest_or_last_extension(name);
+            if matches!(inner.as_str(), "cue" | "m3u") {
+                if let Some(p) = sniff_file_sheet(&target, &inner, depth + 1) {
+                    return Some(p);
+                }
+            } else if is_cascade_extension(&inner) {
+                let mut file = match File::open(&target) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                match sniff_reader(&mut file, &inner, size) {
+                    SniffOutcome::Platform(p) => return Some(p),
+                    SniffOutcome::DefaultPsp => return Some(PSP.to_owned()),
+                    SniffOutcome::Unknown => {}
+                }
+            } else if let Some(p) = console_rom_platform(&inner)
+                && !p.is_empty()
+            {
+                return Some(p.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Layers 2 and 3 (plus the magic-confirmed PSP default) for `path` and `names`.
+    pub fn hints_for(path: &Path, ext: &str, names: &[&str]) -> Option<DiscDetection> {
+        if let Some(found) = folder_hint(path, ext) {
+            return Some(found);
+        }
+        for name in names {
+            if let Some(found) = serial_hint(name)
+                && platform_fits_extension(&found.platform, ext)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Run Layers 1-3 for one file on disk.
+    ///
+    /// Returns `None` when the extension is not ambiguous or no layer decides.
+    /// `.pbp`/`.cso` fall back to `"PSP"` only when their magic bytes are valid.
+    pub fn detect_disc_platform(path: &Path) -> Option<DiscDetection> {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let ext = longest_or_last_extension(name);
+        if !is_cascade_extension(&ext) {
+            return None;
+        }
+        let mut default_psp = false;
+        if matches!(ext.as_str(), "cue" | "m3u") {
+            if let Some(p) = sniff_file_sheet(path, &ext, 0) {
+                return Some(DiscDetection::new(&p, "sheet"));
+            }
+        } else if let Ok(mut file) = File::open(path) {
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            match sniff_reader(&mut file, &ext, size) {
+                SniffOutcome::Platform(p) => return Some(DiscDetection::new(&p, "header")),
+                SniffOutcome::DefaultPsp => default_psp = true,
+                SniffOutcome::Unknown => {}
+            }
+        }
+        if let Some(found) = hints_for(path, &ext, &[name]) {
+            return Some(found);
+        }
+        if default_psp {
+            return Some(DiscDetection::new(PSP, "header-default"));
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2020,5 +3110,280 @@ mod tests {
             ),
             ""
         );
+    }
+
+    fn iso_with_root(
+        system_id: &str,
+        root: &[(&str, &[u8])],
+        sector: usize,
+        off: usize,
+    ) -> Vec<u8> {
+        let sectors = 24 + root.len();
+        let mut logical = vec![vec![0u8; 2048]; sectors];
+        let pvd = &mut logical[16];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        let sid = format!("{system_id:<32}");
+        pvd[8..40].copy_from_slice(&sid.as_bytes()[..32]);
+        let mut rootrec = vec![0u8; 34];
+        rootrec[0] = 34;
+        rootrec[2..6].copy_from_slice(&20u32.to_le_bytes());
+        rootrec[10..14].copy_from_slice(&2048u32.to_le_bytes());
+        pvd[156..190].copy_from_slice(&rootrec);
+        let mut dir = Vec::new();
+        for (i, (name, data)) in root.iter().enumerate() {
+            let lba = 21 + i as u32;
+            let ident = format!("{name};1");
+            let len = 33 + ident.len() + (ident.len() + 1) % 2;
+            let mut rec = vec![0u8; len];
+            rec[0] = len as u8;
+            rec[2..6].copy_from_slice(&lba.to_le_bytes());
+            rec[10..14].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            rec[32] = ident.len() as u8;
+            rec[33..33 + ident.len()].copy_from_slice(ident.as_bytes());
+            dir.extend_from_slice(&rec);
+            logical[lba as usize][..data.len()].copy_from_slice(data);
+        }
+        logical[20][..dir.len()].copy_from_slice(&dir);
+        let mut out = Vec::new();
+        for s in logical {
+            if sector == 2048 {
+                out.extend_from_slice(&s);
+            } else {
+                let mut raw = vec![0u8; sector];
+                raw[1..11].fill(0xFF);
+                raw[off..off + 2048].copy_from_slice(&s);
+                out.extend_from_slice(&raw);
+            }
+        }
+        out
+    }
+
+    fn sniff_platform(bytes: &[u8], ext: &str) -> Option<String> {
+        match rom_detect::sniff_bytes(bytes, ext, bytes.len() as u64) {
+            rom_detect::SniffOutcome::Platform(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn rom_detect_sniffs_iso9660_console_magics_cso_pbp_wad_and_chd() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let psp = iso_with_root("", &[("PSP_GAME", b""), ("UMD_DATA.BIN", b"x")], 2048, 0);
+        assert_eq!(sniff_platform(&psp, "iso").as_deref(), Some("PSP"));
+        let ps2 = iso_with_root(
+            "PLAYSTATION",
+            &[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SLUS_203.12;1")],
+            2048,
+            0,
+        );
+        assert_eq!(
+            sniff_platform(&ps2, "iso").as_deref(),
+            Some("PlayStation 2")
+        );
+        let ps1 = iso_with_root(
+            "PLAYSTATION",
+            &[("SYSTEM.CNF", b"BOOT = cdrom:\\SCUS_944.55;1")],
+            2352,
+            24,
+        );
+        assert_eq!(sniff_platform(&ps1, "bin").as_deref(), Some("PlayStation"));
+        let ps3 = iso_with_root("", &[("PS3_DISC.SFB", b"x")], 2048, 0);
+        assert_eq!(
+            sniff_platform(&ps3, "iso").as_deref(),
+            Some("PlayStation 3")
+        );
+        let x360 = iso_with_root("", &[("DEFAULT.XEX", b"x")], 2048, 0);
+        assert_eq!(sniff_platform(&x360, "iso").as_deref(), Some("Xbox 360"));
+
+        let mut gc = vec![0u8; 0x100];
+        gc[0x1C..0x20].copy_from_slice(&0xC233_9F3Du32.to_be_bytes());
+        assert_eq!(sniff_platform(&gc, "iso").as_deref(), Some("GameCube"));
+        let mut wii = vec![0u8; 0x100];
+        wii[0x18..0x1C].copy_from_slice(&0x5D1C_9EA3u32.to_be_bytes());
+        assert_eq!(sniff_platform(&wii, "iso").as_deref(), Some("Wii"));
+        let mut wbfs = b"WBFS".to_vec();
+        wbfs.resize(0x40, 0);
+        assert_eq!(sniff_platform(&wbfs, "iso").as_deref(), Some("Wii"));
+        let mut wad = vec![0u8; 16];
+        wad[0..4].copy_from_slice(&0x20u32.to_be_bytes());
+        wad[4..6].copy_from_slice(b"Is");
+        assert_eq!(sniff_platform(&wad, "wad").as_deref(), Some("WiiWare"));
+        let mut dc = vec![0u8; 0x40];
+        dc[0x10..0x1F].copy_from_slice(b"SEGA SEGAKATANA");
+        assert_eq!(
+            sniff_platform(&dc, "bin").as_deref(),
+            Some("Sega Dreamcast")
+        );
+        let mut sat = vec![0u8; 0x40];
+        sat[0..15].copy_from_slice(b"SEGA SEGASATURN");
+        assert_eq!(sniff_platform(&sat, "bin").as_deref(), Some("Sega Saturn"));
+        let mut scd = vec![0u8; 0x40];
+        scd[0..14].copy_from_slice(b"SEGADISCSYSTEM");
+        assert_eq!(sniff_platform(&scd, "bin").as_deref(), Some("Sega CD"));
+        let mut md = vec![0u8; 0x200];
+        md[0x100..0x10F].copy_from_slice(b"SEGA MEGA DRIVE");
+        assert_eq!(sniff_platform(&md, "bin").as_deref(), Some("Sega Genesis"));
+        let mut tdo = vec![0u8; 0x40];
+        tdo[0..7].copy_from_slice(b"\x01\x5a\x5a\x5a\x5a\x5a\x01");
+        assert_eq!(sniff_platform(&tdo, "iso").as_deref(), Some("3DO"));
+        let mut xbox = vec![0u8; 0x10100];
+        xbox[0x10000..0x10014].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        assert_eq!(sniff_platform(&xbox, "iso").as_deref(), Some("Xbox"));
+
+        // Compressed CSO wrapping a PSP ISO.
+        let bs = 2048usize;
+        let blocks = psp.len().div_ceil(bs);
+        let mut cso = Vec::new();
+        cso.extend_from_slice(b"CISO");
+        cso.extend_from_slice(&0x18u32.to_le_bytes());
+        cso.extend_from_slice(&(psp.len() as u64).to_le_bytes());
+        cso.extend_from_slice(&(bs as u32).to_le_bytes());
+        cso.extend_from_slice(&[1, 0, 0, 0]);
+        let idx_at = cso.len();
+        cso.resize(idx_at + (blocks + 1) * 4, 0);
+        let mut index = Vec::new();
+        for chunk in psp.chunks(bs) {
+            index.push(cso.len() as u32);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(chunk).unwrap();
+            cso.extend_from_slice(&enc.finish().unwrap());
+        }
+        index.push(cso.len() as u32);
+        for (i, v) in index.iter().enumerate() {
+            cso[idx_at + i * 4..idx_at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(sniff_platform(&cso, "cso").as_deref(), Some("PSP"));
+
+        // Dolphin CISO.
+        let mut ciso = b"CISO".to_vec();
+        ciso.extend_from_slice(&0x20_0000u32.to_le_bytes());
+        ciso.resize(0x8400, 0);
+        ciso[0x801C..0x8020].copy_from_slice(&0xC233_9F3Du32.to_be_bytes());
+        assert_eq!(sniff_platform(&ciso, "ciso").as_deref(), Some("GameCube"));
+
+        // PBP PARAM.SFO (PS1 vs PSP).
+        let make_pbp = |entries: &[(&str, &str)]| -> Vec<u8> {
+            let mut keys = Vec::new();
+            let mut vals = Vec::new();
+            let mut idx = Vec::new();
+            for (k, v) in entries {
+                let ko = keys.len() as u16;
+                keys.extend_from_slice(k.as_bytes());
+                keys.push(0);
+                let vo = vals.len() as u32;
+                let mut vb = v.as_bytes().to_vec();
+                vb.push(0);
+                let len = vb.len() as u32;
+                vals.extend_from_slice(&vb);
+                idx.extend_from_slice(&ko.to_le_bytes());
+                idx.extend_from_slice(&0x0204u16.to_le_bytes());
+                idx.extend_from_slice(&len.to_le_bytes());
+                idx.extend_from_slice(&len.to_le_bytes());
+                idx.extend_from_slice(&vo.to_le_bytes());
+            }
+            let kt = 20 + idx.len();
+            let dt = kt + keys.len();
+            let mut sfo = b"\x00PSF".to_vec();
+            sfo.extend_from_slice(&0x0101u32.to_le_bytes());
+            sfo.extend_from_slice(&(kt as u32).to_le_bytes());
+            sfo.extend_from_slice(&(dt as u32).to_le_bytes());
+            sfo.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            sfo.extend_from_slice(&idx);
+            sfo.extend_from_slice(&keys);
+            sfo.extend_from_slice(&vals);
+            let mut pbp = b"\x00PBP".to_vec();
+            pbp.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            let so = 0x28u32;
+            let io = so + sfo.len() as u32;
+            pbp.extend_from_slice(&so.to_le_bytes());
+            for _ in 0..7 {
+                pbp.extend_from_slice(&io.to_le_bytes());
+            }
+            pbp.extend_from_slice(&sfo);
+            pbp
+        };
+        assert_eq!(
+            sniff_platform(&make_pbp(&[("CATEGORY", "ME")]), "pbp").as_deref(),
+            Some("PlayStation")
+        );
+        assert_eq!(
+            sniff_platform(&make_pbp(&[("DISC_ID", "ULUS10041")]), "pbp").as_deref(),
+            Some("PSP")
+        );
+        // Invalid magic in .pbp/.cso returns Unknown (does not force PSP).
+        assert!(matches!(
+            rom_detect::sniff_bytes(b"notpbp", "pbp", 6),
+            rom_detect::SniffOutcome::Unknown
+        ));
+        assert!(matches!(
+            rom_detect::sniff_bytes(b"notcso", "cso", 6),
+            rom_detect::SniffOutcome::Unknown
+        ));
+
+        // CHD GD-ROM metadata -> Sega Dreamcast.
+        let mut chd = vec![0u8; 0x200];
+        chd[0..8].copy_from_slice(b"MComprHD");
+        chd[12..16].copy_from_slice(&5u32.to_be_bytes());
+        chd[0x30..0x38].copy_from_slice(&0x100u64.to_be_bytes());
+        chd[0x100..0x104].copy_from_slice(b"CHGD");
+        assert_eq!(
+            sniff_platform(&chd, "chd").as_deref(),
+            Some("Sega Dreamcast")
+        );
+    }
+
+    #[test]
+    fn rom_detect_folder_hints_and_priority_ordering() {
+        assert_eq!(
+            rom_detect::folder_hint(Path::new("/roms/PlayStation/PSP/game.iso"), "iso")
+                .unwrap()
+                .platform,
+            "PSP"
+        );
+        // Underscores are not split (so temp dir names don't trigger false slugs).
+        assert_eq!(rom_detect::folder_name_platform("tmp_psp_test"), None);
+        assert_eq!(
+            rom_detect::serial_hint("ULUS-10041 Lumines.iso")
+                .unwrap()
+                .platform,
+            "PSP"
+        );
+        assert_eq!(
+            rom_detect::serial_hint("Game [PS2].iso").unwrap().platform,
+            "PlayStation 2"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let psp_dir = dir.path().join("psp");
+        fs::create_dir_all(&psp_dir).unwrap();
+        let iso = psp_dir.join("game.iso");
+        fs::write(&iso, vec![0u8; 4096]).unwrap();
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let adapters = load_adapters(&repo_root, None);
+        let plat_map = build_platform_by_extension(&adapters);
+        // duckstation-psx (recommended, priority 10) beats dolphin-iso (priority 30) on .iso.
+        assert_eq!(
+            plat_map.get(".iso").map(String::as_str),
+            Some("PlayStation")
+        );
+        // scan_folder respects folder detection when emulator_id is empty, and respects
+        // explicit emulator_id when provided.
+        let auto = scan_folder(dir.path(), &adapters, None, true).unwrap();
+        assert_eq!(auto[0]["platform"], json!("PSP"));
+        let forced = scan_folder(
+            dir.path(),
+            &adapters,
+            Some("org.duckstation.DuckStation"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(forced[0]["platform"], json!("PlayStation"));
+        // .chd is in AMBIGUOUS_DISC_EXTENSIONS and ppsspp-psp.yaml lists chd.
+        assert!(platform_options_for_extension(".chd", &adapters).contains(&"PSP".to_owned()));
     }
 }

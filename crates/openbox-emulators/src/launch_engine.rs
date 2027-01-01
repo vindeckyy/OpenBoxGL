@@ -566,6 +566,46 @@ pub fn start_game_with_resume(
     start_game_internal(app, index, stable_game_id, resume_request, options)
 }
 
+/// Extract an archived game ROM when `extract_archive` is true, mirroring `app/openbox.py:build_launch`.
+fn prepare_launch_game_path(game: &mut Value, data_dir: &Path) -> Result<(), String> {
+    if !game
+        .get("extract_archive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let raw_path = game
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if raw_path.is_empty() {
+        let name = game
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("This game");
+        return Err(format!("{name} has no launch path."));
+    }
+    let archive = Path::new(&raw_path);
+    if !archive.exists() {
+        return Err(format!("The configured path no longer exists:\n{raw_path}"));
+    }
+    let member = game
+        .get("archive_member")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cache_root = data_dir.join("cache").join("archives");
+    let extracted = openbox_io::archives::extract_game(archive, &cache_root, member)?;
+    if let Some(obj) = game.as_object_mut() {
+        obj.insert(
+            "path".to_owned(),
+            Value::String(extracted.to_string_lossy().into_owned()),
+        );
+    }
+    Ok(())
+}
+
 fn start_game_internal(
     app: &Arc<AppState>,
     index: usize,
@@ -701,8 +741,15 @@ fn start_game_internal(
     }
 
     let adapters = load_adapters(&app.root_dir, Some(&app.data_dir));
-    let (eff_game, eff_profiles, extra_platform_args) =
+    let (mut eff_game, eff_profiles, extra_platform_args) =
         effective_launch_inputs(&game, &profiles, &settings_map);
+    prepare_launch_game_path(&mut eff_game, &app.data_dir).map_err(|msg| {
+        if is_explicit_resume {
+            ApiError::new(400, "RESUME_PATH_MISSING", msg)
+        } else {
+            ApiError::bad_request(msg)
+        }
+    })?;
     let mut plan = resolve_launch(
         &eff_game,
         &eff_profiles,
@@ -2298,5 +2345,34 @@ mod tests {
                 "from_this_launch": false,
             })
         );
+    }
+
+    #[test]
+    fn prepare_launch_game_path_extracts_flagged_archive() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("game.zip");
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+        zip.start_file("sub/zelda.sfc", opts).unwrap();
+        zip.write_all(b"SNESROM").unwrap();
+        zip.finish().unwrap();
+
+        let data_dir = dir.path().join("data");
+        let mut game = json!({
+            "name": "Zelda",
+            "path": archive.to_string_lossy(),
+            "extract_archive": true,
+            "archive_member": "sub/zelda.sfc",
+        });
+        prepare_launch_game_path(&mut game, &data_dir).unwrap();
+        let extracted = Path::new(game["path"].as_str().unwrap());
+        assert!(extracted.starts_with(data_dir.join("cache").join("archives")));
+        assert_eq!(std::fs::read(extracted).unwrap(), b"SNESROM");
+
+        let mut plain = json!({"name": "Plain", "path": "/no/such/file.sfc"});
+        prepare_launch_game_path(&mut plain, &data_dir).unwrap();
+        assert_eq!(plain["path"], json!("/no/such/file.sfc"));
     }
 }

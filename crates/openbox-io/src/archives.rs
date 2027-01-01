@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use openbox_platform::{resolve_non_strict, user_symlink_component, which};
@@ -465,9 +465,13 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
             let extractor = which("7z")
                 .or_else(|| which("7zz"))
                 .ok_or_else(|| "7z or 7zz is required to extract this archive.".to_owned())?;
-            // Validate 7z listing under 16 MiB cap & 60s timeout
+            // Validate 7z listing under 16 MiB cap & 60s timeout. `-p-` and a null
+            // stdin keep an encrypted archive from blocking on a password prompt.
             let mut l_cmd = Command::new(&extractor);
-            l_cmd.args(["l", "-slt"]).arg(snap.path());
+            l_cmd
+                .args(["l", "-slt", "-p-"])
+                .arg(snap.path())
+                .stdin(Stdio::null());
             let l_out = openbox_platform::run_command_timeout(
                 l_cmd,
                 Duration::from_secs(60),
@@ -489,9 +493,10 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
             validate_7z_listing(&String::from_utf8_lossy(&l_out.stdout))?;
             let mut x_cmd = Command::new(&extractor);
             x_cmd
-                .args(["x", "-y", "-snl-", "-snh-"])
+                .args(["x", "-y", "-p-", "-snl-", "-snh-"])
                 .arg(format!("-o{}", staging.display()))
-                .arg(snap.path());
+                .arg(snap.path())
+                .stdin(Stdio::null());
             let x_out =
                 openbox_platform::run_command_timeout(x_cmd, Duration::from_secs(300), 64 * 1024)
                     .map_err(|e| {
@@ -519,9 +524,379 @@ pub fn extract_game(archive: &Path, cache_root: &Path, member: &str) -> Result<P
     choose_game_file(&destination, member)
 }
 
+/// A tool able to list archive members: a `7z` flavour or `bsdtar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveLister {
+    SevenZip(PathBuf),
+    Bsdtar(PathBuf),
+}
+
+/// The first of `7z`, `7zz`, `7za` on PATH, else `bsdtar` (libarchive lists 7z and RAR too).
+pub fn find_7z_or_bsdtar() -> Option<ArchiveLister> {
+    for name in ["7z", "7zz", "7za"] {
+        if let Some(found) = which(name) {
+            return Some(ArchiveLister::SevenZip(found));
+        }
+    }
+    which("bsdtar").map(ArchiveLister::Bsdtar)
+}
+
+/// Normalize one archive member name to a safe forward-slash relative path.
+///
+/// Directories (trailing slash), empty names, absolute paths, drive prefixes,
+/// NUL bytes and `..` traversal all yield `None`, so a listing only ever names
+/// members that `extract_game` could also place inside its destination.
+pub fn normalize_member_name(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') || has_windows_drive(raw) {
+        return None;
+    }
+    let slashed = raw.replace('\\', "/");
+    if slashed.ends_with('/') || slashed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in slashed.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn archive_kind(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+fn list_zip_members(path: &Path) -> Result<Vec<String>, String> {
+    let file = open_regular_nofollow(path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_MEMBERS {
+        return Err("Archive contains too many entries.".to_owned());
+    }
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        // `by_index_raw` reads the central directory entry only: nothing is inflated.
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("Invalid ZIP entry: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let ftype = mode & 0o170000;
+            if ftype != 0 && ftype != 0o100000 {
+                continue;
+            }
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if let Some(normalized) = normalize_member_name(&name) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn list_7z_members(tool: &Path, path: &Path) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new(tool);
+    cmd.args(["l", "-slt", "-p-", "--"])
+        .arg(path)
+        .stdin(Stdio::null());
+    let out = openbox_platform::run_command_timeout(
+        cmd,
+        Duration::from_secs(60),
+        MAX_ARCHIVE_LISTING_BYTES + 1,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            "Archive listing timed out.".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if out.stdout.len() > MAX_ARCHIVE_LISTING_BYTES {
+        return Err("Archive listing is too large.".to_owned());
+    }
+    if !out.status.success() {
+        return Err("The archive could not be listed.".to_owned());
+    }
+    members_from_7z_listing(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Regular file members of a `7z l -slt` listing (directories and links skipped).
+pub fn members_from_7z_listing(text: &str) -> Result<Vec<String>, String> {
+    let records = parse_7z_records(text);
+    if records.len() > MAX_ARCHIVE_MEMBERS {
+        return Err("Archive contains too many entries.".to_owned());
+    }
+    let mut out = Vec::new();
+    for record in &records {
+        let attrs = record
+            .get("Attributes")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        let is_dir = record
+            .get("Folder")
+            .is_some_and(|v| matches!(v.trim(), "+" | "1" | "true" | "True"))
+            || attrs.split_whitespace().any(|tok| tok.starts_with('d'));
+        if is_dir {
+            continue;
+        }
+        let is_link = ["Symbolic Link", "Hard Link", "Reparse Point"]
+            .iter()
+            .any(|k| record.contains_key(*k))
+            || attrs.split_whitespace().any(|tok| tok.starts_with('l'));
+        if is_link {
+            continue;
+        }
+        if let Some(name) = record.get("Path").and_then(|p| normalize_member_name(p)) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// Regular file members of a `bsdtar -tf` listing.
+pub fn members_from_bsdtar_listing(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if out.len() >= MAX_ARCHIVE_MEMBERS {
+            return Err("Archive contains too many entries.".to_owned());
+        }
+        if let Some(name) = normalize_member_name(line.trim_end_matches('\r')) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn list_bsdtar_members(tool: &Path, path: &Path) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new(tool);
+    cmd.arg("-tf").arg(path).stdin(Stdio::null());
+    let out = openbox_platform::run_command_timeout(
+        cmd,
+        Duration::from_secs(60),
+        MAX_ARCHIVE_LISTING_BYTES + 1,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            "Archive listing timed out.".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if out.stdout.len() > MAX_ARCHIVE_LISTING_BYTES {
+        return Err("Archive listing is too large.".to_owned());
+    }
+    if !out.status.success() {
+        return Err("The archive could not be listed.".to_owned());
+    }
+    members_from_bsdtar_listing(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// List the regular-file members of a `.zip`, `.7z` or `.rar` without extracting it.
+///
+/// ZIP is read from its central directory natively; 7z and RAR go through
+/// `7z`/`7zz`/`7za l -slt -p-` (no password prompt, 60 s timeout, 16 MiB
+/// listing cap) or, when no 7-Zip is installed, `bsdtar -tf`. Directories are
+/// skipped and member paths come back as normalized forward-slash relative paths.
+pub fn list_archive_members(path: &Path) -> Result<Vec<String>, String> {
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Archive source is a symlink.".to_owned());
+    }
+    match archive_kind(path).as_str() {
+        "zip" => list_zip_members(path),
+        "7z" | "rar" => {
+            open_regular_nofollow(path)?;
+            match find_7z_or_bsdtar() {
+                Some(ArchiveLister::SevenZip(tool)) => list_7z_members(&tool, path),
+                Some(ArchiveLister::Bsdtar(tool)) => list_bsdtar_members(&tool, path),
+                None => Err("7z, 7zz, 7za or bsdtar is required to list this archive.".to_owned()),
+            }
+        }
+        other => Err(format!("Unsupported archive type: .{other}")),
+    }
+}
+
+/// Read up to `max_bytes` from the start of one ZIP member, plus its uncompressed size.
+///
+/// Used to sniff a disc or cartridge header inside a zipped ROM without
+/// extracting it; the member is streamed and the read stops at the cap.
+pub fn read_zip_member_prefix(
+    path: &Path,
+    member: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, u64), String> {
+    let file = open_regular_nofollow(path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_MEMBERS {
+        return Err("Archive contains too many entries.".to_owned());
+    }
+    let mut index = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry
+            .name()
+            .ok()
+            .and_then(|n| normalize_member_name(&n))
+            .as_deref()
+            == Some(member)
+        {
+            index = Some(i);
+            break;
+        }
+    }
+    let index = index.ok_or_else(|| format!("Archive member not found: {member}"))?;
+    let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+    let size = entry.size();
+    let mut buf = Vec::with_capacity(max_bytes.min(size as usize));
+    entry
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok((buf, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            if name.ends_with('/') {
+                zip.add_directory(*name, opts).unwrap();
+            } else {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn list_archive_members_reads_zip_without_extracting() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("game.zip");
+        write_zip(
+            &archive,
+            &[
+                ("roms/", b""),
+                ("roms/game.gba", b"rom"),
+                ("readme.txt", b"hi"),
+            ],
+        );
+        let members = list_archive_members(&archive).unwrap();
+        assert_eq!(members, vec!["roms/game.gba", "readme.txt"]);
+        // Nothing was extracted next to the archive.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let (prefix, size) = read_zip_member_prefix(&archive, "roms/game.gba", 2).unwrap();
+        assert_eq!(prefix, b"ro");
+        assert_eq!(size, 3);
+        assert!(read_zip_member_prefix(&archive, "missing.gba", 2).is_err());
+    }
+
+    #[test]
+    fn normalize_member_name_rejects_unsafe_and_directory_entries() {
+        assert_eq!(
+            normalize_member_name("a\\b\\game.sfc").as_deref(),
+            Some("a/b/game.sfc")
+        );
+        assert_eq!(
+            normalize_member_name("./x/./y.nes").as_deref(),
+            Some("x/y.nes")
+        );
+        for bad in [
+            "",
+            "dir/",
+            "dir\\",
+            "/etc/passwd",
+            "../x.gba",
+            "C:\\x.gba",
+            "a\0b",
+        ] {
+            assert_eq!(normalize_member_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn listings_from_7z_and_bsdtar_skip_directories_and_links() {
+        let text = listing(&[
+            "Path = roms\nAttributes = D drwxr-xr-x\nSize = 0",
+            "Path = roms\\game.cue\nSize = 12\nAttributes = A -rw-r--r--",
+            "Path = roms/game.bin\nSize = 12",
+            "Path = link.bin\nSize = 4\nAttributes = A lrwxrwxrwx",
+            "Path = ../evil.bin\nSize = 4",
+        ]);
+        assert_eq!(
+            members_from_7z_listing(&text).unwrap(),
+            vec!["roms/game.cue", "roms/game.bin"]
+        );
+        assert_eq!(
+            members_from_bsdtar_listing("roms/\nroms/game.iso\r\n../x\nreadme.nfo\n").unwrap(),
+            vec!["roms/game.iso", "readme.nfo"]
+        );
+    }
+
+    #[test]
+    fn list_archive_members_refuses_unknown_types_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("game.tar");
+        fs::write(&other, b"x").unwrap();
+        assert!(list_archive_members(&other).is_err());
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.zip");
+            write_zip(&real, &[("a.nes", b"x")]);
+            let link = dir.path().join("link.zip");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(list_archive_members(&link).is_err());
+        }
+    }
+
+    #[test]
+    fn list_archive_members_lists_7z_when_a_lister_exists() {
+        let Some(ArchiveLister::SevenZip(tool)) = find_7z_or_bsdtar() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/game.nes"), b"NES\x1a").unwrap();
+        let archive = dir.path().join("game.7z");
+        let status = Command::new(tool)
+            .current_dir(&src)
+            .args(["a", "-bd"])
+            .arg(&archive)
+            .arg("sub")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            return;
+        }
+        assert_eq!(
+            list_archive_members(&archive).unwrap(),
+            vec!["sub/game.nes"]
+        );
+    }
 
     /// A `7z l -slt` listing: archive-level record, separator, then members.
     fn listing(members: &[&str]) -> String {

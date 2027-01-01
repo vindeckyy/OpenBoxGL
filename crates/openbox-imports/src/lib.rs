@@ -11,6 +11,7 @@ pub mod importers;
 pub mod launchbox_import;
 pub mod legacy_import;
 pub mod platform_admin;
+pub mod rom_detect;
 pub mod setup_preview;
 pub mod state_imports;
 pub mod storefront;

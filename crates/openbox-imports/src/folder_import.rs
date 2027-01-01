@@ -20,6 +20,17 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::bulk_edit::{pick_best_rom, rank_rom_group, resolve_vita_title};
+use crate::rom_detect::{DetectOptions, detect_rom_platform, detect_sheet_target};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderImportProgress {
+    pub phase: String,
+    pub source_path: String,
+    pub current_path: String,
+    pub current_title: String,
+    pub current: usize,
+    pub total: usize,
+}
 
 pub const BASE_EXTENSIONS: &[&str] = &[
     ".sh",
@@ -532,12 +543,27 @@ fn sheet_platform(
     fallback: &str,
     initial_targets: Option<&[PathBuf]>,
 ) -> String {
+    let first_targets = initial_targets.map(|s| s.to_vec()).unwrap_or_else(|| {
+        let ext = sheet
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if ext == "cue" {
+            parse_cue(sheet)
+        } else {
+            parse_m3u(sheet)
+        }
+    });
+    if let Some(detected) = detect_sheet_target(sheet, &first_targets, platform_map) {
+        return detected;
+    }
     let declared: HashSet<String> = platform_map
         .keys()
         .map(|extension| extension.trim_start_matches('.').to_owned())
         .collect();
     let mut pending: VecDeque<(PathBuf, Option<Vec<PathBuf>>)> = VecDeque::new();
-    pending.push_back((sheet.to_path_buf(), initial_targets.map(|s| s.to_vec())));
+    pending.push_back((sheet.to_path_buf(), Some(first_targets)));
     let mut seen = HashSet::new();
     while let Some((current, cur_targets)) = pending.pop_front() {
         if !seen.insert(current.clone()) {
@@ -652,7 +678,34 @@ pub fn import_multi_platform(
     data_dir: &Path,
     recursive: bool,
 ) -> Result<Vec<Value>, ApiError> {
+    import_multi_platform_with_options(
+        folder, adapters, write_m3u, m3u_dir, data_dir, recursive, true, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_multi_platform_with_options(
+    folder: &str,
+    adapters: &[Adapter],
+    write_m3u: bool,
+    m3u_dir: Option<&Path>,
+    data_dir: &Path,
+    recursive: bool,
+    inspect_archives: bool,
+    progress_cb: Option<&(dyn Fn(FolderImportProgress) + Sync)>,
+) -> Result<Vec<Value>, ApiError> {
     let root = expand_user(Path::new(folder));
+    let source_path = root.to_string_lossy().into_owned();
+    if let Some(cb) = progress_cb {
+        cb(FolderImportProgress {
+            phase: "scanning".to_owned(),
+            source_path: source_path.clone(),
+            current_path: source_path.clone(),
+            current_title: String::new(),
+            current: 0,
+            total: 0,
+        });
+    }
     let exts = extensions_set(adapters);
     let plat_map = platform_by_extension(adapters);
     let found = scan_directory(&root, &exts, recursive)?;
@@ -698,7 +751,9 @@ pub fn import_multi_platform(
         .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
     let disc_groups = group_multi_disc(&filtered);
+    let total = disc_groups.len();
     let mut additions = Vec::new();
+    let opts = DetectOptions { inspect_archives };
     /*
      * Longest declared suffix first, so a compound extension ("p8.png") maps to
      * its platform while a plain ".png" cover image maps to nothing.
@@ -707,7 +762,7 @@ pub fn import_multi_platform(
         .keys()
         .map(|extension| extension.trim_start_matches('.').to_owned())
         .collect();
-    for group in disc_groups {
+    for (idx, group) in disc_groups.into_iter().enumerate() {
         let (path, name) = if group.len() > 1 {
             let base = disc_base(&group[0]);
             let chosen = if write_m3u {
@@ -733,14 +788,36 @@ pub fn import_multi_platform(
             let stem = stem_for_extension(&file_name, matched.as_deref());
             (p, display_name_for_file(&stem))
         };
+        if let Some(cb) = progress_cb {
+            cb(FolderImportProgress {
+                phase: "detecting".to_owned(),
+                source_path: source_path.clone(),
+                current_path: path.to_string_lossy().into_owned(),
+                current_title: name.clone(),
+                current: idx + 1,
+                total,
+            });
+        }
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let matched = match_extension(file_name, &declared_extensions);
-        let mut platform = matched
+        let fallback_platform = matched
             .as_deref()
             .and_then(|ext| plat_map.get(&format!(".{ext}")))
             .cloned()
             .unwrap_or_else(|| "Imported".to_owned());
-        if matches!(matched.as_deref(), Some("cue" | "m3u")) {
+        let detected = detect_rom_platform(&path, &plat_map, opts);
+        let mut platform = if !detected.platform.is_empty() {
+            detected.platform.clone()
+        } else if let Some(ref member) = detected.archive_member {
+            let mext = openbox_emulators::defs::rom_detect::longest_or_last_extension(member);
+            plat_map
+                .get(&format!(".{mext}"))
+                .cloned()
+                .unwrap_or_else(|| fallback_platform.clone())
+        } else {
+            fallback_platform
+        };
+        if matches!(matched.as_deref(), Some("cue" | "m3u")) && detected.platform.is_empty() {
             platform = sheet_platform(
                 &path,
                 &plat_map,
@@ -756,14 +833,22 @@ pub fn import_multi_platform(
         } else {
             Vec::new()
         };
-        additions.push(json!({
+        let mut entry = json!({
             "name": name,
             "platform": platform,
             "genre": "",
             "path": path.to_string_lossy(),
             "added_at": now,
             "discs": discs,
-        }));
+        });
+        if detected.extract_archive
+            && let Some(member) = detected.archive_member
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("archive_member".into(), Value::String(member));
+            obj.insert("extract_archive".into(), Value::Bool(true));
+        }
+        additions.push(entry);
     }
     Ok(dedupe_ranked_imports(additions))
 }
@@ -1645,6 +1730,63 @@ mod tests {
                 ("celeste".to_owned(), "PICO-8".to_owned()),
                 ("game".to_owned(), "PICO-8".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn import_detects_psp_iso_archives_and_reports_progress() {
+        use std::io::Write;
+        use std::sync::Mutex;
+        let adapters = bundled_adapters();
+        let dir = tempfile::tempdir().unwrap();
+        let psp_dir = dir.path().join("PlayStation").join("PSP");
+        fs::create_dir_all(&psp_dir).unwrap();
+        let psp_iso = psp_dir.join("game.iso");
+        fs::write(&psp_iso, vec![0u8; 4096]).unwrap();
+
+        let zip_path = dir.path().join("Minish.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zip.start_file("readme.txt", opts).unwrap();
+            zip.write_all(b"hi").unwrap();
+            zip.start_file("Minish Cap.gba", opts).unwrap();
+            zip.write_all(b"rom").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let events = Mutex::new(Vec::new());
+        let cb = |ev: FolderImportProgress| events.lock().unwrap().push(ev);
+        let items = import_multi_platform_with_options(
+            &dir.path().to_string_lossy(),
+            &adapters,
+            false,
+            None,
+            dir.path(),
+            true,
+            true,
+            Some(&cb),
+        )
+        .unwrap();
+        let iso = items
+            .iter()
+            .find(|v| v["name"].as_str() == Some("game"))
+            .unwrap();
+        assert_eq!(iso["platform"], json!("PSP"));
+        let gba = items
+            .iter()
+            .find(|v| v["name"].as_str() == Some("Minish"))
+            .unwrap();
+        assert_eq!(gba["platform"], json!("Game Boy Advance"));
+        assert_eq!(gba["archive_member"], json!("Minish Cap.gba"));
+        assert_eq!(gba["extract_archive"], json!(true));
+        let recorded = events.lock().unwrap();
+        assert!(recorded.iter().any(|e| e.phase == "scanning"));
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.phase == "detecting" && e.total == 2)
         );
     }
 }
