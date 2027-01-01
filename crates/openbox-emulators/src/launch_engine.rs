@@ -2368,7 +2368,16 @@ mod tests {
         });
         prepare_launch_game_path(&mut game, &data_dir).unwrap();
         let extracted = Path::new(game["path"].as_str().unwrap());
-        assert!(extracted.starts_with(data_dir.join("cache").join("archives")));
+        let expected_cache = data_dir.join("cache").join("archives");
+        let expected_cache = std::fs::canonicalize(&expected_cache).unwrap_or(expected_cache);
+        let extracted_canon =
+            std::fs::canonicalize(extracted).unwrap_or_else(|_| extracted.to_path_buf());
+        assert!(
+            extracted_canon.starts_with(&expected_cache),
+            "expected {} to start with {}",
+            extracted_canon.display(),
+            expected_cache.display()
+        );
         assert_eq!(std::fs::read(extracted).unwrap(), b"SNESROM");
 
         let mut plain = json!({"name": "Plain", "path": "/no/such/file.sfc"});

@@ -671,7 +671,10 @@ class Issue101RelinkAndImportFlowTest(unittest.TestCase):
         state_imports.update_import_progress({"added": 1}, data_dir=fresh_dir)
         self.assertEqual(state_imports.get_import_progress(data_dir=fresh_dir)["added"], 1)
         self.assertEqual(state_imports._normalize_local_path(""), "")
-        self.assertEqual(state_imports._normalize_local_path("/tmp/foo/bar/"), "/tmp/foo/bar")
+        self.assertEqual(
+            state_imports._normalize_local_path("/tmp/foo/bar/"),
+            os.path.normpath("/tmp/foo/bar"),
+        )
         self.assertEqual(state_imports._game_id_str({"id": 5}), "5")
         self.assertEqual(state_imports._game_public_id({}), "")
         self.assertEqual(state_imports.collect_import_sources({"settings": "bad"}), [])
