@@ -1215,7 +1215,29 @@ def commit_preview(
                     counts["failed"] += 1
                     continue
             if target is not None:
-                _merge_imported_game(target, game, add_launcher=True)
+                target_path = str(target.get("path") or "").strip()
+                game_path = str(game.get("path") or "").strip()
+                relink_local = (
+                    bool(target_path)
+                    and "://" not in target_path
+                    and not Path(target_path).expanduser().exists()
+                    and bool(game_path)
+                    and "://" not in game_path
+                    and Path(game_path).expanduser().exists()
+                )
+                if relink_local:
+                    target["path"] = game_path
+                    for extra_key in ("archive_member", "extract_archive"):
+                        if extra_key in game:
+                            target[extra_key] = game[extra_key]
+                    old_plat = str(target.get("platform") or "").strip().casefold()
+                    new_plat = str(game.get("platform") or "").strip()
+                    new_plat_lower = new_plat.casefold()
+                    if (not old_plat or old_plat == "disc image") and new_plat_lower and new_plat_lower != "disc image":
+                        target["platform"] = new_plat
+                    _merge_imported_game(target, game, add_launcher=False)
+                else:
+                    _merge_imported_game(target, game, add_launcher=True)
                 counts["merged"] += 1
                 continue
             source_keys = source_identities(game)

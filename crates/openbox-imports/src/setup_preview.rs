@@ -1534,7 +1534,58 @@ pub fn commit_preview(
                     });
                     match target {
                         Some(target) => {
-                            merge_imported_game(target, &game, true, &data_dir);
+                            let target_path = target
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            let game_path = game
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            let relink_local = !target_path.is_empty()
+                                && !target_path.contains("://")
+                                && !expand_user(Path::new(&target_path)).exists()
+                                && !game_path.is_empty()
+                                && !game_path.contains("://")
+                                && expand_user(Path::new(&game_path)).exists();
+                            if relink_local {
+                                if let Some(obj) = target.as_object_mut() {
+                                    obj.insert("path".into(), Value::String(game_path));
+                                    for key in ["archive_member", "extract_archive"] {
+                                        if let Some(val) = game.get(key) {
+                                            obj.insert(key.into(), val.clone());
+                                        }
+                                    }
+                                    let old_plat = obj
+                                        .get("platform")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                    let new_plat = game
+                                        .get("platform")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    let new_plat_lower = new_plat.to_ascii_lowercase();
+                                    if (old_plat.is_empty() || old_plat == "disc image")
+                                        && !new_plat_lower.is_empty()
+                                        && new_plat_lower != "disc image"
+                                    {
+                                        obj.insert(
+                                            "platform".into(),
+                                            Value::String(new_plat.to_owned()),
+                                        );
+                                    }
+                                }
+                                merge_imported_game(target, &game, false, &data_dir);
+                            } else {
+                                merge_imported_game(target, &game, true, &data_dir);
+                            }
                             merged += 1;
                             continue;
                         }

@@ -165,7 +165,11 @@ class OperationServiceTests(unittest.TestCase):
             if kind not in by_kind:
                 continue
             for payload in by_kind[kind]:
-                self.assertEqual(tuple(payload.keys()), required)
+                self.assertTrue(set(payload.keys()) <= set(required))
+                if kind == SSE_EVENT_PROGRESS:
+                    self.assertTrue(set(required[:7]) <= set(payload.keys()))
+                else:
+                    self.assertEqual(tuple(payload.keys()), required)
 
     def test_media_bulk_download_retry_failed_only(self):
         op = self._create(operation_type="media.bulk_download", input_data={"game_ids": ["a", "b"]})

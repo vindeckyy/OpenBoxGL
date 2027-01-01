@@ -11,8 +11,8 @@ use openbox_emulators::emulators::install_emulator;
 use openbox_emulators::load_adapters;
 use openbox_imports::state_imports::{
     apply_relink_selections, collect_import_sources, get_import_progress,
-    import_folder_path_detailed, normalize_relink_mode, set_import_progress,
-    update_import_progress,
+    import_folder_path_detailed, init_import_progress_if_new, normalize_relink_mode,
+    set_import_progress, update_import_progress,
 };
 use openbox_imports::{
     STOREFRONT_SOURCES, add_exclusion, catalog_entries_to_games, esde_import, import_arcade,
@@ -36,6 +36,7 @@ fn emit_import_progress(app: &AppState, snapshot: &Value) {
 fn initial_import_snapshot(job_id: &str, mode: &str, sources: &[String]) -> Value {
     let first_source = sources.first().cloned().unwrap_or_default();
     json!({
+        "type": "import.scan",
         "active": true,
         "job_id": job_id,
         "mode": mode,
@@ -299,11 +300,12 @@ pub(crate) fn queue_import_job(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let queued_snap = set_import_progress(
+    if let Some(queued_snap) = init_import_progress_if_new(
         &app.data_dir,
         initial_import_snapshot(&job_id, &clean_mode, &sources),
-    );
-    emit_import_progress(&app, &queued_snap);
+    ) {
+        emit_import_progress(&app, &queued_snap);
+    }
 
     Ok(json!({
         "ok": true,
@@ -752,6 +754,7 @@ pub fn handle_post(ctx: &RequestCtx<'_>, payload: &Map<String, Value>) -> Option
             let start_snap = set_import_progress(
                 &ctx.app.data_dir,
                 json!({
+                    "type": "import.scan",
                     "active": true,
                     "job_id": "",
                     "mode": "folder",

@@ -601,4 +601,106 @@ async fn library_reset_redo_import_run_and_progress_over_http() {
     };
     assert_eq!(run_progress["added"], json!(0));
     assert_eq!(run_progress["skipped"], json!(1));
+    assert_eq!(run_progress["type"], json!("import.scan"));
+}
+
+#[tokio::test]
+async fn setup_commit_relinks_moved_local_rom_and_progress_if_new_does_not_clobber() {
+    let tmp = TempDir::new().unwrap();
+    let (router, app, token) = setup_app(&tmp);
+
+    // 1. Setup Center preview + commit on a moved local ROM relinks path without adding bogus launcher
+    let moved_dir = tmp.path().join("moved_setup");
+    fs::create_dir_all(&moved_dir).unwrap();
+    let moved_rom = moved_dir.join("Metroid.gba");
+    fs::write(&moved_rom, b"GBA").unwrap();
+
+    let mut init = openbox_core::default_state();
+    init["games"] = json!([{
+        "game_id": "g-metroid",
+        "name": "Metroid",
+        "platform": "Disc image",
+        "path": tmp.path().join("old_setup/Metroid.gba").to_string_lossy(),
+        "playtime_minutes": 45,
+        "applications": [],
+    }]);
+    app.store.save(&init).unwrap();
+
+    let (st, pv_resp) = req_json(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v2/setup/preview",
+        Some(json!({"sources": [{"type": "folder", "path": moved_dir.to_string_lossy()}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "preview resp: {pv_resp}");
+    let preview_id = pv_resp["preview_id"].as_str().unwrap().to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ready_rev = loop {
+        let (gst, doc) = req_json(
+            &router,
+            &token,
+            Method::GET,
+            &format!("/api/v2/setup/preview?preview_id={preview_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(gst, StatusCode::OK);
+        if doc["state"] == json!("ready") {
+            break doc["revision"].as_u64().unwrap();
+        }
+        assert!(Instant::now() < deadline, "setup preview timed out: {doc}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let (cst, commit_resp) = req_json(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v2/setup/commit",
+        Some(json!({
+            "preview_id": preview_id,
+            "revision": ready_rev,
+            "emulator_choices": [],
+        })),
+    )
+    .await;
+    assert_eq!(cst, StatusCode::ACCEPTED, "commit resp: {commit_resp}");
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = app.load_state_view().unwrap();
+        if state["games"][0]["path"] == json!(moved_rom.to_string_lossy()) {
+            assert_eq!(state["games"].as_array().unwrap().len(), 1);
+            assert_eq!(state["games"][0]["platform"], json!("Game Boy Advance"));
+            assert_eq!(state["games"][0]["playtime_minutes"], json!(45));
+            assert_eq!(state["games"][0]["applications"], json!([]));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "setup commit did not relink moved ROM: {:?}",
+            state["games"]
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. init_import_progress_if_new must not clobber a completed snapshot with the same job_id
+    openbox_imports::state_imports::set_import_progress(
+        &app.data_dir,
+        json!({"job_id": "race-1", "active": false, "state": "succeeded"}),
+    );
+    assert!(
+        openbox_imports::state_imports::init_import_progress_if_new(
+            &app.data_dir,
+            json!({"job_id": "race-1", "active": true, "state": "queued"}),
+        )
+        .is_none()
+    );
+    let kept = openbox_imports::state_imports::get_import_progress(&app.data_dir);
+    assert_eq!(kept["state"], json!("succeeded"));
+    assert_eq!(kept["active"], json!(false));
+    assert_eq!(kept["type"], json!("import.scan"));
 }

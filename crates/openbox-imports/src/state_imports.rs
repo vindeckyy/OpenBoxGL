@@ -525,6 +525,7 @@ fn progress_key(data_dir: &Path) -> PathBuf {
 
 pub fn empty_import_progress() -> Value {
     json!({
+        "type": "import.scan",
         "active": false,
         "job_id": "",
         "mode": "",
@@ -559,12 +560,41 @@ pub fn get_import_progress(data_dir: &Path) -> Value {
 
 pub fn set_import_progress(data_dir: &Path, mut snapshot: Value) -> Value {
     if let Some(obj) = snapshot.as_object_mut() {
+        obj.entry("type".to_owned())
+            .or_insert_with(|| json!("import.scan"));
         obj.insert("updated_at".into(), Value::String(progress_now_iso()));
     }
     let key = progress_key(data_dir);
     let mut guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, snapshot.clone());
     snapshot
+}
+
+/// Insert an initial `queued` snapshot only if no newer snapshot for `job_id` exists yet.
+pub fn init_import_progress_if_new(data_dir: &Path, mut snapshot: Value) -> Option<Value> {
+    let job_id = snapshot
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.entry("type".to_owned())
+            .or_insert_with(|| json!("import.scan"));
+        obj.insert("updated_at".into(), Value::String(progress_now_iso()));
+    }
+    let key = progress_key(data_dir);
+    let mut guard = progress_store().lock().unwrap_or_else(|e| e.into_inner());
+    if !job_id.is_empty()
+        && guard
+            .get(&key)
+            .and_then(|v| v.get("job_id"))
+            .and_then(Value::as_str)
+            == Some(job_id.as_str())
+    {
+        return None;
+    }
+    guard.insert(key, snapshot.clone());
+    Some(snapshot)
 }
 
 pub fn update_import_progress(data_dir: &Path, patch: &Map<String, Value>) -> Value {

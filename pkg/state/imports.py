@@ -79,6 +79,7 @@ def _progress_store_key(data_dir=None) -> str:
 
 def empty_import_progress() -> dict:
     return {
+        "type": "import.scan",
         "active": False,
         "job_id": "",
         "mode": "",
@@ -112,8 +113,24 @@ def get_import_progress(data_dir=None) -> dict:
 def set_import_progress(snapshot: dict, data_dir=None) -> dict:
     key = _progress_store_key(data_dir)
     stored = copy.deepcopy(snapshot)
+    stored.setdefault("type", "import.scan")
     stored["updated_at"] = _progress_now_iso()
     with _IMPORT_PROGRESS_LOCK:
+        _IMPORT_PROGRESS_BY_DATA[key] = stored
+        return copy.deepcopy(stored)
+
+
+def init_import_progress_if_new(snapshot: dict, data_dir=None) -> dict | None:
+    """Insert an initial queued snapshot unless a worker already stored this job_id."""
+    key = _progress_store_key(data_dir)
+    stored = copy.deepcopy(snapshot)
+    job_id = str(stored.get("job_id") or "")
+    stored.setdefault("type", "import.scan")
+    stored["updated_at"] = _progress_now_iso()
+    with _IMPORT_PROGRESS_LOCK:
+        current = _IMPORT_PROGRESS_BY_DATA.get(key)
+        if job_id and current is not None and str(current.get("job_id") or "") == job_id:
+            return None
         _IMPORT_PROGRESS_BY_DATA[key] = stored
         return copy.deepcopy(stored)
 

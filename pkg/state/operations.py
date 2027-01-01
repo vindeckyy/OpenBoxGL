@@ -253,7 +253,21 @@ class OperationService:
     def _emit_sse(self, event_name: str, payload: dict) -> None:
         required = SSE_PAYLOAD_KEYS.get(event_name)
         if required:
-            payload = {key: payload.get(key) for key in required}
+            optional = {
+                "source_path",
+                "current_path",
+                "current_title",
+                "added",
+                "relinked",
+                "skipped",
+                "ambiguous",
+                "errors",
+            }
+            payload = {
+                key: payload.get(key)
+                for key in required
+                if key not in optional or payload.get(key) is not None
+            }
         observers = list(self._event_observers)
         for observer in observers:
             try:
@@ -626,26 +640,28 @@ class OperationService:
         if should_persist:
             self.persist()
         if should_emit:
-            self._emit_sse(
-                SSE_EVENT_PROGRESS,
-                {
-                    "job_id": snapshot["job_id"],
-                    "type": snapshot["type"],
-                    "state": snapshot["state"],
-                    "phase": snapshot["phase"],
-                    "current": snapshot["current"],
-                    "total": snapshot["total"],
-                    "message": snapshot["message"],
-                    "source_path": source_path,
-                    "current_path": current_path,
-                    "current_title": current_title,
-                    "added": added,
-                    "relinked": relinked,
-                    "skipped": skipped,
-                    "ambiguous": ambiguous,
-                    "errors": errors,
-                },
-            )
+            event_payload = {
+                "job_id": snapshot["job_id"],
+                "type": snapshot["type"],
+                "state": snapshot["state"],
+                "phase": snapshot["phase"],
+                "current": snapshot["current"],
+                "total": snapshot["total"],
+                "message": snapshot["message"],
+            }
+            for key, value in (
+                ("source_path", source_path),
+                ("current_path", current_path),
+                ("current_title", current_title),
+                ("added", added),
+                ("relinked", relinked),
+                ("skipped", skipped),
+                ("ambiguous", ambiguous),
+                ("errors", errors),
+            ):
+                if value is not None:
+                    event_payload[key] = value
+            self._emit_sse(SSE_EVENT_PROGRESS, event_payload)
         return dict(snapshot)
 
     def set_promote_phase(self, job_id: str, *, active: bool) -> None:

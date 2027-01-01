@@ -755,7 +755,7 @@ import { initCompatReport } from './compat.js';
         if (hasReview) {
           const pendingHtml = pending.map(item => `<label class="import-relink-row"><input type="checkbox" checked data-relink-game-id="${escapeHtml(String(item.game_id || ''))}" data-relink-new-path="${escapeHtml(String(item.new_path || ''))}"><span class="repair-row-main"><strong>${escapeHtml(item.title || item.filename || '')}</strong><small>${escapeHtml(item.platform || '')}</small><small class="repair-from">${escapeHtml(item.old_path || '')} → ${escapeHtml(item.new_path || '')}</small></span></label>`).join('');
           const ambiguousHtml = ambiguous.map(item => {
-            const opts = (item.matches || []).map(match => `<option value="${escapeHtml(String(match.id || ''))}">${escapeHtml(match.title || '')} — ${escapeHtml(match.old_path || '')}${match.platform ? ` (${escapeHtml(match.platform)})` : ''}</option>`).join('');
+            const opts = (item.matches || []).map(match => `<option value="${escapeHtml(String(match.game_id ?? match.id ?? ''))}">${escapeHtml(match.title || '')} — ${escapeHtml(match.old_path || '')}${match.platform ? ` (${escapeHtml(match.platform)})` : ''}</option>`).join('');
             return `<div class="import-relink-row import-relink-ambiguous"><span class="repair-row-main"><strong>${escapeHtml(item.filename || item.new_path || '')}</strong><small>${escapeHtml(item.platform || '')}</small><small class="repair-from">${escapeHtml(item.new_path || '')}</small><select class="import-relink-select" data-relink-ambiguous-new-path="${escapeHtml(String(item.new_path || ''))}" aria-label="${escapeHtml(t('settings.relink_choose_match', { file: item.filename || item.new_path || '' }))}"><option value="">${escapeHtml(t('repair.skip_option'))}</option>${opts}</select></span></div>`;
           }).join('');
           reviewList.innerHTML = pendingHtml + ambiguousHtml;
@@ -788,7 +788,11 @@ import { initCompatReport } from './compat.js';
         try { payload = JSON.parse(event.data); } catch { return; }
         if (!payload || payload.type !== 'import.scan') return;
         const active = event.type === 'job.progress' && !['done', 'succeeded', 'failed', 'error', 'cancelled'].includes(String(payload.state || '').toLowerCase());
-        renderImportProgress({ ...(importProgressState || {}), ...payload, active });
+        const clean = {};
+        for (const [k, v] of Object.entries(payload)) {
+          if (v !== null && v !== undefined) clean[k] = v;
+        }
+        renderImportProgress({ ...(importProgressState || {}), ...clean, active });
         if (event.type === 'job.finished') refreshImportProgress();
       });
     }

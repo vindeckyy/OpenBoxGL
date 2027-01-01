@@ -37,6 +37,7 @@ from pkg.state.imports import (
     collect_import_sources,
     get_import_progress,
     import_folder_path_detailed,
+    init_import_progress_if_new,
     read_storefront_status,
     set_import_progress,
     storefront_scan_worker,
@@ -53,6 +54,7 @@ SUPPORTED_STOREFRONT_IMPORT_SOURCES = {"steam", "heroic", "lutris", "gameyfin"}
 
 def _initial_import_snapshot(job_id: str, mode: str, sources: list[str]) -> dict:
     return {
+        "type": "import.scan",
         "active": True,
         "job_id": job_id,
         "mode": mode,
@@ -263,8 +265,9 @@ def queue_import_job(mode: str, folder: str | None = None, relink_mode: str | No
         input_data={"mode": clean_mode, "sources": sources},
     )
     job_id = str(job.get("job_id") or "")
-    queued_snap = set_import_progress(_initial_import_snapshot(job_id, clean_mode, sources))
-    _emit_import_progress(queued_snap)
+    queued_snap = init_import_progress_if_new(_initial_import_snapshot(job_id, clean_mode, sources))
+    if queued_snap is not None:
+        _emit_import_progress(queued_snap)
     return {
         "ok": True,
         "job_id": job_id,
@@ -812,6 +815,7 @@ class ImportsHandlers:
         raw_inspect = payload.get("inspect_archives")
         inspect_archives = raw_inspect if isinstance(raw_inspect, bool) else None
         start_snap = set_import_progress({
+            "type": "import.scan",
             "active": True,
             "job_id": "",
             "mode": "folder",

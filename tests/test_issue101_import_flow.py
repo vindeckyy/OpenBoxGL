@@ -833,6 +833,94 @@ class Issue101RelinkAndImportFlowTest(unittest.TestCase):
         self.state["games"] = [{"game_id": "g-empty-path", "name": "Empty", "platform": "SNES", "path": ""}]
         self.assertEqual(state_imports.import_folder_path_detailed(rom_dir)["skipped"], 0)
 
+    def test_verifier_fixes_setup_merge_relink_progress_race_and_sse_type(self):
+        from handlers.imports import _initial_import_snapshot
+        from pkg.parity import parity_setup_preview
+        from pkg.state import imports as state_imports
+        from pkg.state.operations import OperationService, SSE_EVENT_PROGRESS, reset_operation_service_for_tests
+
+        # 1. init_import_progress_if_new must not clobber a finished snapshot for the same job_id
+        race_dir = self.tmp / "race"
+        state_imports.set_import_progress({"job_id": "j-race", "active": False, "state": "succeeded"}, data_dir=race_dir)
+        self.assertIsNone(
+            state_imports.init_import_progress_if_new({"job_id": "j-race", "active": True, "state": "queued"}, data_dir=race_dir)
+        )
+        kept = state_imports.get_import_progress(data_dir=race_dir)
+        self.assertEqual(kept["state"], "succeeded")
+        self.assertFalse(kept["active"])
+        self.assertEqual(kept["type"], "import.scan")
+        self.assertEqual(_initial_import_snapshot("j2", "watch", [])["type"], "import.scan")
+
+        # 2. OperationService omits None optional fields from job.progress SSE payloads
+        events = []
+        reset_operation_service_for_tests()
+        svc = OperationService(self.data_file)
+        svc.set_event_observer(lambda ev, payload: events.append((ev, payload)))
+        svc._emit_sse(
+            SSE_EVENT_PROGRESS,
+            {"job_id": "op-1", "type": "import.scan", "state": "running", "phase": "scanning", "current": 0, "total": 1, "message": "Scan"},
+        )
+        prog_events = [p for e, p in events if e == "job.progress"]
+        self.assertTrue(prog_events)
+        self.assertNotIn("source_path", prog_events[-1])
+        self.assertNotIn("added", prog_events[-1])
+        reset_operation_service_for_tests()
+
+        # 3. Setup Center commit_preview relinks a moved local ROM without adding a duplicate launcher
+        moved_dir = self.tmp / "moved_pv"
+        moved_dir.mkdir()
+        moved_rom = moved_dir / "Metroid.gba"
+        moved_rom.write_bytes(b"GBA")
+        self.state["games"] = [{
+            "game_id": "g-metroid",
+            "name": "Metroid",
+            "platform": "Disc image",
+            "path": str(self.tmp / "old_pv" / "Metroid.gba"),
+            "playtime_minutes": 45,
+            "applications": [],
+        }]
+        preview = {
+            "preview_id": "pv-relink",
+            "revision": 1,
+            "state": "ready",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "sources": [{"id": "s1", "type": "folder", "path": str(moved_dir)}],
+            "items": [{
+                "candidate_id": "i1",
+                "group": "merges",
+                "intended_action": "merge",
+                "existing_game_target": {"game_id": "g-metroid"},
+                "_game": {
+                    "name": "Metroid",
+                    "platform": "Game Boy Advance",
+                    "path": str(moved_rom),
+                    "applications": [{"name": "Launch with Imported", "path": str(moved_rom)}],
+                },
+            }],
+            "commit_tokens": {},
+        }
+        with (
+            mock.patch("pkg.parity.parity_setup_preview.load_preview", return_value=preview),
+            mock.patch("pkg.parity.parity_setup_preview.save_preview"),
+            mock.patch("pkg.parity.parity_setup_preview.revalidate_preview_record"),
+            mock.patch("openbox.update_state", side_effect=self._apply_mutate),
+            mock.patch("pkg.parity.parity_setup_preview.load_state", side_effect=lambda: self.state),
+        ):
+            res = parity_setup_preview.commit_preview(
+                "pv-relink",
+                revision=1,
+                options={},
+                emulator_choices=[],
+                import_batch_id="batch-1",
+                data_dir=self.data_file.parent,
+            )
+        self.assertEqual(res["merged"], 1)
+        self.assertEqual(len(self.state["games"]), 1)
+        self.assertEqual(self.state["games"][0]["path"], str(moved_rom))
+        self.assertEqual(self.state["games"][0]["platform"], "Game Boy Advance")
+        self.assertEqual(self.state["games"][0]["playtime_minutes"], 45)
+        self.assertEqual(self.state["games"][0]["applications"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
