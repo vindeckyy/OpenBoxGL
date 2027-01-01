@@ -829,7 +829,7 @@ class Issue101RelinkAndImportFlowTest(unittest.TestCase):
         # Additional cushion lines: _emit_progress(None), trailing slash norm, m3u/gdi archive ranks, missing cue read
         parity_import._emit_progress(None, phase="scan")
         with mock.patch("pkg.state.imports.os.path.realpath", return_value="/x/y/"):
-            self.assertEqual(state_imports._normalize_local_path("/x/y/"), "/x/y")
+            self.assertEqual(state_imports._normalize_local_path(str(rom_dir)), "/x/y")
         self.assertEqual(parity_rom_detect.choose_archive_member(["disc.bin", "disc.m3u"])[0], "disc.m3u")
         self.assertEqual(parity_rom_detect.choose_archive_member(["disc.bin", "disc.gdi"])[0], "disc.gdi")
         self.assertEqual(parity_rom_detect.choose_archive_member(["disc.chd", "disc.bin"])[0], "disc.chd")
