@@ -170,7 +170,7 @@ function ensureActivityDrawer() {
       <button type="button" id="closeActivityDrawer" aria-label="Close Activity drawer">×</button>
     </div>
     <div class="activity-filters" id="activityFilters">
-      <label class="field">Type <select id="activityFilterType"><option value="">All types</option><option value="setup.scan">Setup scan</option><option value="setup.commit">Setup commit</option><option value="media.bulk_download">Media</option><option value="metadata.match_preview">Metadata</option></select></label>
+      <label class="field">Type <select id="activityFilterType"><option value="">All types</option><option value="import.scan">Library import</option><option value="setup.scan">Setup scan</option><option value="setup.commit">Setup commit</option><option value="media.bulk_download">Media</option><option value="metadata.match_preview">Metadata</option></select></label>
       <label class="field">State <select id="activityFilterState"><option value="">All states</option><option value="queued">Queued</option><option value="running">Running</option><option value="done">Done</option><option value="error">Error</option><option value="partial">Partial</option><option value="interrupted">Interrupted</option></select></label>
     </div>
     <div class="activity-drawer-body" id="activityDrawerBody" role="region" aria-label="Background operations">
@@ -205,6 +205,7 @@ function renderEmpty(sectionEl, message) {
 }
 
 const JOB_TYPE_LABELS = {
+  'import.scan': 'Library import',
   'setup.scan': 'Setup scan',
   'setup.commit': 'Setup commit',
   'setup.revalidate': 'Setup check',

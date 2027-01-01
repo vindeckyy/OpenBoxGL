@@ -1,7 +1,7 @@
 import { importedCount } from './pure.js';
 import './setup.js';
 import { $, escapeHtml } from './util.js';
-import { api, notify, nativePickFolder, nativePickFile, AppState } from './state.js';
+import { api, notify, showToast, nativePickFolder, nativePickFile, AppState } from './state.js';
 import { refresh } from './library.js';
 import { confirmAction, promptChoice, promptInput } from './dialogs.js';
 import { t } from './i18n.js';
@@ -23,6 +23,32 @@ async function pickEmulatorForPlatform(platform, items) {
   return items[index]?.app_id || null;
 }
 
+function reportImportOutcome(preview, result) {
+  const added = importedCount(preview, result);
+  const relinked = Number(result?.relinked ?? preview?.relinked ?? 0) || 0;
+  const pending = result?.pending_relinks || preview?.pending_relinks || [];
+  const ambiguous = result?.ambiguous_relinks || preview?.ambiguous_relinks || [];
+  const reviewCount = pending.length + ambiguous.length;
+  const installed = result?.installed?.length || 0;
+  const parts = [`${added} games imported`];
+  if (relinked > 0) parts.push(t('notify.imports.relinked_count', { count: relinked }));
+  if (installed > 0) parts.push(`installed ${installed} emulator(s)`);
+  if (reviewCount > 0) {
+    parts.push(t('notify.imports.review_moved_count', { count: reviewCount }));
+    showToast({
+      level: 'warning',
+      text: parts.join(' · '),
+      action: t('notify.imports.review_moved_action'),
+      ms: 10000,
+      onAction: () => {
+        document.dispatchEvent(new CustomEvent('app:open-import-review'));
+      },
+    });
+    return;
+  }
+  notify(parts.join(' · '));
+}
+
     async function importFolder() {
       const folder = await nativePickFolder('Enter the absolute path of the folder to import.');
       if (!folder) return;
@@ -38,7 +64,7 @@ async function pickEmulatorForPlatform(platform, items) {
           ? await api('/api/import/wizard',{method:'POST',body:JSON.stringify({folder,chosen_emulators:chosen})})
           : preview;
         await refresh();
-        notify(`${importedCount(preview, result)} games imported${result.installed?.length ? ` · installed ${result.installed.length} emulator(s)` : ''}`);
+        reportImportOutcome(preview, result);
       } catch(error) { notify(error.message); }
     }
     async function importSteam() {
@@ -155,7 +181,7 @@ async function pickEmulatorForPlatform(platform, items) {
           ? await api('/api/import/wizard',{method:'POST',body:JSON.stringify({folder,chosen_emulators:chosen})})
           : preview;
         await refresh();
-        notify(`${importedCount(preview, result)} games imported${result.installed?.length ? ` · installed ${result.installed.length} emulator(s)` : ''}`);
+        reportImportOutcome(preview, result);
       } catch(error) { notify(error.message); }
     }
     async function runStartupStorefrontImports() {

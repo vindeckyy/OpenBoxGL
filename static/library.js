@@ -1482,6 +1482,7 @@ function markFilterAria() {
           : t('library.games_count', { count: visible.length });
         $('surpriseButton').disabled = !visible.length;
         $('status').textContent = `${t('library.games_count', { count: AppState.games.length })} · ${t('library.local_library_meta')}`;
+        renderMissingFilesBanner(visible);
       }
       if (!visible.length) {
         $('grid').className = 'grid';
@@ -3876,6 +3877,21 @@ let repairFolder = '';
 // Set when the wizard opens from one Launch Check group; the scan is then limited to its games.
 let repairScopeGroup = '';
 const repairSelected = new Set();
+const repairAmbiguousChoices = new Map();
+
+function renderMissingFilesBanner(visible) {
+  const banner = $('missingFilesBanner');
+  if (!banner) return;
+  const show = $('view')?.value === 'missing' && visible.length > 0 && !isTrashView();
+  banner.hidden = !show;
+  if (!show) return;
+  const textEl = $('missingFilesBannerText');
+  if (textEl) textEl.textContent = t('library.missing_banner_text', { count: visible.length });
+  const repairBtn = $('missingBannerRepair');
+  if (repairBtn) repairBtn.onclick = () => openRepairWizard();
+  const dupesBtn = $('missingBannerDuplicates');
+  if (dupesBtn) dupesBtn.onclick = () => openDuplicatesDialog();
+}
 
 function repairPairKey(item) { return `${item.id}:${item.field}`; }
 
@@ -3956,7 +3972,9 @@ function ensureRepairDialog() {
 function updateRepairApplyState() {
   const button = $('repairApply');
   if (!button) return;
-  const count = repairMatches.filter(item => repairSelected.has(repairPairKey(item))).length;
+  const matchCount = repairMatches.filter(item => repairSelected.has(repairPairKey(item))).length;
+  const ambCount = repairAmbiguous.filter(item => Boolean(repairAmbiguousChoices.get(repairPairKey(item)))).length;
+  const count = matchCount + ambCount;
   button.disabled = !count;
   button.textContent = t('repair.apply', {count});
 }
@@ -3982,11 +4000,22 @@ function renderRepairBody() {
   });
   if (repairAmbiguous.length) {
     rows.push(`<p class="description">${escapeHtml(t('repair.ambiguous_hint'))}</p>`);
+    for (const item of repairAmbiguous) {
+      const key = repairPairKey(item);
+      const picked = repairAmbiguousChoices.get(key) || '';
+      const options = (item.choices || []).map(choice => `<option value="${escapeHtml(choice.path)}"${choice.path === picked ? ' selected' : ''}>${escapeHtml(choice.relative || choice.path)}</option>`).join('');
+      rows.push(`<div class="repair-row repair-row-ambiguous"><span class="repair-row-main"><strong>${escapeHtml(item.name || item.game_id || '')}</strong><small>${escapeHtml(repairKindLabel(item.kind))} · ${escapeHtml(item.field)}</small><small class="repair-from">${escapeHtml(item.from || item.path || '')}</small><select class="repair-ambiguous-select" data-repair-ambiguous="${escapeHtml(key)}" aria-label="${escapeHtml(t('repair.choose_target', { name: item.name || item.game_id || '' }))}"><option value="">${escapeHtml(t('repair.skip_option'))}</option>${options}</select></span></div>`);
+    }
   }
   parts.push(`<div class="repair-list">${rows.join('') || `<p class="description">${escapeHtml(t('repair.empty'))}</p>`}</div>`);
   body.innerHTML = parts.join('');
   body.querySelectorAll('[data-repair-pick]').forEach(input => input.onchange = () => {
     input.checked ? repairSelected.add(input.dataset.repairPick) : repairSelected.delete(input.dataset.repairPick);
+    updateRepairApplyState();
+  });
+  body.querySelectorAll('[data-repair-ambiguous]').forEach(select => select.onchange = () => {
+    if (select.value) repairAmbiguousChoices.set(select.dataset.repairAmbiguous, select.value);
+    else repairAmbiguousChoices.delete(select.dataset.repairAmbiguous);
     updateRepairApplyState();
   });
   updateRepairApplyState();
@@ -4006,6 +4035,7 @@ async function scanRepair() {
   repairUnmatched = [];
   repairFolder = '';
   repairSelected.clear();
+  repairAmbiguousChoices.clear();
   repairScanItems.forEach(item => repairSelected.add(repairPairKey(item)));
   renderRepairBody();
 }
@@ -4022,9 +4052,10 @@ async function pickRepairFolder() {
     repairAmbiguous = plan.ambiguous || [];
     repairUnmatched = plan.unmatched || [];
     repairSelected.clear();
+    repairAmbiguousChoices.clear();
     repairMatches.forEach(item => repairSelected.add(repairPairKey(item)));
     renderRepairBody();
-    if (!repairMatches.length) notify('warning', t('repair.no_matches'));
+    if (!repairMatches.length && !repairAmbiguous.length) notify('warning', t('repair.no_matches'));
   } catch (error) {
     notify('error', error?.message || String(error));
   } finally {
@@ -4033,19 +4064,40 @@ async function pickRepairFolder() {
 }
 
 async function applyRepairPlan() {
-  if (!repairFolder || !repairMatches.length) return;
-  const button = $('repairApply');
   const selection = repairMatches
     .filter(item => repairSelected.has(repairPairKey(item)))
     .map(item => [item.id, item.field]);
+  const manualPicks = repairAmbiguous
+    .map(item => ({ item, newPath: repairAmbiguousChoices.get(repairPairKey(item)) || '' }))
+    .filter(entry => Boolean(entry.newPath));
+  if (!repairFolder || (!selection.length && !manualPicks.length)) return;
+  const button = $('repairApply');
   setButtonBusy(button, true);
   try {
-    // Dry-run first: the transaction re-validates, and skipped rows are reported
-    // instead of silently overwriting edits made since the preview.
-    const result = await api('/api/v2/library/repair/apply', {method: 'POST', body: JSON.stringify({folder: repairFolder, include_media: true, selection, audit_group: repairScopeGroup})});
-    if (result.updated) notify('success', t('repair.applied', {count: result.updated}));
+    let totalUpdated = 0;
+    let totalSkipped = 0;
+    if (selection.length) {
+      // Dry-run first: the transaction re-validates, and skipped rows are reported
+      // instead of silently overwriting edits made since the preview.
+      const result = await api('/api/v2/library/repair/apply', {method: 'POST', body: JSON.stringify({folder: repairFolder, include_media: true, selection, audit_group: repairScopeGroup})});
+      totalUpdated += Number(result.updated) || 0;
+      totalSkipped += result.skipped?.length || 0;
+    }
+    if (manualPicks.length) {
+      const gameSelections = manualPicks
+        .filter(({ item }) => item.kind !== 'media' && item.field === 'path')
+        .map(({ item, newPath }) => ({ game_id: String(item.game_id ?? item.id), new_path: newPath }));
+      const mediaSkipped = manualPicks.length - gameSelections.length;
+      totalSkipped += mediaSkipped;
+      if (gameSelections.length) {
+        const relinkResult = await api('/api/v2/import/relink', {method: 'POST', body: JSON.stringify({selections: gameSelections})});
+        totalUpdated += Number(relinkResult.relinked) || 0;
+        totalSkipped += Number(relinkResult.skipped) || 0;
+      }
+    }
+    if (totalUpdated) notify('success', t('repair.applied', {count: totalUpdated}));
     else notify('info', t('repair.nothing_applied'));
-    if (result.skipped?.length) notify('warning', t('repair.skipped', {count: result.skipped.length}));
+    if (totalSkipped) notify('warning', t('repair.skipped', {count: totalSkipped}));
     await refresh();
     await scanRepair();
   } catch (error) {

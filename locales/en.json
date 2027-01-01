@@ -354,7 +354,10 @@
     "display": "Display",
     "close_details": "Close details",
     "dismiss_hero": "Hide",
-    "more_actions": "More actions"
+    "more_actions": "More actions",
+    "missing_banner_label": "Missing game files",
+    "missing_banner_text": "{count} games have missing file paths. Relink moved files or merge duplicates.",
+    "missing_banner_text_one": "{count} game has a missing file path. Relink moved files or merge duplicates."
   },
   "netplay": {
     "loading": "Loading the RetroArch lobby…",
@@ -1053,7 +1056,9 @@
     "progress_ready": "{ready} ready · {blocked} blocked",
     "progress_updated": "Updated",
     "progress_found_one": "Found {count} game",
-    "progress_review_one": "{count} needs review"
+    "progress_review_one": "{count} needs review",
+    "scan_in_progress": "Scan in progress",
+    "commit_in_progress": "Importing games"
   },
   "feature": {
     "title": "OpenBox",
@@ -1263,7 +1268,40 @@
     "deals_enabled": "Enable Deal Radar (queries store.steampowered.com for watched appids)",
     "deals_poll_hours": "Deal Radar poll interval in hours (24–720)",
     "deals_min_drop_pct": "Minimum discount % for Deal Radar alerts (1–90)",
-    "deals_store_cc": "Steam store region code (e.g. us, gb, de)"
+    "deals_store_cc": "Steam store region code (e.g. us, gb, de)",
+    "inspect_archives": "Inspect inside .zip and .7z archives to recognize ROMs on import",
+    "relink_moved": "When a moved game file is found on import",
+    "relink_moved_auto": "Auto-relink unique filename matches",
+    "relink_moved_ask": "Ask before merging moved files",
+    "relink_moved_off": "Do not relink automatically",
+    "import_progress_title": "Import status",
+    "import_state_idle": "Idle",
+    "import_state_queued": "Queued",
+    "import_state_running": "Running",
+    "import_state_done": "Done",
+    "import_state_cancelled": "Cancelled",
+    "import_state_failed": "Failed",
+    "import_current_item": "Importing: {item}",
+    "import_source_path": "Source: {path}",
+    "import_current_path": "Path: {path}",
+    "import_count_total": "Found / Total",
+    "import_count_added": "Added",
+    "import_count_relinked": "Relinked",
+    "import_count_skipped": "Skipped",
+    "import_count_review": "Needs review",
+    "import_count_errors": "Errors",
+    "relink_review_title": "Moved files to review",
+    "relink_merge_selected": "Merge selected matches",
+    "relink_choose_match": "Choose matching game for {file}",
+    "reset_redo_imports": "Reset & redo all imports",
+    "reset_library_only": "Reset library only",
+    "reset_library_desc": "Clears imported game records while keeping settings, watched folders, and emulators.",
+    "reset_redo_title": "Reset library and redo all imports",
+    "reset_only_title": "Reset library",
+    "reset_redo_message": "This clears imported game records and immediately re-imports from all configured watched and scan folders. Settings, watched folders, and emulators are kept.",
+    "reset_only_message": "This clears imported game records while keeping settings, watched folders, and emulators.",
+    "reset_create_backup": "Create safety backup before resetting",
+    "reset_delete_media": "Also delete cached media files"
   },
   "picker": {
     "title": "What should I play?",
@@ -1718,7 +1756,7 @@
     "unmatched": "{count} without a match",
     "ambiguous": "{count} need a manual pick",
     "ambiguous_one": "{count} needs a manual pick",
-    "ambiguous_hint": "Ambiguous matches are skipped; narrow the folder and scan again.",
+    "ambiguous_hint": "Choose the matching file for each ambiguous item, or leave it set to Skip.",
     "no_matches": "No files in that folder matched the missing paths.",
     "apply": "Relink {count}",
     "applied": "Relinked {count} paths",
@@ -1728,7 +1766,9 @@
     "skipped_one": "{count} path changed since the scan and was skipped",
     "kind_game": "Game file",
     "kind_media": "Media",
-    "scoped": "Only the games in this launch check group are listed."
+    "scoped": "Only the games in this launch check group are listed.",
+    "choose_target": "Choose target file for {name}",
+    "skip_option": "Skip"
   },
   "duplicates": {
     "title": "Duplicate games",
@@ -1889,7 +1929,12 @@
       "auto_failed": "Automatic import failed for: {sources}",
       "store_result": "{source}: {added} games imported · {found} installed",
       "store_errors": "{count} entries could not be read.",
-      "store_errors_one": "{count} entry could not be read."
+      "store_errors_one": "{count} entry could not be read.",
+      "relinked_count": "{count} moved games relinked",
+      "relinked_count_one": "{count} moved game relinked",
+      "review_moved_count": "{count} moved files need review",
+      "review_moved_count_one": "{count} moved file needs review",
+      "review_moved_action": "Review matches"
     },
     "server": {
       "cloud_sync_ok_title": "Cloud sync succeeded",
@@ -2065,7 +2110,13 @@
       "steam_trashed": "Moved {count} imported Steam games to the Trash",
       "steam_none": "No imported Steam games to remove",
       "steam_trash_overflow": "{count} imported Steam games stay in your library because the Trash is full. Empty the Trash to move them.",
-      "steam_trash_overflow_one": "{count} imported Steam game stays in your library because the Trash is full. Empty the Trash to move it."
+      "steam_trash_overflow_one": "{count} imported Steam game stays in your library because the Trash is full. Empty the Trash to move it.",
+      "relinked_selected": "Relinked {count} moved games",
+      "relinked_selected_one": "Relinked {count} moved game",
+      "reset_done": "Removed {count} games from the library",
+      "reset_done_one": "Removed {count} game from the library",
+      "reset_backup": "Backup saved to {path}",
+      "watch_scan_started": "Watched folder scan started"
     },
     "launch_audit": {
       "grant_group_done": "Access granted for {count} games. Those games were checked again.",

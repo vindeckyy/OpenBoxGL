@@ -354,7 +354,10 @@
     "display": "Anzeige",
     "close_details": "Details schließen",
     "dismiss_hero": "Ausblenden",
-    "more_actions": "Weitere Aktionen"
+    "more_actions": "Weitere Aktionen",
+    "missing_banner_label": "Fehlende Spieldateien",
+    "missing_banner_text": "{count} Spiele haben fehlende Dateipfade. Verschobene Dateien neu verknüpfen oder Duplikate zusammenführen.",
+    "missing_banner_text_one": "{count} Spiel hat einen fehlenden Dateipfad. Verschobene Dateien neu verknüpfen oder Duplikate zusammenführen."
   },
   "netplay": {
     "loading": "RetroArch-Lobby wird geladen…",
@@ -1053,7 +1056,9 @@
     "progress_ready": "{ready} bereit · {blocked} blockiert",
     "progress_updated": "Aktualisiert",
     "progress_found_one": "{count} Spiel gefunden",
-    "progress_review_one": "{count} benötigt Prüfung"
+    "progress_review_one": "{count} benötigt Prüfung",
+    "scan_in_progress": "Scan läuft",
+    "commit_in_progress": "Spiele werden importiert"
   },
   "feature": {
     "title": "OpenBox",
@@ -1263,7 +1268,40 @@
     "deals_enabled": "Angebotsradar aktivieren (fragt store.steampowered.com für vorgemerkte App-IDs ab)",
     "deals_poll_hours": "Abrufintervall für Angebotsradar in Stunden (24–720)",
     "deals_min_drop_pct": "Mindestrabatt in % für Alarme (1–90)",
-    "deals_store_cc": "Steam-Shop-Ländercode (z. B. us, gb, de)"
+    "deals_store_cc": "Steam-Shop-Ländercode (z. B. us, gb, de)",
+    "inspect_archives": "Beim Import in .zip- und .7z-Archiven nach ROMs suchen",
+    "relink_moved": "Wenn eine verschobene Spieldatei beim Import gefunden wird",
+    "relink_moved_auto": "Eindeutige Dateinamen automatisch neu verknüpfen",
+    "relink_moved_ask": "Vor dem Zusammenführen verschobener Dateien fragen",
+    "relink_moved_off": "Nicht automatisch neu verknüpfen",
+    "import_progress_title": "Importstatus",
+    "import_state_idle": "Bereit",
+    "import_state_queued": "In Warteschlange",
+    "import_state_running": "Läuft",
+    "import_state_done": "Fertig",
+    "import_state_cancelled": "Abgebrochen",
+    "import_state_failed": "Fehlgeschlagen",
+    "import_current_item": "Importiert: {item}",
+    "import_source_path": "Quelle: {path}",
+    "import_current_path": "Pfad: {path}",
+    "import_count_total": "Gefunden / Gesamt",
+    "import_count_added": "Hinzugefügt",
+    "import_count_relinked": "Neu verknüpft",
+    "import_count_skipped": "Übersprungen",
+    "import_count_review": "Prüfung nötig",
+    "import_count_errors": "Fehler",
+    "relink_review_title": "Verschobene Dateien prüfen",
+    "relink_merge_selected": "Ausgewählte Treffer zusammenführen",
+    "relink_choose_match": "Passendes Spiel für {file} wählen",
+    "reset_redo_imports": "Zurücksetzen & alle Importe neu starten",
+    "reset_library_only": "Nur Bibliothek zurücksetzen",
+    "reset_library_desc": "Löscht importierte Spieleinträge; Einstellungen, überwachte Ordner und Emulatoren bleiben erhalten.",
+    "reset_redo_title": "Bibliothek zurücksetzen und Importe neu starten",
+    "reset_only_title": "Bibliothek zurücksetzen",
+    "reset_redo_message": "Dies löscht importierte Spieleinträge und importiert sofort aus allen überwachten und Scan-Ordnern neu. Einstellungen, überwachte Ordner und Emulatoren bleiben erhalten.",
+    "reset_only_message": "Dies löscht importierte Spieleinträge. Einstellungen, überwachte Ordner und Emulatoren bleiben erhalten.",
+    "reset_create_backup": "Vor dem Zurücksetzen Sicherheitskopie erstellen",
+    "reset_delete_media": "Zudem zwischengespeicherte Mediendateien löschen"
   },
   "picker": {
     "title": "Was soll ich spielen?",
@@ -1718,7 +1756,7 @@
     "unmatched": "{count} ohne Treffer",
     "ambiguous": "{count} brauchen eine manuelle Auswahl",
     "ambiguous_one": "{count} braucht eine manuelle Auswahl",
-    "ambiguous_hint": "Mehrdeutige Treffer werden übersprungen; Ordner eingrenzen und erneut suchen.",
+    "ambiguous_hint": "Wähle die passende Datei für jeden mehrdeutigen Eintrag oder belasse ihn auf Überspringen.",
     "no_matches": "Keine Dateien in diesem Ordner passten zu den fehlenden Pfaden.",
     "apply": "{count} neu verknüpfen",
     "applied": "{count} Pfade neu verknüpft",
@@ -1728,7 +1766,9 @@
     "skipped_one": "{count} Pfad hat sich seit dem Scan geändert und wurde übersprungen",
     "kind_game": "Spieldatei",
     "kind_media": "Medium",
-    "scoped": "Es werden nur die Spiele dieser Startprüfungsgruppe angezeigt."
+    "scoped": "Es werden nur die Spiele dieser Startprüfungsgruppe angezeigt.",
+    "choose_target": "Zieldatei für {name} auswählen",
+    "skip_option": "Überspringen"
   },
   "duplicates": {
     "title": "Doppelte Spiele",
@@ -1889,7 +1929,12 @@
       "auto_failed": "Automatischer Import fehlgeschlagen für: {sources}",
       "store_result": "{source}: {added} Spiele importiert · {found} installiert",
       "store_errors": "{count} Einträge konnten nicht gelesen werden.",
-      "store_errors_one": "{count} Eintrag konnte nicht gelesen werden."
+      "store_errors_one": "{count} Eintrag konnte nicht gelesen werden.",
+      "relinked_count": "{count} verschobene Spiele neu verknüpft",
+      "relinked_count_one": "{count} verschobenes Spiel neu verknüpft",
+      "review_moved_count": "{count} verschobene Dateien prüfen",
+      "review_moved_count_one": "{count} verschobene Datei prüfen",
+      "review_moved_action": "Treffer prüfen"
     },
     "server": {
       "cloud_sync_ok_title": "Cloud-Sync erfolgreich",
@@ -2065,7 +2110,13 @@
       "steam_trashed": "{count} importierte Steam-Spiele in den Papierkorb verschoben",
       "steam_none": "Keine importierten Steam-Spiele zum Entfernen",
       "steam_trash_overflow": "{count} importierte Steam-Spiele bleiben in deiner Bibliothek, weil der Papierkorb voll ist. Leere den Papierkorb, um sie zu verschieben.",
-      "steam_trash_overflow_one": "{count} importiertes Steam-Spiel bleibt in deiner Bibliothek, weil der Papierkorb voll ist. Leere den Papierkorb, um es zu verschieben."
+      "steam_trash_overflow_one": "{count} importiertes Steam-Spiel bleibt in deiner Bibliothek, weil der Papierkorb voll ist. Leere den Papierkorb, um es zu verschieben.",
+      "relinked_selected": "{count} verschobene Spiele neu verknüpft",
+      "relinked_selected_one": "{count} verschobenes Spiel neu verknüpft",
+      "reset_done": "{count} Spiele aus der Bibliothek entfernt",
+      "reset_done_one": "{count} Spiel aus der Bibliothek entfernt",
+      "reset_backup": "Sicherung gespeichert unter {path}",
+      "watch_scan_started": "Scan der überwachten Ordner gestartet"
     },
     "launch_audit": {
       "grant_group_done": "Zugriff für {count} Spiele gewährt. Sie wurden erneut geprüft.",

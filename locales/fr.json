@@ -354,7 +354,10 @@
     "display": "Affichage",
     "close_details": "Fermer les détails",
     "dismiss_hero": "Masquer",
-    "more_actions": "Plus d’actions"
+    "more_actions": "Plus d’actions",
+    "missing_banner_label": "Fichiers de jeux manquants",
+    "missing_banner_text": "{count} jeux ont des chemins manquants. Reliez les fichiers déplacés ou fusionnez les doublons.",
+    "missing_banner_text_one": "{count} jeu a un chemin manquant. Reliez les fichiers déplacés ou fusionnez les doublons."
   },
   "netplay": {
     "loading": "Chargement du salon RetroArch…",
@@ -1053,7 +1056,9 @@
     "progress_ready": "{ready} prêts · {blocked} bloqués",
     "progress_updated": "Mis à jour",
     "progress_found_one": "{count} jeu trouvé",
-    "progress_review_one": "{count} à vérifier"
+    "progress_review_one": "{count} à vérifier",
+    "scan_in_progress": "Analyse en cours",
+    "commit_in_progress": "Importation des jeux"
   },
   "feature": {
     "title": "OpenBox",
@@ -1263,7 +1268,40 @@
     "deals_enabled": "Activer le Radar de promos (interroge store.steampowered.com pour les AppID suivis)",
     "deals_poll_hours": "Intervalle de vérification du Radar en heures (24–720)",
     "deals_min_drop_pct": "Réduction minimale (%) pour les alertes (1–90)",
-    "deals_store_cc": "Code pays du magasin Steam (ex. us, gb, de)"
+    "deals_store_cc": "Code pays du magasin Steam (ex. us, gb, de)",
+    "inspect_archives": "Inspecter les archives .zip et .7z pour reconnaître les ROM à l'importation",
+    "relink_moved": "Lorsqu'un fichier de jeu déplacé est trouvé à l'importation",
+    "relink_moved_auto": "Relier automatiquement les correspondances de nom uniques",
+    "relink_moved_ask": "Demander avant de fusionner les fichiers déplacés",
+    "relink_moved_off": "Ne pas relier automatiquement",
+    "import_progress_title": "État de l'importation",
+    "import_state_idle": "Inactif",
+    "import_state_queued": "En attente",
+    "import_state_running": "En cours",
+    "import_state_done": "Terminé",
+    "import_state_cancelled": "Annulé",
+    "import_state_failed": "Échec",
+    "import_current_item": "Importation : {item}",
+    "import_source_path": "Source : {path}",
+    "import_current_path": "Chemin : {path}",
+    "import_count_total": "Trouvés / Total",
+    "import_count_added": "Ajoutés",
+    "import_count_relinked": "Reliés",
+    "import_count_skipped": "Ignorés",
+    "import_count_review": "À vérifier",
+    "import_count_errors": "Erreurs",
+    "relink_review_title": "Fichiers déplacés à vérifier",
+    "relink_merge_selected": "Fusionner les correspondances sélectionnées",
+    "relink_choose_match": "Choisir le jeu correspondant pour {file}",
+    "reset_redo_imports": "Réinitialiser et refaire tous les imports",
+    "reset_library_only": "Réinitialiser la bibliothèque seulement",
+    "reset_library_desc": "Efface les fiches de jeux importées tout en conservant les paramètres, dossiers surveillés et émulateurs.",
+    "reset_redo_title": "Réinitialiser et refaire tous les imports",
+    "reset_only_title": "Réinitialiser la bibliothèque",
+    "reset_redo_message": "Cela efface les fiches de jeux importées et relance immédiatement l'import depuis tous les dossiers surveillés et d'analyse. Les paramètres, dossiers surveillés et émulateurs sont conservés.",
+    "reset_only_message": "Cela efface les fiches de jeux importées tout en conservant les paramètres, dossiers surveillés et émulateurs.",
+    "reset_create_backup": "Créer une sauvegarde de sécurité avant de réinitialiser",
+    "reset_delete_media": "Supprimer aussi les fichiers multimédias en cache"
   },
   "picker": {
     "title": "À quoi devrais-je jouer ?",
@@ -1718,7 +1756,7 @@
     "unmatched": "{count} sans correspondance",
     "ambiguous": "{count} nécessitent un choix manuel",
     "ambiguous_one": "{count} nécessite un choix manuel",
-    "ambiguous_hint": "Les correspondances ambiguës sont ignorées ; précisez le dossier et relancez l’analyse.",
+    "ambiguous_hint": "Choisissez le bon fichier pour chaque élément ambigu, ou laissez sur Ignorer.",
     "no_matches": "Aucun fichier de ce dossier ne correspond aux chemins manquants.",
     "apply": "Relier {count}",
     "applied": "{count} chemins reliés",
@@ -1728,7 +1766,9 @@
     "skipped_one": "{count} chemin a changé depuis l’analyse et a été ignoré",
     "kind_game": "Fichier de jeu",
     "kind_media": "Média",
-    "scoped": "Seuls les jeux de ce groupe de vérification de lancement sont affichés."
+    "scoped": "Seuls les jeux de ce groupe de vérification de lancement sont affichés.",
+    "choose_target": "Choisir le fichier cible pour {name}",
+    "skip_option": "Ignorer"
   },
   "duplicates": {
     "title": "Jeux en double",
@@ -1889,7 +1929,12 @@
       "auto_failed": "Échec de l’importation automatique pour : {sources}",
       "store_result": "{source} : {added} jeux importés · {found} installés",
       "store_errors": "{count} entrées n’ont pas pu être lues.",
-      "store_errors_one": "{count} entrée n’a pas pu être lue."
+      "store_errors_one": "{count} entrée n’a pas pu être lue.",
+      "relinked_count": "{count} jeux déplacés reliés",
+      "relinked_count_one": "{count} jeu déplacé relié",
+      "review_moved_count": "{count} fichiers déplacés à vérifier",
+      "review_moved_count_one": "{count} fichier déplacé à vérifier",
+      "review_moved_action": "Vérifier"
     },
     "server": {
       "cloud_sync_ok_title": "Synchronisation cloud réussie",
@@ -2065,7 +2110,13 @@
       "steam_trashed": "{count} jeux Steam importés déplacés vers la corbeille",
       "steam_none": "Aucun jeu Steam importé à retirer",
       "steam_trash_overflow": "{count} jeux Steam importés restent dans votre bibliothèque car la corbeille est pleine. Videz la corbeille pour les déplacer.",
-      "steam_trash_overflow_one": "{count} jeu Steam importé reste dans votre bibliothèque car la corbeille est pleine. Videz la corbeille pour le déplacer."
+      "steam_trash_overflow_one": "{count} jeu Steam importé reste dans votre bibliothèque car la corbeille est pleine. Videz la corbeille pour le déplacer.",
+      "relinked_selected": "{count} jeux déplacés reliés",
+      "relinked_selected_one": "{count} jeu déplacé relié",
+      "reset_done": "{count} jeux retirés de la bibliothèque",
+      "reset_done_one": "{count} jeu retiré de la bibliothèque",
+      "reset_backup": "Sauvegarde enregistrée dans {path}",
+      "watch_scan_started": "Analyse des dossiers surveillés démarrée"
     },
     "launch_audit": {
       "grant_group_done": "Accès accordé pour {count} jeux. Ils ont été vérifiés à nouveau.",

@@ -354,7 +354,10 @@
     "display": "Vista",
     "close_details": "Cerrar detalles",
     "dismiss_hero": "Ocultar",
-    "more_actions": "Más acciones"
+    "more_actions": "Más acciones",
+    "missing_banner_label": "Archivos de juegos faltantes",
+    "missing_banner_text": "{count} juegos tienen rutas faltantes. Reenlaza archivos movidos o combina duplicados.",
+    "missing_banner_text_one": "{count} juego tiene una ruta faltante. Reenlaza archivos movidos o combina duplicados."
   },
   "netplay": {
     "loading": "Cargando la sala de RetroArch…",
@@ -1053,7 +1056,9 @@
     "progress_ready": "{ready} listos · {blocked} bloqueados",
     "progress_updated": "Actualizado",
     "progress_found_one": "{count} juego encontrado",
-    "progress_review_one": "{count} necesita revisión"
+    "progress_review_one": "{count} necesita revisión",
+    "scan_in_progress": "Escaneo en curso",
+    "commit_in_progress": "Importando juegos"
   },
   "feature": {
     "title": "OpenBox",
@@ -1263,7 +1268,40 @@
     "deals_enabled": "Activar Radar de ofertas (consulta store.steampowered.com para appids vigilados)",
     "deals_poll_hours": "Intervalo de sondeo del Radar de ofertas en horas (24–720)",
     "deals_min_drop_pct": "Descuento mínimo % para avisos del Radar (1–90)",
-    "deals_store_cc": "Código de región de la tienda Steam (p. ej., us, gb, de)"
+    "deals_store_cc": "Código de región de la tienda Steam (p. ej., us, gb, de)",
+    "inspect_archives": "Inspeccionar archivos .zip y .7z para reconocer ROM al importar",
+    "relink_moved": "Cuando se encuentra un archivo de juego movido al importar",
+    "relink_moved_auto": "Reenlazar automáticamente coincidencias únicas por nombre",
+    "relink_moved_ask": "Preguntar antes de combinar archivos movidos",
+    "relink_moved_off": "No reenlazar automáticamente",
+    "import_progress_title": "Estado de importación",
+    "import_state_idle": "Inactivo",
+    "import_state_queued": "En cola",
+    "import_state_running": "En curso",
+    "import_state_done": "Hecho",
+    "import_state_cancelled": "Cancelado",
+    "import_state_failed": "Error",
+    "import_current_item": "Importando: {item}",
+    "import_source_path": "Origen: {path}",
+    "import_current_path": "Ruta: {path}",
+    "import_count_total": "Encontrados / Total",
+    "import_count_added": "Añadidos",
+    "import_count_relinked": "Reenlazados",
+    "import_count_skipped": "Omitidos",
+    "import_count_review": "Requiere revisión",
+    "import_count_errors": "Errores",
+    "relink_review_title": "Archivos movidos por revisar",
+    "relink_merge_selected": "Combinar coincidencias seleccionadas",
+    "relink_choose_match": "Elegir juego coincidente para {file}",
+    "reset_redo_imports": "Restablecer y reimportar todo",
+    "reset_library_only": "Solo restablecer biblioteca",
+    "reset_library_desc": "Borra los registros de juegos importados manteniendo ajustes, carpetas vigiladas y emuladores.",
+    "reset_redo_title": "Restablecer biblioteca y reimportar todo",
+    "reset_only_title": "Restablecer biblioteca",
+    "reset_redo_message": "Esto borra los registros de juegos importados y vuelve a importar de inmediato desde todas las carpetas vigiladas y de escaneo. Los ajustes, carpetas vigiladas y emuladores se conservan.",
+    "reset_only_message": "Esto borra los registros de juegos importados manteniendo los ajustes, carpetas vigiladas y emuladores.",
+    "reset_create_backup": "Crear copia de seguridad antes de restablecer",
+    "reset_delete_media": "Eliminar también los archivos multimedia en caché"
   },
   "picker": {
     "title": "¿Qué debería jugar?",
@@ -1718,7 +1756,7 @@
     "unmatched": "{count} sin coincidencia",
     "ambiguous": "{count} necesitan elección manual",
     "ambiguous_one": "{count} necesita elección manual",
-    "ambiguous_hint": "Las coincidencias ambiguas se omiten; acota la carpeta y vuelve a analizar.",
+    "ambiguous_hint": "Elige el archivo correcto para cada elemento ambiguo o déjalo en Omitir.",
     "no_matches": "Ningún archivo de esa carpeta coincidió con las rutas faltantes.",
     "apply": "Revincular {count}",
     "applied": "{count} rutas revinculadas",
@@ -1728,7 +1766,9 @@
     "skipped_one": "{count} ruta cambió desde el análisis y se omitió",
     "kind_game": "Archivo de juego",
     "kind_media": "Multimedia",
-    "scoped": "Solo se muestran los juegos de este grupo de comprobación de lanzamiento."
+    "scoped": "Solo se muestran los juegos de este grupo de comprobación de lanzamiento.",
+    "choose_target": "Elegir archivo de destino para {name}",
+    "skip_option": "Omitir"
   },
   "duplicates": {
     "title": "Juegos duplicados",
@@ -1889,7 +1929,12 @@
       "auto_failed": "La importación automática falló para: {sources}",
       "store_result": "{source}: {added} juegos importados · {found} instalados",
       "store_errors": "No se pudieron leer {count} entradas.",
-      "store_errors_one": "No se pudo leer {count} entrada."
+      "store_errors_one": "No se pudo leer {count} entrada.",
+      "relinked_count": "{count} juegos movidos reenlazados",
+      "relinked_count_one": "{count} juego movido reenlazado",
+      "review_moved_count": "{count} archivos movidos requieren revisión",
+      "review_moved_count_one": "{count} archivo movido requiere revisión",
+      "review_moved_action": "Revisar coincidencias"
     },
     "server": {
       "cloud_sync_ok_title": "Sincronización en la nube completada",
@@ -2065,7 +2110,13 @@
       "steam_trashed": "Se movieron {count} juegos importados de Steam a la papelera",
       "steam_none": "No hay juegos importados de Steam para quitar",
       "steam_trash_overflow": "{count} juegos importados de Steam siguen en tu biblioteca porque la papelera está llena. Vacía la papelera para moverlos.",
-      "steam_trash_overflow_one": "{count} juego importado de Steam sigue en tu biblioteca porque la papelera está llena. Vacía la papelera para moverlo."
+      "steam_trash_overflow_one": "{count} juego importado de Steam sigue en tu biblioteca porque la papelera está llena. Vacía la papelera para moverlo.",
+      "relinked_selected": "{count} juegos movidos reenlazados",
+      "relinked_selected_one": "{count} juego movido reenlazado",
+      "reset_done": "{count} juegos eliminados de la biblioteca",
+      "reset_done_one": "{count} juego eliminado de la biblioteca",
+      "reset_backup": "Copia guardada en {path}",
+      "watch_scan_started": "Escaneo de carpetas vigiladas iniciado"
     },
     "launch_audit": {
       "grant_group_done": "Acceso concedido a {count} juegos. Se volvieron a comprobar.",

@@ -4,6 +4,7 @@ import { promptChoice, promptInput } from './dialogs.js';
 import { openMatchReview } from './metadata.js';
 import { openActivity } from './activity.js';
 import { refresh } from './library.js';
+import { subscribe } from './events.js';
 import { isJobActive } from './machines.js';
 import { t } from './i18n.js';
 
@@ -92,6 +93,7 @@ function blankState() {
     stale: false,
     busy: false,
     runningJobId: '',
+    jobProgress: null,
   };
 }
 
@@ -165,7 +167,7 @@ function jobFailure(job) {
   return '';
 }
 
-async function waitForJob(jobId, {timeoutMs = 120000} = {}) {
+async function waitForJob(jobId, {timeoutMs = 120000, onProgress = null} = {}) {
   if (!jobId) return null;
   const deadline = Date.now() + timeoutMs;
   const sleep = () => new Promise(r => setTimeout(r, 250));
@@ -183,8 +185,14 @@ async function waitForJob(jobId, {timeoutMs = 120000} = {}) {
       const job = jobs.find(entry => entry.job_id === jobId);
       // Found and finished is the only success. Found and still going, or not
       // found on this page: wait, then walk the whole queue again.
-      if (job && !isJobActive(job)) return job;
-      if (job) break;
+      if (job && !isJobActive(job)) {
+        if (onProgress) onProgress(job);
+        return job;
+      }
+      if (job) {
+        if (onProgress) onProgress(job);
+        break;
+      }
       cursor = result.next_cursor || null;
     } while (cursor);
     await sleep();
@@ -435,6 +443,60 @@ function renderPreviewRow(item) {
   `;
 }
 
+function renderLiveProgressBlock(defaultLabel) {
+  const prog = state.jobProgress || {};
+  const total = Number(prog.total) || 0;
+  const current = Number(prog.current) || 0;
+  const indeterminate = total <= 0;
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((current / total) * 100))) : 35;
+  const countText = total > 0 ? `${Math.min(current, total)} / ${total}` : '';
+  const phase = String(prog.phase || '').trim();
+  const detail = String(prog.current_path || prog.source_path || prog.message || '').trim();
+  const ariaValue = indeterminate ? '' : ` aria-valuenow="${pct}" aria-valuetext="${escapeHtml(countText || `${pct}%`)}"`;
+  return `<div class="import-progress-card setup-live-progress" id="setupLiveProgress" role="status" aria-live="polite">
+    <div class="import-progress-head">
+      <strong id="setupLiveProgressTitle">${escapeHtml(phase ? `${defaultLabel} · ${phase}` : defaultLabel)}</strong>
+      <span class="description" id="setupLiveProgressCount">${escapeHtml(countText)}</span>
+    </div>
+    <div class="import-progress-bar${indeterminate ? ' is-indeterminate' : ''}" id="setupLiveProgressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaValue} style="--progress:${pct}%"><span class="import-progress-fill"></span></div>
+    <p class="description import-progress-path" id="setupLiveProgressDetail"${detail ? '' : ' hidden'}>${escapeHtml(detail)}</p>
+  </div>`;
+}
+
+function updateSetupLiveStatus() {
+  const host = $('setupLiveProgress');
+  if (!host || !state.busy) return;
+  const prog = state.jobProgress || {};
+  const total = Number(prog.total) || 0;
+  const current = Number(prog.current) || 0;
+  const indeterminate = total <= 0;
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((current / total) * 100))) : 35;
+  const countText = total > 0 ? `${Math.min(current, total)} / ${total}` : '';
+  const defaultLabel = state.step === 7 ? t('setup.commit_in_progress') : t('setup.scan_in_progress');
+  const titleEl = $('setupLiveProgressTitle');
+  if (titleEl) titleEl.textContent = prog.phase ? `${defaultLabel} · ${prog.phase}` : defaultLabel;
+  const countEl = $('setupLiveProgressCount');
+  if (countEl) countEl.textContent = countText;
+  const bar = $('setupLiveProgressBar');
+  if (bar) {
+    bar.classList.toggle('is-indeterminate', indeterminate);
+    bar.style.setProperty('--progress', `${pct}%`);
+    if (indeterminate) {
+      bar.removeAttribute('aria-valuenow');
+      bar.removeAttribute('aria-valuetext');
+    } else {
+      bar.setAttribute('aria-valuenow', String(pct));
+      bar.setAttribute('aria-valuetext', countText || `${pct}%`);
+    }
+  }
+  const detail = String(prog.current_path || prog.source_path || prog.message || '').trim();
+  const detailEl = $('setupLiveProgressDetail');
+  if (detailEl) {
+    detailEl.textContent = detail;
+    detailEl.hidden = !detail;
+  }
+}
+
 function renderPreview() {
   const doc = state.previewDoc || {};
   const counts = doc.counts || {};
@@ -452,7 +514,7 @@ function renderPreview() {
     `).join('');
     return renderPreviewRow(item) + (chips ? `<div class="setup-preview-chips">${chips}</div>` : '');
   }).join('');
-  const status = state.busy ? '<p class="setup-status">Scan in progress…</p>' : '';
+  const status = state.busy ? renderLiveProgressBlock(t('setup.scan_in_progress')) : '';
   return `
     <div class="setup-preview" data-setup-panel="preview">
       ${status}
@@ -630,7 +692,7 @@ function renderConfirm() {
         ${reviewCandidates().length ? `<p>Still need a decision (not imported): <strong>${reviewCandidates().length}</strong></p>` : ''}
       </div>
       ${state.stale ? `<button type="button" class="primary setup-revalidate" id="setupRevalidate">${escapeHtml(t('setup.rescan'))}</button>` : `<button type="button" class="icon-button setup-revalidate" id="setupRevalidate">${escapeHtml(t('setup.rescan'))}</button>`}
-      ${state.busy ? '<p class="setup-status">Operation in progress…</p>' : ''}
+      ${state.busy ? renderLiveProgressBlock(t('setup.commit_in_progress')) : ''}
     </div>
   `;
 }
@@ -958,6 +1020,7 @@ async function startPreviewScan() {
   if (!state.sources.length) throw new Error('Add at least one source before scanning.');
   state.busy = true;
   state.runningJobId = '';
+  state.jobProgress = null;
   renderPanel();
   const payload = {
     sources: state.sources.map(source => {
@@ -978,11 +1041,17 @@ async function startPreviewScan() {
   state.revision = accepted.revision;
   state.runningJobId = accepted.job_id || '';
   if (accepted.job_id) {
-    const job = await waitForJob(accepted.job_id);
+    const job = await waitForJob(accepted.job_id, {
+      onProgress: entry => {
+        state.jobProgress = entry;
+        updateSetupLiveStatus();
+      },
+    });
     const failure = jobFailure(job);
     if (failure) {
       state.busy = false;
       state.runningJobId = '';
+      state.jobProgress = null;
       throw new Error(failure);
     }
   }
@@ -990,6 +1059,7 @@ async function startPreviewScan() {
   await loadPreviewItems();
   state.busy = false;
   state.runningJobId = '';
+  state.jobProgress = null;
 }
 
 async function saveDecisions() {
@@ -1043,6 +1113,7 @@ async function revalidatePreview() {
 
 async function commitPreview() {
   state.busy = true;
+  state.jobProgress = null;
   renderPanel();
   try {
     await saveDecisions();
@@ -1063,7 +1134,12 @@ async function commitPreview() {
     state.importBatchId = accepted.import_batch_id || '';
     if (accepted.job_id) {
       state.runningJobId = accepted.job_id;
-      const job = await waitForJob(accepted.job_id);
+      const job = await waitForJob(accepted.job_id, {
+        onProgress: entry => {
+          state.jobProgress = entry;
+          updateSetupLiveStatus();
+        },
+      });
       const failure = jobFailure(job);
       if (failure) throw new Error(failure);
       state.commitCounts = job?.result || {};
@@ -1080,6 +1156,7 @@ async function commitPreview() {
   } finally {
     state.busy = false;
     state.runningJobId = '';
+    state.jobProgress = null;
     renderPanel();
   }
 }
@@ -1275,6 +1352,14 @@ function initSetupCenter() {
   if (initialized) return;
   initialized = true;
   ensureSetupShell();
+  subscribe(['job.progress', 'job.finished'], event => {
+    let payload;
+    try { payload = JSON.parse(event.data); } catch { return; }
+    if (!payload?.job_id || payload.job_id !== state.runningJobId) return;
+    state.jobProgress = { ...(state.jobProgress || {}), ...payload };
+    if ($('setupLiveProgress')) updateSetupLiveStatus();
+    else if (state.busy && (state.step === 3 || state.step === 7)) renderPanel();
+  });
   const dialog = $('setupCenter');
   if (dialog) {
     dialog.addEventListener('cancel', () => { AppState.setupDismissed = true; });

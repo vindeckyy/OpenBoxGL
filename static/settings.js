@@ -4,6 +4,7 @@ import { refresh, render, renderGrid, openRepairWizard, openDuplicatesDialog } f
 import { applyLibraryMusic, syncPointerNavigator } from './bigbox.js';
 import { confirmAction, promptInput, closeDialog, openDialog } from './dialogs.js';
 import { openSetupCenter, markSetupDismissed, setupDismissedPersisted, waitForJob } from './setup.js';
+import { subscribe } from './events.js';
 import { t } from './i18n.js';
 import { FACADE_ACTIVE } from './machines.js';
 import { emulatorFieldLabel, readEmulatorSettingsValues } from './emulators.js';
@@ -378,6 +379,7 @@ import { initCompatReport } from './compat.js';
       applySettingsVisibility();
       if (category === 'controller') startControllerBench();
       else stopControllerBench();
+      if (category === 'imports' || category === 'library') refreshImportProgress();
     }
 
     function bindSettingsBrowse() {
@@ -416,6 +418,8 @@ import { initCompatReport } from './compat.js';
     function collectSettings() {
       return {
         watch_folders:$('watchFolders').value.split('\n').map(value => value.trim()).filter(Boolean),
+        inspect_archives_on_import:$('inspectArchivesOnImport') ? $('inspectArchivesOnImport').checked : true,
+        relink_moved_on_import:$('relinkMovedOnImport')?.value || 'auto',
         memories_import_enabled:$('memoriesImportEnabled').checked,
         memories_import_roots:$('memoriesImportRoots').value.split('\n').map(value => value.trim()).filter(Boolean),
         steamgrid_enabled:$('steamgridEnabled') ? $('steamgridEnabled').checked : true,
@@ -637,11 +641,304 @@ import { initCompatReport } from './compat.js';
         container.innerHTML = `<p class="description">${escapeHtml(error.message)}</p>`;
       }
     }
+    let importProgressPollTimer = 0;
+    let importProgressState = null;
+    let importProgressWasActive = false;
+    let importEventsSubscribed = false;
+    let libraryResetDialog = null;
+
+    function stopImportProgressPolling() {
+      if (importProgressPollTimer) {
+        clearInterval(importProgressPollTimer);
+        importProgressPollTimer = 0;
+      }
+    }
+
+    function startImportProgressPolling() {
+      if (importProgressPollTimer || !$('settingsDialog')?.open) return;
+      importProgressPollTimer = setInterval(() => {
+        if (!$('settingsDialog')?.open) {
+          stopImportProgressPolling();
+          return;
+        }
+        refreshImportProgress();
+      }, 1000);
+    }
+
+    function importStateLabel(snap) {
+      const state = String(snap?.state || 'idle').toLowerCase();
+      if (snap?.active || state === 'running') return t('settings.import_state_running');
+      if (state === 'queued') return t('settings.import_state_queued');
+      if (state === 'succeeded' || state === 'done') return t('settings.import_state_done');
+      if (state === 'cancelled') return t('settings.import_state_cancelled');
+      if (state === 'failed' || state === 'error') return t('settings.import_state_failed');
+      return t('settings.import_state_idle');
+    }
+
+    function importStateBadgeClass(snap) {
+      const state = String(snap?.state || '').toLowerCase();
+      if (snap?.active || state === 'running' || state === 'queued') return 'activity-badge-active';
+      if (state === 'succeeded' || state === 'done') return 'activity-badge-done';
+      if (state === 'failed' || state === 'error') return 'activity-badge-error';
+      return 'activity-badge-cancelled';
+    }
+
+    function renderImportProgress(snap) {
+      if (!snap || typeof snap !== 'object') return;
+      importProgressState = snap;
+      const active = Boolean(snap.active);
+      const stateEl = $('importProgressState');
+      if (stateEl) {
+        stateEl.textContent = importStateLabel(snap);
+        stateEl.className = `activity-badge ${importStateBadgeClass(snap)}`;
+      }
+      const cancelBtn = $('importProgressCancel');
+      if (cancelBtn) {
+        cancelBtn.hidden = !active || !snap.job_id;
+        cancelBtn.disabled = false;
+      }
+      const total = Number(snap.total) || 0;
+      const current = Number(snap.current) || 0;
+      const done = !active && ['done', 'succeeded'].includes(String(snap.state || '').toLowerCase());
+      const bar = $('importProgressBar');
+      if (bar) {
+        const indeterminate = active && total <= 0;
+        const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((current / total) * 100))) : (done ? 100 : (indeterminate ? 35 : 0));
+        bar.classList.toggle('is-indeterminate', indeterminate);
+        bar.style.setProperty('--progress', `${pct}%`);
+        if (indeterminate) {
+          bar.removeAttribute('aria-valuenow');
+          bar.removeAttribute('aria-valuetext');
+        } else {
+          bar.setAttribute('aria-valuenow', String(pct));
+          bar.setAttribute('aria-valuetext', total > 0 ? `${Math.min(current, total)}/${total}` : `${pct}%`);
+        }
+      }
+      const phaseEl = $('importProgressPhase');
+      if (phaseEl) {
+        phaseEl.textContent = snap.phase ? String(snap.phase) : (active ? t('settings.import_state_running') : t('settings.import_state_idle'));
+      }
+      const titleEl = $('importProgressCurrentTitle');
+      if (titleEl) {
+        const title = String(snap.current_title || '').trim();
+        titleEl.hidden = !title;
+        titleEl.textContent = title ? t('settings.import_current_item', { item: title }) : '';
+      }
+      const sourceEl = $('importProgressSourcePath');
+      if (sourceEl) {
+        const src = String(snap.source_path || '').trim();
+        sourceEl.hidden = !src;
+        sourceEl.textContent = src ? t('settings.import_source_path', { path: src }) : '';
+      }
+      const pathEl = $('importProgressCurrentPath');
+      if (pathEl) {
+        const curr = String(snap.current_path || '').trim();
+        pathEl.hidden = !curr;
+        pathEl.textContent = curr ? t('settings.import_current_path', { path: curr }) : '';
+      }
+      const pending = Array.isArray(snap.pending_relinks) ? snap.pending_relinks : [];
+      const ambiguous = Array.isArray(snap.ambiguous_relinks) ? snap.ambiguous_relinks : [];
+      const reviewCount = pending.length + ambiguous.length || Number(snap.ambiguous) || 0;
+      const setText = (id, value) => { const el = $(id); if (el) el.textContent = String(value); };
+      setText('importCountTotal', total > 0 ? `${Math.min(current, total)} / ${total}` : current);
+      setText('importCountAdded', Number(snap.added) || 0);
+      setText('importCountRelinked', Number(snap.relinked) || 0);
+      setText('importCountSkipped', Number(snap.skipped) || 0);
+      setText('importCountReview', reviewCount);
+      setText('importCountErrors', Number(snap.errors) || 0);
+
+      const reviewWrap = $('importRelinkReview');
+      const reviewList = $('importRelinkList');
+      if (reviewWrap && reviewList) {
+        const hasReview = pending.length > 0 || ambiguous.length > 0;
+        reviewWrap.hidden = !hasReview;
+        if (hasReview) {
+          const pendingHtml = pending.map(item => `<label class="import-relink-row"><input type="checkbox" checked data-relink-game-id="${escapeHtml(String(item.game_id || ''))}" data-relink-new-path="${escapeHtml(String(item.new_path || ''))}"><span class="repair-row-main"><strong>${escapeHtml(item.title || item.filename || '')}</strong><small>${escapeHtml(item.platform || '')}</small><small class="repair-from">${escapeHtml(item.old_path || '')} → ${escapeHtml(item.new_path || '')}</small></span></label>`).join('');
+          const ambiguousHtml = ambiguous.map(item => {
+            const opts = (item.matches || []).map(match => `<option value="${escapeHtml(String(match.id || ''))}">${escapeHtml(match.title || '')} — ${escapeHtml(match.old_path || '')}${match.platform ? ` (${escapeHtml(match.platform)})` : ''}</option>`).join('');
+            return `<div class="import-relink-row import-relink-ambiguous"><span class="repair-row-main"><strong>${escapeHtml(item.filename || item.new_path || '')}</strong><small>${escapeHtml(item.platform || '')}</small><small class="repair-from">${escapeHtml(item.new_path || '')}</small><select class="import-relink-select" data-relink-ambiguous-new-path="${escapeHtml(String(item.new_path || ''))}" aria-label="${escapeHtml(t('settings.relink_choose_match', { file: item.filename || item.new_path || '' }))}"><option value="">${escapeHtml(t('repair.skip_option'))}</option>${opts}</select></span></div>`;
+          }).join('');
+          reviewList.innerHTML = pendingHtml + ambiguousHtml;
+        } else {
+          reviewList.innerHTML = '';
+        }
+      }
+      if (active) startImportProgressPolling();
+      else stopImportProgressPolling();
+      if (importProgressWasActive && !active) {
+        refresh().catch(() => {});
+      }
+      importProgressWasActive = active;
+    }
+
+    async function refreshImportProgress() {
+      try {
+        const snap = await api('/api/v2/import/progress');
+        renderImportProgress(snap);
+      } catch {
+        stopImportProgressPolling();
+      }
+    }
+
+    function initImportProgressEvents() {
+      if (importEventsSubscribed) return;
+      importEventsSubscribed = true;
+      subscribe(['job.progress', 'job.finished'], event => {
+        let payload;
+        try { payload = JSON.parse(event.data); } catch { return; }
+        if (!payload || payload.type !== 'import.scan') return;
+        const active = event.type === 'job.progress' && !['done', 'succeeded', 'failed', 'error', 'cancelled'].includes(String(payload.state || '').toLowerCase());
+        renderImportProgress({ ...(importProgressState || {}), ...payload, active });
+        if (event.type === 'job.finished') refreshImportProgress();
+      });
+    }
+
+    async function applyImportRelinks() {
+      const selections = [];
+      document.querySelectorAll('#importRelinkList [data-relink-game-id]:checked').forEach(input => {
+        if (input.dataset.relinkGameId && input.dataset.relinkNewPath) {
+          selections.push({ game_id: input.dataset.relinkGameId, new_path: input.dataset.relinkNewPath });
+        }
+      });
+      document.querySelectorAll('#importRelinkList [data-relink-ambiguous-new-path]').forEach(select => {
+        if (select.value && select.dataset.relinkAmbiguousNewPath) {
+          selections.push({ game_id: select.value, new_path: select.dataset.relinkAmbiguousNewPath });
+        }
+      });
+      if (!selections.length) return;
+      const btn = $('importRelinkApply');
+      if (btn) btn.disabled = true;
+      try {
+        const result = await api('/api/v2/import/relink', { method: 'POST', body: JSON.stringify({ selections }) });
+        notify('success', t('notify.settings.relinked_selected', { count: Number(result.relinked) || 0 }));
+        await refresh();
+        await refreshImportProgress();
+      } catch (error) {
+        notify('error', error.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function cancelActiveImportJob() {
+      const jobId = importProgressState?.job_id;
+      if (!jobId) return;
+      const btn = $('importProgressCancel');
+      if (btn) btn.disabled = true;
+      try {
+        await api('/api/v2/jobs/cancel', { method: 'POST', body: JSON.stringify({ job_id: jobId }) });
+        notify(t('notify.activity.cancel_requested'));
+        await refreshImportProgress();
+      } catch (error) {
+        notify('error', error.message);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function openLibraryResetDialog({ redoImports = false } = {}) {
+      if (!libraryResetDialog) {
+        libraryResetDialog = document.createElement('dialog');
+        libraryResetDialog.id = 'libraryResetDialog';
+        libraryResetDialog.className = 'detail-dialog confirm-dialog';
+        libraryResetDialog.setAttribute('aria-modal', 'true');
+        libraryResetDialog.setAttribute('aria-labelledby', 'libraryResetTitle');
+        document.body.appendChild(libraryResetDialog);
+        libraryResetDialog.addEventListener('cancel', event => {
+          event.preventDefault();
+          closeDialog(libraryResetDialog);
+        });
+      }
+      const title = t(redoImports ? 'settings.reset_redo_title' : 'settings.reset_only_title');
+      const bodyText = t(redoImports ? 'settings.reset_redo_message' : 'settings.reset_only_message');
+      const confirmLabel = t(redoImports ? 'settings.reset_redo_imports' : 'settings.reset_library_only');
+      libraryResetDialog.innerHTML = `<div class="dialog-head"><h2 id="libraryResetTitle">${escapeHtml(title)}</h2><button type="button" class="icon-button" data-reset-close aria-label="${escapeHtml(t('common.close'))}">×</button></div>
+        <div class="form-grid">
+          <p class="wide description">${escapeHtml(bodyText)}</p>
+          <div class="wide reset-confirm-options">
+            <label class="check"><input type="checkbox" id="resetCreateBackup" checked><span>${escapeHtml(t('settings.reset_create_backup'))}</span></label>
+            <label class="check"><input type="checkbox" id="resetDeleteMedia"><span>${escapeHtml(t('settings.reset_delete_media'))}</span></label>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="icon-button" data-reset-close>${escapeHtml(t('common.cancel'))}</button>
+          <button type="button" class="icon-button danger-button" id="confirmLibraryReset">${escapeHtml(confirmLabel)}</button>
+        </div>`;
+      libraryResetDialog.querySelectorAll('[data-reset-close]').forEach(btn => {
+        btn.onclick = () => closeDialog(libraryResetDialog);
+      });
+      $('confirmLibraryReset').onclick = async () => {
+        const confirmBtn = $('confirmLibraryReset');
+        if (confirmBtn) confirmBtn.disabled = true;
+        const createBackup = Boolean($('resetCreateBackup')?.checked);
+        const deleteMedia = Boolean($('resetDeleteMedia')?.checked);
+        try {
+          const result = await api('/api/v2/library/reset', {
+            method: 'POST',
+            body: JSON.stringify({ confirm: true, create_backup: createBackup, delete_media: deleteMedia, redo_imports: redoImports }),
+          });
+          closeDialog(libraryResetDialog);
+          AppState.selectedId = null;
+          await refresh();
+          const backupSuffix = result.backup_path ? ` · ${t('notify.settings.reset_backup', { path: result.backup_path })}` : '';
+          notify(t('notify.settings.reset_done', { count: Number(result.removed) || 0 }) + backupSuffix);
+          if (redoImports && result.job_id) {
+            showSettingsCategory('imports');
+            renderImportProgress({
+              active: true,
+              job_id: result.job_id,
+              mode: 'redo_all',
+              state: 'queued',
+              phase: 'scanning',
+              source_path: (result.sources_queued || [])[0] || '',
+              current_path: '',
+              current_title: '',
+              current: 0,
+              total: 0,
+              added: 0,
+              relinked: 0,
+              skipped: 0,
+              ambiguous: 0,
+              errors: 0,
+              sources: result.sources_queued || [],
+              relinked_items: [],
+              pending_relinks: [],
+              ambiguous_relinks: [],
+            });
+            $('importProgressPanel')?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+            refreshImportProgress();
+          }
+        } catch (error) {
+          notify('error', error.message);
+          if (confirmBtn) confirmBtn.disabled = false;
+        }
+      };
+      if (!libraryResetDialog.open) openDialog(libraryResetDialog);
+    }
+
+    function bindImportControls() {
+      initImportProgressEvents();
+      if ($('importProgressCancel')) $('importProgressCancel').onclick = cancelActiveImportJob;
+      if ($('importRelinkApply')) $('importRelinkApply').onclick = applyImportRelinks;
+      if ($('openRepairFromImports')) $('openRepairFromImports').onclick = () => openRepairWizard();
+      if ($('openDuplicatesFromImports')) $('openDuplicatesFromImports').onclick = () => openDuplicatesDialog();
+      if ($('resetRedoImports')) $('resetRedoImports').onclick = () => openLibraryResetDialog({ redoImports: true });
+      if ($('resetLibraryOnly')) $('resetLibraryOnly').onclick = () => openLibraryResetDialog({ redoImports: false });
+    }
+
+    document.addEventListener('app:open-import-review', async () => {
+      if (!$('settingsDialog')?.open) await openSettings();
+      showSettingsCategory('imports');
+      await refreshImportProgress();
+      $('importProgressPanel')?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+    });
+
     async function openSettings() {
       try {
         AppState.appSettings = await api('/api/settings');
         renderAbout();
         $('watchFolders').value = AppState.appSettings.watch_folders.join('\n');
+        if ($('inspectArchivesOnImport')) $('inspectArchivesOnImport').checked = AppState.appSettings.inspect_archives_on_import !== false;
+        if ($('relinkMovedOnImport')) $('relinkMovedOnImport').value = ['auto', 'ask', 'off'].includes(AppState.appSettings.relink_moved_on_import) ? AppState.appSettings.relink_moved_on_import : 'auto';
         if ($('libraryMoveSource')) $('libraryMoveSource').value = AppState.appSettings.library_root || '';
         if ($('memoriesImportEnabled')) $('memoriesImportEnabled').checked = Boolean(AppState.appSettings.memories_import_enabled);
         if ($('memoriesImportRoots')) $('memoriesImportRoots').value = (AppState.appSettings.memories_import_roots || []).join('\n');
@@ -804,6 +1101,7 @@ import { initCompatReport } from './compat.js';
         $('viewToggleButton').textContent = (AppState.appSettings.library_view || 'grid') === 'list' ? 'Grid view' : 'List view';
         $('settingsSearch').value = '';
         await renderSettingsPlugins();
+        bindImportControls();
         showSettingsCategory('library');
         bindSettingsBrowse();
         document.querySelectorAll('.settings-nav-item').forEach(button => {
@@ -2129,12 +2427,41 @@ import { initCompatReport } from './compat.js';
     $('settingsDialog').addEventListener('close', stopControllerBench);
     // FE-132: the capture listener outlives the dialog unless the close disarms it.
     $('settingsDialog').addEventListener('close', resetKeyboardCapture);
+    $('settingsDialog').addEventListener('close', stopImportProgressPolling);
     $('scanWatched').onclick = async () => {
       try {
-        AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(collectSettings())});
-        const result = await api('/api/import/watch',{method:'POST',body:'{}'});
-        await refresh();
-        notify(`${result.added} games imported from watched folders${result.errors.length ? ` · ${result.errors.length} errors` : ''}`);
+        const settingsPayload = collectSettings();
+        AppState.appSettings = await api('/api/settings',{method:'POST',body:JSON.stringify(settingsPayload)});
+        const started = await api('/api/v2/import/run',{method:'POST',body:JSON.stringify({
+          mode:'watch',
+          relink_mode:settingsPayload.relink_moved_on_import,
+          inspect_archives:settingsPayload.inspect_archives_on_import,
+        })});
+        showSettingsCategory('imports');
+        renderImportProgress({
+          active:true,
+          job_id:started.job_id || null,
+          mode:'watch',
+          state:'queued',
+          phase:'scanning',
+          source_path:(started.sources || [])[0] || '',
+          current_path:'',
+          current_title:'',
+          current:0,
+          total:0,
+          added:0,
+          relinked:0,
+          skipped:0,
+          ambiguous:0,
+          errors:0,
+          sources:started.sources || [],
+          relinked_items:[],
+          pending_relinks:[],
+          ambiguous_relinks:[],
+        });
+        $('importProgressPanel')?.scrollIntoView({behavior:'auto',block:'nearest'});
+        notify(t('notify.settings.watch_scan_started'));
+        await refreshImportProgress();
       } catch(error) { notify(error.message); }
     };
     if ($('aboutSupport')) $('aboutSupport').onclick = () => nativeOpenExternal('https://www.buymeacoffee.com/haydenopenbox');

@@ -1280,6 +1280,73 @@ def test_fe145_library_counts_use_the_translated_keys():
         assert not missing, f"library.{key} missing from {missing}"
 
 
+def test_issue101_import_progress_relink_and_reset_ui():
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    for dom_id in (
+        "inspectArchivesOnImport",
+        "relinkMovedOnImport",
+        "importProgressPanel",
+        "importProgressBar",
+        "importProgressCancel",
+        "importRelinkReview",
+        "importRelinkApply",
+        "openRepairFromImports",
+        "openDuplicatesFromImports",
+        "resetRedoImports",
+        "resetLibraryOnly",
+        "missingFilesBanner",
+    ):
+        assert f'id="{dom_id}"' in html, f"missing #{dom_id} in index.html"
+    assert 'id="importProgressBar" class="import-progress-bar" role="progressbar"' in html
+
+    settings = _src("settings.js")
+    assert "inspect_archives_on_import" in settings
+    assert "relink_moved_on_import" in settings
+    for endpoint in (
+        "/api/v2/import/run",
+        "/api/v2/import/progress",
+        "/api/v2/import/relink",
+        "/api/v2/library/reset",
+        "/api/v2/jobs/cancel",
+    ):
+        assert endpoint in settings, f"settings.js missing {endpoint}"
+    reset_fn = _function_body(settings, "function openLibraryResetDialog(")
+    assert "openDialog(libraryResetDialog)" in reset_fn
+    assert "closeDialog(libraryResetDialog)" in reset_fn
+    assert ".showModal(" not in reset_fn
+    assert "resetCreateBackup" in reset_fn and "resetDeleteMedia" in reset_fn
+    assert "stopImportProgressPolling" in _between(
+        settings,
+        "$('settingsDialog').addEventListener('close', resetKeyboardCapture);",
+        "$('scanWatched').onclick",
+    )
+    assert "payload.type !== 'import.scan'" in settings
+
+    imports = _src("imports.js")
+    assert "reportImportOutcome(preview, result)" in imports
+    assert "app:open-import-review" in imports
+    assert "notify.imports.relinked_count" in imports
+
+    setup = _src("setup.js")
+    assert "subscribe(['job.progress', 'job.finished']" in setup
+    assert "onProgress" in _function_body(setup, "async function waitForJob(")
+    assert 'role="progressbar"' in _function_body(setup, "function renderLiveProgressBlock(")
+    assert "renderLiveProgressBlock(" in _function_body(setup, "function renderPreview(")
+
+    library = _src("library.js")
+    assert "data-repair-ambiguous=" in _function_body(library, "function renderRepairBody(")
+    apply_fn = _function_body(library, "async function applyRepairPlan(")
+    assert "/api/v2/library/repair/apply" in apply_fn
+    assert "/api/v2/import/relink" in apply_fn
+    banner_fn = _function_body(library, "function renderMissingFilesBanner(")
+    assert "missingFilesBanner" in banner_fn
+    assert "openRepairWizard()" in banner_fn and "openDuplicatesDialog()" in banner_fn
+
+    activity = _src("activity.js")
+    assert "'import.scan': 'Library import'" in activity
+    assert '<option value="import.scan">Library import</option>' in activity
+
+
 if __name__ == "__main__":
     tests = sorted((name, obj) for name, obj in list(globals().items()) if name.startswith("test_") and callable(obj))
     failures = 0
